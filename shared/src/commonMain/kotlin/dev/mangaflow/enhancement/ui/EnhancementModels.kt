@@ -51,15 +51,19 @@ private data class ModelChoice(
     val model: EngineModel?,
     val offer: EnhancementModelOffer?,
     val profile: EngineDescriptor? = null,
+    val bundledModel: EngineBundledModel? = null,
 ) {
-    val title: String get() = offer?.title ?: model?.title ?: checkNotNull(profile).title
+    val title: String get() = offer?.title ?: model?.title ?: bundledModel?.title ?: checkNotNull(profile).title
     val engineId: String get() = model?.engineId ?: offer?.engineId ?: checkNotNull(profile).id
-    val builtIn: Boolean get() = profile?.readiness == EngineReadiness.BUILT_IN
+    val builtIn: Boolean get() = bundledModel == null && profile?.readiness == EngineReadiness.BUILT_IN
     val selectionId: String? get() = model?.id ?: profile?.id?.takeIf { builtIn }
-    val scales: Set<Int> get() = profile?.supportedScales ?: setOf(model?.nativeScale ?: checkNotNull(offer).scale)
+    val scales: Set<Int> get() = bundledModel?.let { setOf(it.nativeScale) } ?: profile?.supportedScales
+        ?: setOf(model?.nativeScale ?: checkNotNull(offer).scale)
     val scaleLabel: String get() = scales.sorted().joinToString(" / ") { "$it×" }
     val sizeLabel: String? get() = model?.let { enhancementBytes(it.bytes) } ?: offer?.sizeLabel
-        ?: profile?.downloadBytes?.let(::enhancementBytes)
+        ?: profile?.downloadBytes?.let { bytes ->
+            if (bundledModel != null) "待下载 ${enhancementBytes(bytes)}" else enhancementBytes(bytes)
+        }
     fun progress(values: Map<String, EngineProgress>, engine: EngineDescriptor?): EngineProgress? = when {
         model != null && engine.needsMangaRuntime() -> values[engineId]
         offer != null -> values["model:${offer.id}"]
@@ -78,6 +82,7 @@ private data class ModelChoice(
         model != null -> "已安装"
         pending?.failed == true -> "下载失败 · 可重试"
         pending?.installing() == true -> pending.shortProgress()
+        bundledModel != null && profile?.canInstall == true -> "可安装 · 含播放内核"
         profile != null && !profile.canInstall -> "模型待检查"
         else -> "可下载"
     }
@@ -107,13 +112,22 @@ private fun modelChoices(inventory: EngineInventory, content: EnhancementContent
         it.engineId in engines && (EngineContent.VIDEO in it.contents) == (content == EnhancementContent.ANIME)
     }.distinctBy { it.engineId to it.sha256 }
     val published = offers.map { it.engineId to it.sha256 }.toSet()
+    val bundled = compatibleEngines.flatMap { engine ->
+        engine.bundledModels.map { option ->
+            val installed = models.firstOrNull { it.engineId == engine.id && it.id == option.id }
+            ModelChoice("model:${option.id}", installed, null, profile = engine, bundledModel = option)
+        }
+    }
+    val bundledIds = bundled.map { it.key }.toSet()
     val files = (offers.map { offer ->
         ModelChoice("offer:${offer.id}", models.firstOrNull {
             it.engineId == offer.engineId && it.sha256 == offer.sha256
         }, offer)
-    } + models.filter { it.engineId !in profileIds && (it.engineId to it.sha256) !in published }.map {
+    } + models.filter {
+        it.engineId !in profileIds && (it.engineId to it.sha256) !in published && "model:${it.id}" !in bundledIds
+    }.map {
         ModelChoice("model:${it.id}", it, null)
-    }).sortedWith(compareByDescending<ModelChoice> { it.model != null }.thenBy { it.title })
+    } + bundled).sortedWith(compareByDescending<ModelChoice> { it.model != null }.thenBy { it.title })
     // Built-in profiles have no separate model file. Optional profiles keep the same page key
     // while their verified installation appears, so the download action can become selection.
     return profiles.map { profile ->
@@ -197,6 +211,8 @@ internal fun EnhancementModelList(
                     onClick = { if (selection != null) onSelectModel(selection) else onOpenModel(choice.key) },
                     modifier = Modifier.weight(1f), failed = pending?.failed == true && selection == null,
                     actionLabel = when {
+                        choice.bundledModel != null && choice.model == null && engine?.canInstall == true &&
+                            pending?.installing() != true -> "安装"
                         selection == null -> null
                         content != EnhancementContent.ANIME && policy.tier == QualityTier.ORIGINAL -> "选用并开启 ${selection.scale}×"
                         selection.scale != policy.scale -> "选用并改为 ${selection.scale}×"
@@ -237,7 +253,7 @@ private fun animeModelGuidance(choice: ModelChoice): ModelGuidance? {
     val anime4kSource = "https://github.com/bloc97/Anime4K/blob/master/md/GLSL_Instructions_Advanced.md"
     val animeJaNaiSource = "https://github.com/the-database/mpv-AnimeJaNai"
     val artCnnSource = "https://github.com/Artoriuz/ArtCNN"
-    return when (choice.model?.id) {
+    return when (choice.model?.id ?: choice.bundledModel?.id) {
         "artcnn:C4F16" -> ModelGuidance("实时 2× 亮度超分 · ArtCNN 轻量版",
             "重建动画线条和亮度细节。C4F16 计算量较低，想比较 ArtCNN 时可从它试起。文件标注的 2× 是模型倍率，窗口大小由播放器决定。", artCnnSource)
         "artcnn:C4F32" -> ModelGuidance("实时 2× 亮度超分 · ArtCNN 细节版",
@@ -475,6 +491,7 @@ internal fun EnhancementModelDetail(
             Text(when {
                 busy -> pending?.shortProgress() ?: "准备下载"
                 model != null && needsRuntime -> "准备运行组件"
+                choice.bundledModel != null -> if (pending?.failed == true) "重试安装" else "安装模型和播放内核"
                 pending?.failed == true -> "重试下载"
                 else -> "下载并安装"
             })
@@ -482,7 +499,9 @@ internal fun EnhancementModelDetail(
     } else if (choice.profile != null || needsRuntime) {
         MotionButton({ center.refreshInventory() }, modifier = Modifier.fillMaxWidth()) { Text("重新检查安装") }
     }
-    val feedback = pending?.takeIf { it.failed }?.detail ?: notice
+    val feedback = pending?.takeIf {
+        it.failed || choice.bundledModel != null && it.stage == EngineStage.COMPLETE
+    }?.detail ?: notice
         ?: "已安装，可点击使用此模型。".takeIf {
             choice.profile != null && selection != null && pending?.stage == EngineStage.COMPLETE && selectionId != selectedModel
         }
@@ -570,6 +589,29 @@ internal fun EnhancementEngineList(
 }
 
 @Composable
+internal fun EnhancementEngineInstall(
+    engine: EngineDescriptor,
+    pending: EngineProgress?,
+    installLabel: String,
+    onInstall: () -> Unit,
+) {
+    val busy = pending?.installing() == true
+    if (engine.canInstall || busy) MotionButton(onInstall, modifier = Modifier.fillMaxWidth(), enabled = engine.canInstall && !busy) {
+        Icon(Icons.Outlined.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+        Text(when {
+            busy -> pending?.shortProgress() ?: "正在安装"
+            pending?.failed == true -> "重试安装"
+            else -> installLabel
+        })
+    }
+    InstallationProgress(pending)
+    pending?.let { value ->
+        if (value.detail != null) EnhancementQuiet(value.detail, error = value.failed)
+        else if (value.failed) EnhancementQuiet("安装未完成，请重试。", error = true)
+    }
+}
+
+@Composable
 internal fun EnhancementEngineDetail(
     inventory: EngineInventory,
     progress: Map<String, EngineProgress>,
@@ -582,21 +624,11 @@ internal fun EnhancementEngineDetail(
         EnhancementQuiet("组件信息暂不可用，返回列表后重新检查。")
         return
     }
-    val pending = progress[engine.id]
-    val busy = pending?.installing() == true
     val uriHandler = LocalUriHandler.current
     Text(engine.title, style = MaterialTheme.typography.titleMedium)
     EnhancementQuiet(engineReadinessLabel(engine.readiness))
-    if (engine.canInstall || busy) MotionButton({ onInstall(engine.id) }, modifier = Modifier.fillMaxWidth(), enabled = engine.canInstall && !busy) {
-        Icon(Icons.Outlined.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
-        Text(if (busy) pending?.shortProgress() ?: "正在安装" else if (pending?.failed == true) "重试安装"
-            else if (engine.detail.startsWith("组件需要更新")) "更新组件" else "安装组件")
-    }
-    InstallationProgress(pending)
-    pending?.let { value ->
-        if (value.detail != null) EnhancementQuiet(value.detail, error = value.failed)
-        else if (value.failed) EnhancementQuiet("安装未完成，请重试。", error = true)
-    }
+    val installLabel = if (engine.detail.startsWith("组件需要更新")) "更新组件" else "安装组件"
+    EnhancementEngineInstall(engine, progress[engine.id], installLabel) { onInstall(engine.id) }
     if (engine.id in setOf(EnhancementEngineIds.ANDROID_ONNX, EnhancementEngineIds.ANDROID_VIDEO_ONNX,
             EnhancementEngineIds.ANDROID_VIDEO_REALTIME, EnhancementEngineIds.ANDROID_RIFE,
             EnhancementEngineIds.MANGAJANAI, EnhancementEngineIds.VIDEOJANAI)) {

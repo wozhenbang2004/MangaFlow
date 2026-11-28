@@ -25,7 +25,11 @@ data class EngineDescriptor(
     val realtime: Boolean = false,
     val downloadBytes: Long? = null,
     val videoOutput: EngineVideoContainer? = null,
+    val bundledModels: List<EngineBundledModel> = emptyList(),
 )
+
+/** Catalog entry for a weight installed by its engine's component package. */
+data class EngineBundledModel(val id: String, val title: String, val nativeScale: Int)
 
 /** sha256 is measured from these installed weights, never inferred from a model's name. */
 data class EngineModel(

@@ -361,7 +361,8 @@ internal fun EnhancementSettingsContent(
             }
             EnhancementPage.QUALITY_OPTIONS -> EnhancementQualityOptions(content, draft, inventory, ::change)
             EnhancementPage.FRAME -> {
-                AnimeEnhancementFrames(draft, inventory, ::change,
+                AnimeEnhancementFrames(draft, inventory, progress, ::change,
+                    onInstallEngine = { center.installEngine(it) },
                     onOpenEngines = { onPageChange(EnhancementPage.FRAME_ENGINES) },
                     onOpenQuality = { onPageChange(EnhancementPage.FRAME_OPTIONS) }) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,

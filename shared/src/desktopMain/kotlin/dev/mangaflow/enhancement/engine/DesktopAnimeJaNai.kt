@@ -53,6 +53,9 @@ internal class DesktopAnimeJaNai(private val root: File) {
             else "可选 Direct3D 11 播放内核。安装后选择模型并重新打开应用；在实际视频获得输出后显示运行状态。",
             setOf(1, 2), setOf(EngineContent.VIDEO), canInstall = supported && !complete,
             realtime = true, downloadBytes = if (complete) 0L else portable.bytes,
+            bundledModels = videoWeights.map { (key, weight) ->
+                EngineBundledModel("animejanai-live:$key", weight.title, weight.scale)
+            },
         )
     }
 
@@ -91,13 +94,13 @@ internal class DesktopAnimeJaNai(private val root: File) {
         } ?: return false
         val staging = Files.createTempDirectory(root.toPath(), "rife-weight-").toFile()
         try {
+            progress(EngineProgress(EngineStage.INSTALL, detail = "复用已校验的 RIFE v4.22 权重"))
             val output = staging.resolve(rifeWeight.path)
             check(output.parentFile.mkdirs())
             Files.copy(weight.toPath(), output.toPath())
             check(engineSha256(output) == rifeWeight.sha256) { "补帧权重校验失败" }
             currentCoroutineContext().ensureActive()
             publish(staging, rife, rifeFiles)
-            progress(EngineProgress(EngineStage.COMPLETE, detail = "复用已校验的 RIFE v4.22 权重"))
             return true
         } finally { staging.deleteRecursively() }
     }
@@ -231,10 +234,10 @@ internal class DesktopAnimeJaNai(private val root: File) {
                     check(extracted.delete())
                     preparePlayerDirectory(staging, fresh = true)
                 }
+                progress(EngineProgress(EngineStage.VERIFY, detail = "校验展开的组件文件"))
                 check(available(staging, files)) { "展开的原生文件校验失败" }
                 currentCoroutineContext().ensureActive()
                 publish(staging, target, files)
-                progress(EngineProgress(EngineStage.COMPLETE, detail = "已安装官方组件，等待实际播放确认"))
             } finally { staging.deleteRecursively() }
         }
     }

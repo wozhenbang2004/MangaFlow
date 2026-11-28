@@ -14,7 +14,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.enhancement.*
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.platform.PlatformKind
@@ -238,7 +237,8 @@ internal fun EnhancementQualityOptions(content: EnhancementContent, policy: Enha
 
 @Composable
 internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: EngineInventory,
-    onChange: (EnhancementPolicy) -> Unit, onOpenEngines: () -> Unit, onOpenQuality: () -> Unit,
+    progress: Map<String, EngineProgress>, onChange: (EnhancementPolicy) -> Unit,
+    onInstallEngine: (String) -> Unit, onOpenEngines: () -> Unit, onOpenQuality: () -> Unit,
     customFps: @Composable () -> Unit) {
     Text("目标帧率", style = MaterialTheme.typography.titleSmall)
     EnhancementChoices(FrameMode.entries, policy.frameMode,
@@ -250,12 +250,11 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     if (policy.frameMode == FrameMode.CUSTOM) customFps()
     val ready = inventory.engines.filter { it.isFrameInterpolationEngine() &&
         it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
-    val missingDesktopRuntime = platformKind == PlatformKind.DESKTOP &&
-        inventory.engines.any { it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE &&
-            it.readiness == EngineReadiness.NOT_INSTALLED }
+    val desktopRife = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE }
+    val missingDesktopRuntime = desktopRife?.canInstall == true
     EnhancementQuiet(when {
         policy.frameMode == FrameMode.ORIGINAL -> "按文件原始帧率播放。"
-        missingDesktopRuntime -> "安装实时播放器组件后，重新打开 $APP_DISPLAY_NAME 即可使用当前补帧目标。"
+        missingDesktopRuntime -> "当前补帧目标已保留，实时补帧需要安装 RIFE 组件。"
         ready.isEmpty() -> "补帧组件尚未就绪，目标已保留。"
         ready.none { it.realtime && it.videoOutput == null } -> "当前支持离线补帧，可从离线任务打开处理后的版本。"
         policy.frameQuality != FrameQuality.BALANCED -> "实时补帧仅在均衡档开启；当前所选质量用于离线处理。"
@@ -272,10 +271,16 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     Spacer(Modifier.height(8.dp))
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "补帧质量", policy.frameQuality.label,
         onClick = onOpenQuality)
-    AnimeEnhancementNavigation(Icons.Outlined.Memory,
-        if (missingDesktopRuntime) "安装实时补帧组件" else "补帧组件",
-        if (missingDesktopRuntime) "AnimeJaNai 播放内核与 RIFE"
-        else if (ready.isEmpty()) "查看安装与支持情况" else ready.joinToString(" · ") { it.title },
+    val pending = desktopRife?.let { progress[it.id] }
+    if (desktopRife != null && (desktopRife.canInstall || pending?.stage == EngineStage.COMPLETE)) {
+        if (desktopRife.canInstall) {
+            val size = desktopRife.downloadBytes?.takeIf { it > 0L }?.let { "待下载 ${enhancementBytes(it)}" }
+            EnhancementQuiet(listOfNotNull("自动准备 RIFE v4.22 与所需播放内核", size).joinToString(" · "))
+        }
+        EnhancementEngineInstall(desktopRife, pending, "安装实时补帧组件") { onInstallEngine(desktopRife.id) }
+    }
+    AnimeEnhancementNavigation(Icons.Outlined.Memory, "补帧组件",
+        if (ready.isEmpty() || missingDesktopRuntime) "查看安装与支持情况" else ready.joinToString(" · ") { it.title },
         onClick = onOpenEngines)
 }
 

@@ -151,8 +151,13 @@ class EnhancementCenter private constructor(context: PlatformContext) {
                     val installed = if (backgroundOnnx) runtime?.installed == true else readiness in setOf(
                         EngineReadiness.BUILT_IN, EngineReadiness.NEEDS_MODELS, EngineReadiness.READY_FOR_TRIAL)
                     val status = when {
-                        installed -> EngineProgress(EngineStage.COMPLETE,
-                            detail = "运行库已准备；仍须选择模型并通过设备试用。")
+                        installed -> EngineProgress(EngineStage.COMPLETE, detail = when (id) {
+                            EnhancementEngineIds.DESKTOP_REALTIME ->
+                                "模型与播放内核已安装。首次安装后重新打开应用。"
+                            EnhancementEngineIds.DESKTOP_REALTIME_RIFE ->
+                                "RIFE v4.22 与播放内核已安装。首次安装后重新打开应用。"
+                            else -> "运行库已准备；仍须选择模型并通过设备试用。"
+                        })
                         runtime?.downloading == true -> EngineProgress(EngineStage.DOWNLOAD,
                             (runtime.progress?.let { (it * runtime.totalBytes).toLong() } ?: runtime.bytes).coerceAtLeast(0L),
                             runtime.totalBytes.takeIf { it > 0L }, detail = "正在后台下载 ONNX 运行库", bytes = runtime.bytes)
