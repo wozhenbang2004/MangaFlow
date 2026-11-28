@@ -75,7 +75,7 @@ private class DesktopAnimePlayer(
         context = context,
         scope = playerScope,
         renderingActive = videoRenderingActive,
-        frameMetrics = { state.value.frameMetrics },
+        playbackState = state,
         isCurrentSession = { handle, generation, mode ->
             isCurrent(generation) && engine.value?.impl === handle && options.videoEnhancement == mode
         },
@@ -370,7 +370,8 @@ private class DesktopAnimePlayer(
     override fun configureNative(previous: AnimePlayerOptions, next: AnimePlayerOptions) {
         if (previous.videoEnhancement != next.videoEnhancement || previous.enhancementScale != next.enhancementScale ||
             previous.enhancementModel != next.enhancementModel || previous.realtimeFrames != next.realtimeFrames ||
-            previous.preparedVideoModel != next.preparedVideoModel || previous.enhanceAtNativeSize != next.enhanceAtNativeSize) {
+            previous.preparedVideoModel != next.preparedVideoModel || previous.enhanceAtNativeSize != next.enhanceAtNativeSize ||
+            previous.allowLightAnime4kFallback != next.allowLightAnime4kFallback) {
             statisticsRevision++
             frameWindow.reset()
             publish(nativeGeneration) { it.copy(nativeVideoStatistics = null, frameMetrics = null) }
@@ -415,6 +416,7 @@ private class DesktopAnimePlayer(
             mode = options.videoEnhancement,
             scale = options.enhancementScale,
             enhanceAtNativeSize = windows && options.enhanceAtNativeSize,
+            allowLightFallback = options.allowLightAnime4kFallback,
             model = options.enhancementModel.takeIf { nativeModel == null },
             mediaReady = enhancementMediaReady,
             allowShaders = nativeModel == null && !windowOwnsVideo,

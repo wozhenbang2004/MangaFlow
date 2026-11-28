@@ -198,6 +198,8 @@ data class AnimePlayerOptions(
     /** Display evidence belongs to this media session. A next-episode configure can precede open. */
     val enhancementSessionGeneration: Long? = null,
     val enhancementProtection: AnimeEnhancementProtection? = null,
+    /** The desktop player may switch the built-in medium shader to the light one under load. */
+    val allowLightAnime4kFallback: Boolean = false,
 ) {
     /** A small refill band preserves the saved low/high watermarks and bounds request churn. */
     val effectiveBufferRefillMs: Int get() = if (!bufferRefillNearTarget) bufferMinMs else

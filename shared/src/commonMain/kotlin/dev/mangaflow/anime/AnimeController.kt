@@ -6951,8 +6951,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // A resource projection may temporarily remove the live request. Only a real
         // viewing choice or session change permits a failed interpolation attempt again.
         val previousIntent = motionIntentPolicy
-        val fixedAutoChanged = policy.tier == QualityTier.AUTO && policy.modelId == null &&
-            policy.realtimeEnhancementEnabled && previousIntent?.locked != policy.locked
+        val autoModelSelected = policy.tier == QualityTier.AUTO && policy.modelId == null && policy.realtimeEnhancementEnabled
+        val fixedAutoChanged = autoModelSelected && previousIntent?.locked != policy.locked
         if (motionIntentSession != key || previousIntent == null || fixedAutoChanged || !sameViewingEffects(previousIntent, policy)) {
             realtimeMotionIntent++
             motionIntentSession = key
@@ -6994,6 +6994,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // Auto chooses the model, while the saved 2× setting still requests upscaling.
         enhanceAtNativeSize = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
             selected.mode != AnimeVideoEnhancementMode.OFF && selected.scale == 2,
+         allowLightAnime4kFallback = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
+             selected.mode == AnimeVideoEnhancementMode.QUALITY && selected.scale == 2 && !(autoModelSelected && policy.locked),
         preparedVideoModel = prepared,
         realtimeFrames = realtimeFrames,
         realtimeMotionIntent = realtimeMotionIntent,

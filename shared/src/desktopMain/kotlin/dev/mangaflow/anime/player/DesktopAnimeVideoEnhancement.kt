@@ -28,15 +28,39 @@ internal class DesktopAnimeVideoEnhancement(
     private val context: PlatformContext,
     private val scope: CoroutineScope,
     private val renderingActive: StateFlow<Boolean>,
-    private val frameMetrics: () -> AnimePlaybackFrameMetrics?,
+    private val playbackState: StateFlow<AnimePlayerState>,
     private val isCurrentSession: (MPVHandle, Long, AnimeVideoEnhancementMode) -> Boolean,
     private val update: (Long, AnimeVideoEnhancementState) -> Unit,
 ) {
     private data class Selection(
         val owner: ShaderOwner?, val generation: Long, val mode: AnimeVideoEnhancementMode,
         val mediaReady: Boolean, val scale: Int, val enhanceAtNativeSize: Boolean,
-        val model: EngineModel?, val allowShaders: Boolean,
+        val model: EngineModel?, val allowShaders: Boolean, val allowLightFallback: Boolean,
     )
+
+    private data class ShaderProfile(
+        val mode: AnimeVideoEnhancementMode,
+        val scale: Int,
+        val model: EngineModel?,
+        val enhanceAtNativeSize: Boolean,
+    ) {
+        val anime4kSize = when {
+            model != null && Anime4KOptionalModels.supports(model.engineId) ->
+                model.title.substringAfter(' ').substringBefore('/')
+            mode == AnimeVideoEnhancementMode.FAST -> "S"
+            mode == AnimeVideoEnhancementMode.QUALITY -> "M"
+            else -> null
+        }
+        val modelName = model?.title ?: anime4kSize?.let { "Anime4K $it/$it" }
+        val label = listOfNotNull(modelName, "${scale}×").joinToString(" ")
+
+        fun lowerCost(allowLightFallback: Boolean): ShaderProfile? = when {
+            !enhanceAtNativeSize || scale != 2 || anime4kSize == null -> null
+            allowLightFallback && mode == AnimeVideoEnhancementMode.QUALITY && model == null ->
+                copy(mode = AnimeVideoEnhancementMode.FAST)
+            else -> copy(scale = 1, enhanceAtNativeSize = false)
+        }
+    }
 
     /** One lock for each actual mpv handle, retained across toggles on that handle. */
     private class ShaderOwner(val handle: MPVHandle) {
@@ -77,11 +101,13 @@ internal class DesktopAnimeVideoEnhancement(
     private var cleanupConfirmed = true
 
     fun configure(handle: MPVHandle?, generation: Long, mode: AnimeVideoEnhancementMode, mediaReady: Boolean,
-        scale: Int, enhanceAtNativeSize: Boolean, model: EngineModel?, allowShaders: Boolean): Boolean {
+        scale: Int, enhanceAtNativeSize: Boolean, model: EngineModel?, allowShaders: Boolean,
+        allowLightFallback: Boolean): Boolean {
         val previous = selection
         val oldOwner = previous?.owner
         val owner = handle?.let { if (oldOwner != null && oldOwner.handle === it) oldOwner else ShaderOwner(it) }
-        val next = Selection(owner, generation, mode, mediaReady, scale, enhanceAtNativeSize, model, allowShaders)
+        val next = Selection(owner, generation, mode, mediaReady, scale, enhanceAtNativeSize, model, allowShaders,
+            allowLightFallback)
         if (next == previous) return cleanupConfirmed
 
         oldOwner?.ticket = null
@@ -111,34 +137,37 @@ internal class DesktopAnimeVideoEnhancement(
         monitoring = scope.launch(Dispatchers.Main.immediate) {
             fun current() = owner.ticket === ticket && isCurrentSession(owner.handle, generation, mode)
             suspend fun clearCurrent(): Boolean = withContext(Dispatchers.IO) { owner.clear(ticket) }
+            suspend fun prepare(profile: ShaderProfile) = withContext(Dispatchers.IO) {
+                DesktopAnime4KShaderStore.prepare(context, profile.mode, profile.scale, profile.model,
+                    profile.enhanceAtNativeSize).also { check(it.isNotEmpty()) { "No enhancement shader was prepared" } }
+            }
             try {
-                val paths = withContext(Dispatchers.IO) {
-                    DesktopAnime4KShaderStore.prepare(context, mode, scale, model, enhanceAtNativeSize)
-                }
-                check(paths.isNotEmpty()) { "No enhancement shader was prepared" }
-                val anime4kSize = when {
-                    model != null && Anime4KOptionalModels.supports(model.engineId) ->
-                        model.title.substringAfter(' ').substringBefore('/')
-                    mode == AnimeVideoEnhancementMode.FAST -> "S"
-                    mode == AnimeVideoEnhancementMode.QUALITY -> "M"
-                    else -> null
-                }
-                val appliedModel = model?.title ?: anime4kSize?.let { "Anime4K $it/$it" }
+                var profile = ShaderProfile(mode, scale, model, enhanceAtNativeSize)
+                var paths = prepare(profile)
                 // mpv's OPT_PATHLIST parser only unescapes the native separator.
                 // Preserve Windows drive colons and path backslashes; the getter prints unescaped paths.
                 val separator = File.pathSeparator
-                val argument = paths.joinToString(separator) { it.replace(separator, "\\$separator") }
-                val expectedList = paths.joinToString(separator)
+                var expectedList = paths.joinToString(separator)
                 var configured = false
                 var configuredAt = 0L
+                var timeline = playbackState.value.timelineGeneration
                 var lastSampleTime: Double? = null
                 var budgetOverruns = 0
+                var fallbackReason: String? = null
                 while (current()) {
                     // Property reads synchronize with mpv's engine and may wait behind GPU work.
                     val observed = withContext(Dispatchers.IO) {
-                        readObservation(owner.handle, anime4kSize, model, inspectGraph = configured)
+                        readObservation(owner.handle, profile.anime4kSize, profile.model, inspectGraph = configured)
                     }
                     if (!current()) return@launch
+                    val playback = playbackState.value
+                    val timelineChanged = timeline != playback.timelineGeneration
+                    if (timelineChanged) {
+                        timeline = playback.timelineGeneration
+                        configuredAt = monotonicTimeMillis()
+                        lastSampleTime = null
+                        budgetOverruns = 0
+                    }
                     val width = observed.width
                     val height = observed.height
                     val gamma = observed.gamma
@@ -166,8 +195,9 @@ internal class DesktopAnimeVideoEnhancement(
                         update(generation, state(mode, unavailable.first, unavailable.second, width, height))
                     } else {
                         // The pre-swap observation can belong to the previous graph.
-                        val sample = observed.shaderPasses
+                        val sample = observed.shaderPasses.takeIf { configured && !timelineChanged && renderingActive.value }
                         if (!configured) {
+                            val argument = paths.joinToString(separator) { it.replace(separator, "\\$separator") }
                             val replaced = withContext(Dispatchers.IO) { owner.replace(ticket, argument, expectedList) }
                             if (!replaced || !current()) return@launch
                             configured = true
@@ -177,51 +207,71 @@ internal class DesktopAnimeVideoEnhancement(
                                 "The renderer did not confirm the complete shader list"
                             }
                         }
-                        // The embedded VO may not publish shader timings. Reuse the player's
-                        // drop counts, counting only time spent on this exact graph.
-                        val frames = if (enhanceAtNativeSize && renderingActive.value) frameMetrics() else null
-                        val drops = frames?.run { recentDroppedFrames ?: recentOutputDroppedFrames ?: recentDecoderDroppedFrames }
-                        if (frames != null && drops != null && frames.windowDurationMs >= 3_000L &&
-                            monotonicTimeMillis() - configuredAt >= frames.windowDurationMs &&
-                            drops * 1_000L >= frames.windowDurationMs * 4L) {
+                        // Decode drops can originate upstream of the shader. Use a fresh VO
+                        // window collected entirely after the current graph has settled.
+                        val now = monotonicTimeMillis()
+                        val settledAt = configuredAt + SHADER_SETTLE_MS
+                        val frames = playback.frameMetrics
+                        val sampledAt = playback.nativeVideoStatistics?.sampledAtMillis
+                        val drops = frames?.recentOutputDroppedFrames
+                        val outputOverBudget = enhanceAtNativeSize && renderingActive.value &&
+                            frames != null && sampledAt != null && drops != null &&
+                            frames.windowDurationMs >= 3_000L && now - sampledAt in 0L..1_800L &&
+                            sampledAt - settledAt >= frames.windowDurationMs &&
+                            drops * 1_000L >= frames.windowDurationMs * 4L
+                        val frameTime = observed.videoPts
+                        val sourceFps = observed.sourceFps
+                        if (sample == null) budgetOverruns = 0
+                        else if (now >= settledAt && frameTime != null && frameTime != lastSampleTime &&
+                            sourceFps != null) {
+                            lastSampleTime = frameTime
+                            budgetOverruns = if (sample.nanos > 1_000_000_000.0 / sourceFps * .85) budgetOverruns + 1 else 0
+                        }
+                        val overBudget = when {
+                            outputOverBudget -> "播放持续丢帧"
+                            budgetOverruns >= 3 -> "GPU 处理超过帧预算"
+                            else -> null
+                        }
+                        if (overBudget != null) {
+                            val fallback = profile.lowerCost(allowLightFallback)
+                            if (fallback != null) {
+                                paths = prepare(fallback)
+                                if (!current()) return@launch
+                                profile = fallback
+                                expectedList = paths.joinToString(separator)
+                                configured = false
+                                lastSampleTime = null
+                                budgetOverruns = 0
+                                fallbackReason = overBudget
+                                update(generation, state(mode, AnimeVideoEnhancementPhase.WAITING,
+                                    "$overBudget，正在切换至 ${profile.label}", width, height))
+                                continue
+                            }
                             val cleared = clearCurrent()
                             if (!current()) return@launch
                             check(cleared) { "无法关闭已超出预算的模型" }
                             update(generation, state(mode, AnimeVideoEnhancementPhase.UNAVAILABLE,
-                                "播放持续丢帧，已恢复原始画质", width, height))
+                                "$overBudget，已恢复原始画质", width, height))
                             return@launch
                         }
                         if (sample == null) {
-                            val detail = if (enhanceAtNativeSize)
-                                "2× 着色器已挂载。播放器内核未报告着色器执行记录。"
-                            else "着色器已挂载。播放器内核未报告着色器执行记录。"
+                            val detail = if (fallbackReason != null)
+                                "$fallbackReason，已切换至 ${profile.label}。内核未报告着色器执行记录。"
+                            else "${profile.label} 着色器已挂载。内核未报告着色器执行记录。"
                             update(generation, state(mode, AnimeVideoEnhancementPhase.CONFIGURED,
                                 detail, width, height)
-                                .copy(modelName = appliedModel))
+                                .copy(modelName = profile.modelName))
                         } else {
-                            val frameTime = observed.videoPts
-                            val sourceFps = observed.sourceFps
-                            if (frameTime != null && frameTime != lastSampleTime && sourceFps != null) {
-                                lastSampleTime = frameTime
-                                budgetOverruns = if (sample.nanos > 1_000_000_000.0 / sourceFps * .85) budgetOverruns + 1 else 0
-                            }
-                            if (budgetOverruns >= 3) {
-                                val cleared = clearCurrent()
-                                if (!current()) return@launch
-                                check(cleared) { "无法关闭已超出预算的模型" }
-                                update(generation, state(mode, AnimeVideoEnhancementPhase.UNAVAILABLE,
-                                    "实际 GPU pass 耗时超过帧预算，原画继续播放", width, height))
-                                return@launch
-                            }
                             val effect = when {
-                                anime4kSize == null -> "ArtCNN 2× 亮度超分"
-                                sample.upscaled -> "Anime4K 2× 放大"
-                                scale == 2 -> "Anime4K 修复运行 · 当前画面尺寸未触发放大"
-                                else -> "Anime4K 1× 修复"
+                                profile.anime4kSize == null -> "ArtCNN 2× 亮度超分"
+                                profile.scale == 1 -> "${profile.modelName} 1× 修复"
+                                sample.upscaled -> "${profile.modelName} 2× 放大"
+                                else -> "${profile.modelName} 修复运行 · 当前画面尺寸未触发放大"
                             }
+                            val detail = "$effect · ${(sample.nanos / 10_000L) / 100.0} ms"
                             update(generation, state(mode, AnimeVideoEnhancementPhase.ACTIVE,
-                                "$effect · ${(sample.nanos / 10_000L) / 100.0} ms", width, height)
-                                .copy(modelName = appliedModel))
+                                fallbackReason?.let { "$it，已降档 · $detail" } ?: detail, width, height)
+                                .copy(modelName = profile.modelName))
                         }
                     }
                     // Keep HDR / video-track changes gated without replacing the
@@ -340,6 +390,7 @@ internal class DesktopAnimeVideoEnhancement(
     // Leave output dimensions unknown rather than presenting the input as 4K.
 
     private companion object {
+        const val SHADER_SETTLE_MS = 1_500L
         val HDR_TRANSFERS = setOf("pq", "hlg", "smpte2084", "arib-std-b67")
         val SDR_TRANSFERS = setOf("bt.1886", "srgb", "gamma1.8", "gamma2.0", "gamma2.2",
             "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
