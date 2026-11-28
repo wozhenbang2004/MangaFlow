@@ -193,8 +193,8 @@ internal class DesktopAnimeVideoEnhancement(
                         }
                         if (sample == null) {
                             val detail = if (enhanceAtNativeSize)
-                                "已配置 2× 超分，画面按窗口尺寸显示。渲染器尚未返回实际输出记录。"
-                            else "着色器配置已确认，暂无可读的增强输出记录。"
+                                "2× 着色器已挂载。播放器内核未报告着色器执行记录。"
+                            else "着色器已挂载。播放器内核未报告着色器执行记录。"
                             update(generation, state(mode, AnimeVideoEnhancementPhase.CONFIGURED,
                                 detail, width, height)
                                 .copy(modelName = appliedModel))

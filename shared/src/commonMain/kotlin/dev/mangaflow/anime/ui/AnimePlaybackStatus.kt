@@ -41,6 +41,7 @@ import dev.mangaflow.anime.AnimeNextEpisodePreparation
 import dev.mangaflow.anime.player.ANIME_ENHANCED_FRAME_FRESH_MS
 import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.anime.player.AnimeEnhancementProtectionCause
+import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
 import dev.mangaflow.enhancement.EnhancementCenter
 import dev.mangaflow.enhancement.EnhancementContent
@@ -157,7 +158,16 @@ internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: M
             monotonicTimeMillis() - sample.sampledAtMillis in 0L until 1_800L
     }?.let { videoDimensions(it.width, it.height) }
     val source = if (playback.preEnhanced) "增强文件" else "片源"
-    val caption = if (output == null) "$source $input" else "$source $input · 增强输出 $output"
+    val pictureStatus = if (playback.preEnhanced) null else when {
+        output != null -> "增强输出 $output"
+        effect.mode == AnimeVideoEnhancementMode.OFF -> null
+        effect.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "增强已挂载 · 等待输出确认"
+        effect.phase == AnimeVideoEnhancementPhase.ACTIVE && playback.isPlaying -> "增强运行中"
+        effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "增强不可用"
+        effect.phase == AnimeVideoEnhancementPhase.FAILED -> "增强异常"
+        else -> null
+    }
+    val caption = listOfNotNull("$source $input", pictureStatus).joinToString(" · ")
     val description = buildString {
         append(if (playback.preEnhanced) "增强文件的实际解码尺寸 " else "片源的实际解码尺寸 ")
         append(input.replace("×", " 乘 "))
@@ -165,6 +175,9 @@ internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: M
             append("；已核对的 DirectML 视频滤镜输出 ")
             append(output.replace("×", " 乘 "))
             append("，不是屏幕分辨率或呈现回执")
+        } else if (pictureStatus != null) {
+            append("；")
+            append(effect.detail ?: pictureStatus)
         }
     }
     AnimeQuietVideoText(caption, description, modifier, alpha = .48f, maximumLines = 2)

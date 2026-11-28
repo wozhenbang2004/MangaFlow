@@ -68,19 +68,31 @@ internal class DesktopAnimeJaNaiEnhancement(
             var inputHeight: Int? = null
             var targetFps: Double? = null
             fun state(phase: AnimeVideoEnhancementPhase, detail: String, width: Int? = null, height: Int? = null,
-                outputFps: Double? = null) {
+                outputFps: Double? = null, pictureObserved: Boolean = false, motionObserved: Boolean = false) {
                 if (target != next) return
+                val confirmingOutput = phase == AnimeVideoEnhancementPhase.ACTIVE
                 val quality = next.model?.let { model ->
-                    AnimeVideoEnhancementState(next.mode, phase, detail, inputWidth, inputHeight, width, height,
-                        modelName = model.title.takeIf { phase == AnimeVideoEnhancementPhase.ACTIVE })
+                    val awaitingPicture = confirmingOutput && !pictureObserved
+                    val picturePhase = if (awaitingPicture) AnimeVideoEnhancementPhase.CONFIGURED else phase
+                    val pictureDetail = if (awaitingPicture) "DirectML 已挂载，等待画质增强输出" else detail
+                    AnimeVideoEnhancementState(next.mode, picturePhase, pictureDetail, inputWidth, inputHeight, width, height,
+                        modelName = model.title.takeIf { pictureObserved || picturePhase == AnimeVideoEnhancementPhase.CONFIGURED })
                 }
                 val motion = next.frames?.let { frames ->
-                    val noTarget = targetFps == null && phase == AnimeVideoEnhancementPhase.ACTIVE
-                    AnimeRealtimeMotionState(frames.model.title,
-                        if (noTarget) AnimeVideoEnhancementPhase.UNAVAILABLE else phase,
-                        if (noTarget) "目标帧率未落在当前源帧率的可补帧范围" else detail,
-                        graphFps = outputFps, inputWidth = inputWidth, inputHeight = inputHeight,
-                        targetFps = targetFps)
+                    val noTarget = targetFps == null && confirmingOutput
+                    val awaitingMotion = confirmingOutput && !motionObserved
+                    val motionPhase = when {
+                        noTarget -> AnimeVideoEnhancementPhase.UNAVAILABLE
+                        awaitingMotion -> AnimeVideoEnhancementPhase.CONFIGURED
+                        else -> phase
+                    }
+                    val motionDetail = when {
+                        noTarget -> "目标帧率未落在当前源帧率的可补帧范围"
+                        awaitingMotion -> "补帧已挂载，等待输出帧率确认"
+                        else -> detail
+                    }
+                    AnimeRealtimeMotionState(frames.model.title, motionPhase, motionDetail,
+                        graphFps = outputFps, inputWidth = inputWidth, inputHeight = inputHeight, targetFps = targetFps)
                 }
                 update(generation, quality, motion)
             }
@@ -188,16 +200,15 @@ internal class DesktopAnimeJaNaiEnhancement(
                     val filteredFps = observation.filteredFps
                     val modelReceipt = if (native.temporal) "Applied Temporal Model: ${native.weightName} ("
                         else "Applied Model: ${native.weightName};"
-                    val modelApplied = native.weightName == null || (receipt?.contains(modelReceipt) == true &&
-                        outWidth == width * native.scale && outHeight == height * native.scale)
-                    val interpolated = !native.interpolate || (receipt?.contains("applied RIFE v422", ignoreCase = true) == true &&
-                        filteredFps != null && filteredFps > sourceFps * 1.07)
-                    val observed = modelApplied && interpolated && position != null && position != initialPts
-                    // A loaded model, a same-size shader pass, or a retained paused frame
-                    // is not an output observation. Require motion since this exact epoch.
+                    // The graph can produce enhanced pictures before mpv has an interpolation
+                    // rate estimate. Each effect owns its own execution receipt.
+                    val advanced = position != null && position != initialPts
+                    val pictureObserved = advanced && native.weightName != null && receipt?.contains(modelReceipt) == true &&
+                        outWidth == width * native.scale && outHeight == height * native.scale
+                    val motionObserved = advanced && native.interpolate && receipt?.contains("applied RIFE v422", ignoreCase = true) == true &&
+                        filteredFps != null && filteredFps > sourceFps * 1.07
                     val spatialPosition = position?.takeIf {
-                        observed && native.weightName != null && outWidth != null && outHeight != null &&
-                            !paused && renderingActive.value && observationEpoch() == epoch
+                        pictureObserved && !paused && renderingActive.value && observationEpoch() == epoch
                     }
                     val preceding = precedingSpatialPosition
                     if (spatialPosition == null || preceding == null || preceding.first != epoch) spatialReceipt = null
@@ -206,7 +217,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                             IntSize(outWidth, outHeight), sampledAt)
                     }
                     precedingSpatialPosition = spatialPosition?.let { epoch to it }
-                    if (observed) {
+                    if (pictureObserved || motionObserved) {
                         val dropped = observation.droppedFrames
                         val previousDrops = lastDropCount
                         if (!paused && dropped != null && previousDrops != null && dropped - previousDrops >= 4) overloadSamples++
@@ -225,10 +236,11 @@ internal class DesktopAnimeJaNaiEnhancement(
                             else -> "DirectML 已输出"
                         }
                         val detail = listOfNotNull(executedBackend,
-                            if (native.weightName != null) "${outWidth}×$outHeight" else null,
-                            if (native.interpolate && filteredFps != null) "滤镜输出估计 ${(filteredFps * 10).roundToInt() / 10.0} FPS" else null)
-                        state(AnimeVideoEnhancementPhase.ACTIVE, detail.joinToString(" · "), outWidth, outHeight,
-                            filteredFps.takeIf { native.interpolate })
+                            if (pictureObserved) "${outWidth}×$outHeight" else null,
+                            filteredFps?.takeIf { motionObserved }?.let { "滤镜输出估计 ${(it * 10).roundToInt() / 10.0} FPS" })
+                        state(AnimeVideoEnhancementPhase.ACTIVE, detail.joinToString(" · "),
+                            outWidth.takeIf { pictureObserved }, outHeight.takeIf { pictureObserved },
+                            filteredFps.takeIf { motionObserved }, pictureObserved = pictureObserved, motionObserved = motionObserved)
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
                     } else if (paused) {
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L

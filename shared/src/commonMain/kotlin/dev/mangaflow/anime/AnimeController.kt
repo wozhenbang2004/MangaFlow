@@ -6991,9 +6991,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         videoEnhancement = if (realtimeEnabled) selected.mode else AnimeVideoEnhancementMode.OFF,
         enhancementScale = if (realtimeEnabled) selected.scale else 1,
         enhancementModel = selected.model.takeIf { realtimeEnabled },
+        // Auto chooses the model, while the saved 2× setting still requests upscaling.
         enhanceAtNativeSize = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
-            selected.mode != AnimeVideoEnhancementMode.OFF && selected.scale == 2 &&
-            (policy.tier != QualityTier.AUTO || policy.modelId != null),
+            selected.mode != AnimeVideoEnhancementMode.OFF && selected.scale == 2,
         preparedVideoModel = prepared,
         realtimeFrames = realtimeFrames,
         realtimeMotionIntent = realtimeMotionIntent,

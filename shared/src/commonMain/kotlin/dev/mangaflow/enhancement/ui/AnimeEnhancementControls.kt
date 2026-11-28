@@ -170,9 +170,9 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
         val preset = enhancementPresetDescription(content, policy, inventory)
         EnhancementValue("预设算法", preset.algorithm, preset.detail)
         if (preset.unavailable) {
-            if (!anime && policy.scale !in supportedScales && supportedScales.isNotEmpty()) {
+            if (anime && platformKind == PlatformKind.DESKTOP && policy.scale !in supportedScales && supportedScales.isNotEmpty()) {
                 val scales = supportedScales.joinToString(" / ") { "${it}×" }
-                EnhancementQuiet("当前 ${policy.scale}× 无法使用此预设。可在「输出与策略」选择 $scales。")
+                EnhancementQuiet("当前 ${policy.scale}× 无法用于此预设。可在「输出与策略」选择 $scales。")
             } else {
                 AnimeEnhancementNavigation(Icons.Outlined.Memory, "准备兼容模型",
                     "查看模型与运行组件", onClick = onOpenModels)
