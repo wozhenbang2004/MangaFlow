@@ -70,15 +70,15 @@ private class DesktopSourceWebsiteSession(
     val panel = JFXPanel()
     private val profile = Files.createTempDirectory("mangaflow-source-login-").toFile()
     private val origin = URI("https://${website.host}/")
-    private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
+    private val networkCookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     private val cookieLock = Any()
-    private val scriptCookies = CookieManager(object : CookieStore by cookies.cookieStore {
+    private val scriptCookies = CookieManager(object : CookieStore by networkCookies.cookieStore {
         override fun get(uri: URI): MutableList<HttpCookie> =
-            cookies.cookieStore.get(uri).filterNot { it.isHttpOnly }.toMutableList()
+            networkCookies.cookieStore.get(uri).filterNot { it.isHttpOnly }.toMutableList()
 
         override fun add(uri: URI, cookie: HttpCookie) {
-            if (cookie.isHttpOnly || cookies.cookieStore.cookies.any { it.isHttpOnly && it == cookie }) return
-            cookies.cookieStore.add(uri, cookie)
+            if (cookie.isHttpOnly || networkCookies.cookieStore.cookies.any { it.isHttpOnly && it == cookie }) return
+            networkCookies.cookieStore.add(uri, cookie)
         }
     }, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
 
@@ -94,7 +94,7 @@ private class DesktopSourceWebsiteSession(
             MutableMap<String, MutableList<String>> = synchronized(cookieLock) {
             val target = cookieTarget(uri)
             if (!acceptsPage() || target == null) return@synchronized mutableMapOf()
-            val manager = if (uri === target) cookies else scriptCookies
+            val manager = if (uri === target) networkCookies else scriptCookies
             manager.get(target, requestHeaders)
         }
 
@@ -102,7 +102,7 @@ private class DesktopSourceWebsiteSession(
             val target = cookieTarget(uri) ?: return
             synchronized(cookieLock) {
                 if (!acceptsPage()) return
-                val manager = if (uri === target) cookies else scriptCookies
+                val manager = if (uri === target) networkCookies else scriptCookies
                 manager.put(target, responseHeaders)
             }
             if (responseHeaders.keys.any { it?.equals("Set-Cookie", ignoreCase = true) == true }) {
@@ -179,7 +179,7 @@ private class DesktopSourceWebsiteSession(
         val engine = view?.engine ?: return null
         if (engine.loadWorker.state != Worker.State.SUCCEEDED || !website.allows(engine.location)) return null
         val jar = synchronized(cookieLock) {
-            cookies.cookieStore.get(origin).filter { cookie ->
+            networkCookies.cookieStore.get(origin).filter { cookie ->
                 !cookie.hasExpired() && (cookie.path.isNullOrEmpty() || cookie.path == "/") &&
                     cookie.value.length in 1..8_192 &&
                     cookie.value.none { it in '\u0000'..'\u0020' || it == ';' || it == '\u007f' }
@@ -247,7 +247,7 @@ private class DesktopSourceWebsiteSession(
         clean { engine?.load(null) }
         clean { panel.scene = null }
         view = null
-        clean { synchronized(cookieLock) { cookies.cookieStore.removeAll() } }
+        clean { synchronized(cookieLock) { networkCookies.cookieStore.removeAll() } }
         clean {
             if (DesktopWebsiteSessions.active === this && CookieHandler.getDefault() === cookieHandler)
                 CookieHandler.setDefault(previousCookies)

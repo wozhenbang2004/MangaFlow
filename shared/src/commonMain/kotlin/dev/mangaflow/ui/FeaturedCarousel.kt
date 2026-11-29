@@ -560,12 +560,13 @@ private fun DesktopFeaturedSpread(
                 listOf(manga.status).filter(String::isNotBlank)).joinToString(" · ")
         }
         val summary = manga.description.trim().takeUnless { it.equals(manga.title.trim(), ignoreCase = true) }.orEmpty()
+        val cardHeight = maxHeight
         val padY = if (short) 8.dp else 16.dp
         val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.19f).sp, FontWeight.Bold)
         val creditGap = if (compact) 4.dp else 8.dp
         val bylineHeight = if (byline.isEmpty()) 0.dp else 20.dp * scale + creditGap
         val sourceHeight = if (showSource) 18.dp * scale + 3.dp else 0.dp
-        val copyHeight = maxHeight - padY * 2 - 28.dp * scale - bylineHeight - sourceHeight
+        val copyHeight = cardHeight - padY * 2 - 28.dp * scale - bylineHeight - sourceHeight
         val leading = with(density) { titleStyle.lineHeight.toDp() }
         val titleLines = (copyHeight / leading).toInt().coerceIn(1, if (compact) 2 else 3)
         val descriptionLines = if (compact || summary.isBlank()) 0 else {
@@ -628,7 +629,7 @@ private fun DesktopFeaturedSpread(
                 val intrinsic = artwork.painter.intrinsicSize
                 val ratio = if (intrinsic.isSpecified && intrinsic.width.isFinite() && intrinsic.height.isFinite() &&
                     intrinsic.height > 0f) (intrinsic.width / intrinsic.height).coerceIn(.45f, 1.5f) else 2f / 3f
-                val posterHeight = (maxHeight - if (short) 12.dp else 20.dp).coerceAtLeast(1.dp)
+                val posterHeight = (cardHeight - if (short) 12.dp else 20.dp).coerceAtLeast(1.dp)
                 val w = minOf((artWidth - if (compact) 12.dp else 28.dp).coerceAtLeast(1.dp), posterHeight * ratio)
                 Box(Modifier.size(w, w / ratio).mangaSharedCover(manga.id, placement)
                     .mangaCoverCard(9.dp, shadowRadius = 12.dp).background(colors.surfaceVariant),
