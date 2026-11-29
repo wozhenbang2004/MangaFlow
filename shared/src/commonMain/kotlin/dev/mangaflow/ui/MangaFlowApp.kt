@@ -719,7 +719,7 @@ private fun MangaFlowContent(
     var novelBackRequest by remember { mutableIntStateOf(0) }
     var novelSearchRequest by remember { mutableIntStateOf(0) }
     var novelFindRequest by remember { mutableIntStateOf(0) }
-    var novelReaderVisible by remember(section, contentProfile) { mutableStateOf(false) }
+    var novelFindAvailable by remember(section, contentProfile) { mutableStateOf(false) }
     var tagSearchVisible by rememberSaveable { mutableStateOf(false) }
     var recentReadingOpen by rememberSaveable { mutableStateOf(false) }
     val ordinaryBrowse = remember(model) { StandardBrowseActions(model) }
@@ -1378,7 +1378,7 @@ private fun MangaFlowContent(
                         frame is Frame.Detail && frame.state.rankedWork == null)
                     if (event.key == Key.F && frame is Frame.Root && section == Section.SETTINGS) {
                         settingsFindRequest++
-                    } else if (event.key == Key.F && section == Section.NOVEL && novelReaderVisible) {
+                    } else if (event.key == Key.F && section == Section.NOVEL && novelFindAvailable) {
                         novelFindRequest++
                     } else if (findInBook) {
                         desktopFindOwner = frame.key
@@ -2045,10 +2045,18 @@ private fun MangaFlowContent(
                                         }) else gallery()
                                     }
                                     Section.NOVEL -> NovelWorkspace(
-                                        services = model.services.novels, active = rootActive,
+                                        services = model.services.novels, tracking = model.services.novelTracking,
+                                        readingActivity = model.services.novelReadingActivity,
+                                        onOpenLanSync = { lanReadingSyncOpen = true },
+                                        onManageTrackingAccounts = {
+                                            model.services.mangaTracking.openWork(null)
+                                            mangaTrackingOpen = true
+                                        },
+                                        onOpenCopyAccount = { changeSection(Section.ACCOUNT) },
+                                        active = rootActive,
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigation = navigation, onNestedBackChange = { novelNestedBack = it },
-                                        onReadingVisible = { novelReaderVisible = it },
+                                        onFindAvailable = { novelFindAvailable = it },
                                     )
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,

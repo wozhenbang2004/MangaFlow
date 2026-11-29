@@ -2,10 +2,12 @@ package dev.mangaflow.sync
 
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.novel.NovelLibraryStore
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.formatDecimal
 import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.storage.LibraryStore
@@ -40,6 +42,8 @@ internal data class LanReadingSyncState(
     val busy: Boolean = false,
     val lastSyncAt: Long = 0L,
     val error: String? = null,
+    val novelCapableDevices: Set<String> = emptySet(),
+    val novelSyncedDevices: Set<String> = emptySet(),
 )
 
 /** One application owner; dismissing its sheet never revokes an established pairing. */
@@ -47,9 +51,11 @@ internal class LanReadingSyncController(
     context: PlatformContext,
     private val library: LibraryStore,
     private val scope: CoroutineScope,
+    private val novelSourceIds: () -> Set<String> = { supportedNovelLanSources },
     private val ordinarySourceIds: () -> Set<String>,
 ) {
     private val application = applicationContext(context)
+    private val novels = NovelLibraryStore.get(application)
     private val disk = preferences(application, "mangaflow_lan_reading")
     private val _state = MutableStateFlow(LanReadingSyncState(enabled = disk.getBoolean("enabled", false)))
     val state: StateFlow<LanReadingSyncState> = _state.asStateFlow()
@@ -58,8 +64,19 @@ internal class LanReadingSyncController(
     private val transactions = Mutex()
     private val ready = atomic(false)
     private var ownId = ""
+    private data class PeerNovelReceipt(
+        val generation: Long, val awaitingReply: String? = null, val received: String? = null,
+        val scheduled: String? = null,
+    )
+    // All receipts are process-local and only used under the authenticated transaction mutex.
+    private val peerNovelReceipts = mutableMapOf<String, PeerNovelReceipt>()
+    private var lastNovelDigest: String? = null
     private val transport = createLanReadingTransport(application, scope, object : LanReadingTransportListener {
-        override fun devices(value: List<LanReadingDevice>) { _state.update { it.copy(devices = value) } }
+        override fun devices(value: List<LanReadingDevice>) {
+            val online = value.filter { it.trusted && it.online }.mapTo(mutableSetOf()) { it.id }
+            _state.update { it.copy(devices = value, novelCapableDevices = it.novelCapableDevices.intersect(online),
+                novelSyncedDevices = it.novelSyncedDevices.intersect(online)) }
+        }
         override fun pairing(value: LanReadingPairing?) { _state.update { it.copy(pairing = value) } }
         override fun pairingOpen(value: Boolean) { _state.update { it.copy(pairingOpen = value) } }
         override fun activity(deviceId: String?, busy: Boolean, error: String?) {
@@ -84,6 +101,11 @@ internal class LanReadingSyncController(
                     library.captureLanReading(sources).ledger?.let {
                         publishConflicts(LanReadingCodec.decode(it, ownId, local = true), currentSources())
                     }
+                    val novelSources = currentNovelSources()
+                    novels.awaitLoaded()
+                    if (!novels.state.value.readUnavailable) novels.captureLanReading(novelSources).ledger?.let {
+                        publishConflicts(LanReadingCodec.decode(it, ownId, local = true, novel = true), novelSources, novel = true)
+                    }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { fail(failure) }
@@ -98,19 +120,30 @@ internal class LanReadingSyncController(
                 }
             }
         }
+        scope.launch {
+            var observed = novels.lanReadingRevision.value
+            novels.lanReadingRevision.collect { revision ->
+                if (revision != observed) {
+                    observed = revision
+                    _state.update { it.copy(novelSyncedDevices = emptySet()) }
+                    delay(600L)
+                    if (_state.value.active) transport.synchronize()
+                }
+            }
+        }
     }
 
     fun setForeground(value: Boolean) {
         if (_state.value.foreground == value) return
         generation.incrementAndGet()
-        _state.update { it.copy(foreground = value) }
+        _state.update { it.copy(foreground = value, novelSyncedDevices = emptySet()) }
         scheduleLifecycle()
     }
 
     fun setEnabled(value: Boolean) {
         if (_state.value.enabled == value) return
         generation.incrementAndGet()
-        _state.update { it.copy(enabled = value, error = null) }
+        _state.update { it.copy(enabled = value, error = null, novelSyncedDevices = emptySet()) }
         if (!value) transport.closePairing()
         scope.launch(Dispatchers.IO) {
             try {
@@ -122,6 +155,7 @@ internal class LanReadingSyncController(
 
     fun refreshSourceScope() {
         generation.incrementAndGet()
+        _state.update { it.copy(novelSyncedDevices = emptySet()) }
         if (_state.value.active) transport.synchronize()
     }
 
@@ -151,6 +185,8 @@ internal class LanReadingSyncController(
 
     fun forgetDevice(deviceId: String) {
         generation.incrementAndGet()
+        _state.update { it.copy(novelCapableDevices = it.novelCapableDevices - deviceId,
+            novelSyncedDevices = it.novelSyncedDevices - deviceId) }
         scope.launch(Dispatchers.IO) {
             try { transport.forget(deviceId) }
             catch (cancelled: CancellationException) { throw cancelled }
@@ -159,7 +195,8 @@ internal class LanReadingSyncController(
     }
 
     fun chooseConflict(key: String, version: String) {
-        _state.update { it.copy(error = null) }
+        _state.update { it.copy(error = null,
+            novelSyncedDevices = if (key.startsWith("NOVEL_")) emptySet() else it.novelSyncedDevices) }
         scope.launch(Dispatchers.IO) {
             try {
                 transact(null, null, key to version)
@@ -202,57 +239,135 @@ internal class LanReadingSyncController(
     }
 
     private fun currentSources() = ordinarySourceIds().toSet() - "local"
+    private fun currentNovelSources() = novelSourceIds().intersect(supportedNovelLanSources)
 
     private suspend fun transact(deviceId: String?, payload: String?, selection: Pair<String, String>? = null): LanReadingDocument =
         transactions.withLock {
             val ticket = generation.value
             val sources = currentSources()
+            val novelSources = currentNovelSources()
             fun current(): Boolean = generation.value == ticket && sources == currentSources() &&
+                novelSources == currentNovelSources() &&
                 ready.value && (deviceId == null || _state.value.enabled && _state.value.foreground && transport.isTrusted(deviceId))
             check(current()) { "同步范围或设备授权已改变。" }
+            val remoteFrame = payload?.let(::readNovelFrame)
+            val peer = deviceId?.let { peerNovelReceipts[it]?.takeIf { it.generation == ticket } ?: PeerNovelReceipt(ticket) }
+            if (remoteFrame?.reply == true) {
+                require(peer?.awaitingReply == remoteFrame.round) { "没有对应的轻小说同步请求。" }
+            }
             val remote = payload?.let { LanReadingCodec.decode(it, ownId, local = false) }
-            repeat(4) {
-                check(current()) { "同步范围或设备授权已改变。" }
-                val snapshot = library.captureLanReading(sources)
-                var ledger = snapshot.ledger?.let { LanReadingCodec.decode(it, ownId, local = true) }
-                    ?: LanReadingLedger(ownId)
-                ledger = ledger.capture(snapshot, sources, wallTimeMillis())
-                if (remote != null) ledger = ledger.merge(remote, sources)
-                var selectionChanged = false
-                if (selection != null) {
-                    val record = ledger.records[selection.first] ?: error("这条冲突已变化，请重新查看。")
-                    check(record.allowed(ledger.books, sources)) { "此作品不在普通漫画同步范围。" }
-                    if (record.versions.none { it.id == selection.second }) selectionChanged = true
-                    else ledger = ledger.choose(selection.first, selection.second, wallTimeMillis())
-                }
-                val suspended = ledger.records.filterValues { it.conflicting() && !it.allowed(ledger.books, sources) }.keys
-                val projection = ledger.projection(sources).mapValues { (key, value) ->
-                    val current = snapshot.items[key]
-                    // A stationary read refresh is local ordering, not confirmation of a disputed
-                    // RECENT branch. Keep its newer time without rewriting any wire candidate.
-                    if (value.kind == LanReadingKind.RECENT && ledger.records[key]?.conflicting() == true &&
-                        current != null && current.sameContent(value)) value.copy(at = maxOf(value.at, current.at))
-                    else value
-                } + snapshot.items.filterKeys { it in suspended }
-                // Source exclusions must neither export hidden candidates nor delete current local
-                // reading. Retain the old baseline so resumed scope can capture intervening edits.
-                val baseline = ledger.baseline.filterValues { !it.allowed(ledger.books, sources) } + projection
-                ledger = ledger.copy(baseline = baseline.filterKeys { it !in suspended } +
-                    ledger.baseline.filterKeys { it in suspended })
-                val saved = LanReadingCodec.encode(ledger, local = true)
-                if (library.applyLanReading(snapshot, ledger.books, projection, saved, sources, ::current)) {
-                    check(current()) { "同步范围或设备授权已改变。" }
-                    publishConflicts(ledger, sources)
-                    // Reading can advance the local candidate while the sheet is open/offline.
-                    // Publish that newer candidate before asking for another explicit choice.
-                    check(!selectionChanged) { "这条阅读差异已更新，请从最新候选中确认。" }
-                    return@withLock LanReadingDocument(LanReadingCodec.encode(ledger, local = false, sources = sources), ::current)
+            // Validate a negotiated novel document before changing either store.
+            val novelRemote = remoteFrame?.ledger?.let { LanReadingCodec.decode(it, ownId, local = false, novel = true) }
+            require(novelRemote == null || novelRemote.books.values.all { it.sourceId in requireNotNull(remoteFrame).sources }) {
+                "轻小说同步内容超出对端宣布的来源。"
+            }
+            val novelChoice = selection?.takeIf { it.first.startsWith("NOVEL_") }
+            val manga = commitLedger(sources, remote, if (novelChoice == null) selection else null, false, ::current)
+            val mangaWire = LanReadingCodec.encode(manga, local = false, sources = sources)
+            if (deviceId == null && novelChoice == null) return@withLock LanReadingDocument(mangaWire, ::current)
+            if (deviceId != null && payload != null && remoteFrame == null) {
+                peerNovelReceipts.remove(deviceId)
+                _state.update { it.copy(novelCapableDevices = it.novelCapableDevices - deviceId,
+                    novelSyncedDevices = it.novelSyncedDevices - deviceId) }
+                return@withLock LanReadingDocument(mangaWire, ::current)
+            }
+            novels.awaitLoaded()
+            if (novelChoice == null && novels.state.value.readUnavailable) {
+                if (deviceId != null) _state.update { it.copy(novelSyncedDevices = it.novelSyncedDevices - deviceId) }
+                return@withLock LanReadingDocument(mangaWire, ::current)
+            }
+            val novel = commitLedger(novelSources, novelRemote, novelChoice, true, ::current)
+            if (deviceId == null || peer == null) return@withLock LanReadingDocument(mangaWire, ::current)
+            val novelWire = LanReadingCodec.encode(novel, local = false, sources = novelSources, novel = true)
+            val digest = lanNovelDigest(novelWire)
+            if (lastNovelDigest != digest) {
+                lastNovelDigest = digest
+                _state.update { it.copy(novelSyncedDevices = emptySet()) }
+            }
+            val confirmed = when {
+                remoteFrame?.reply == true || remoteFrame?.digest == digest -> remoteFrame?.digest
+                else -> peer.received
+            }
+            val sameScope = remoteFrame?.sources == novelSources
+            val synced = remoteFrame != null && sameScope && remoteFrame.digest == confirmed && remoteFrame.acknowledged == digest
+            check(current()) { "同步范围或设备授权已改变。" }
+            val reply = remoteFrame != null && !remoteFrame.reply
+            val round = remoteFrame?.round ?: randomUuid()
+            val wire = if (remoteFrame?.reply == true) mangaWire else attachNovelReading(mangaWire,
+                LanNovelFrame(reply, round, novelSources, digest, confirmed, ledger = novelWire.takeIf { reply }))
+            var receipt = peer.copy(awaitingReply = when {
+                payload == null -> round
+                remoteFrame?.reply == true -> null
+                else -> peer.awaitingReply
+            }, received = confirmed)
+            if (remoteFrame != null) {
+                val previousSync = _state.value.novelSyncedDevices
+                _state.update { it.copy(novelCapableDevices = it.novelCapableDevices + deviceId,
+                    novelSyncedDevices = if (synced) it.novelSyncedDevices + deviceId
+                    else it.novelSyncedDevices - deviceId) }
+                val announced = "${remoteFrame.digest}:${remoteFrame.acknowledged}:$digest:$confirmed"
+                if (!synced && (remoteFrame.digest != confirmed || sameScope && (remoteFrame.reply || deviceId in previousSync)) &&
+                    receipt.scheduled != announced) {
+                    receipt = receipt.copy(scheduled = announced)
+                    // The active socket must finish before asking the transport to pull the reverse document.
+                    scope.launch(Dispatchers.IO) {
+                        delay(900L)
+                        if (current()) transport.synchronize(force = true)
+                    }
                 }
             }
-            error("本机阅读位置正在更新，将在下一次连接时自动重试。")
+            peerNovelReceipts[deviceId] = receipt
+            LanReadingDocument(wire, ::current)
         }
 
-    private fun publishConflicts(ledger: LanReadingLedger, sources: Set<String>) {
+    private suspend fun commitLedger(
+        sources: Set<String>, remote: LanReadingLedger?, selection: Pair<String, String>?, novel: Boolean,
+        current: () -> Boolean,
+    ): LanReadingLedger {
+        repeat(4) {
+            check(current()) { "同步范围或设备授权已改变。" }
+            val snapshot = if (novel) novels.captureLanReading(sources) else library.captureLanReading(sources)
+            var ledger = snapshot.ledger?.let { LanReadingCodec.decode(it, ownId, local = true, novel = novel) }
+                ?: LanReadingLedger(ownId)
+            ledger = ledger.capture(snapshot, sources, wallTimeMillis())
+            if (remote != null) ledger = ledger.merge(remote, sources)
+            var selectionChanged = false
+            if (selection != null) {
+                val record = ledger.records[selection.first] ?: error("这条冲突已变化，请重新查看。")
+                check(record.allowed(ledger.books, sources)) { "此作品不在当前阅读同步范围。" }
+                if (record.versions.none { it.id == selection.second }) selectionChanged = true
+                else ledger = ledger.choose(selection.first, selection.second, wallTimeMillis())
+            }
+            val suspended = ledger.records.filterValues { it.conflicting() && !it.allowed(ledger.books, sources) }.keys
+            val projection = ledger.projection(sources).mapValues { (key, value) ->
+                val currentItem = snapshot.items[key]
+                // A stationary read refresh is local ordering, not confirmation of a disputed
+                // recent branch. Keep its newer time without rewriting any wire candidate.
+                if (value.kind.recent && ledger.records[key]?.conflicting() == true &&
+                    currentItem != null && currentItem.sameContent(value)) value.copy(at = maxOf(value.at, currentItem.at))
+                else value
+            } + snapshot.items.filterKeys { it in suspended }
+            // Source exclusions must neither export hidden candidates nor delete current local
+            // reading. Retain the old baseline so resumed scope can capture intervening edits.
+            val baseline = ledger.baseline.filterValues { !it.allowed(ledger.books, sources) } + projection
+            ledger = ledger.copy(baseline = baseline.filterKeys { it !in suspended } +
+                ledger.baseline.filterKeys { it in suspended })
+            val saved = LanReadingCodec.encode(ledger, local = true, novel = novel)
+            val applied = if (novel) novels.applyLanReading(snapshot, ledger.books, projection, saved, sources, current)
+                else library.applyLanReading(snapshot, ledger.books, projection, saved, sources, current)
+            if (applied) {
+                check(current()) { "同步范围或设备授权已改变。" }
+                publishConflicts(ledger, sources, novel)
+                // Reading can advance the local candidate while the sheet is open/offline.
+                // Publish that newer candidate before asking for another explicit choice.
+                check(!selectionChanged) { "这条阅读差异已更新，请从最新候选中确认。" }
+                return ledger
+            }
+        }
+        error("本机阅读位置正在更新，将在下一次连接时自动重试。")
+    }
+
+    private fun publishConflicts(ledger: LanReadingLedger, sources: Set<String>, novel: Boolean = false) {
         val names = _state.value.devices.associate { it.id to it.name }
         val conflicts = ledger.records.values.filter { it.allowed(ledger.books, sources) && it.conflicting() }
             .map { record ->
@@ -269,7 +384,10 @@ internal class LanReadingSyncController(
                             choiceDetails(version, record.identity, book), version.id == winner)
                     })
             }.sortedBy { it.title }
-        _state.update { it.copy(conflicts = conflicts) }
+        _state.update { state ->
+            state.copy(conflicts = (state.conflicts.filterNot { it.key.startsWith("NOVEL_") == novel } + conflicts)
+                .sortedBy { it.title })
+        }
     }
 
     private fun fail(failure: Exception) { _state.update { it.copy(error = failure.message ?: "局域网同步暂不可用。", busy = false) } }
@@ -281,10 +399,17 @@ private fun kindName(kind: LanReadingKind): String = when (kind) {
     LanReadingKind.RECENT -> "继续阅读"
     LanReadingKind.BOOKMARK -> "页码书签"
     LanReadingKind.PICTURE -> "图片收藏"
+    LanReadingKind.NOVEL_SAVED -> "小说书架"
+    LanReadingKind.NOVEL_CHAPTER -> "小说正文位置"
+    LanReadingKind.NOVEL_RECENT -> "小说继续阅读"
+    LanReadingKind.NOVEL_BOOKMARK -> "小说书签"
 }
 
 private fun positionName(value: LanReadingItem?, layoutLabel: String?): String = when {
     value == null -> "已删除"
+    value.kind == LanReadingKind.NOVEL_SAVED -> if (value.novelFollowed) "收藏并追更" else "保留收藏"
+    value.kind.novel -> listOfNotNull(value.chapterTitle.takeIf(String::isNotBlank),
+        value.novelPosition?.let { "正文位置 ${it.block.toLong() + 1L}" }).joinToString(" · ")
     value.kind == LanReadingKind.FAVORITE -> "保留收藏"
     value.kind == LanReadingKind.BOOKMARK -> "第 ${value.page + 1} 页" + value.note.takeIf(String::isNotBlank)?.let { " · $it" }.orEmpty()
     value.kind == LanReadingKind.PICTURE -> value.chapterTitle + " · 第 ${value.page + 1}" +
@@ -301,19 +426,33 @@ private fun positionName(value: LanReadingItem?, layoutLabel: String?): String =
 
 private fun choiceDetails(version: LanReadingVersion, identity: LanReadingItem, book: LanReadingBook): String {
     val value = version.item ?: identity
-    val sourceId = if (version.item == null || value.chapterId.isBlank()) book.sourceId
+    val sourceId = if (value.kind.novel || version.item == null || value.chapterId.isBlank()) book.sourceId
         else SourceKeys.decodeChapter(value.mangaId, value.chapterId).sourceId
-    val source = if (sourceId == book.sourceId) book.sourceName.ifBlank { sourceDisplayName(sourceId) }
+    val source = if (value.kind.novel) novelSyncSourceName(sourceId)
+        else if (sourceId == book.sourceId) book.sourceName.ifBlank { sourceDisplayName(sourceId) }
         else sourceDisplayName(sourceId)
     val at = version.item?.at?.takeIf { it > 0L }
     val time = at ?: version.changedAt
     val label = when {
         version.item == null -> "删除记录"
         at == null -> "原时间未知，收录于"
-        value.kind == LanReadingKind.FAVORITE || value.kind == LanReadingKind.PICTURE -> "收藏记录"
-        value.kind == LanReadingKind.BOOKMARK -> "书签记录"
+        value.kind == LanReadingKind.FAVORITE || value.kind == LanReadingKind.PICTURE ||
+            value.kind == LanReadingKind.NOVEL_SAVED -> "收藏记录"
+        value.kind == LanReadingKind.BOOKMARK || value.kind == LanReadingKind.NOVEL_BOOKMARK -> "书签记录"
         else -> "阅读记录"
     }
     val formatted = runCatching { formatInstantMillis(time, "yyyy-MM-dd HH:mm:ss") }.getOrDefault("时间不可用")
     return "$source · $label $formatted"
+}
+
+private fun novelSyncSourceName(source: String): String = when (source) {
+    "copy" -> "拷贝小说"
+    "lightnovel" -> "轻之国度"
+    "wenku8" -> "轻小说文库"
+    "linovel" -> "轻之文库"
+    "sfacg" -> "SF轻小说"
+    "esjzone" -> "ESJ Zone"
+    "bilinovel" -> "哔哩轻小说"
+    "novelia" -> "Novelia"
+    else -> source
 }

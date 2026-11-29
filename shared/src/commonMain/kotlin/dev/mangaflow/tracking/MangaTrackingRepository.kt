@@ -27,6 +27,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal enum class TrackingMedia { COMIC, NOVEL }
+
 internal enum class TrackingFailure { ACCOUNT, CONFLICT, UNSUPPORTED, NETWORK, UNCERTAIN }
 
 internal class TrackingException(
@@ -37,7 +39,7 @@ internal class TrackingException(
 ) : IllegalStateException(message, cause)
 
 /**
- * Manga-only collection API. Contracts: bangumi/api/open-api/v0.yaml and
+ * Collection API shared by comics and novels. Contracts: bangumi/api/open-api/v0.yaml and
  * AniList/docs (auth, Media, SaveMediaListEntry), read 2026-11-22.
  * Neither service offers conditional writes. Fresh comparison and read-back narrow
  * the race, but cannot make a remote read/modify/write server-atomic.
@@ -95,9 +97,15 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         Unit
     }
 
-    suspend fun search(provider: MangaTrackingProvider, query: String): List<MangaTrackingSubject> {
+    suspend fun search(
+        provider: MangaTrackingProvider,
+        query: String,
+        medium: TrackingMedia = TrackingMedia.COMIC,
+    ): List<MangaTrackingSubject> {
         val keyword = query.trim()
-        require(keyword.length in 1..200) { "请输入漫画名称，最多 200 字。" }
+        require(keyword.length in 1..200) {
+            if (medium == TrackingMedia.NOVEL) "请输入小说名称，最多 200 字。" else "请输入漫画名称，最多 200 字。"
+        }
         return using(provider) { http, credential ->
             val results = when (provider) {
                 MangaTrackingProvider.BANGUMI -> {
@@ -106,13 +114,15 @@ internal class MangaTrackingRepository(context: PlatformContext) {
                         JSONObject().put("keyword", keyword).put("sort", "match")
                             .put("filter", JSONObject().put("type", JSONArray(listOf(1))).put("nsfw", false)),
                         credential.token)
-                    response.requiredArray("data").objects().filter(::bangumiComic).map(::bangumiSubject)
+                    response.requiredArray("data").objects().filter { bangumiMatches(it, medium) }.map { bangumiSubject(it, medium) }
                 }
                 MangaTrackingProvider.ANILIST -> {
+                    val formats = if (medium == TrackingMedia.NOVEL) "[NOVEL]" else "[MANGA, ONE_SHOT]"
                     val page = graphQl(http, credential.token,
-                        "query (\$search: String!) { Page(page: 1, perPage: 20) { media(search: \$search, type: MANGA, format_in: [MANGA, ONE_SHOT], isAdult: false) { " +
-                            MEDIA_FIELDS + " } } }", JSONObject().put("search", keyword)).requiredObject("Page")
-                    page.requiredArray("media").objects().filter(::aniListComic).map(::aniListSubject)
+                        "query (\$search: String!) { Page(page: 1, perPage: 20) { media(search: \$search, type: MANGA, format_in: $formats, isAdult: false) { " +
+                            MEDIA_FIELDS + (if (medium == TrackingMedia.NOVEL) " isAdult" else "") +
+                            " } } }", JSONObject().put("search", keyword)).requiredObject("Page")
+                    page.requiredArray("media").objects().filter { aniListMatches(it, medium) }.map(::aniListSubject)
                 }
             }
             ensureCurrent(credential)
@@ -120,14 +130,19 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         }
     }
 
-    suspend fun read(provider: MangaTrackingProvider, remoteId: String): MangaTrackingSnapshot {
+    suspend fun read(
+        provider: MangaTrackingProvider,
+        remoteId: String,
+        medium: TrackingMedia = TrackingMedia.COMIC,
+    ): MangaTrackingSnapshot {
         val id = numericId(remoteId).toString()
-        return using(provider) { http, credential -> remoteState(http, credential, id) }
+        return using(provider) { http, credential -> remoteState(http, credential, id, medium) }
     }
 
     suspend fun write(
         expected: MangaTrackingSnapshot,
         desired: MangaTrackingProgress,
+        medium: TrackingMedia = TrackingMedia.COMIC,
         beforeMutation: suspend () -> Unit,
     ): MangaTrackingSnapshot = writeLocks.getValue(expected.provider).withLock {
         require(desired.status != null) { "请先选择收藏状态。取消收藏请到原站操作。" }
@@ -135,7 +150,7 @@ internal class MangaTrackingRepository(context: PlatformContext) {
             throw TrackingException(TrackingFailure.UNSUPPORTED, "Bangumi 没有独立的重读状态，请选择在读或保留原状态。")
         using(expected.provider) { http, credential ->
             if (credential.account.ownerId != expected.ownerId) throw accountChanged()
-            val fresh = remoteState(http, credential, expected.subject.id)
+            val fresh = remoteState(http, credential, expected.subject.id, medium)
             if (fresh.revision != expected.revision || fresh.ownerId != expected.ownerId)
                 throw TrackingException(TrackingFailure.CONFLICT, "云端进度已变化，请重新对照后选择同步方向。")
             if (fresh.progress == desired) return@using fresh
@@ -188,7 +203,7 @@ internal class MangaTrackingRepository(context: PlatformContext) {
                     }
                 }
                 ensureCurrent(credential)
-                val after = remoteState(http, credential, expected.subject.id)
+                val after = remoteState(http, credential, expected.subject.id, medium)
                 if (after.progress != desired)
                     throw TrackingException(TrackingFailure.UNCERTAIN, "云端结果与所选进度不一致，请重新对照；本次不再重复提交。")
                 after
@@ -202,7 +217,9 @@ internal class MangaTrackingRepository(context: PlatformContext) {
         }
     }
 
-    private suspend fun remoteState(http: TrackingHttp, credential: Credential, id: String): MangaTrackingSnapshot {
+    private suspend fun remoteState(
+        http: TrackingHttp, credential: Credential, id: String, medium: TrackingMedia,
+    ): MangaTrackingSnapshot {
         numericId(id)
         ensureCurrent(credential)
         val identity = if (http.provider == MangaTrackingProvider.BANGUMI) identify(http, credential.token)
@@ -213,9 +230,9 @@ internal class MangaTrackingRepository(context: PlatformContext) {
             MangaTrackingProvider.BANGUMI -> {
                 val media = http.json(BANGUMI_API.newBuilder().addPathSegment("subjects").addPathSegment(id).build(),
                     token = credential.token)
-                if (media.requiredPositive("id").toString() != id || !bangumiComic(media))
-                    throw TrackingException(TrackingFailure.UNSUPPORTED, "该 Bangumi 条目不是漫画书籍，请选择正确的漫画版本。")
-                val subject = bangumiSubject(media)
+                if (media.requiredPositive("id").toString() != id || !bangumiMatches(media, medium))
+                    throw TrackingException(TrackingFailure.UNSUPPORTED, mediaMismatch("Bangumi", medium))
+                val subject = bangumiSubject(media, medium)
                 val result = http.request(BANGUMI_API.newBuilder().addPathSegment("users")
                     .addPathSegment(identity.username).addPathSegment("collections").addPathSegment(id).build(),
                     token = credential.token, allowNotFound = true)
@@ -242,13 +259,14 @@ internal class MangaTrackingRepository(context: PlatformContext) {
             MangaTrackingProvider.ANILIST -> {
                 val data = graphQl(http, credential.token,
                     "query (\$id: Int!) { Viewer { id } Media(id: \$id, type: MANGA) { " + MEDIA_FIELDS +
+                        (if (medium == TrackingMedia.NOVEL) " isAdult " else "") +
                         " mediaListEntry { id userId mediaId status progress progressVolumes repeat updatedAt } } }",
                     JSONObject().put("id", numericId(id)))
                 if (data.requiredObject("Viewer").requiredPositive("id").toString() != credential.account.ownerId)
                     throw accountChanged()
                 val media = data.requiredObject("Media")
-                if (media.requiredPositive("id").toString() != id || !aniListComic(media))
-                    throw TrackingException(TrackingFailure.UNSUPPORTED, "该 AniList 条目不是漫画，请选择 MANGA 或 ONE_SHOT 版本。")
+                if (media.requiredPositive("id").toString() != id || !aniListMatches(media, medium))
+                    throw TrackingException(TrackingFailure.UNSUPPORTED, mediaMismatch("AniList", medium))
                 val entry = media.optJSONObject("mediaListEntry")
                 if (entry != null && (entry.requiredPositive("userId").toString() != identity.account.ownerId ||
                     entry.requiredPositive("mediaId").toString() != id))
@@ -343,17 +361,36 @@ private const val MEDIA_FIELDS = "id type format title { userPreferred romaji en
 
 private fun numericId(value: String): Int = value.trim().toIntOrNull()?.takeIf { it > 0 }
     ?: throw IllegalArgumentException("请输入有效的数字条目 ID。")
-private fun bangumiComic(value: JSONObject): Boolean = value.optInt("type") == 1 &&
-    value.optString("platform").trim().lowercase() in setOf("漫画", "comic", "manga")
-private fun aniListComic(value: JSONObject): Boolean = value.optString("type") == "MANGA" &&
-    value.optString("format") in setOf("MANGA", "ONE_SHOT")
-private fun bangumiSubject(value: JSONObject): MangaTrackingSubject {
+private fun bangumiMatches(value: JSONObject, medium: TrackingMedia): Boolean {
+    if (value.optInt("type") != 1) return false
+    val platform = value.optString("platform").trim().lowercase()
+    return when (medium) {
+        TrackingMedia.COMIC -> platform in setOf("漫画", "comic", "manga")
+        TrackingMedia.NOVEL -> !value.optBoolean("nsfw") && platform in setOf("小说", "小說", "轻小说", "輕小說", "novel")
+    }
+}
+private fun aniListMatches(value: JSONObject, medium: TrackingMedia): Boolean {
+    if (value.optString("type") != "MANGA") return false
+    val format = value.optString("format")
+    return when (medium) {
+        TrackingMedia.COMIC -> format in setOf("MANGA", "ONE_SHOT")
+        TrackingMedia.NOVEL -> !value.optBoolean("isAdult") && format == "NOVEL"
+    }
+}
+private fun mediaMismatch(provider: String, medium: TrackingMedia): String =
+    if (medium == TrackingMedia.NOVEL) "$provider 无法确认这是可追踪的小说条目，请核对作品和版次。"
+    else if (provider == "Bangumi") "该 Bangumi 条目不是漫画书籍，请选择正确的漫画版本。"
+    else "该 AniList 条目不是漫画，请选择 MANGA 或 ONE_SHOT 版本。"
+
+private fun bangumiSubject(value: JSONObject, medium: TrackingMedia): MangaTrackingSubject {
     val id = value.requiredPositive("id").toString()
     val original = value.optString("name")
     return MangaTrackingSubject(id, value.optString("name_cn").ifBlank { original },
         listOfNotNull(original.takeIf { it.isNotBlank() && it != value.optString("name_cn") },
             value.optString("date").takeIf(String::isNotBlank),
-            if (value.optBoolean("series")) "漫画系列" else "漫画书籍", "ID " + id).joinToString(" · "),
+            if (medium == TrackingMedia.NOVEL) {
+                if (value.optBoolean("series")) "小说系列" else "小说书籍"
+            } else if (value.optBoolean("series")) "漫画系列" else "漫画书籍", "ID " + id).joinToString(" · "),
         "https://bgm.tv/subject/" + id,
         // Official Subject schema defines eps as book chapter count, volumes as book volume count.
         // total_episodes is the database episode-row count and is deliberately not used.

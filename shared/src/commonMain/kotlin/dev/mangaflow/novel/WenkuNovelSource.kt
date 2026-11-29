@@ -5,16 +5,14 @@ import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 
 /** Wenku8's public web pages. Restricted works retain their original access state. */
-internal class WenkuNovelSource : NovelSource {
+internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) : NovelSource {
     override val id = "wenku8"
     override val label = "轻小说文库"
     override val feeds = NovelFeed.entries.toSet()
 
     private val home = "https://www.wenku8.net/".toHttpUrl()
-    private val web = PublicNovelWeb(id, label, home, setOf(home.host)) { bytes ->
-        runCatching { bytes.decodeToString(throwOnInvalidSequence = true) }
-            .getOrElse { decodeNovelText(bytes, "GB18030") }
-    }
+    private val web = PublicNovelWeb(id, label, home, setOf(home.host), decode = ::decodeWenkuWebsiteText,
+        authFor = { url -> websiteAccounts?.wenkuRequestAuth(url) })
     private val bookPath = Regex("^/book/([1-9][0-9]{0,8})\\.htm$")
 
     override suspend fun search(query: String, page: Int): NovelPage {

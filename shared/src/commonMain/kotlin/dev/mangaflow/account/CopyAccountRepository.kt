@@ -44,6 +44,10 @@ import dev.mangaflow.net.Request
 import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.net.networkTlsFailureDetail
 import dev.mangaflow.json.JSONObject
+import dev.mangaflow.novel.CopyNovelCloudEntry
+import dev.mangaflow.novel.NovelBook
+import dev.mangaflow.novel.copyNovelCommentLength
+import dev.mangaflow.novel.novelMediaUrl
 import dev.mangaflow.platform.ConcurrentMap as ConcurrentHashMap
 
 /** Complete read-only account evidence; absent chapter data is not an unread marker. */
@@ -634,6 +638,86 @@ class CopyAccountRepository(context: Context) {
         }
     }
 
+    internal suspend fun novelFavorites(page: Int): CloudPage<CopyNovelCloudEntry> =
+        novelAccountPage(page, favorites = true)
+
+    internal suspend fun novelHistory(page: Int): CloudPage<CopyNovelCloudEntry> =
+        novelAccountPage(page, favorites = false)
+
+    private suspend fun novelAccountPage(page: Int, favorites: Boolean): CloudPage<CopyNovelCloudEntry> {
+        val lease = requireSession()
+        requirePage(page, 1200)
+        return withContext(Dispatchers.IO) {
+            requests.withLock {
+                val offset = page * NOVEL_ACCOUNT_PAGE_SIZE
+                val operation = if (favorites) "拷贝小说云收藏" else "拷贝小说云历史"
+                val route = if (favorites) "member/collect/books" else "member/browse/books"
+                val parameters = mutableListOf("limit" to NOVEL_ACCOUNT_PAGE_SIZE.toString(), "offset" to "$offset")
+                if (favorites) {
+                    parameters += "free_type" to "1"
+                    parameters += "ordering" to "-datetime_modifier"
+                }
+                val data = accountObject(lease, apiUrl(route, *parameters.toTypedArray()), operation, maxChars = 1024 * 1024)
+                val rows = pageRows(data, offset, NOVEL_ACCOUNT_PAGE_SIZE, operation, strict = true)
+                val items = rows.items.map { row ->
+                    val book = row.optJSONObject("book")?.let(::parseNovelAccountBook)
+                        ?: throw SourceException("$operation 包含无法识别的小说。")
+                    // Cloud positions are volume-level. The book's last_chapter describes a release.
+                    val browse = if (favorites) row.optJSONObject("last_browse") else row
+                    val id = browse?.optString(if (favorites) "last_browse_id" else "last_chapter_id")
+                        ?.takeIf { SEGMENT_PATTERN.matches(it) && it != "0" }.orEmpty()
+                    val title = if (id.isNotEmpty()) browse?.text(if (favorites) "last_browse_name" else "last_chapter_name")
+                        .orEmpty().take(160) else ""
+                    CopyNovelCloudEntry(book, id, title)
+                }
+                if (items.size != data.optJSONArray("list")?.length() || items.map { it.book.id }.distinct().size != items.size)
+                    throw SourceException("$operation 包含重复或缺失记录，请刷新后重试。")
+                ensureLease(lease)
+                CloudPage(items, rows.hasMore)
+            }
+        }
+    }
+
+    private fun parseNovelAccountBook(row: JSONObject): NovelBook? {
+        val id = row.text("path_word").takeIf(SEGMENT_PATTERN::matches) ?: return null
+        val title = row.text("name").takeIf(String::isNotBlank) ?: return null
+        val authors = row.optJSONArray("author")?.let { list ->
+            (0 until list.length()).mapNotNull { list.optJSONObject(it)?.text("name")?.takeIf(String::isNotBlank) }
+        }.orEmpty()
+        val website = publicConfig.websiteOrigin.trimEnd('/')
+        return NovelBook(
+            sourceId = COPY_SOURCE_ID,
+            id = id,
+            title = title,
+            author = authors.distinct().joinToString("、"),
+            cover = novelMediaUrl(row.text("cover"), "$website/").orEmpty(),
+            summary = row.text("brief"),
+            url = "$website/book/$id",
+            latest = row.optJSONObject("last_chapter")?.text("name").orEmpty().ifBlank { row.text("last_chapter_name") },
+            updated = row.text("datetime_updated"),
+            remoteUuid = row.text("uuid").takeIf(UUID_PATTERN::matches).orEmpty(),
+        )
+    }
+
+    /** The caller must invoke this only after the user explicitly submits the draft. */
+    internal suspend fun postNovelComment(bookUuid: String, content: String, replyTo: String? = null,
+        beforeSend: suspend () -> Unit = {}) {
+        val id = bookUuid.takeIf { UUID_PATTERN.matches(it) && it.any { char -> char != '0' && char != '-' } }
+            ?: throw SourceException("拷贝小说的作品标识格式无效。")
+        val text = content.trim()
+        if (text.length > 400 || copyNovelCommentLength(text) !in 3..200)
+            throw SourceException("评论长度需为 3 到 200 字。")
+        if (replyTo != null && !SEGMENT_PATTERN.matches(replyTo)) throw SourceException("回复的评论标识无效。")
+        val lease = requireSession()
+        val body = FormBody.Builder().add("book_id", id).add("comment", text).add("reply_id", replyTo.orEmpty()).build()
+        withContext(Dispatchers.IO) {
+            requests.withLock {
+                accountRequest(lease, apiUrl("member/bookcomment", "platform" to "3"), "发表小说评论",
+                    body = body, beforeSend = beforeSend)
+            }
+        }
+    }
+
     /** Read Kira's nullable collection association only for a verified, committed session. */
     suspend fun novelFavorite(bookId: String): Boolean {
         val lease = requireSession()
@@ -749,7 +833,14 @@ class CopyAccountRepository(context: Context) {
         }
         val websiteProfile = (lease.channel == AccountChannel.WEB && url == webProfileUrl) ||
             (lease.channel == AccountChannel.WEBSITE && url == websiteProfileUrl)
-        val request = if (lease.channel == AccountChannel.RELAY_WEB) {
+        val request = if (method == "POST" && url.encodedPath == NOVEL_COMMENT_PATH) {
+            Request.Builder().url(url).header("Accept", "application/json")
+                .header("Origin", CopyWebsiteEndpoints.ORIGIN)
+                .header("Referer", "${CopyWebsiteEndpoints.ORIGIN}/")
+                .header("sec-fetch-site", "same-site")
+                .header("Authorization", "Token ${lease.token}")
+                .post(requireNotNull(body)).build()
+        } else if (lease.channel == AccountChannel.RELAY_WEB) {
             CopyRelayAccountProtocol.memberRequest(url, lease.token, body)
         } else if (!websiteProfile) {
             val appUrl = url.newBuilder().removeAllQueryParameters("_t").removeAllQueryParameters("_update")
@@ -846,9 +937,13 @@ class CopyAccountRepository(context: Context) {
         if (url == CopyAppAccountProtocol.profileUrl || url == relayProfileUrl) return method == "GET"
         if (url.host != apiOrigin.host) return false
         val path = url.encodedPath
-        if (method == "POST") return path == "/api/v3/member/collect/comic" || path == "/api/v3/member/collect/book"
+        if (method == "POST") return path == "/api/v3/member/collect/comic" ||
+            path == "/api/v3/member/collect/book" || path == NOVEL_COMMENT_PATH
         if (method != "GET") return false
-        if (path in setOf("/api/v3/member/collect/comics", "/api/v3/member/browse/comics")) return true
+        if (path in setOf(
+                "/api/v3/member/collect/comics", "/api/v3/member/browse/comics",
+                "/api/v3/member/collect/books", "/api/v3/member/browse/books",
+            )) return true
         return QUERY_PATH.matches(path) || NOVEL_QUERY_PATH.matches(path) || CHAPTER_PATH.matches(path)
     }
 
@@ -990,6 +1085,8 @@ class CopyAccountRepository(context: Context) {
 
     private companion object {
         const val COPY_SOURCE_ID = "copy"
+        const val NOVEL_COMMENT_PATH = "/api/v3/member/bookcomment"
+        const val NOVEL_ACCOUNT_PAGE_SIZE = 18
         const val MAX_LOGIN_RESPONSE_BYTES = 256L * 1024L
         val SEGMENT_PATTERN = Regex("[A-Za-z0-9_-]{1,160}")
         val UUID_PATTERN = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")

@@ -38,7 +38,7 @@ class MangaTrackingController(
     private val scope: CoroutineScope,
     aniListClientId: String = "",
 ) {
-    private val repository = MangaTrackingRepository(context)
+    internal val repository = MangaTrackingRepository(context)
     private val store = MangaTrackingStore(applicationContext(context))
     private val diskMutex = Mutex()
     private val operationMutex = Mutex()

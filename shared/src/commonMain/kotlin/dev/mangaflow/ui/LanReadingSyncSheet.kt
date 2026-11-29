@@ -141,9 +141,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                 null, Modifier.size(16.dp))
                         }
                         if (!desktop || !state.enabled || showScope) {
-                            Text("同步在线普通漫画的收藏、阅读位置、页码书签和图片收藏位置。两端需打开 $APP_DISPLAY_NAME，并连接同一 Wi-Fi 或有线局域网。",
+                            Text("同步在线普通漫画的收藏、阅读位置、页码书签与图片收藏，以及支持轻小说的两端之间的书架、追更、段落位置和书签。两端需打开 $APP_DISPLAY_NAME 并连接同一局域网。",
                                 fontSize = 12.sp, color = colors.onSurfaceVariant)
-                            Text("本地导入的漫画和 PDF 不在本次同步范围；图片与文件不会复制，阅读布局仍由每台设备自己设置。",
+                            Text("本地导入和离线文件仍由各设备保存。阅读布局由每台设备单独设置。",
                                 fontSize = 11.sp, color = colors.onSurfaceVariant)
                         }
                         Text(when {
@@ -185,6 +185,11 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(if (device.online) "已在局域网发现" else "等待设备上线", fontSize = 11.sp,
                                     color = colors.onSurfaceVariant)
+                                if (device.online) Text(when (device.id) {
+                                    in state.novelSyncedDevices -> "轻小说数据已同步"
+                                    in state.novelCapableDevices -> "等待轻小说互认"
+                                    else -> "轻小说能力待确认"
+                                }, fontSize = 11.sp, color = colors.onSurfaceVariant)
                             }
                             MotionTextButton(onClick = { removing = if (removing == device.id) null else device.id }) {
                                 Text("移除配对", fontSize = 12.sp)

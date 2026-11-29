@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
@@ -51,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -79,6 +83,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -86,21 +91,26 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import coil3.size.Scale
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.data.Page
+import dev.mangaflow.experience.ExperiencePolicyStore
+import dev.mangaflow.experience.readerPageRequest
+import dev.mangaflow.experience.readerPreviewSize
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelDocument
+import dev.mangaflow.novel.novelMediaUrl
+import dev.mangaflow.novel.novelRouteId
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.storage.ReaderTheme
@@ -114,8 +124,11 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -125,6 +138,7 @@ private data class NovelReadingAppearance(
     val leading: Int,
     val theme: ReaderTheme?,
     val keepScreenOn: Boolean,
+    val screenPaging: Boolean,
 )
 
 private val novelTextSizes = listOf(15, 18, 21, 25, 30)
@@ -133,7 +147,7 @@ private val novelReadingThemes = listOf(null, ReaderTheme.PAPER, ReaderTheme.SEP
 
 private enum class NovelInspector { SETTINGS, SEARCH, BOOKMARKS }
 
-private data class NovelFindMatch(val index: Int, val text: String, val start: Int)
+private data class NovelFindMatch(val index: Int, val start: Int)
 
 private data class NovelFindResults(val query: String, val matches: List<NovelFindMatch>)
 
@@ -153,6 +167,8 @@ internal fun NovelReaderPane(
     onBookmark: ((Int, Boolean) -> Unit)? = null,
     findRequest: Int = 0,
     canDownload: Boolean = true,
+    sourceId: String = "",
+    onChapterRead: (() -> Unit)? = null,
 ) {
     val context = LocalMangaContext.current
     val preferences = remember(context) { context.getSharedPreferences("novel-reading-appearance") }
@@ -160,20 +176,24 @@ internal fun NovelReaderPane(
         val textSize = preferences.getInt("text_size", 18).takeIf { it in novelTextSizes } ?: 18
         val theme = ReaderTheme.entries.firstOrNull { it.name == preferences.getString("theme") }
         mutableStateOf(NovelReadingAppearance(textSize, preferences.getInt("leading", 1).coerceIn(0, 2),
-            theme, preferences.getBoolean("keep_screen_on")))
+            theme, preferences.getBoolean("keep_screen_on"), preferences.getBoolean("screen_paging")))
     }
     var saveFailed by remember(preferences) { mutableStateOf(false) }
     val updateAppearance: (NovelReadingAppearance) -> Unit = { next ->
         appearance = next
         saveFailed = !runCatching {
             preferences.edit().putInt("text_size", next.textSize).putInt("leading", next.leading)
-                .putString("theme", next.theme?.name).putBoolean("keep_screen_on", next.keepScreenOn).commit()
+                .putString("theme", next.theme?.name).putBoolean("keep_screen_on", next.keepScreenOn)
+                .putBoolean("screen_paging", next.screenPaging).commit()
         }.getOrDefault(false)
     }
-    key(bookTitle, chapterTitle, document) {
+    // The workspace supplies the book/chapter key. Keep the potentially large document out of
+    // Compose's compound-key hashing while still resetting when a new body replaces it.
+    val documentKey = remember(document) { Any() }
+    key(documentKey) {
         NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, appearance, saveFailed,
             updateAppearance, onPosition, onBack, onDirectory, onPrevious, onNext, onDownload,
-            bookmarkedPositions, onBookmark, findRequest, canDownload)
+            bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead)
     }
 }
 
@@ -196,6 +216,8 @@ private fun NovelChapterReadingSurface(
     onBookmark: ((Int, Boolean) -> Unit)?,
     findRequest: Int,
     canDownload: Boolean,
+    sourceId: String,
+    onChapterRead: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = when (appearance.theme) {
@@ -211,11 +233,27 @@ private fun NovelChapterReadingSurface(
     }
     val lineHeight = appearance.textSize * (1.6f + appearance.leading * .23f)
     val desktop = platformKind == PlatformKind.DESKTOP
+    val imageContext = LocalMangaContext.current
+    val imagePolicy = remember(imageContext) { ExperiencePolicyStore.get(imageContext) }
+    val imageLimit by remember(imagePolicy) {
+        imagePolicy.state.map { IntSize(it.runtime.previewWidthPx, it.runtime.previewHeightPx) }.distinctUntilChanged()
+    }.collectAsState(initial = imagePolicy.state.value.runtime.let { IntSize(it.previewWidthPx, it.previewHeightPx) })
     val lastIndex = document.blocks.lastIndex.coerceAtLeast(0)
     val list = rememberLazyListState(position.coerceIn(0, lastIndex))
     val visibleBlock by remember(list) { derivedStateOf { list.firstVisibleItemIndex } }
+    val atChapterEnd by remember(list) { derivedStateOf {
+        list.layoutInfo.totalItemsCount > 0 && !list.canScrollForward && !list.isScrollInProgress
+    } }
+    var completed by remember { mutableStateOf(false) }
+    fun completeChapter() {
+        if (atChapterEnd && !completed && onChapterRead != null) {
+            completed = true
+            onChapterRead()
+        }
+    }
     val scope = rememberCoroutineScope()
     val reportPosition by rememberUpdatedState(onPosition)
+    val screenPaging by rememberUpdatedState(appearance.screenPaging)
     var lastReported by remember(list) { mutableIntStateOf(-1) }
     var controlsVisible by remember { mutableStateOf(true) }
     var inspector by remember { mutableStateOf<NovelInspector?>(null) }
@@ -244,16 +282,19 @@ private fun NovelChapterReadingSurface(
     }
     val found by produceState<NovelFindResults?>(null, document, needle) {
         value = if (needle.isEmpty()) NovelFindResults(needle, emptyList())
-        else withContext(Dispatchers.Default) {
-            val matches = buildList {
-                document.blocks.forEachIndexed { index, block ->
-                    if (index % 128 == 0) ensureActive()
-                    val text = (block as? NovelBlock.Text)?.text ?: return@forEachIndexed
-                    val start = text.indexOf(needle, ignoreCase = true)
-                    if (start >= 0) add(NovelFindMatch(index, text, start))
+        else {
+            delay(160)
+            withContext(Dispatchers.Default) {
+                val matches = buildList {
+                    document.blocks.forEachIndexed { index, block ->
+                        if (index % 128 == 0) ensureActive()
+                        val text = (block as? NovelBlock.Text)?.text ?: return@forEachIndexed
+                        val start = text.indexOf(needle, ignoreCase = true)
+                        if (start >= 0) add(NovelFindMatch(index, start))
+                    }
                 }
+                NovelFindResults(needle, matches)
             }
-            NovelFindResults(needle, matches)
         }
     }
 
@@ -283,6 +324,11 @@ private fun NovelChapterReadingSurface(
         scope.launch {
             list.scrollToItem(index, offset)
         }
+    }
+    fun applyAppearance(next: NovelReadingAppearance) {
+        if (next.textSize != appearance.textSize || next.leading != appearance.leading)
+            list.requestScrollToItem(list.firstVisibleItemIndex)
+        updateAppearance(next)
     }
 
     fun saveVisibleBlock(index: Int) {
@@ -317,8 +363,8 @@ private fun NovelChapterReadingSurface(
 
     val inspectorContent: @Composable () -> Unit = {
         when (lastInspector) {
-            NovelInspector.SETTINGS -> NovelReadingSettings(appearance, saveFailed, updateAppearance, onClose = { inspector = null })
-            NovelInspector.SEARCH -> NovelFindPanel(findQuery, { findQuery = it }, found?.takeIf { it.query == needle }, findFocusRequest,
+            NovelInspector.SETTINGS -> NovelReadingSettings(appearance, saveFailed, ::applyAppearance, onClose = { inspector = null })
+            NovelInspector.SEARCH -> NovelFindPanel(document, findQuery, { findQuery = it }, found?.takeIf { it.query == needle }, findFocusRequest,
                 active = inspector == NovelInspector.SEARCH, onJump = { jumpTo(it, fromSearch = true) }, onClose = { inspector = null })
             NovelInspector.BOOKMARKS -> NovelBookmarkPanel(document, bookmarkedPositions, currentParagraph, onBookmark,
                 onJump = { jumpTo(it, fromSearch = false) }, onClose = { inspector = null })
@@ -341,19 +387,31 @@ private fun NovelChapterReadingSurface(
                             return@onPreviewKeyEvent true
                         }
                         if (event.isCtrlPressed) return@onPreviewKeyEvent false
-                        val viewport = (list.layoutInfo.viewportEndOffset - list.layoutInfo.viewportStartOffset)
-                            .coerceAtLeast(1).toFloat()
+                        val viewport = list.novelViewportHeight()
                         val step = when (event.key) {
                             Key.DirectionUp -> -viewport * .12f
                             Key.DirectionDown -> viewport * .12f
                             Key.DirectionLeft, Key.PageUp -> -viewport * .88f
                             Key.DirectionRight, Key.PageDown, Key.Spacebar -> viewport * .88f
+                            Key.MoveHome -> { list.requestScrollToItem(0); return@onPreviewKeyEvent true }
+                            Key.MoveEnd -> { list.requestScrollToItem(lastIndex); return@onPreviewKeyEvent true }
                             else -> return@onPreviewKeyEvent false
                         }
-                        scope.launch { list.animateScrollBy(step) }
+                        scope.launch { list.scrollBy(step) }
                         true
                     }.focusable(enabled = desktop)
-                    .pointerInput(Unit) { detectTapGestures { controlsVisible = !controlsVisible } },
+                    .pointerInput(list) {
+                        detectTapGestures { tap ->
+                            val direction = when {
+                                !screenPaging -> 0
+                                tap.x < size.width * .3f -> -1
+                                tap.x > size.width * .7f -> 1
+                                else -> 0
+                            }
+                            if (direction == 0) controlsVisible = !controlsVisible
+                            else scope.launch { list.animateScrollBy(direction * list.novelViewportHeight() * .88f) }
+                        }
+                    },
                     contentAlignment = Alignment.TopCenter) {
                     val sidePadding = if (desktop) 38.dp else 24.dp
                     val textWidth = (appearance.textSize * 39 + if (desktop) 76 else 48).dp
@@ -367,14 +425,19 @@ private fun NovelChapterReadingSurface(
                         itemsIndexed(document.blocks, key = { index, _ -> index }) { index, block ->
                             when (block) {
                                 is NovelBlock.Text -> Box(Modifier.fillMaxWidth()) {
-                                    val body = remember(block, needle, highlight) { markedNovelText(block.text, needle, highlight) }
-                                    Text(body, color = ink, style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontSize = appearance.textSize.sp, lineHeight = lineHeight.sp), modifier = Modifier.fillMaxWidth())
+                                    val textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = appearance.textSize.sp, lineHeight = lineHeight.sp)
+                                    if (needle.isEmpty()) {
+                                        Text(block.text, color = ink, style = textStyle, modifier = Modifier.fillMaxWidth())
+                                    } else {
+                                        val body = remember(block, needle, highlight) { markedNovelText(block.text, needle, highlight) }
+                                        Text(body, color = ink, style = textStyle, modifier = Modifier.fillMaxWidth())
+                                    }
                                     if (index in bookmarkedPositions) Icon(Icons.Filled.Bookmark, "已加书签",
                                         Modifier.align(Alignment.TopEnd).offset(x = 18.dp, y = 5.dp).size(13.dp),
                                         tint = ink.copy(alpha = .72f))
                                 }
-                                is NovelBlock.Image -> NovelIllustration(block, onOpen = { selectedImage = block })
+                                is NovelBlock.Image -> NovelIllustration(block, sourceId, imageLimit, onOpen = { selectedImage = block })
                             }
                         }
                         if (document.blocks.isEmpty()) item {
@@ -437,8 +500,15 @@ private fun NovelChapterReadingSurface(
                                         interactive && onPrevious != null) { onPrevious?.let { leave(it) } }
                                     NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive) { leave(onDirectory) }
                                     if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive, onDownload)
-                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一章",
-                                        interactive && onNext != null) { onNext?.let { leave(it) } }
+                                    if (onNext != null) {
+                                        NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一章", interactive) {
+                                            completeChapter()
+                                            leave(onNext)
+                                        }
+                                    } else if (onChapterRead != null && atChapterEnd) {
+                                        NovelReaderAction(Icons.Outlined.Check,
+                                            if (completed) "已请求追踪" else "记录读完", interactive && !completed, ::completeChapter)
+                                    }
                                 }
                             })
                     }
@@ -452,10 +522,14 @@ private fun NovelChapterReadingSurface(
             }
         }
         selectedImage?.let { image ->
-            val request = rememberNovelIllustrationRequest(image)
             Dialog(onDismissRequest = { selectedImage = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
                 ConfigureReaderDialogWindow(.84f)
-                Box(Modifier.fillMaxSize().background(Color(0xFF101012))) {
+                BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF101012))) {
+                    val density = LocalDensity.current
+                    val preview = with(density) {
+                        readerPreviewSize(maxWidth.roundToPx(), maxHeight.roundToPx(), imageLimit.width, imageLimit.height)
+                    }
+                    val request = rememberNovelIllustrationRequest(image, sourceId, preview)
                     ReaderZoomableImage(request, "章节插图", Modifier.fillMaxSize(), onClick = { selectedImage = null })
                     TextButton(onClick = { selectedImage = null }, modifier = Modifier.align(Alignment.TopEnd)
                         .windowInsetsPadding(headingInsets).padding(12.dp)) { Text("关闭插图", color = Color.White) }
@@ -464,6 +538,9 @@ private fun NovelChapterReadingSurface(
         }
     }
 }
+
+private fun LazyListState.novelViewportHeight(): Float =
+    (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).coerceAtLeast(1).toFloat()
 
 private fun markedNovelText(text: String, query: String, highlight: Color): AnnotatedString =
     buildAnnotatedString {
@@ -478,19 +555,20 @@ private fun markedNovelText(text: String, query: String, highlight: Color): Anno
         }
     }
 
-private fun novelMatchPreview(match: NovelFindMatch, query: String, highlight: SpanStyle): AnnotatedString =
+private fun novelMatchPreview(text: String, match: NovelFindMatch, query: String, highlight: SpanStyle): AnnotatedString =
     buildAnnotatedString {
         val start = (match.start - 28).coerceAtLeast(0)
-        val end = (start + 102).coerceAtMost(match.text.length)
+        val end = (start + 102).coerceAtMost(text.length)
         if (start > 0) append('…')
         val markerStart = length + match.start - start
-        append(match.text.substring(start, end))
+        append(text.substring(start, end))
         addStyle(highlight, markerStart, markerStart + query.length.coerceAtMost(end - match.start))
-        if (end < match.text.length) append('…')
+        if (end < text.length) append('…')
     }
 
 @Composable
 private fun NovelFindPanel(
+    document: NovelDocument,
     query: String,
     onQuery: (String) -> Unit,
     results: NovelFindResults?,
@@ -531,8 +609,9 @@ private fun NovelFindPanel(
         if (results != null && results.matches.isNotEmpty()) {
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
                 items(results.matches, key = { it.index }) { match ->
-                    val preview = remember(match, results.query, matchHighlight) {
-                        novelMatchPreview(match, results.query, matchHighlight)
+                    val text = (document.blocks[match.index] as NovelBlock.Text).text
+                    val preview = remember(match, text, results.query, matchHighlight) {
+                        novelMatchPreview(text, match, results.query, matchHighlight)
                     }
                     NovelLocationRow(preview, active) { onJump(match.index) }
                 }
@@ -608,6 +687,9 @@ private fun NovelReadingSettings(
         MotionTabs(novelReadingThemes.indexOf(appearance.theme), listOf("应用", "纸白", "暖色", "夜间"),
             onSelect = { update(appearance.copy(theme = novelReadingThemes[it])) }, modifier = Modifier.fillMaxWidth(),
             controlHeight = 42.dp)
+        ReaderToggle("屏幕翻页", appearance.screenPaging, "点左右两侧各翻一屏，点中间显示工具栏。") {
+            update(appearance.copy(screenPaging = it))
+        }
         if (platformKind == PlatformKind.ANDROID) ReaderToggle("保持常亮", appearance.keepScreenOn) {
             update(appearance.copy(keepScreenOn = it))
         }
@@ -623,36 +705,49 @@ private fun NovelReaderAction(icon: ImageVector, label: String, enabled: Boolean
 }
 
 @Composable
-private fun rememberNovelIllustrationRequest(image: NovelBlock.Image, attempt: Int = 0): ImageRequest {
+private fun rememberNovelIllustrationRequest(
+    image: NovelBlock.Image,
+    sourceId: String,
+    preview: IntSize,
+    attempt: Int = 0,
+): ImageRequest? {
     val context = LocalMangaContext.current
-    return remember(context, image, attempt) {
-        val address = image.url.toHttpUrlOrNull()?.takeIf {
-            it.isHttps && it.username.isEmpty() && it.password.isEmpty()
-        }
-        val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") }
-        ImageRequest.Builder(imagePlatformContext(context)).data(model).apply {
-            val referrer = image.referer.toHttpUrlOrNull()
-            if (address != null && referrer?.scheme == "https" &&
-                address.host == referrer.host && address.port == referrer.port &&
-                referrer.username.isEmpty() && referrer.password.isEmpty() && referrer.query == null && referrer.fragment == null) {
-                httpHeaders(NetworkHeaders.Builder().apply { set("Referer", image.referer) }.build())
-            }
-        }.build()
+    return remember(context, image, sourceId, preview, attempt) {
+        val address = novelMediaUrl(image.url, "")?.toHttpUrlOrNull()
+        val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") } ?: return@remember null
+        val source = sourceId.takeIf { it.isNotBlank() }?.let(::novelRouteId).orEmpty()
+        val referrer = if (address != null) novelMediaUrl(image.referer, "")?.toHttpUrlOrNull()?.let {
+            if (it.host == address.host && it.port == address.port)
+                it.newBuilder().removeAllQueryParameters(it.queryParameterNames).build().toString()
+            else "https://${it.host}${if (it.port == 443) "" else ":${it.port}"}/"
+        } else null
+        val headers = referrer?.let { mapOf("Referer" to it) }.orEmpty()
+        readerPageRequest(context, Page(0, model, headers = headers, sourceRouteId = source), emptyMap())
+            .size(preview.width, preview.height).scale(Scale.FIT).build()
     }
 }
 
 @Composable
-private fun NovelIllustration(image: NovelBlock.Image, onOpen: () -> Unit) {
+private fun NovelIllustration(image: NovelBlock.Image, sourceId: String, limit: IntSize, onOpen: () -> Unit) {
     var attempt by remember(image) { mutableIntStateOf(0) }
     var displayReady by remember(image, attempt) { mutableStateOf(false) }
     var failed by remember(image, attempt) { mutableStateOf(false) }
-    val request = rememberNovelIllustrationRequest(image, attempt)
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        key(attempt) {
-            AsyncImage(request, "章节插图", modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 560.dp),
-                contentScale = ContentScale.Fit, onSuccess = { displayReady = true }, onError = { failed = true })
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val density = LocalDensity.current
+        val preview = with(density) {
+            readerPreviewSize(maxWidth.roundToPx(), 560.dp.roundToPx(), limit.width, limit.height)
         }
-        if (failed) TextButton(onClick = { attempt++ }) { Text("重试插图") }
-        else if (displayReady) TextButton(onClick = onOpen, modifier = Modifier.align(Alignment.BottomEnd)) { Text("放大") }
+        val request = rememberNovelIllustrationRequest(image, sourceId, preview, attempt)
+        if (request == null) {
+            Text("这个插图地址不可用", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+        } else {
+            key(attempt) {
+                AsyncImage(request, "章节插图", modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 560.dp),
+                    contentScale = ContentScale.Fit, onSuccess = { displayReady = true; failed = false },
+                    onError = { displayReady = false; failed = true })
+            }
+            if (failed) TextButton(onClick = { attempt++ }) { Text("重试插图") }
+            else if (displayReady) TextButton(onClick = onOpen, modifier = Modifier.align(Alignment.BottomEnd)) { Text("放大") }
+        }
     }
 }

@@ -5,8 +5,6 @@ import dev.mangaflow.data.CopyAnonymousIdentityStore
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.channels.Channel
@@ -17,30 +15,27 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-internal data class NovelChapterKey(val book: NovelBookKey, val chapterId: String)
-internal data class NovelDownloadJob(
-    val book: NovelBook,
-    val volumeId: String,
-    val chapter: NovelChapter,
-    val error: String? = null,
-)
-
 internal data class NovelFollowResult(val checking: Boolean = false, val updated: Boolean = false, val problem: String? = null)
 
 internal class NovelServices(context: PlatformContext, private val scope: CoroutineScope, val copyAccount: CopyAccountRepository) {
-    private val copy = CopyNovelSource(identityProvider = { CopyAnonymousIdentityStore.load(context) })
+    private val copy = CopyNovelSource(
+        identityProvider = { CopyAnonymousIdentityStore.load(context) },
+        cachePreferences = { dev.mangaflow.experience.contentCachePreferences(context) },
+    )
+    val websiteAccounts = NovelWebsiteAccounts.get(context)
     val local = LocalNovelSource(context)
     val online: List<NovelSource> = listOf(
         copy,
-        LightNovelSource(), WenkuNovelSource(), LinovelSource(), SfNovelSource(),
+        LightNovelSource(), WenkuNovelSource(websiteAccounts), LinovelSource(), SfNovelSource(),
         EsjNovelSource(), BiliNovelSource(), NoveliaSource(),
     )
     private val registered = (online + local).associateBy(NovelSource::id)
     val library = NovelLibraryStore.get(context)
-    private val transfers = Semaphore(2)
-    private val mutableDownloads = MutableStateFlow<Map<NovelChapterKey, NovelDownloadJob>>(emptyMap())
-    val downloads = mutableDownloads.asStateFlow()
-    private val activeDownloads = mutableMapOf<NovelChapterKey, Job>()
+    private val followTransfers = Semaphore(2)
+    private val downloadQueue = NovelDownloadQueue(context, scope, library, ::read)
+    val downloads = downloadQueue.entries
+    val downloadLoading = downloadQueue.loading
+    val downloadNotice = downloadQueue.notice
     private val mutableFollowing = MutableStateFlow<Map<NovelBookKey, NovelFollowResult>>(emptyMap())
     val following = mutableFollowing.asStateFlow()
     private val positions = Channel<ProgressWrite>(Channel.UNLIMITED)
@@ -85,39 +80,22 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         positions.trySend(ProgressWrite(book, volumeId, chapter, position))
     }
 
-    suspend fun comments(book: NovelBook): List<NovelComment> = withContext(Dispatchers.IO) { copy.comments(book) }
+    fun download(book: NovelBook, volumeId: String, chapter: NovelChapter) =
+        downloadVolume(book, volumeId, listOf(chapter))
 
-    fun download(book: NovelBook, volumeId: String, chapter: NovelChapter) {
-        if (chapter.locked || book.sourceId == local.id) return
-        val key = NovelChapterKey(book.key, chapter.id)
-        val current = mutableDownloads.value[key]
-        if (current != null && current.error == null) return
-        if (library.state.value.downloads.any { it.book.key == book.key && it.chapter.id == chapter.id }) return
-        val job = NovelDownloadJob(book, volumeId, chapter)
-        mutableDownloads.value += key to job
-        val task = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                transfers.withPermit {
-                    val document = read(book, chapter)
-                    library.installDownload(book, volumeId, chapter, document)
-                }
-                mutableDownloads.value -= key
-            } catch (cancelled: CancellationException) {
-                mutableDownloads.value -= key
-                throw cancelled
-            } catch (failure: Exception) {
-                mutableDownloads.value += key to job.copy(error = failure.novelMessage("章节下载失败"))
-            } finally {
-                activeDownloads.remove(key)
-            }
-        }
-        activeDownloads[key] = task
-        task.start()
-    }
+    fun downloadVolume(book: NovelBook, volumeId: String, chapters: List<NovelChapter>) =
+        downloadQueue.enqueue(book, volumeId, chapters)
 
-    fun cancelDownload(key: NovelChapterKey) {
-        activeDownloads[key]?.cancel()
-    }
+    fun pauseDownload(key: NovelChapterKey) = downloadQueue.pause(key)
+
+    fun resumeDownload(key: NovelChapterKey) = downloadQueue.resume(key)
+
+    fun cancelDownload(key: NovelChapterKey) = downloadQueue.remove(key)
+
+    internal suspend fun hasPendingDownloads(): Boolean = downloadQueue.hasPendingWork()
+
+    internal suspend fun runDownloadWorker(onChapter: suspend (NovelDownloadJob) -> Unit) =
+        downloadQueue.runPending(onChapter)
 
     fun refreshFollowing() {
         val snapshot = library.state.value
@@ -128,7 +106,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
             mutableFollowing.value += book.key to NovelFollowResult(checking = true, updated = previous?.updated == true)
             scope.launch {
                 try {
-                    val fresh = transfers.withPermit {
+                    val fresh = followTransfers.withPermit {
                         val detail = detail(book)
                         if (detail.book.latest.isNotBlank()) detail.book else {
                             val tail = detail.volumes.lastOrNull()
@@ -154,9 +132,7 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
         mutableFollowing.value[key]?.let { mutableFollowing.value += key to it.copy(updated = false) }
     }
 
-    fun dismissFailure(key: NovelChapterKey) {
-        if (mutableDownloads.value[key]?.error != null) mutableDownloads.value -= key
-    }
+    fun dismissFailure(key: NovelChapterKey) = downloadQueue.remove(key, onlyFailed = true)
 
     private fun source(id: String) = registered[id] ?: error("这个书源已不可用。")
 }

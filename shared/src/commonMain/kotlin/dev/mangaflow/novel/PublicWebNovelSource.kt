@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 internal class LinovelSource : NovelSource {
     override val id = "linovel"
     override val label = "轻之文库"
-    override val feeds = setOf(NovelFeed.DISCOVER, NovelFeed.POPULAR)
+    override val feeds = NovelFeed.entries.toSet()
 
     private val home = "https://www.linovel.net/".toHttpUrl()
     private val web = PublicNovelWeb(id, label, home, setOf(home.host))
@@ -29,9 +29,23 @@ internal class LinovelSource : NovelSource {
     }
 
     override suspend fun feed(kind: NovelFeed, page: Int): NovelPage {
-        if (kind !in feeds || page != 0) return NovelPage()
-        val url = home.resolve(if (kind == NovelFeed.POPULAR) "/list/top" else "/home.aspx")!!
-        return list(web.document(url, "浏览"), url, "a[href*=/book/]")
+        require(page in 0..999)
+        if (kind != NovelFeed.LATEST && page != 0) return NovelPage()
+        val url = when (kind) {
+            NovelFeed.DISCOVER -> home.resolve("/home.aspx")!!
+            NovelFeed.POPULAR -> home.resolve("/list/top")!!
+            NovelFeed.LATEST -> home.resolve("/cat/-1.html")!!.newBuilder()
+                .addQueryParameter("sort", "updates").addQueryParameter("page", (page + 1).toString()).build()
+        }
+        val doc = web.document(url, "浏览")
+        val result = list(doc, url, "a[href*=/book/]", allowEmpty = kind == NovelFeed.LATEST)
+        val next = kind == NovelFeed.LATEST && result.books.isNotEmpty() && doc.select("a[href]").any { anchor ->
+            url.resolve(anchor.attr("href"))?.let { link ->
+                link.host == home.host && link.encodedPath in setOf("/cat/-1.html", "/list/cat") &&
+                    link.queryParameter("sort") == "updates" && link.queryParameter("page")?.toIntOrNull() == page + 2
+            } == true
+        }
+        return result.copy(hasMore = next)
     }
 
     private fun list(doc: Document, origin: HttpUrl, selector: String, allowEmpty: Boolean = false): NovelPage {
@@ -244,6 +258,7 @@ internal class PublicNovelWeb(
     private val origin: HttpUrl,
     private val allowedHosts: Set<String>,
     private val decode: ((ByteArray) -> String)? = null,
+    private val authFor: ((HttpUrl) -> NovelWebsiteRequestAuth?)? = null,
 ) {
     private val http = SourceHttp(sourceId = "novel-$sourceId")
 
@@ -255,13 +270,17 @@ internal class PublicNovelWeb(
     ): String {
         require(url.isHttps && url.host in allowedHosts && url.port == 443 &&
             url.username.isEmpty() && url.password.isEmpty())
+        val auth = authFor?.invoke(url)
         val request = Request.Builder().url(url)
             .header("Accept", accept)
             .header("User-Agent", "Mozilla/5.0")
             .header("Referer", referer)
+            .apply { if (auth != null) header("Cookie", auth.cookie) }
             .build()
         return try {
-            http.request(request, "$label $operation", url.toString(), decodeText = decode).text
+            val response = http.request(request, "$label $operation", url.toString(), pinnedRoute = auth?.route, decodeText = decode)
+            if (auth != null && !auth.current()) throw NovelAccessException("$label 账号已切换，请重新读取。")
+            response.text
         } catch (error: SourceException) {
             if (error.httpStatus == 401 || error.httpStatus == 403) {
                 throw NovelAccessException("$label 暂时拒绝访问，请查看原站提示。")

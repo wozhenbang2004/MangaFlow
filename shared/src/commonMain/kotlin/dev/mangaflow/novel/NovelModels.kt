@@ -28,7 +28,15 @@ internal data class NovelBook(
     val key: NovelBookKey get() = NovelBookKey(sourceId, id)
 }
 
-internal data class NovelComment(val id: String, val author: String, val text: String, val created: String = "")
+internal data class NovelComment(
+    val id: String,
+    val author: String,
+    val text: String,
+    val created: String = "",
+    val replyCount: Int = 0,
+    val parentId: String? = null,
+    val parentAuthor: String = "",
+)
 
 internal data class NovelPage(val books: List<NovelBook> = emptyList(), val hasMore: Boolean = false)
 internal data class NovelDetail(val book: NovelBook, val volumes: List<NovelVolume>)

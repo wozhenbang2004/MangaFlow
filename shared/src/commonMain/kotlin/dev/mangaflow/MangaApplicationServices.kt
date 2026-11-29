@@ -141,6 +141,8 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     }
     val mangaTracking = dev.mangaflow.tracking.MangaTrackingController(application, library, scope,
         aniListClientId = dev.mangaflow.tracking.MangaTrackingBuildConfig.aniListClientId)
+    val novelTracking by lazy { dev.mangaflow.novel.NovelTrackingController(application, scope, mangaTracking) }
+    val novelReadingActivity by lazy { dev.mangaflow.novel.NovelReadingActivity(application, scope) }
     val adultProgressSync = dev.mangaflow.account.AdultProgressSyncController(application, library, scope) {
         bodySources.entries.value.filter { it.adult }.mapTo(mutableSetOf()) { it.source.id }
     }
@@ -173,6 +175,7 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     val preparations = ChapterPreparationStore(application, repository, downloads, scope, ::awaitSourcesReady)
 
     init {
+        if (platformKind != PlatformKind.IOS) scope.launch(Dispatchers.IO) { novels }
         scope.launch {
             ExperiencePolicyStore.get(application).state.map { it.foreground }.distinctUntilChanged().collect { active ->
                 if (platformKind != PlatformKind.DESKTOP) lanReadingSync.setForeground(active)

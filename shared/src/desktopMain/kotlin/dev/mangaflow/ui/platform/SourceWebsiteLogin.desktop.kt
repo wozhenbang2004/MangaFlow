@@ -25,6 +25,7 @@ import java.nio.file.Files
 import javax.swing.SwingUtilities
 
 internal actual fun sourceWebsiteLoginSupported(): Boolean = true
+internal actual fun wenkuWebsiteLoginSupported(): Boolean = true
 
 @Composable
 internal actual fun NativeSourceWebsiteLogin(
@@ -188,6 +189,8 @@ private class DesktopSourceWebsiteSession(
         fun read(vararg names: String): String? =
             jar.filter { it.name in names }.map { it.value }.distinct().singleOrNull()
         return when (website) {
+            ReviewedSourceWebsite.WENKU8 ->
+                read("jieqiUserInfo")?.let { user -> listOf(user, read("PHPSESSID").orEmpty()) }
             ReviewedSourceWebsite.NHENTAI ->
                 read("access_token", "__Secure-access_token", "__Host-access_token")?.let(::listOf)
             ReviewedSourceWebsite.EHENTAI -> {

@@ -13,6 +13,11 @@ import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.platform.storage.syncStorageFile
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.sync.LanLibrarySnapshot
+import dev.mangaflow.sync.LanReadingBook
+import dev.mangaflow.sync.LanReadingItem
+import dev.mangaflow.sync.captureNovelReading
+import dev.mangaflow.sync.projectNovelReading
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -73,6 +78,10 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
     private val writer = Mutex()
     private val mutableState = MutableStateFlow(NovelLibraryState())
     val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
+    private val mutableLanReadingRevision = MutableStateFlow(0L)
+    val lanReadingRevision: StateFlow<Long> = mutableLanReadingRevision.asStateFlow()
+    private var lanRevision = 0L
+    private var lanLedger: String? = null
 
     private data class ChapterKey(val book: NovelBookKey, val chapter: String)
     private data class Archive(val entry: NovelDownload, val generation: String) {
@@ -91,6 +100,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                         val document = file.openRead().use { JSONObject(it.bufferedReader().readText()) }
                         val loaded = decode(document)
                         archives = loaded.second.filterValues { archiveManifest(it).isFile }
+                        lanLedger = document.optString("lanReading", null)
                         mutableState.value = loaded.first.copy(downloads = downloadEntries(archives))
                     }
                     // A process can stop after staging the body or before retiring a replaced generation.
@@ -141,6 +151,30 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         }
     }
 
+    internal suspend fun captureLanReading(sources: Set<String>): LanLibrarySnapshot = withContext(Dispatchers.IO) {
+        awaitRestoreReady()
+        writer.withLock { captureNovelReading(mutableState.value, lanRevision, lanLedger, sources) }
+    }
+
+    internal suspend fun applyLanReading(
+        expected: LanLibrarySnapshot,
+        books: Map<String, LanReadingBook>,
+        next: Map<String, LanReadingItem>,
+        ledger: String,
+        sources: Set<String>,
+        scopeIsCurrent: () -> Boolean,
+    ): Boolean = withContext(Dispatchers.IO) {
+        awaitRestoreReady()
+        writer.withLock {
+            if (lanRevision != expected.revision || !scopeIsCurrent()) return@withLock false
+            val before = mutableState.value
+            val after = projectNovelReading(before, expected, books, next, sources)
+            if (!scopeIsCurrent()) return@withLock false
+            if (before != after || lanLedger != ledger) persist(after, archives, ledger, notifyLan = false)
+            true
+        }
+    }
+
     suspend fun setSaved(book: NovelBook, saved: Boolean) = change { before ->
         if (saved) {
             val entries = before.saved
@@ -173,7 +207,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             val chapters = listOf(point) + before.chapterProgress.filterNot {
                 it.book.key == book.key && it.chapter.id == chapter.id
             }
-            before.copy(progress = chapters.distinctBy { it.book.key }, chapterProgress = chapters)
+            before.copy(progress = listOf(point) + before.progress.filterNot { it.book.key == book.key },
+                chapterProgress = chapters)
         }
 
     suspend fun removeProgress(key: NovelBookKey) = change { before ->
@@ -290,15 +325,24 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         check(!mutableState.value.readUnavailable) { "小说记录读取失败，原文件已保留。" }
     }
 
-    private fun persist(next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>) {
+    private fun persist(
+        next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>,
+        nextLanLedger: String? = lanLedger, notifyLan: Boolean = true,
+    ) {
+        val before = mutableState.value
         val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map {
             val item = it.entry
             chapterRow(item.book, item.volumeId, item.chapter).put("at", item.savedAt)
                 .put("generation", it.generation)
-        }))
+        })).put("lanReading", nextLanLedger)
         writeAtomic(file, document)
         archives = nextArchives
+        lanLedger = nextLanLedger
         mutableState.value = next.copy(downloads = downloadEntries(nextArchives))
+        if (before.copy(downloads = emptyList()) != next.copy(downloads = emptyList())) {
+            lanRevision++
+            if (notifyLan) mutableLanReadingRevision.value = lanRevision
+        }
     }
 
     private fun encodeReading(next: NovelLibraryState, portable: Boolean = false): JSONObject =
@@ -308,6 +352,9 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
                 JSONObject().put("source", it.sourceId).put("id", it.id)
             }))
             .put("progress", JSONArray(next.chapterProgress.map {
+                chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.updatedAt)
+            }))
+            .put("recent", JSONArray(next.progress.map {
                 chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.updatedAt)
             }))
             .put("bookmarks", JSONArray(next.bookmarks.map {
@@ -320,15 +367,20 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val savedKeys = saved.mapTo(mutableSetOf(), NovelBook::key)
         val following = rows(document, "following").map { NovelBookKey(it.getString("source"), it.getString("id")) }
             .filterTo(mutableSetOf()) { it in savedKeys }
-        val progress = rows(document, "progress").map {
+        fun checkpoint(it: JSONObject): NovelCheckpoint =
             NovelCheckpoint(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
                 decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
-        }.sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { ChapterKey(it.book.key, it.chapter.id) }
+        val progress = rows(document, "progress").map(::checkpoint)
+            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { ChapterKey(it.book.key, it.chapter.id) }
+        // The v1 document derived the recent chapter from each chapter's history. A selected
+        // cross-device recent branch can differ, so retain that separate projection once recorded.
+        val recent = (if (document.has("recent")) rows(document, "recent").map(::checkpoint) else progress)
+            .sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { it.book.key }
         val bookmarks = rows(document, "bookmarks").map {
             NovelBookmark(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
                 decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
         }.sortedByDescending(NovelBookmark::savedAt).distinctBy { Triple(it.book.key, it.chapter.id, it.blockIndex) }
-        return NovelLibraryState(saved = saved, progress = progress.distinctBy { it.book.key }, following = following,
+        return NovelLibraryState(saved = saved, progress = recent, following = following,
             chapterProgress = progress, bookmarks = bookmarks)
     }
 

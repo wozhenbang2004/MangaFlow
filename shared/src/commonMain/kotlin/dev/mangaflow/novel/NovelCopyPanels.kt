@@ -1,0 +1,450 @@
+package dev.mangaflow.novel
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.mangaflow.account.AccountProfile
+import dev.mangaflow.account.CloudPage
+import dev.mangaflow.account.CopyAccountRepository
+import dev.mangaflow.data.MangaReview
+import dev.mangaflow.data.ReviewPage
+import dev.mangaflow.data.ReviewSource
+import dev.mangaflow.data.ReviewStatus
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.AccountReviewList
+import dev.mangaflow.ui.CommunityDiscussionComment
+import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.QuietLoading
+import dev.mangaflow.ui.SourceAccountField
+import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
+import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepository, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val community = remember { NovelCopyCommunity() }
+    val lifetime = remember(book.key, book.remoteUuid, account) { PanelLifetime() }
+    val pages = remember(lifetime) { PanelPages<NovelComment>(NovelComment::id) }
+    val profile by account.profile.collectAsStateWithLifecycle()
+    val observedVersion = account.sessionVersion
+    var composer by remember(lifetime) { mutableStateOf<CommentComposer?>(null) }
+    var draft by remember(lifetime) { mutableStateOf("") }
+    var postJob by remember(lifetime) { mutableStateOf<Job?>(null) }
+    var posting by remember(lifetime) { mutableStateOf(false) }
+    var feedback by remember(lifetime) { mutableStateOf<String?>(null) }
+    var postError by remember(lifetime) { mutableStateOf<String?>(null) }
+    val changedReplies = remember(lifetime) { mutableStateMapOf<String, Int>() }
+    val commentsList = rememberLazyListState()
+    val subject = remember(book.key, book.remoteUuid, book.url) {
+        ReviewSource("copy", "拷贝", ReviewStatus.READY, book.url, subjectId = book.remoteUuid, supportsReplies = true)
+    }
+    fun load(refresh: Boolean = false) {
+        pages.load(scope, refresh, lifetime::isOpen, "暂时无法读取小说评论。") { page ->
+            val result = withContext(Dispatchers.IO) { community.comments(book, page) }
+            CloudPage(result.items, result.hasMore)
+        }
+    }
+    LaunchedEffect(lifetime) { load() }
+    LaunchedEffect(lifetime, profile?.username, observedVersion) {
+        if (composer?.owner?.isCurrent(account) == false) {
+            composer = null
+            draft = ""
+            postJob?.cancel()
+            postError = null
+            feedback = "拷贝账号已切换，请重新编辑。"
+        }
+    }
+    DisposableEffect(lifetime) { onDispose { lifetime.close(); pages.cancel() } }
+
+    fun edit(reply: NovelComment?) {
+        if (!lifetime.isOpen() || posting) return
+        val user = account.profile.value ?: return
+        val owner = PanelAccount(user.username, account.sessionVersion)
+        if (!owner.isCurrent(account)) return
+        if (composer?.owner != owner || composer?.reply?.id != reply?.id) draft = ""
+        composer = CommentComposer(owner, user.displayName(), reply)
+        feedback = null
+        postError = null
+    }
+
+    fun send() {
+        val editor = composer ?: return
+        val text = draft.trim()
+        if (!lifetime.isOpen() || posting || text.length > 400 || copyNovelCommentLength(text) !in 3..200) return
+        if (!editor.owner.isCurrent(account)) {
+            composer = null
+            draft = ""
+            postError = null
+            feedback = "拷贝账号已切换，请重新编辑。"
+            return
+        }
+        posting = true
+        feedback = null
+        postError = null
+        postJob = scope.launch {
+            try {
+                account.postNovelComment(book.remoteUuid, text, editor.reply?.id) {
+                    currentCoroutineContext().ensureActive()
+                    if (!lifetime.isOpen() || !editor.owner.isCurrent(account)) throw CancellationException()
+                }
+                currentCoroutineContext().ensureActive()
+                if (!lifetime.isOpen() || !editor.owner.isCurrent(account) || composer != editor) return@launch
+                composer = null
+                draft = ""
+                feedback = if (editor.reply == null) "评论已发表" else "回复已发表"
+                editor.reply?.let { reply ->
+                    changedReplies[reply.id] = (changedReplies[reply.id] ?: 0) + 1
+                }
+                load(refresh = true)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (lifetime.isOpen() && editor.owner.isCurrent(account) && composer == editor)
+                    postError = failure.novelMessage("发表失败，请核对来源状态。")
+            } finally {
+                if (lifetime.isOpen()) posting = false
+            }
+        }
+    }
+
+    fun stop() {
+        lifetime.close()
+        pages.cancel()
+        postJob?.cancel()
+    }
+    MotionBottomSheet(onDismissRequest = { stop(); onDismiss() }, desktopWidth = 732.dp) { dismiss ->
+        val colors = MaterialTheme.colorScheme
+        val desktop = platformKind == PlatformKind.DESKTOP
+        val short = LocalMangaWindow.current.height < 490.dp * LocalDensity.current.fontScale
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).imePadding()
+            .padding(horizontal = if (desktop) 22.dp else 16.dp)) {
+            CopyPanelHeader("小说评论", book.title, pages.busy, { load(refresh = true) }) { stop(); dismiss() }
+            val editor: @Composable () -> Unit = {
+                CopyDiscussionComposer(profile, composer, draft, posting, feedback, postError,
+                    onEdit = { edit(null) }, onChange = { draft = it }, onSend = ::send,
+                    onCancel = { composer = null; draft = ""; postError = null })
+            }
+            AccountReviewList(Modifier.weight(1f).fillMaxWidth(), state = commentsList,
+                contentPadding = PaddingValues(bottom = 10.dp)) {
+                if (short && composer != null) item("composer") { editor() }
+                items(pages.items, key = NovelComment::id) { comment ->
+                    val revision = changedReplies[comment.id]
+                    key(lifetime, revision) {
+                        CommunityDiscussionComment(
+                            source = subject,
+                            review = comment.asReview(book),
+                            loadReplies = { _, review, page ->
+                                if (!lifetime.isOpen()) throw CancellationException()
+                                val reply = withContext(Dispatchers.IO) { community.comments(book, page, review.id) }
+                                currentCoroutineContext().ensureActive()
+                                if (!lifetime.isOpen()) throw CancellationException()
+                                ReviewPage(reply.items.map { it.asReview(book) }, nextPage = if (reply.hasMore) page + 1 else null)
+                            },
+                            foreground = colors.onSurface,
+                            muted = colors.onSurfaceVariant,
+                            comfortable = desktop,
+                        )
+                    }
+                    if (profile != null)
+                        MotionTextButton(onClick = { edit(comment) }, enabled = !posting,
+                            modifier = Modifier.padding(start = if (desktop) 44.dp else 36.dp)) { Text("回复") }
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
+                }
+                pagination(pages, "正在读取小说评论…", "暂无评论") { load() }
+            }
+            if (!short || composer == null) editor()
+            LaunchedEffect(short, composer != null) {
+                if (short && composer != null) commentsList.scrollToItem(0)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun NovelCopyCloudSheet(account: CopyAccountRepository, onOpen: (NovelBook) -> Unit, onDismiss: () -> Unit) {
+    val profile by account.profile.collectAsStateWithLifecycle()
+    val owner = profile?.let { PanelAccount(it.username, account.sessionVersion) }
+    val scope = rememberCoroutineScope()
+    val lifetime = remember(account, owner) { PanelLifetime() }
+    val shelf = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
+    val history = remember(lifetime) { PanelPages<CopyNovelCloudEntry> { it.book.key } }
+    var tab by remember(lifetime) { mutableStateOf(CloudTab.SHELF) }
+    var opening by remember(lifetime) { mutableStateOf<NovelBook?>(null) }
+    val pages = if (tab == CloudTab.SHELF) shelf else history
+    val shelfPosition = key(lifetime, CloudTab.SHELF) { rememberLazyListState() }
+    val historyPosition = key(lifetime, CloudTab.HISTORY) { rememberLazyListState() }
+    fun current(): Boolean = lifetime.isOpen() && owner?.isCurrent(account) == true
+    fun load(refresh: Boolean = false) {
+        if (!current()) return
+        val target = tab
+        pages.load(scope, refresh, ::current, "拷贝云端记录暂时无法读取。") { page ->
+            if (target == CloudTab.SHELF) account.novelFavorites(page) else account.novelHistory(page)
+        }
+    }
+    LaunchedEffect(lifetime, tab) { if (!pages.loaded && pages.error == null) load() }
+    DisposableEffect(lifetime) { onDispose { lifetime.close(); shelf.cancel(); history.cancel() } }
+
+    MotionBottomSheet(onDismissRequest = {
+        val selected = opening?.takeIf { current() }
+        lifetime.close()
+        shelf.cancel()
+        history.cancel()
+        onDismiss()
+        selected?.let(onOpen)
+    }, desktopWidth = 736.dp) { dismiss ->
+        val desktop = platformKind == PlatformKind.DESKTOP
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.83f).padding(horizontal = if (desktop) 22.dp else 16.dp)) {
+            CopyPanelHeader("拷贝小说云端", profile?.displayName().orEmpty(), pages.busy,
+                if (owner != null) ({ load(refresh = true) }) else null, dismiss)
+            if (owner == null) {
+                CopyPanelHint("请先在拷贝账号中登录。")
+            } else {
+                MotionTabs(tab.ordinal, CloudTab.entries.map(CloudTab::label), onSelect = { tab = CloudTab.entries[it] },
+                    compact = true, underline = true)
+                AccountReviewList(Modifier.weight(1f).fillMaxWidth(),
+                    state = if (tab == CloudTab.SHELF) shelfPosition else historyPosition,
+                    contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    items(pages.items, key = { it.book.key.id }) { entry ->
+                        CopyCloudNovelRow(entry) {
+                            if (current() && opening == null) {
+                                opening = entry.book
+                                dismiss()
+                            }
+                        }
+                    }
+                    pagination(pages, "正在读取${tab.label}…", "暂无${tab.label}") { load() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyDiscussionComposer(account: AccountProfile?, composer: CommentComposer?, text: String, posting: Boolean,
+    feedback: String?, error: String?, onEdit: () -> Unit, onChange: (String) -> Unit, onSend: () -> Unit, onCancel: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        feedback?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+        if (account == null) {
+            Text("连接拷贝账号后可以发表评论和回复。", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        } else if (composer == null) {
+            MotionTextButton(onClick = onEdit, modifier = Modifier.align(Alignment.End)) { Text("写评论") }
+        } else {
+            val count = copyNovelCommentLength(text)
+            val reply = composer.reply
+            Text(if (reply == null) "以 ${composer.displayName} 发表评论" else "以 ${composer.displayName} 回复 ${reply.author}",
+                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+            SourceAccountField(if (reply == null) "评论" else "回复", text, enabled = !posting, secret = false,
+                singleLine = false) { value -> if (value.length <= 2_000) onChange(value) }
+            error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("$count / 200", Modifier.weight(1f), color = if (count > 200) colors.error else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall)
+                MotionTextButton(onClick = onCancel, enabled = !posting) { Text("取消") }
+                MotionButton(onClick = onSend, enabled = !posting && count in 3..200) {
+                    Text(if (posting) "发表中…" else if (reply == null) "发表评论" else "发表回复")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CopyPanelHeader(title: String, subtitle: String, busy: Boolean, onRefresh: (() -> Unit)?, onClose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = colors.onSurface, style = MaterialTheme.typography.titleLarge)
+            if (subtitle.isNotBlank()) Text(subtitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (onRefresh != null) MotionIconButton(onRefresh, enabled = !busy, modifier = Modifier.size(44.dp), tooltip = "刷新") {
+            Icon(Icons.Outlined.Refresh, "刷新", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+        }
+        MotionIconButton(onClose, modifier = Modifier.size(44.dp), tooltip = "关闭") {
+            Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun CopyCloudNovelRow(entry: CopyNovelCloudEntry, onOpen: () -> Unit) {
+    val book = entry.book
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth().heightIn(min = 74.dp).clip(RoundedCornerShape(12.dp))
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "打开${book.title}", onClick = onOpen).motionPress(interaction, pressedScale = .988f)
+        .padding(horizontal = 3.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+        NovelCover(book, Modifier.size(42.dp, 60.dp).clip(RoundedCornerShape(8.dp)))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(book.title, color = colors.onSurface, style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (book.author.isNotBlank()) Text(book.author, color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (entry.readVolumeId.isNotBlank()) {
+                val caption = entry.readVolumeTitle.takeIf(String::isNotBlank)?.let { "读到 $it" } ?: "有卷级阅读记录"
+                Text(caption, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+    }
+}
+
+private fun LazyListScope.pagination(pages: PanelPages<*>, loading: String, empty: String, onLoad: () -> Unit) {
+    val failure = pages.error
+    when {
+        pages.busy -> item("loading") { QuietLoading(loading) }
+        failure != null -> item("error") {
+            Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+                Text(failure, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                MotionTextButton(onClick = onLoad) { Text("重试") }
+            }
+        }
+        pages.loaded && pages.items.isEmpty() -> item("empty") { CopyPanelHint(empty) }
+        pages.loaded && pages.hasMore -> item("more") { MotionTextButton(onClick = onLoad) { Text("加载更多") } }
+    }
+}
+
+@Composable
+private fun CopyPanelHint(message: String) {
+    Text(message, Modifier.padding(vertical = 13.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall)
+}
+
+private fun NovelComment.asReview(book: NovelBook) = MangaReview(
+    id, author, text, book.url, body = text, date = created, replyCount = replyCount,
+    replyTo = parentAuthor, canLoadReplies = replyCount > 0,
+)
+
+private fun AccountProfile.displayName(): String =
+    if (nickname.isBlank() || nickname == username) username else "$nickname · $username"
+
+private data class CommentComposer(val owner: PanelAccount, val displayName: String, val reply: NovelComment?)
+private data class PanelAccount(val username: String, val version: Long) {
+    fun isCurrent(account: CopyAccountRepository): Boolean =
+        account.sessionVersion == version && account.profile.value?.username == username
+}
+
+private enum class CloudTab(val label: String) { SHELF("云收藏"), HISTORY("云历史") }
+
+private class PanelLifetime {
+    private val alive = atomic(true)
+    fun isOpen(): Boolean = alive.value
+    fun close() { alive.value = false }
+}
+
+/** One retained list per subject or account tab. Replacement invalidates all earlier completions. */
+private class PanelPages<T>(private val identity: (T) -> Any) {
+    var items by mutableStateOf(emptyList<T>())
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var loaded by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    private var next: Int? = 0
+    private var failed: Int? = null
+    private var generation = 0
+    private var request: Job? = null
+    val hasMore: Boolean get() = next != null
+
+    fun load(scope: CoroutineScope, refresh: Boolean, current: () -> Boolean, fallback: String, fetch: suspend (Int) -> CloudPage<T>) {
+        if (!current() || busy && !refresh) return
+        val page = if (refresh) 0 else failed ?: next ?: return
+        val ticket = ++generation
+        request?.cancel()
+        busy = true
+        error = null
+        failed = null
+        request = scope.launch {
+            try {
+                val result = fetch(page)
+                currentCoroutineContext().ensureActive()
+                if (ticket == generation && current()) {
+                    items = (if (page == 0) result.items else items + result.items).distinctBy(identity)
+                    next = if (result.hasMore) page + 1 else null
+                    loaded = true
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                if (ticket == generation && current()) {
+                    error = failure.novelMessage(fallback)
+                    failed = page
+                }
+            } finally {
+                if (ticket == generation) busy = false
+            }
+        }
+    }
+
+    fun cancel() {
+        generation++
+        request?.cancel()
+        request = null
+        busy = false
+    }
+}

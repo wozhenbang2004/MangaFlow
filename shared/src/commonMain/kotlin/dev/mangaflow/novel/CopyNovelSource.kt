@@ -1,21 +1,33 @@
 package dev.mangaflow.novel
 
+import dev.mangaflow.data.ChapterDownloadTransport
 import dev.mangaflow.data.CopyAnonymousIdentity
 import dev.mangaflow.data.CopyMangaConfig
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceHttp
+import dev.mangaflow.experience.ContentCacheKind
+import dev.mangaflow.experience.ContentCachePreferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.Request
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.sha256
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
 
 /** Public novel contract documented by Kira at 480ddf3. Account and asset requests stay separate. */
 internal class CopyNovelSource(
-    identityProvider: (() -> CopyAnonymousIdentity)? = null,
+    private val identityProvider: (() -> CopyAnonymousIdentity)? = null,
     config: CopyMangaConfig = CopyMangaConfig(),
+    private val cachePreferences: () -> ContentCachePreferences = { ContentCachePreferences() },
 ) : NovelSource {
     override val id = "copy"
     override val label = "拷贝小说"
@@ -24,7 +36,10 @@ internal class CopyNovelSource(
     private val apiOrigin = config.apiOrigin.toHttpUrl()
     private val webOrigin = config.websiteOrigin.toHttpUrl()
     private val http = SourceHttp(sourceId = id)
-    private val identity by lazy { identityProvider?.invoke() }
+    private val volumeCacheLock = SynchronizedObject()
+    private val volumeGates = mutableMapOf<VolumeKey, VolumeGate>()
+    private val catalogs = LinkedHashMap<VolumeKey, CachedCatalog>()
+    private val texts = LinkedHashMap<VolumeKey, CachedText>()
 
     override suspend fun feed(kind: NovelFeed, page: Int): NovelPage = list(
         path = "books",
@@ -54,61 +69,36 @@ internal class CopyNovelSource(
         return NovelDetail(book, volumes)
     }
 
-    override suspend fun chapters(bookId: String, volume: NovelVolume): List<NovelChapter> {
-        val data = volumeResponse(bookId, volume.id)
-        val rows = data.volume.optJSONArray("contents")
-        if (rows == null && data.locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
-        return entries(volume.id, rows ?: malformed("卷内目录"), data.locked).map { it.chapter }
-    }
+    override suspend fun chapters(bookId: String, volume: NovelVolume): List<NovelChapter> =
+        withVolume(bookId, volume.id, reloadCatalog = true) { catalog, _ ->
+            catalog.entries.map(Entry::chapter)
+        }
 
     override suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument {
         if (chapter.locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
         val volumeId = chapter.locator.substringBefore(':')
-        val data = volumeResponse(bookId, volumeId)
-        if (data.locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
-        val rows = data.volume.optJSONArray("contents") ?: malformed("卷内目录")
-        val current = entries(volumeId, rows, locked = false)
-            .firstOrNull { it.chapter.locator == chapter.locator && it.chapter.id == chapter.id }
-            ?: throw SourceException("卷内目录已更新，请重新选择章节。", webOrigin.toString())
-        if (current.type == IMAGE) {
-            val image = novelMediaUrl(current.row.optString("content"), webOrigin.toString()) ?: malformed("插图地址")
-            return NovelDocument(listOf(NovelBlock.Image(image)))
+        return withVolume(bookId, volumeId, reloadCatalog = false) { catalog, key ->
+            if (catalog.locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
+            val current = catalog.entries.firstOrNull { it.chapter.locator == chapter.locator && it.chapter.id == chapter.id }
+                ?: throw SourceException("卷内目录已更新，请重新选择章节。", webOrigin.toString())
+            if (current.type == IMAGE) {
+                val image = novelMediaUrl(current.image, webOrigin.toString()) ?: malformed("插图地址")
+                return@withVolume NovelDocument(listOf(NovelBlock.Image(image)))
+            }
+            val cached = key?.let { cachedText(it, catalog) }
+            val body = cached ?: loadText(catalog)
+            val document = try {
+                readText(body, current)
+            } catch (invalid: SourceException) {
+                if (cached != null && key != null) synchronized(volumeCacheLock) { texts.remove(key) }
+                throw invalid
+            }
+            if (cached == null && key != null) {
+                verifyAccess(key)
+                cacheText(key, catalog, body)
+            }
+            document
         }
-
-        val address = novelMediaUrl(data.volume.optString("txt_addr"), webOrigin.toString()) ?: malformed("卷正文地址")
-        val encoding = data.volume.optString("txt_encoding").trim().ifEmpty { malformed("卷正文编码") }
-        // The asset URL is owned by the response. Do not send identity headers or the account session to it.
-        val body = http.request(Request.Builder().url(address).header("Accept", "*/*").build(), "小说正文",
-            webOrigin.toString(), maximumBytes = 8L * 1024 * 1024,
-            decodeText = { bytes -> decodeNovelText(bytes, encoding) }).text
-        val lines = body.split(lineBreak)
-        val start = current.row.optInt("start_lines", -1)
-        val end = current.row.optInt("end_lines", -1)
-        if (start !in 0 until end || end > lines.size) malformed("正文目录行号")
-        val blocks = lines.subList(start, end).map { NovelBlock.Text(KsText.references(it)) }
-        if (blocks.none { it.text.isNotBlank() }) malformed("章节正文")
-        return NovelDocument(blocks)
-    }
-
-    /** Public discussion page. Existing Copy account credentials are never sent here. */
-    suspend fun comments(book: NovelBook): List<NovelComment> {
-        require(book.sourceId == id) { "小说评论与当前来源不匹配。" }
-        val bookUuid = book.remoteUuid.takeIf(copyUuid::matches) ?: malformed("小说评论标识")
-        val url = apiOrigin.newBuilder().addPathSegments("api/v3/bookcomments")
-            .addQueryParameter("book_id", bookUuid)
-            .addQueryParameter("reply_id", "")
-            .addQueryParameter("limit", "10")
-            .addQueryParameter("offset", "0")
-            .build()
-        val rows = json(url, "小说评论", publicDiscussion = true).optJSONArray("list") ?: malformed("评论列表")
-        if (rows.length() > 10) malformed("评论分页")
-        return List(rows.length()) { index ->
-            val row = rows.optJSONObject(index) ?: malformed("评论条目")
-            val key = row.optString("id").trim().ifEmpty { malformed("评论标识") }
-            val author = (row.opt("user_name") as? String)?.trim().orEmpty().ifEmpty { "未署名" }
-            val text = (row.opt("comment") as? String)?.trim()?.takeIf(String::isNotEmpty) ?: malformed("评论正文")
-            NovelComment(key, author, text, row.optString("create_at"))
-        }.distinctBy(NovelComment::id)
     }
 
     private suspend fun list(path: String, page: Int, label: String, query: Map<String, String>): NovelPage {
@@ -144,21 +134,189 @@ internal class CopyNovelSource(
             latest, updated, remoteUuid = row.optString("uuid").trim())
     }
 
-    private data class VolumeResponse(val volume: JSONObject, val locked: Boolean)
+    private data class VolumeKey(
+        val bookId: String,
+        val volumeId: String,
+        val identity: CopyAnonymousIdentity?,
+        val network: String,
+    )
 
-    private suspend fun volumeResponse(bookId: String, volumeId: String): VolumeResponse {
-        val response = json(bookUrl(bookId, "volume", segment(volumeId), detailParameters = true), "卷内目录")
+    private class VolumeGate(val mutex: Mutex = Mutex(), var readers: Int = 0)
+    private data class CachedCatalog(val catalog: VolumeCatalog, val observedAt: Long)
+    private data class CachedText(val catalog: VolumeCatalog, val body: String, val observedAt: Long)
+    private data class VolumeCatalog(
+        val locked: Boolean,
+        val entries: List<Entry>,
+        val address: String,
+        val encoding: String,
+        val bookRevision: String,
+        val volumeRevision: String,
+    ) {
+        fun cacheable(): Boolean = !locked && entries.size <= MAX_VOLUME_ENTRIES &&
+            address.length + encoding.length + bookRevision.length + volumeRevision.length +
+            entries.sumOf { it.chapter.title.length + it.chapter.id.length + it.image.length } <= MAX_CATALOG_CHARS
+    }
+
+    /**
+     * Only concurrent callers of this exact volume serialize. Network work belongs to the current
+     * caller, so cancellation releases the gate and lets the next reader try again.
+     */
+    private suspend fun <T> withVolume(
+        bookId: String, volumeId: String, reloadCatalog: Boolean, action: suspend (VolumeCatalog, VolumeKey?) -> T,
+    ): T {
+        segment(bookId)
+        segment(volumeId)
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        val identity = identityProvider?.invoke()
+        // A download's frozen transport can own an explicit route and connection probe.
+        // Neither cached data nor ordinary reader requests participate in that transport.
+        if (caller[ChapterDownloadTransport] != null) {
+            return action(loadCatalog(bookId, volumeId, identity, reloadCatalog), null)
+        }
+        val key = VolumeKey(bookId, volumeId, identity, DownloadRoutingStore.sourceRevision(id))
+        val (gate, observed) = synchronized(volumeCacheLock) {
+            val gate = volumeGates.getOrPut(key) { VolumeGate() }
+            gate.readers++
+            gate to catalogs[key]
+        }
+        try {
+            return gate.mutex.withLock {
+                verifyAccess(key)
+                val freshMillis = cacheFreshMillis()
+                val cached = synchronized(volumeCacheLock) {
+                    trimCaches(monotonicTimeMillis(), freshMillis)
+                    val candidate = catalogs.remove(key)
+                    // A refresh may share a fetch that just finished while it waited, but cannot reuse
+                    // a directory that was already cached when the refresh started.
+                    candidate?.takeIf { !reloadCatalog || it !== observed }?.also { catalogs[key] = it }
+                }
+                val catalog = cached?.catalog ?: try {
+                    loadCatalog(bookId, volumeId, identity, reloadCatalog).also { fetched ->
+                        verifyAccess(key)
+                        val now = monotonicTimeMillis()
+                        val currentFresh = cacheFreshMillis()
+                        synchronized(volumeCacheLock) {
+                            if (texts[key]?.catalog != fetched) texts.remove(key)
+                            if (currentFresh > 0 && fetched.cacheable()) catalogs[key] = CachedCatalog(fetched, now)
+                            trimCaches(now, currentFresh)
+                        }
+                    }
+                } catch (failed: Exception) {
+                    synchronized(volumeCacheLock) { catalogs.remove(key); texts.remove(key) }
+                    throw failed
+                }
+                action(catalog, key).also { verifyAccess(key) }
+            }
+        } finally {
+            synchronized(volumeCacheLock) {
+                if (--gate.readers == 0) volumeGates.remove(key)
+            }
+        }
+    }
+
+    private suspend fun verifyAccess(key: VolumeKey) {
+        currentCoroutineContext().ensureActive()
+        if (identityProvider?.invoke() != key.identity || DownloadRoutingStore.sourceRevision(id) != key.network) {
+            throw SourceException("来源设置已变更，请重新打开章节。", webOrigin.toString())
+        }
+    }
+
+    private fun cacheFreshMillis(): Long = cachePreferences().freshMillis(ContentCacheKind.PAGE_MANIFEST)
+
+    private fun trimCaches(now: Long, freshMillis: Long) {
+        catalogs.entries.removeAll { now - it.value.observedAt !in 0L until minOf(freshMillis, CATALOG_FRESH_MS) }
+        texts.entries.removeAll { now - it.value.observedAt !in 0L until minOf(freshMillis, TEXT_FRESH_MS) }
+        while (catalogs.size > MAX_CACHED_CATALOGS) catalogs.remove(catalogs.keys.first())
+        while (texts.size > MAX_CACHED_TEXTS || texts.values.sumOf { it.body.length } > MAX_CACHED_TEXT_CHARS) {
+            texts.remove(texts.keys.first())
+        }
+    }
+
+    private fun cachedText(key: VolumeKey, catalog: VolumeCatalog): String? {
+        val now = monotonicTimeMillis()
+        val freshMillis = cacheFreshMillis()
+        return synchronized(volumeCacheLock) {
+            trimCaches(now, freshMillis)
+            val cached = texts.remove(key)?.takeIf { it.catalog == catalog }
+            if (cached != null) texts[key] = cached
+            cached?.body
+        }
+    }
+
+    private fun cacheText(key: VolumeKey, catalog: VolumeCatalog, body: String) {
+        val now = monotonicTimeMillis()
+        val freshMillis = cacheFreshMillis()
+        synchronized(volumeCacheLock) {
+            if (freshMillis > 0 && catalog.cacheable() && body.length <= MAX_CACHED_TEXT_CHARS) {
+                texts[key] = CachedText(catalog, body, now)
+            }
+            trimCaches(now, freshMillis)
+        }
+    }
+
+    private suspend fun loadCatalog(
+        bookId: String, volumeId: String, identity: CopyAnonymousIdentity?, listLocked: Boolean,
+    ): VolumeCatalog {
+        val response = json(bookUrl(bookId, "volume", volumeId, detailParameters = true), "卷内目录", identity)
         val volume = response.optJSONObject("volume")
         val locked = response.optBoolean("is_lock") || response.optInt("is_lock") == 1
         if (volume == null && locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
         val resolved = volume ?: malformed("卷内目录")
         if (resolved.optString("id") != volumeId) malformed("分卷标识")
         verifyOwner(resolved, "book_path_word", bookId)
-        response.optJSONObject("book")?.let { verifyOwner(it, "path_word", bookId) }
-        return VolumeResponse(resolved, locked)
+        val book = response.optJSONObject("book")
+        book?.let { verifyOwner(it, "path_word", bookId) }
+        val rows = if (!locked || listLocked) {
+            val contents = resolved.optJSONArray("contents")
+            if (contents == null && locked) throw NovelAccessException("本卷未开放访问，请查看来源权限。")
+            entries(volumeId, contents ?: malformed("卷内目录"), locked)
+        } else emptyList()
+        return VolumeCatalog(
+            locked, rows, resolved.optString("txt_addr"), resolved.optString("txt_encoding").trim(),
+            book?.optString("datetime_updated").orEmpty(), resolved.optString("datetime_updated"),
+        )
     }
 
-    private data class Entry(val type: Int, val row: JSONObject, val chapter: NovelChapter)
+    private suspend fun loadText(catalog: VolumeCatalog): String {
+        val address = novelMediaUrl(catalog.address, webOrigin.toString()) ?: malformed("卷正文地址")
+        val encoding = catalog.encoding.ifEmpty { malformed("卷正文编码") }
+        // The asset URL is owned by the response. Do not send identity headers or the account session to it.
+        return http.request(Request.Builder().url(address).header("Accept", "*/*").build(), "小说正文",
+            webOrigin.toString(), maximumBytes = SourceHttp.MAX_TEXT_BYTES,
+            decodeText = { bytes -> decodeNovelText(bytes, encoding) }).text
+    }
+
+    private suspend fun readText(body: String, entry: Entry): NovelDocument {
+        val start = entry.startLine
+        val end = entry.endLine
+        if (start !in 0 until end) malformed("正文目录行号")
+        val caller = currentCoroutineContext()
+        // Scan past earlier lines without allocating them. Keep CRLF and the final empty line
+        // exactly as the old split did, because chapter ranges and saved positions are line-based.
+        val blocks = ArrayList<NovelBlock.Text>(minOf(end - start, 256))
+        var offset = 0
+        for (line in 0 until end) {
+            if (line % 256 == 0) caller.ensureActive()
+            if (offset > body.length) malformed("正文目录行号")
+            val newline = body.indexOfAny(lineBreaks, offset)
+            if (line >= start) {
+                val content = body.substring(offset, if (newline == -1) body.length else newline)
+                blocks.add(NovelBlock.Text(KsText.references(content)))
+            }
+            offset = when {
+                newline == -1 -> body.length + 1
+                body[newline] == '\r' && body.getOrNull(newline + 1) == '\n' -> newline + 2
+                else -> newline + 1
+            }
+        }
+        if (blocks.none { it.text.isNotBlank() }) malformed("章节正文")
+        return NovelDocument(blocks)
+    }
+
+    private data class Entry(
+        val type: Int, val chapter: NovelChapter, val startLine: Int, val endLine: Int, val image: String,
+    )
 
     private fun entries(volumeId: String, rows: JSONArray, locked: Boolean): List<Entry> = buildList {
         for (index in 0 until rows.length()) {
@@ -168,14 +326,16 @@ internal class CopyNovelSource(
             val title = row.optString("name").trim().ifEmpty {
                 if (type == IMAGE) "插图" else malformed("章节标题")
             }
-            val contentIdentity = if (type == TEXT) "${row.optInt("start_lines", -1)}:${row.optInt("end_lines", -1)}"
-                else row.optString("content").substringBefore('?').substringBefore('#')
+            val start = row.optInt("start_lines", -1)
+            val end = row.optInt("end_lines", -1)
+            val image = if (type == IMAGE) row.optString("content") else ""
+            val contentIdentity = if (type == TEXT) "$start:$end" else image.substringBefore('?').substringBefore('#')
             // The source exposes no per-entry ID. Keep raw ordinals and verify their entry descriptor
             // before using saved positions, so catalog edits cannot send a reader into a different chapter.
             val hash = sha256("$type\u0000$title\u0000$contentIdentity".encodeToByteArray())
                 .take(10).joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
             val identity = "$volumeId:$index:$hash"
-            add(Entry(type, row, NovelChapter(identity, title, locked = locked)))
+            add(Entry(type, NovelChapter(identity, title, locked = locked), start, end, image))
         }
     }
 
@@ -188,9 +348,11 @@ internal class CopyNovelSource(
             }
         }.build()
 
-    private suspend fun json(url: HttpUrl, operation: String, publicDiscussion: Boolean = false): JSONObject {
+    private suspend fun json(
+        url: HttpUrl, operation: String, identity: CopyAnonymousIdentity? = identityProvider?.invoke(),
+    ): JSONObject {
         val request = Request.Builder().url(url.newBuilder().setQueryParameter("platform", "3").build())
-        val publicHeaders = (if (publicDiscussion) null else identity?.headers()) ?: mapOf(
+        val publicHeaders = identity?.headers() ?: mapOf(
             "Accept" to "application/json",
             "User-Agent" to "COPY/3.1.1",
             "source" to "copyApp",
@@ -199,11 +361,6 @@ internal class CopyNovelSource(
             "Referer" to "com.copymanga.app-3.1.1",
         )
         publicHeaders.forEach { (name, value) -> request.header(name, value) }
-        if (publicDiscussion) {
-            request.header("Origin", webOrigin.toString().trimEnd('/'))
-                .header("Referer", webOrigin.toString())
-                .header("sec-fetch-site", "same-site")
-        }
         val body = http.request(request.build(), operation, webOrigin.toString()).text
         val envelope = try { JSONObject(body) } catch (_: dev.mangaflow.json.JSONException) { malformed(operation) }
         when (envelope.optInt("code", -1)) {
@@ -230,8 +387,14 @@ internal class CopyNovelSource(
         const val PAGE_SIZE = 20
         const val TEXT = 1
         const val IMAGE = 2
-        val lineBreak = Regex("\\r\\n|\\n|\\r")
-        val copyUuid = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+        const val CATALOG_FRESH_MS = 12_000L
+        const val TEXT_FRESH_MS = 90_000L
+        const val MAX_CACHED_CATALOGS = 8
+        const val MAX_CACHED_TEXTS = 2
+        const val MAX_CACHED_TEXT_CHARS = 8 * 1024 * 1024
+        const val MAX_VOLUME_ENTRIES = 2_048
+        const val MAX_CATALOG_CHARS = 256 * 1024
+        val lineBreaks = charArrayOf('\r', '\n')
     }
 }
 

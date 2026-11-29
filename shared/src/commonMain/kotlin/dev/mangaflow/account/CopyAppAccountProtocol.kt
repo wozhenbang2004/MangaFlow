@@ -47,6 +47,7 @@ internal class CopyAppAccountProtocol(private val identity: CopyAnonymousIdentit
             if (method != "GET") return false
             return url == profileUrl || url.encodedPath in setOf(
                 "/api/v3/member/collect/comics", "/api/v3/member/browse/comics",
+                "/api/v3/member/collect/books", "/api/v3/member/browse/books",
             ) || queryPath.matches(url.encodedPath) || novelQueryPath.matches(url.encodedPath) || chapterPath.matches(url.encodedPath)
         }
     }

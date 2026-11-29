@@ -8,7 +8,8 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 /** Only established, reviewed first-party account destinations may use this browser. */
 internal enum class ReviewedSourceWebsite(val host: String) {
     NHENTAI("nhentai.net"),
-    EHENTAI("forums.e-hentai.org");
+    EHENTAI("forums.e-hentai.org"),
+    WENKU8("www.wenku8.net");
 
     fun allows(url: String): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
@@ -21,9 +22,10 @@ internal enum class ReviewedSourceWebsite(val host: String) {
 }
 
 internal fun SourceBrowserAccount.reviewedWebsite(): ReviewedSourceWebsite? =
-    ReviewedSourceWebsite.entries.firstOrNull { it.allows(loginUrl) }
+    ReviewedSourceWebsite.entries.firstOrNull { it != ReviewedSourceWebsite.WENKU8 && it.allows(loginUrl) }
 
 internal expect fun sourceWebsiteLoginSupported(): Boolean
+internal expect fun wenkuWebsiteLoginSupported(): Boolean
 
 @Composable
 internal expect fun NativeSourceWebsiteLogin(
