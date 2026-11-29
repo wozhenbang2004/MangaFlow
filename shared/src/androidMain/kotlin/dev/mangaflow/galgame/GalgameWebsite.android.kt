@@ -48,7 +48,7 @@ internal actual fun GalWebsiteContent(
     backRequest: Int,
     reloadRequest: Int,
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
-    onDownload: (url: String, fileName: String) -> Unit,
+    onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
@@ -65,9 +65,12 @@ internal actual fun GalWebsiteContent(
     }
 
     val session = remember(initialUrl) {
-        AndroidGalWebsiteSession(initialUrl, backRequest, reloadRequest,
-            { loading, back -> state.value(loading, back) }, { address, name -> download.value(address, name) },
-            { error.value(it) })
+        AndroidGalWebsiteSession(
+            initialUrl, backRequest, reloadRequest,
+            { loading, back -> state.value(loading, back) },
+            { address, name, webSession -> download.value(address, name, webSession) },
+            { error.value(it) },
+        )
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, session) {
@@ -92,11 +95,12 @@ private class AndroidGalWebsiteSession(
     initialBackRequest: Int,
     initialReloadRequest: Int,
     private val onState: (Boolean, Boolean) -> Unit,
-    private val onDownload: (String, String) -> Unit,
+    private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private var container: FrameLayout? = null
     private var browser: WebView? = null
+    private var downloadCapture: AndroidGalWebsiteDownloadCapture? = null
     private var loading = false
     private var topUrl = initialUrl
     private var consumedBack = initialBackRequest
@@ -112,11 +116,13 @@ private class AndroidGalWebsiteSession(
         try {
             val web = WebView(frame.context)
             browser = web
-            val cookieManager = if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            val isolatedCookies = if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 WebViewCompat.setProfile(web, GalWebsiteProfile)
                 WebViewCompat.getProfile(web).cookieManager
-            } else CookieManager.getInstance()
-            cookieManager.setAcceptThirdPartyCookies(web, false)
+            } else null
+            (isolatedCookies ?: CookieManager.getInstance()).setAcceptThirdPartyCookies(web, false)
+            val capture = AndroidGalWebsiteDownloadCapture(isolatedCookies)
+            downloadCapture = capture
             web.isSaveEnabled = false
             web.isSaveFromParentEnabled = false
             web.settings.apply {
@@ -139,14 +145,14 @@ private class AndroidGalWebsiteSession(
                     return true
                 }
             }
-            web.webViewClient = websiteClient()
-            web.setDownloadListener { raw, _, disposition, mime, _ ->
+            web.webViewClient = websiteClient(capture)
+            web.setDownloadListener { raw, userAgent, disposition, mime, _ ->
                 if (!current(web)) return@setDownloadListener
                 val address = galWebsiteUrl(raw.orEmpty())
                 val name = address?.let { androidGalWebsiteFileName(it, disposition, mime) }
                 updateState(false)
                 if (address == null || name == null) onError("这个网页未提供可加入下载队列的 HTTPS 文件。")
-                else onDownload(address, name)
+                else onDownload(address, name, capture.take(address, userAgent))
             }
             frame.addView(web, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             topUrl = initialUrl
@@ -158,16 +164,20 @@ private class AndroidGalWebsiteSession(
         }
     }
 
-    private fun websiteClient() = object : WebViewClient() {
+    private fun websiteClient(capture: AndroidGalWebsiteDownloadCapture) = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             if (!current(view)) return true
-            if (galWebsiteUrl(request.url.toString()) != null) return false
+            val address = galWebsiteUrl(request.url.toString())
+            capture.observe(request, address)
+            if (address != null) return false
             if (request.isForMainFrame && request.hasGesture()) fail("Kayo 网页只支持公开 HTTPS 链接。")
             return true
         }
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            if (galWebsiteUrl(request.url.toString()) != null) return null
+            val address = galWebsiteUrl(request.url.toString())
+            capture.observe(request, address)
+            if (address != null) return null
             return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(byteArrayOf()))
         }
 
@@ -175,12 +185,17 @@ private class AndroidGalWebsiteSession(
             if (!current(view)) return
             val address = galWebsiteUrl(url.orEmpty())
             if (address == null) {
+                capture.commit(null)
                 view.stopLoading()
                 fail("该网页跳转到不支持的地址。")
                 return
             }
             topUrl = address
             updateState(true)
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            if (current(view) && isCurrentAddress(view, url)) capture.commit(galWebsiteUrl(url.orEmpty()))
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
@@ -193,6 +208,7 @@ private class AndroidGalWebsiteSession(
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (current(view) && request.isForMainFrame && isCurrentAddress(view, request.url.toString())) {
+                capture.commit(null)
                 fail("页面连接失败，请检查网络后重试。")
             }
         }
@@ -207,7 +223,10 @@ private class AndroidGalWebsiteSession(
 
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
             handler.cancel()
-            if (current(view) && isCurrentAddress(view, error.url)) fail("无法验证该网站的 HTTPS 证书。")
+            if (current(view) && isCurrentAddress(view, error.url)) {
+                capture.commit(null)
+                fail("无法验证该网站的 HTTPS 证书。")
+            }
         }
 
         override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) = request.cancel()
@@ -232,10 +251,14 @@ private class AndroidGalWebsiteSession(
         when {
             reload && web == null -> container?.let(::createBrowser)
             reload && web != null -> {
+                downloadCapture?.commit(null)
                 updateState(true)
                 if (galWebsiteUrl(web.url.orEmpty()) != null) web.reload() else web.loadUrl(initialUrl)
             }
-            back && web?.canGoBack() == true -> web.goBack()
+            back && web?.canGoBack() == true -> {
+                downloadCapture?.commit(null)
+                web.goBack()
+            }
         }
     }
 
@@ -267,12 +290,44 @@ private class AndroidGalWebsiteSession(
 
     private fun releaseBrowser(web: WebView, rendererGone: Boolean = false) {
         browser = null
+        downloadCapture = null
         container?.removeView(web)
         if (!rendererGone) {
             web.stopLoading()
             web.setDownloadListener(null)
         }
         web.destroy()
+    }
+}
+
+private class AndroidGalWebsiteDownloadCapture(private val isolatedCookies: CookieManager?) {
+    private var committedPage: String? = null
+    private var requestedGet: String? = null
+
+    @Synchronized
+    fun commit(page: String?) {
+        committedPage = page
+        requestedGet = null
+    }
+
+    // DownloadListener has no HTTP method. Observe the main-frame request before it becomes a download.
+    @Synchronized
+    fun observe(request: WebResourceRequest, address: String?) {
+        if (committedPage == null || !request.isForMainFrame) return
+        requestedGet = address?.substringBefore('#')?.takeIf { request.method == "GET" }
+    }
+
+    fun take(address: String, userAgent: String?): GalWebsiteDownloadSession? {
+        val cookies = isolatedCookies ?: return null
+        val page = takePageFor(address) ?: return null
+        return GalWebsiteDownloadSession.capture(page, address, userAgent, cookies::getCookie)
+    }
+
+    @Synchronized
+    private fun takePageFor(address: String): String? {
+        val observed = requestedGet
+        requestedGet = null
+        return committedPage?.takeIf { observed == address.substringBefore('#') }
     }
 }
 

@@ -655,8 +655,8 @@ internal fun GalgameWorkspace(
                     GalTouchGalSettings { configured ->
                         touchGalConfigured = configured
                         if (configured) retryDiscover(GalSource.TOUCHGAL)
+                        else if (source == GalSource.TOUCHGAL) chooseSource(null)
                     }
-                    else if (source == GalSource.TOUCHGAL) chooseSource(null)
                 }
             }
         }

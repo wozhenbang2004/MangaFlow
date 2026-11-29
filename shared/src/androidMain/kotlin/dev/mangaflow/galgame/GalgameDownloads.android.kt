@@ -69,7 +69,7 @@ internal actual suspend fun downloadGalPackage(
     val firstUrl = item.url.toHttpUrlOrNull() ?: error("游戏下载地址无效。")
 
     try {
-        receiveGamePackage(firstUrl) { body ->
+        receiveGamePackage(firstUrl, item.webSession) { body ->
             if (Build.VERSION.SDK_INT >= 29 && !item.key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX)) {
                 saveToAndroidDownloads(context, name, expectedHash, body, onProgress)
             } else {
@@ -90,6 +90,7 @@ internal actual suspend fun downloadGalPackage(
 
 private suspend fun receiveGamePackage(
     firstUrl: HttpUrl,
+    websiteSession: GalWebsiteDownloadSession?,
     receive: suspend (ResponseBody) -> GalDownloadedFile,
 ): GalDownloadedFile = coroutineScope {
     val inFlight = AtomicReference<Call?>()
@@ -113,8 +114,11 @@ private suspend fun receiveGamePackage(
             } catch (failure: IllegalArgumentException) {
                 throw IllegalArgumentException("游戏下载地址必须指向公开网络。", failure)
             }
-            val call = galPackageClient.newCall(Request.Builder().url(url)
-                .header("Accept-Encoding", "identity").build())
+            val request = Request.Builder().url(url).header("Accept-Encoding", "identity")
+            if (redirects == 0) {
+                websiteSession?.headersFor(url.toString())?.forEach { (name, value) -> request.header(name, value) }
+            }
+            val call = galPackageClient.newCall(request.build())
             inFlight.set(call)
             currentCoroutineContext().ensureActive()
 

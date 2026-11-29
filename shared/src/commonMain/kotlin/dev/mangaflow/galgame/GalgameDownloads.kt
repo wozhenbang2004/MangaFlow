@@ -34,6 +34,7 @@ internal data class GalDirectDownload(
     val sha256: String? = null,
     val keyHint: String? = null,
     val archivePassword: String? = null,
+    val webSession: GalWebsiteDownloadSession? = null,
 ) {
     val key: String get() = keyHint ?: url.substringBefore('?')
     val availableHere: Boolean get() = platform.canDownloadGalFile(fileName) &&

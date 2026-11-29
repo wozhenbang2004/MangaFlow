@@ -61,7 +61,12 @@ internal actual suspend fun downloadGalPackage(
             var redirects = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val next = client.prepareGet(target.toString()) { headers.append("Accept-Encoding", "identity") }
+                val address = target.toString()
+                val privateHeaders = if (redirects == 0) item.webSession?.headersFor(address) else null
+                val next = client.prepareGet(address) {
+                    headers.append("Accept-Encoding", "identity")
+                    privateHeaders?.forEach { (name, value) -> headers.append(name, value) }
+                }
                     .execute { response ->
                         val status = response.status.value
                         if (status in GalRedirects) {

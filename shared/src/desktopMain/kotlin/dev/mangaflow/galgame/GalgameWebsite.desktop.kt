@@ -47,7 +47,7 @@ internal actual fun GalWebsiteContent(
     backRequest: Int,
     reloadRequest: Int,
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
-    onDownload: (url: String, fileName: String) -> Unit,
+    onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
@@ -56,7 +56,7 @@ internal actual fun GalWebsiteContent(
     val result = remember(url) {
         runCatching {
             DesktopGalWebsite(url, { loading, back -> state.value(loading, back) },
-                { address, name -> download.value(address, name) }, { error.value(it) })
+                { address, name, session -> download.value(address, name, session) }, { error.value(it) })
         }
     }
     LaunchedEffect(result) {
@@ -87,7 +87,7 @@ internal actual fun GalWebsiteContent(
 private class DesktopGalWebsite(
     rawUrl: String,
     private val onState: (Boolean, Boolean) -> Unit,
-    private val onDownload: (String, String) -> Unit,
+    private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
 ) : DesktopWebsiteSessionOwner {
     val panel = JFXPanel()
@@ -232,7 +232,15 @@ private class DesktopGalWebsite(
     private fun publishDownload(url: String, fileName: String) {
         if (!acceptsNavigation()) return
         userAction = null
-        onUi { if (acceptsNavigation()) onDownload(url, fileName) }
+        val session = GalWebsiteDownloadSession.capture(lastPage, url, view?.engine?.userAgent, ::downloadCookie)
+        onUi { if (acceptsNavigation()) onDownload(url, fileName, session) }
+    }
+
+    private fun downloadCookie(address: String): String? {
+        if (!acceptsNavigation() || CookieHandler.getDefault() !== cookies) return null
+        val headers = cookies.get(URI(address), emptyMap())
+        return headers.entries.filter { it.key.equals("Cookie", ignoreCase = true) }
+            .flatMap { it.value }.filter(String::isNotBlank).joinToString("; ").ifBlank { null }
     }
 
     private fun publishError(message: String) = onUi { if (acceptsNavigation()) onError(message) }

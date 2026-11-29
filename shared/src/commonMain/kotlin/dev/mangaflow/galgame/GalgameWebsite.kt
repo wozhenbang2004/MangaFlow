@@ -39,6 +39,49 @@ internal fun galWebsiteFileName(url: String): String? {
     return name.takeIf { it.substringAfterLast('.', "").lowercase() in setOf("apk", "exe", "msi", "zip", "7z", "rar") }
 }
 
+/** Only accompanies the user's confirmed download of one exact HTTPS address. */
+internal class GalWebsiteDownloadSession private constructor(
+    private val requestUrl: String,
+    private val referer: String?,
+    private val cookie: String?,
+    private val userAgent: String?,
+) {
+    fun headersFor(address: String): Map<String, String> {
+        if (galWebsiteRequestUrl(address) != requestUrl) return emptyMap()
+        return buildMap {
+            referer?.let { put("Referer", it) }
+            cookie?.let { put("Cookie", it) }
+            userAgent?.let { put("User-Agent", it) }
+        }
+    }
+
+    override fun toString(): String = "GalWebsiteDownloadSession"
+
+    companion object {
+        fun capture(
+            page: String?,
+            address: String,
+            userAgent: String?,
+            readCookie: (String) -> String?,
+        ): GalWebsiteDownloadSession? {
+            val pageUrl = page?.let(::galWebsiteRequestUrl)?.toHttpUrlOrNull() ?: return null
+            val requestUrl = galWebsiteRequestUrl(address) ?: return null
+            val target = requestUrl.toHttpUrlOrNull() ?: return null
+            if (target.host != pageUrl.host || target.port != pageUrl.port) return null
+
+            val referer = pageUrl.toString().substringBefore('?').safeGalWebsiteHeader(2048)
+            val cookie = runCatching { readCookie(requestUrl) }.getOrNull().safeGalWebsiteHeader(8192)
+            val agent = userAgent.safeGalWebsiteHeader(1024)
+            return GalWebsiteDownloadSession(requestUrl, referer, cookie, agent)
+        }
+    }
+}
+
+private fun galWebsiteRequestUrl(value: String): String? = galWebsiteUrl(value)?.substringBefore('#')
+
+private fun String?.safeGalWebsiteHeader(limit: Int): String? =
+    this?.takeIf { it.length in 1..limit && it.isNotBlank() && it.all { c -> c in ' '..'~' } }
+
 @Composable
 internal expect fun GalWebsiteContent(
     url: String,
@@ -46,7 +89,7 @@ internal expect fun GalWebsiteContent(
     backRequest: Int,
     reloadRequest: Int,
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
-    onDownload: (url: String, fileName: String) -> Unit,
+    onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
 )
 
@@ -85,12 +128,13 @@ internal fun GalWebsitePanel(
             }
             GalWebsiteContent(page.url, Modifier.fillMaxWidth().weight(1f), backRequest, reloadRequest,
                 onState = { active, back -> loading = active; canGoBack = back },
-                onDownload = { raw, file ->
+                onDownload = { raw, file, session ->
                     val url = galWebsiteUrl(raw)
                     val platform = galNamedResourcePlatform(file)
                     val item = if (url == null || platform == null) null else GalDirectDownload(
                         file, url, file, platform,
                         keyHint = "galgame-web/${url.substringBefore('?').substringBefore('#')}/$file",
+                        webSession = session,
                     ).takeIf(GalDirectDownload::isUsable)
                     if (item == null) {
                         message = "此文件未能确认适用于当前设备。"
