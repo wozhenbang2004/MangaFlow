@@ -1020,7 +1020,7 @@ internal fun DiscoverArtworkStage(
                     val ink = Color(0xFF111218)
                     val fades = listOf(ink.copy(alpha = .91f), ink.copy(alpha = .68f), ink.copy(alpha = .04f))
                     Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
-                        if (layoutDirection == LayoutDirection.Rtl) fades.reversed() else fades)))
+                        if (LocalLayoutDirection.current == LayoutDirection.Rtl) fades.reversed() else fades)))
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
                         .65f to Color.Transparent, 1f to ink.copy(alpha = .88f))))
                 }
