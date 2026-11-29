@@ -3,10 +3,14 @@ package dev.mangaflow.ui
 import androidx.compose.material.icons.outlined.ViewList
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.ui.AnimeWorkspace
+import dev.mangaflow.galgame.GalGameLibrary
+import dev.mangaflow.galgame.GalgameWorkspace
+import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.SportsEsports
 
 import dev.mangaflow.data.sources.SourceFeature
 import dev.mangaflow.data.sources.BodySourceInfo
@@ -199,6 +203,7 @@ import kotlinx.coroutines.withContext
 private enum class Section(val title: String, val icon: ImageVector) {
     DISCOVER("漫画", Icons.Outlined.Explore), ANIME("番剧", Icons.Outlined.Tv),
     NOVEL("轻小说", Icons.AutoMirrored.Outlined.MenuBook),
+    GALGAME("Galgame 游戏库", Icons.Outlined.SportsEsports),
     BOARDS("漫画榜单", Icons.Outlined.Leaderboard), LIBRARY("书架", Icons.Outlined.Bookmarks),
     DOWNLOADS("下载", Icons.Outlined.FileDownload), ACCOUNT("账号", Icons.Outlined.AccountCircle),
     SETTINGS("设置", Icons.Outlined.Settings),
@@ -245,8 +250,16 @@ private val Section.usesCatalogueVeil: Boolean
 
 private fun Section.availableIn(profile: ContentProfile): Boolean = when (profile) {
     ContentProfile.ANIME -> this == Section.ANIME || this == Section.SETTINGS
-    ContentProfile.RESTRICTED -> this != Section.ANIME && this != Section.BOARDS && this != Section.NOVEL
-    ContentProfile.ORDINARY -> this != Section.ANIME && (this != Section.NOVEL || platformKind != PlatformKind.IOS)
+    ContentProfile.GALGAME -> galPlatformAvailable && (this == Section.GALGAME || this == Section.SETTINGS)
+    ContentProfile.RESTRICTED -> this != Section.ANIME && this != Section.BOARDS && this != Section.GALGAME && this != Section.NOVEL
+    ContentProfile.ORDINARY -> this != Section.ANIME && this != Section.GALGAME &&
+        (this != Section.NOVEL || platformKind != PlatformKind.IOS)
+}
+
+private fun ContentProfile.homeSection(): Section = when (this) {
+    ContentProfile.ANIME -> Section.ANIME
+    ContentProfile.GALGAME -> Section.GALGAME
+    else -> Section.DISCOVER
 }
 private fun Section.navigationTitle(restricted: Boolean): String =
     when {
@@ -545,7 +558,13 @@ private fun MangaFlowContent(
     LaunchedEffect(account.profile?.username) { copySyncOpen = false; copySyncFocus = null }
     val update by model.updates.state.collectAsStateWithLifecycle()
     var profileName by rememberSaveable { mutableStateOf(ContentProfile.ORDINARY.name) }
-    val contentProfile = ContentProfile.entries.firstOrNull { it.name == profileName } ?: ContentProfile.ORDINARY
+    val contentProfile = ContentProfile.entries.firstOrNull {
+        it.name == profileName && (it != ContentProfile.GALGAME || galPlatformAvailable)
+    } ?: ContentProfile.ORDINARY
+    val galMode = contentProfile == ContentProfile.GALGAME
+    val galContext = LocalContext.current
+    val galLibrary = remember(galContext) { lazy { GalGameLibrary(galContext) } }
+    var galSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     val restrictedMode = contentProfile == ContentProfile.RESTRICTED
     val animeMode = contentProfile == ContentProfile.ANIME
     var copyExploreOpen by rememberSaveable { mutableStateOf(false) }
@@ -574,14 +593,16 @@ private fun MangaFlowContent(
     val ordinarySection = rememberSaveable { mutableStateOf(Section.DISCOVER.name) }
     val restrictedSection = rememberSaveable { mutableStateOf(Section.DISCOVER.name) }
     val animeSection = rememberSaveable { mutableStateOf(Section.ANIME.name) }
+    val galSection = rememberSaveable { mutableStateOf(Section.GALGAME.name) }
     var sectionName by when (contentProfile) {
         ContentProfile.ORDINARY -> ordinarySection
         ContentProfile.RESTRICTED -> restrictedSection
         ContentProfile.ANIME -> animeSection
+        ContentProfile.GALGAME -> galSection
     }
     val section = Section.entries.firstOrNull {
         it.name == sectionName && it.availableIn(contentProfile)
-    } ?: if (animeMode) Section.ANIME else Section.DISCOVER
+    } ?: contentProfile.homeSection()
     var animeDestinationName by rememberSaveable { mutableStateOf(AnimeWorkspaceDestination.HOME.name) }
     val animeDestination = AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeDestinationName }
         ?.sidebarEntry() ?: AnimeWorkspaceDestination.HOME
@@ -649,6 +670,7 @@ private fun MangaFlowContent(
         val target = if (animeTarget != null) Section.ANIME else destination
         val targetProfile = when {
             target == Section.ANIME -> ContentProfile.ANIME
+            target == Section.GALGAME && galPlatformAvailable -> ContentProfile.GALGAME
             target.availableIn(contentProfile) -> contentProfile
             else -> ContentProfile.ORDINARY
         }
@@ -828,11 +850,12 @@ private fun MangaFlowContent(
                 ContentProfile.ORDINARY -> ordinarySection
                 ContentProfile.RESTRICTED -> restrictedSection
                 ContentProfile.ANIME -> animeSection
+                ContentProfile.GALGAME -> galSection
             }
             val destinationSection = (destination ?: Section.entries.firstOrNull {
                 it.name == destinationState.value
             })?.takeIf { it.availableIn(destinationProfile) }
-                ?: if (destinationProfile == ContentProfile.ANIME) Section.ANIME else Section.DISCOVER
+                ?: destinationProfile.homeSection()
             val changesRoot = (destinationProfile != contentProfile || destinationSection != section) &&
                 reading == null && detail == null
             if (changesRoot) {
@@ -912,7 +935,7 @@ private fun MangaFlowContent(
     val desktop = platformKind == PlatformKind.DESKTOP
     val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
-    val desktopNavigationVisible = desktop && reading == null && canDock &&
+    val desktopNavigationVisible = desktop && reading == null && canDock && section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
     val desktopRoot = desktopNavigationVisible && frame is Frame.Root
@@ -972,7 +995,7 @@ private fun MangaFlowContent(
         val initial = if (section == Section.ANIME) AnimeWorkspaceDestination.entries
             .firstOrNull { it.name == animeDestinationName }?.desktopPage() ?: AnimeWorkspaceDestination.HOME else null
         val home = if (animeMode) SidebarDestination(Section.ANIME, AnimeWorkspaceDestination.HOME)
-            else SidebarDestination(Section.DISCOVER)
+            else SidebarDestination(contentProfile.homeSection())
         DesktopSectionTrail(SidebarDestination(section, initial), home)
     } else null
     // Anime reports its committed root from inside the workspace after its restore/request finishes.
@@ -1042,7 +1065,8 @@ private fun MangaFlowContent(
             keyboard?.hide()
             focus.clearFocus(force = true)
             drawerAction = DrawerAction(DrawerValue.Closed,
-                destination = if (profile == ContentProfile.ANIME) Section.ANIME else null, profile = profile)
+                destination = profile.homeSection().takeIf { profile == ContentProfile.ANIME || profile == ContentProfile.GALGAME },
+                profile = profile)
         }
     }
     val requestProfile: (ContentProfile) -> Unit = commitProfile
@@ -1051,6 +1075,7 @@ private fun MangaFlowContent(
             ContentProfile.ANIME -> navigateAnime(AnimeWorkspaceDestination.SOURCES)
             ContentProfile.RESTRICTED -> profileSourcesOpen = true
             ContentProfile.ORDINARY -> sourceSettingsOpen = true
+            ContentProfile.GALGAME -> Unit
         }
     }
     val profileSourceChanged: (String) -> Unit = { id ->
@@ -1128,7 +1153,10 @@ private fun MangaFlowContent(
     } }
     val openDesktopSearch: () -> Unit = {
         desktopTrail?.cancelReplay()
-        if (animeMode) {
+        if (galMode) {
+            if (section != Section.GALGAME) changeSection(Section.GALGAME)
+            galSearchRequest++
+        } else if (animeMode) {
             if (section != Section.ANIME) changeSection(Section.ANIME)
             animeSearchRequest++
         } else if (section == Section.NOVEL) {
@@ -1193,7 +1221,8 @@ private fun MangaFlowContent(
         }
     }
     val darkSystem = isSystemInDarkTheme()
-    SystemBarAppearance(lightStatus = !darkSystem, lightNavigation = !darkSystem,
+    SystemBarAppearance(lightStatus = !darkSystem && section != Section.GALGAME,
+        lightNavigation = !darkSystem && section != Section.GALGAME,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
     val drawerWidth by remember(window) { derivedStateOf {
@@ -1309,10 +1338,10 @@ private fun MangaFlowContent(
                         changeSection(destination.section)
                     }
                 }
-            }, onManageSources = {
+            }, onManageSources = if (galMode) null else ({
                 if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                 manageProfileSources()
-            },
+            }),
             onSearch = if (!floating && frame is Frame.Root &&
                 (section == Section.DISCOVER || section == Section.ANIME && !animeOwnsBack)) null else ({
                 openDesktopSearch()
@@ -1384,7 +1413,7 @@ private fun MangaFlowContent(
                 // Material couples its scrim dismissal to horizontal gestures and only
                 // installs the native tap target after Open. Keep Anime's swipe exclusion.
                 catchScrimTap = { !desktopNavigationVisible && canSelectDrawer() &&
-                    (section == Section.ANIME || !drawer.isOpen) },
+                    (section == Section.ANIME || section == Section.GALGAME || !drawer.isOpen) },
                 outsideDrawer = { point ->
                     !desktopNavigationVisible && canSelectDrawer() &&
                         drawerSheet?.takeIf { it.isAttached }?.boundsInRoot()?.contains(point) == false
@@ -1396,7 +1425,7 @@ private fun MangaFlowContent(
                         drawerAction = DrawerAction(DrawerValue.Closed)
                 }),
         drawerState = drawer,
-        gesturesEnabled = frame is Frame.Root && !desktopNavigationVisible && section != Section.ANIME,
+        gesturesEnabled = frame is Frame.Root && !desktopNavigationVisible && section != Section.ANIME && section != Section.GALGAME,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = when {
             LocalPlatformAccessibilityPreferences.current.increaseContrast -> .32f
             darkSystem -> .20f
@@ -1446,7 +1475,7 @@ private fun MangaFlowContent(
                                     Icon(Icons.Outlined.Close, "关闭导航", Modifier.size(18.dp))
                                 }
                             }
-                            ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources,
+                            ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
                                 modifier = Modifier.padding(bottom = 3.dp),
                                 enabled = drawerCanSelect && !rootHandoff)
                             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)) {
@@ -1827,8 +1856,8 @@ private fun MangaFlowContent(
                             labelSlot * discoveryModes.size + 8.dp
                         }
                         var searchPresent by remember { mutableStateOf(searchExpanded) }
-                        val searchVisible = !animeMode && (if (desktop) searchExpanded else searchExpanded || searchPresent)
-                        val desktopSearchContent = !animeMode && desktop && searchExpanded && (restrictedMode || browse.query.isNotBlank() ||
+                        val searchVisible = !animeMode && !galMode && (if (desktop) searchExpanded else searchExpanded || searchPresent)
+                        val desktopSearchContent = !animeMode && !galMode && desktop && searchExpanded && (restrictedMode || browse.query.isNotBlank() ||
                             browse.selectedTags.isNotEmpty() || browse.searchTarget == SearchTarget.TAG || copyGroupSearch)
                         var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
                         val chromeReady by remember {
@@ -1851,13 +1880,13 @@ private fun MangaFlowContent(
                         // sources and headers sample it without owning the player lifecycle.
                         if (!desktopRoot) Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop, zIndex = -1f)
                             .background(MaterialTheme.colorScheme.background)) {
-                            if (!playerOwnsScreen && hasWallpaper) {
+                            if (!playerOwnsScreen && hasWallpaper && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
                             }
                         }
                         val contentBounds = when {
-                            playerOwnsScreen -> Modifier
+                            playerOwnsScreen || current.section == Section.GALGAME -> Modifier
                             desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
                             desktop || current.section == Section.ANIME -> Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
                             else -> Modifier.widthIn(max = when (current.section) {
@@ -2021,6 +2050,12 @@ private fun MangaFlowContent(
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigation = navigation, onNestedBackChange = { novelNestedBack = it },
                                         onReadingVisible = { novelReaderVisible = it },
+                                    )
+                                    Section.GALGAME -> GalgameWorkspace(
+                                        library = galLibrary.value,
+                                        onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
+                                        searchRequest = galSearchRequest, active = rootActive,
+                                        modifier = Modifier.fillMaxSize(),
                                     )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,

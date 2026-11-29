@@ -22,6 +22,8 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.SportsEsports
+import dev.mangaflow.galgame.galPlatformAvailable
 import androidx.compose.material.icons.outlined.ViewModule
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -62,6 +64,7 @@ internal enum class ContentProfile(val key: String, val label: String, val title
     ORDINARY("ordinary", "普通", "普通漫画", Icons.AutoMirrored.Outlined.MenuBook),
     RESTRICTED("restricted", "成人", "成人漫画", Icons.Outlined.Lock),
     ANIME("anime", "番剧", "番剧专区", Icons.Outlined.Tv),
+    GALGAME("galgame", "Galgame", "Galgame 专区", Icons.Outlined.SportsEsports),
 }
 
 /** Content areas own their navigation; this control selects the area above its destinations. */
@@ -74,6 +77,7 @@ internal fun ContentProfileSwitch(
     compact: Boolean = false,
     enabled: Boolean = true,
 ) {
+    val profiles = ContentProfile.entries.filter { it != ContentProfile.GALGAME || galPlatformAvailable }
     val scopeName = profile.title
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalPlatformAccessibilityPreferences.current
@@ -95,7 +99,7 @@ internal fun ContentProfileSwitch(
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Column(Modifier.background(track, RoundedCornerShape(16.dp)).padding(vertical = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
-                ContentProfile.entries.forEach { entry ->
+                profiles.forEach { entry ->
                     val current = entry == profile
                     MotionIconButton(
                         onClick = { if (!current) onSelect(entry) },
@@ -119,12 +123,12 @@ internal fun ContentProfileSwitch(
             BoxWithConstraints(Modifier.weight(1f)) {
                 val fontScale = LocalDensity.current.fontScale
                 val showIcons = fontScale <= 1.3f &&
-                    maxWidth >= (32.dp + 28.dp * fontScale) * ContentProfile.entries.size
+                    maxWidth >= (32.dp + 28.dp * fontScale) * profiles.size
                 MotionTabs(
-                    selected = profile.ordinal,
-                    labels = ContentProfile.entries.map { it.label },
+                    selected = profiles.indexOf(profile).coerceAtLeast(0),
+                    labels = profiles.map { it.label },
                     onSelect = { index ->
-                        val next = ContentProfile.entries[index]
+                        val next = profiles[index]
                         if (enabled && next != profile) onSelect(next)
                     },
                     modifier = Modifier.fillMaxWidth().motionInputGate(enabled),
@@ -133,7 +137,7 @@ internal fun ContentProfileSwitch(
                     selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
                     controlHeight = 44.dp, fontSize = 13.sp,
                     itemContent = if (!showIcons) null else { index, current, ink ->
-                        val entry = ContentProfile.entries[index]
+                        val entry = profiles[index]
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Icon(entry.icon, null, Modifier.size(15.dp), tint = ink)
                             Text(entry.label, style = MaterialTheme.typography.labelLarge, fontSize = 13.sp,

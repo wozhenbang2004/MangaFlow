@@ -13,6 +13,9 @@
     <queries>
         <package android:name="dev.relay.android.network" />
         <package android:name="dev.relay.android" />
+        <package android:name="dev.enginehost" />
+        <package android:name="com.winlator" />
+        <package android:name="app.gamenative" />
         <intent>
             <action android:name="android.intent.action.TRANSLATE" />
         </intent>

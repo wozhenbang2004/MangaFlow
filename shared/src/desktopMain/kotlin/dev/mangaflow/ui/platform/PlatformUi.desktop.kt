@@ -102,7 +102,7 @@ actual fun rememberDocumentPicker(kind: DocumentPickerKind, onResult: (List<Stri
                     val chooser = JFileChooser(lastOpenDirectory?.takeIf { it.isDirectory }).apply {
                         val types = mimeTypes.toSet()
                         dialogTitle = when {
-                            kind == DocumentPickerKind.FOLDER -> "导入漫画文件夹"
+                            kind == DocumentPickerKind.FOLDER -> "选择文件夹"
                             types.any { it.contains("zip") || it.contains("cbz") } -> "导入本地漫画"
                             "application/pdf" in types -> "导入 PDF 漫画"
                             "image/*" in types && "video/*" in types -> "选择壁纸"
