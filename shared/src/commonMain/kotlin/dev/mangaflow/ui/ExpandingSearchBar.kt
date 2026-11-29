@@ -202,18 +202,21 @@ internal fun ExpandingSearchBar(
         val availableWidth = (maxWidth - endInset).coerceAtLeast(44.dp)
         val minPanelWidth = minOf(availableWidth, inputEndInset + 16.dp + 64.dp)
         val desktopWorkspace = fitsDesktopIndex(maxWidth, 660.dp)
-        val wideWorkspace = landscapeWorkspace && availableWidth >= 500.dp
+        val wideWorkspace = landscapeWorkspace && availableWidth >= 430.dp
+        val inputHeight = if (landscapeWorkspace) maxOf(44.dp, with(density) {
+            MaterialTheme.typography.titleMedium.lineHeight.toDp() + 8.dp
+        }) else 44.dp
         val panelLimit = if (desktopWorkspace) 1000.dp else 448.dp
         val panelWidth = if (wideWorkspace) availableWidth - 8.dp
             else (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
         val resultsRoom = when {
-            wideWorkspace -> (maxHeight - 54.dp).coerceAtLeast(0.dp)
-            desktopWorkspace -> minOf((maxHeight - 64.dp).coerceAtLeast(0.dp), maxHeight * .67f)
-            else -> (maxHeight - 64.dp).coerceIn(0.dp, 360.dp)
+            wideWorkspace -> (maxHeight - inputHeight - 10.dp).coerceAtLeast(0.dp)
+            desktopWorkspace -> minOf((maxHeight - inputHeight - 20.dp).coerceAtLeast(0.dp), maxHeight * .67f)
+            else -> (maxHeight - inputHeight - 20.dp).coerceIn(0.dp, 360.dp)
         }
         // An empty title/author query is exactly the toolbar height, without an empty result gutter.
         val inputOnly = expanded && query.isBlank() && searchTarget != SearchTarget.TAG && !scopeCopyOnly && !showEmptyResults
-        val panelHeight = if (inputOnly) 44.dp else foregroundHeight.coerceIn(44.dp, 44.dp + resultsRoom)
+        val panelHeight = if (inputOnly) inputHeight else foregroundHeight.coerceIn(inputHeight, inputHeight + resultsRoom)
         // Only incoming results change the fully open height. A single reversible extension
         // owns the trigger, horizontal opening, lower edge and real pointer clipping.
         val contentHeight = animateDpAsState(panelHeight,
@@ -246,7 +249,7 @@ internal fun ExpandingSearchBar(
             }
         }
         val closeScope = { scopeExpanded = false }
-        if (expanded && active) Box(Modifier.fillMaxSize().padding(top = if (scopeExpanded) 0.dp else 44.dp)
+        if (expanded && active) Box(Modifier.fillMaxSize().padding(top = if (scopeExpanded) 0.dp else inputHeight)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
                 onClickLabel = if (scopeExpanded) "收起搜索范围" else "关闭搜索",
                 onClick = if (scopeExpanded) closeScope else dismiss))
@@ -277,7 +280,7 @@ internal fun ExpandingSearchBar(
                 .layout { measurable, constraints ->
                     val fullWidth = panelWidth.roundToPx()
                     val content = measurable.measure(Constraints(
-                        minWidth = fullWidth, maxWidth = fullWidth, maxHeight = (44.dp + resultsRoom).roundToPx()))
+                        minWidth = fullWidth, maxWidth = fullWidth, maxHeight = (inputHeight + resultsRoom).roundToPx()))
                     val liveWidth = exposedWidth.value.roundToPx().coerceAtMost(constraints.maxWidth)
                     layout(liveWidth, constraints.maxHeight) {
                         // The optical shell may keep settling after the toolbar accepts taps again.
@@ -287,12 +290,12 @@ internal fun ExpandingSearchBar(
                 }
                 .motionInputGate(expanded && active)
                 .graphicsLayer { alpha = visibleForeground.value }) {
-                Column(Modifier.width(panelWidth).heightIn(max = 44.dp + resultsRoom)
+                Column(Modifier.width(panelWidth).heightIn(max = inputHeight + resultsRoom)
                     .onSizeChanged { foregroundHeight = with(density) { it.height.toDp() } }
                     .semantics { paneTitle = placeholder }.pointerInput(Unit) {}) {
                     val colors = MaterialTheme.colorScheme
-                    val hasResults = !inputOnly && foregroundHeight > 44.dp
-                    Row(Modifier.width(panelWidth).height(44.dp).drawWithCache {
+                    val hasResults = !inputOnly && foregroundHeight > inputHeight
+                    Row(Modifier.width(panelWidth).height(inputHeight).drawWithCache {
                         val edge = Brush.verticalGradient(listOf(colors.onSurface.copy(alpha = 0f),
                             colors.onSurface.copy(alpha = .055f)), startY = size.height - 3.dp.toPx(), endY = size.height)
                         onDrawBehind {
@@ -358,7 +361,7 @@ internal fun ExpandingSearchBar(
                         if (target != searchTarget) focusPending = focusInputOnExpand && target != SearchTarget.TAG
                         onSearchTarget(target)
                     },
-                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 44.dp)
+                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 44.dp, top = (inputHeight - 44.dp) / 2f)
                         .motionInputGate(expanded && active && scopeInView),
                 )
             }
@@ -367,6 +370,7 @@ internal fun ExpandingSearchBar(
             onClick = { if (expanded) dismiss() else onExpandedChange(true) },
             enabled = active,
             modifier = Modifier.align(Alignment.TopEnd).padding(end = 8.dp).size(44.dp)
+                .graphicsLayer { translationY = ((inputHeight - 44.dp) / 2f).toPx() * progress.value }
                 .semantics {
                     contentDescription = if (expanded) "关闭搜索" else collapsedLabel
                         ?: if (searchTarget == null) placeholder else "搜索漫画、作者"

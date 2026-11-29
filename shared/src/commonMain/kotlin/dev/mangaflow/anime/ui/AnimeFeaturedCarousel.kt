@@ -103,6 +103,7 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.mangaCoverCard
+import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.rememberFeelFeedback
@@ -409,6 +410,7 @@ internal fun AnimeFeaturedCarousel(
             }
             if (onOpenCatalogue != null) {
                 Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(footerHeight)
+                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
                     .padding(start = controlsInset, end = controlsInset, bottom = stageBottomInset),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -820,7 +822,8 @@ private fun AnimeFeaturedCard(
                     contentAlignment = Alignment.CenterEnd) {
                     artworkSlot(Modifier.fillMaxWidth(.56f).fillMaxHeight())
                 }
-                Box(stageArea, contentAlignment = Alignment.CenterStart) {
+                Box(stageArea.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal)),
+                    contentAlignment = Alignment.CenterStart) {
                     stageCaption(Modifier.width(titleWidth).heightIn(max = bodyHeight))
                 }
             } else if (sideBySide) {

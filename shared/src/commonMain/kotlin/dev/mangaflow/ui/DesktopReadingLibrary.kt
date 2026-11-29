@@ -88,7 +88,7 @@ internal fun DesktopResumeShelf(
                         DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onHistory(latest.manga) },
                         DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(latest.manga) })
                         else emptyList()) {
-                        DesktopReadingLead(latest, repository, active, onContinue, onDetails, prominent = true,
+                        ReadingWorkLead(latest, repository, active, onContinue, onDetails, prominent = true,
                             onHistory = { onHistory(latest.manga) })
                     }
                 }
@@ -114,7 +114,7 @@ internal fun DesktopResumeShelf(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DesktopReadingLead(
+internal fun ReadingWorkLead(
     progress: ReadingProgress, repository: MangaRepository, active: Boolean,
     onContinue: (ReadingProgress) -> Unit, onDetails: ((Manga) -> Unit)?, prominent: Boolean = false,
     onHistory: (() -> Unit)? = null,
@@ -158,7 +158,7 @@ private fun DesktopReadingLead(
                 if (onDetails != null) MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }
                 if (onHistory != null) MotionIconButton(onClick = onHistory, enabled = active,
-                    modifier = Modifier.size(36.dp), tooltip = "章节记录") {
+                    modifier = Modifier.size(if (compact) 44.dp else 36.dp), tooltip = "章节记录") {
                     Icon(Icons.Outlined.History, "章节记录", Modifier.size(17.dp))
                 }
             }
@@ -317,7 +317,7 @@ internal fun LandscapeReadingHistory(
                     alpha = 1f - .16f * abs(displacement)
                 }) {
                     val summary: @Composable () -> Unit = {
-                        DesktopReadingLead(selectedRecord, repository, active, onContinue, onDetails, compact = compact)
+                        ReadingWorkLead(selectedRecord, repository, active, onContinue, onDetails, compact = compact)
                     }
                     if (!compact) {
                         summary()

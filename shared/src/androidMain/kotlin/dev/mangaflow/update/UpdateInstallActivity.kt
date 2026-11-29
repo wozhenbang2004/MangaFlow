@@ -11,10 +11,16 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,12 +38,11 @@ class UpdateInstallActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val spacing = (24 * resources.displayMetrics.density).toInt()
+        val density = resources.displayMetrics.density
+        val spacing = (16 * density).toInt()
         statusView = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
-        val content = LinearLayout(this).apply {
+        val actions = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(spacing, spacing, spacing, spacing)
-            addView(statusView)
             retryButton = Button(this@UpdateInstallActivity).apply {
                 text = "取消此请求后重试"
                 setOnClickListener {
@@ -81,7 +86,39 @@ class UpdateInstallActivity : Activity() {
                 }
             })
         }
-        setContentView(ScrollView(this).apply { addView(content) })
+        val content = LinearLayout(this).apply {
+            addView(statusView)
+            addView(actions)
+        }
+        val screen = object : ScrollView(this) {
+            private var split: Boolean? = null
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                val height = View.MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+                val landscape = width >= 440 * density && width >= height * 1.2f
+                if (split != landscape) {
+                    split = landscape
+                    content.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                    statusView.layoutParams = if (landscape) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.4f).apply {
+                        marginEnd = spacing
+                    } else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = spacing }
+                    actions.layoutParams = if (landscape) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                        else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ViewCompat.setOnApplyWindowInsetsListener(screen) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(safe.left + spacing, safe.top + spacing, safe.right + spacing, safe.bottom + spacing)
+            insets
+        }
+        setContentView(screen)
+        ViewCompat.requestApplyInsets(screen)
         // Rotation must not replay an already consumed confirmation intent.
         if (savedInstanceState != null) {
             statusView.text = savedInstanceState.getString("status") ?: "等待系统安装结果；可返回软件更新查看"

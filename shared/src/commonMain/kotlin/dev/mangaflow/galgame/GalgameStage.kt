@@ -44,6 +44,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
@@ -482,30 +483,52 @@ private fun GalStageHeader(
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
     val tabSize = if (compactLandscape) 12.sp else 13.sp
     val glyphSize = if (compactLandscape) 18.dp else 24.dp
-    val tabsWidth = galCompactTabsWidth(measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold))
-    // Preserve the three 48dp touch targets and room for the source control before admitting the rail.
-    val controlsWidth = if (sourceTools != null) 260.dp else 154.dp
+    val tabWidths = measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
+    val phoneTabWidth = maxOf(40.dp, tabWidths.max())
+    val density = LocalDensity.current
+    // The three icons keep their touch bounds. On short windows the routes can scroll in the same row.
+    val controlsWidth = 154.dp + if (sourceTools == null) 0.dp else if (view == GalView.DISCOVER) 104.dp else 48.dp
     val inlineTabs = !showSearch && wide &&
-        (!compactLandscape || availableWidth - side * 2 >= tabsWidth + controlsWidth)
+        (!compactLandscape || availableWidth - side * 2 >= controlsWidth + 180.dp)
 
     @Composable
     fun Tabs() {
-        Box(Modifier.horizontalScroll(rememberScrollState())) {
-            MotionTabs(
-                selected = GalViews.indexOf(view),
-                labels = GalViewLabels,
-                onSelect = { index -> if (active) onView(GalViews[index]) },
-                modifier = Modifier.width(tabsWidth).focusGroup(),
-                foreground = GalInk,
-                muted = GalMuted,
-                track = Color.Transparent,
-                indicator = GalAccent,
-                compact = true,
-                fontSize = tabSize,
-                controlHeight = if (compactLandscape) 42.dp else 48.dp,
-                treatment = MotionTabTreatment.Underline,
-                selectedFontWeight = FontWeight.Bold,
-            )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val viewport = maxWidth
+            val railWidth = if (compactLandscape) maxOf(viewport, phoneTabWidth * GalViews.size) else galCompactTabsWidth(tabWidths)
+            val currentIndex = GalViews.indexOf(view).coerceAtLeast(0)
+            val scroll = rememberScrollState()
+            LaunchedEffect(currentIndex, viewport, railWidth, compactLandscape) {
+                if (!compactLandscape) return@LaunchedEffect
+                val slot = railWidth / GalViews.size
+                val target = with(density) {
+                    val start = (slot * currentIndex).roundToPx()
+                    val end = (slot * (currentIndex + 1)).roundToPx()
+                    when {
+                        start < scroll.value -> start
+                        end > scroll.value + viewport.roundToPx() -> end - viewport.roundToPx()
+                        else -> scroll.value
+                    }.coerceAtLeast(0)
+                }
+                if (target != scroll.value) scroll.scrollTo(target)
+            }
+            Box(Modifier.horizontalScroll(scroll)) {
+                MotionTabs(
+                    selected = currentIndex,
+                    labels = GalViewLabels,
+                    onSelect = { index -> if (active) onView(GalViews[index]) },
+                    modifier = Modifier.width(railWidth).focusGroup(),
+                    foreground = GalInk,
+                    muted = GalMuted,
+                    track = Color.Transparent,
+                    indicator = GalAccent,
+                    compact = !compactLandscape,
+                    fontSize = tabSize,
+                    controlHeight = if (compactLandscape) 44.dp else 48.dp,
+                    treatment = MotionTabTreatment.Underline,
+                    selectedFontWeight = FontWeight.Bold,
+                )
+            }
         }
     }
 
@@ -1119,7 +1142,8 @@ private fun GalStageEmpty(
     }
 
     Box(modifier, contentAlignment = Alignment.Center) {
-        Column(verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 6.dp else 10.dp),
+        Column(Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 6.dp else 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, color = GalInk,
                 style = if (emptyMessage == null && !compactLandscape) MaterialTheme.typography.titleLarge

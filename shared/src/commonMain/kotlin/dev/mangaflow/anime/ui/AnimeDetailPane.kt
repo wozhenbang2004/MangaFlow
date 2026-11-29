@@ -360,7 +360,8 @@ internal fun AnimeDetailPane(
         val splitPadding = if (compactLandscape) 14.dp else 24.dp
         val splitGap = if (compactLandscape) 12.dp else 20.dp
         val splitGutters = splitPadding * 2 + splitGap
-        val minimumSplitHeight = if (compactLandscape) 152.dp + 20.dp * fontScale else 174.dp + 18.dp * fontScale
+        val minimumSplitHeight = if (compactLandscape) 122.dp + 22.dp * fontScale.coerceAtMost(2f)
+            else 174.dp + 18.dp * fontScale
         val wide = if (compactHero) {
             roomHeight >= minimumSplitHeight && maxWidth >= compactWorkMinimum + catalogueMinimum + splitGutters &&
                 maxWidth >= roomHeight * 1.30f

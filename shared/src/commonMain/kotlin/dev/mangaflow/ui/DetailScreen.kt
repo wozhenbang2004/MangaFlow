@@ -552,7 +552,8 @@ fun DetailScreen(
     }) {
     BoxWithConstraints(
         Modifier.fillMaxSize().align(Alignment.TopCenter)
-            .screenFitViewport().imePadding(),
+            .screenFitViewport().windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
+            .imePadding(),
     ) {
         val density = LocalDensity.current
         val viewportWidth = minOf(maxWidth, MangaLayout.DetailWidth)
@@ -575,7 +576,7 @@ fun DetailScreen(
         val stageBottomInset = if (directoryKeyboard) WindowInsets.navigationBars.union(WindowInsets.displayCutout)
             .exclude(screenFitViewportInsets()).asPaddingValues().calculateBottomPadding() else bottomInset
         val stageHeight = unobscuredHeight - statusInset - stageBottomInset
-        val androidLandscape = platformKind == PlatformKind.ANDROID && maxWidth > unobscuredHeight * 1.12f
+        val androidLandscape = platformKind == PlatformKind.ANDROID && maxWidth > unobscuredHeight
         val stageGutter = when {
             compactLandscape -> 10.dp
             desktopWidth >= 1100.dp -> 28.dp
@@ -583,11 +584,23 @@ fun DetailScreen(
         }
         val columnGap = if (desktopWidth >= 1040.dp) 22.dp else 10.dp
         val stageScale = fontScale.coerceAtMost(1.35f)
-        val catalogueWidth = (desktopWidth * (if (compactLandscape) .45f else .40f))
-            .coerceIn((if (compactLandscape) 242.dp else 280.dp) * stageScale, 510.dp)
-        val artworkWidth = desktopWidth - catalogueWidth - stageGutter * 2 - columnGap
-        val fixedDetail = artworkFirst && maxWidth >= unobscuredHeight * 1.12f &&
-            stageHeight >= 196.dp && artworkWidth >= 225.dp * stageScale
+        val paneSpace = desktopWidth - stageGutter * 2 - columnGap
+        // Hit targets keep their dp footprint at larger text sizes. Reserve extra
+        // width for a legible title in each pane without scaling both full tracks.
+        val largeText = (fontScale - 1f).coerceIn(0f, 1f)
+        val phoneWorkMinimum = 216.dp + 26.dp * largeText
+        val phoneCatalogueMinimum = 228.dp + 32.dp * largeText
+        val phoneSplit = androidLandscape && paneSpace >= phoneWorkMinimum + phoneCatalogueMinimum &&
+            stageHeight >= 188.dp + 32.dp * largeText
+        val desiredCatalogueWidth = desktopWidth * (if (compactLandscape) .45f else .40f)
+        val catalogueWidth = if (phoneSplit) desiredCatalogueWidth.coerceIn(phoneCatalogueMinimum,
+            (paneSpace - phoneWorkMinimum).coerceIn(phoneCatalogueMinimum, 510.dp))
+        else desiredCatalogueWidth.coerceIn((if (compactLandscape) 242.dp else 280.dp) * stageScale, 510.dp)
+        val artworkWidth = paneSpace - catalogueWidth
+        val fixedDetail = artworkFirst && (
+            if (platformKind == PlatformKind.ANDROID) phoneSplit
+            else maxWidth >= unobscuredHeight * 1.12f && stageHeight >= 196.dp && artworkWidth >= 225.dp * stageScale
+        )
         // The safe-area matte follows the measured scene even when screen-fit adds padding.
         SideEffect { fixedSceneFrame = fixedDetail }
         val compactHero = availableHeight < 600.dp

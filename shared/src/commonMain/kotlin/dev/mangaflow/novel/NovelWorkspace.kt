@@ -5,20 +5,30 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -50,7 +60,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -683,6 +696,7 @@ private fun NovelRemovalDialog(title: String, item: String, onDismiss: () -> Uni
         confirmButton = { TextButton(onClick = onRemove) { Text("删除") } })
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NovelPersonalPane(
     tab: NovelTab,
@@ -711,13 +725,24 @@ private fun NovelPersonalPane(
     onCancelDownload: (NovelDownloadJob) -> Unit,
 ) {
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
-    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val backdrop = rememberHazeState()
+    val filterLabels = listOf("全部", "未完成", "已下载")
     val pendingDownloads = downloads.takeUnless { downloadFilter == 2 }.orEmpty()
     val savedDownloads = library.downloads.takeUnless { downloadFilter == 1 }.orEmpty()
-    Column(Modifier.fillMaxSize().windowInsetsPadding(
-        screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        NovelWorkspaceHeader(tab, onTab, navigation, actions = if (tab == NovelTab.SHELF) ({
+    BoxWithConstraints(Modifier.fillMaxSize()
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+        val width = maxWidth
+        val height = maxHeight
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val landscape = isNovelLandscapeWorkspace(width, height, scale)
+        val compact = isCompactNovelLandscape(width, height)
+        val usesSideFilter = landscape && tab == NovelTab.DOWNLOADS
+        val filterWidth = maxOf(100.dp, 84.dp * scale.coerceAtMost(1.5f))
+        val laneWidth = width - (if (usesSideFilter) filterWidth + 20.dp else 0.dp)
+        val columns = if (landscape) MangaLayout.columns(laneWidth, 3,
+            if (tab == NovelTab.DOWNLOADS) 274.dp * scale else 242.dp * scale, 12.dp, 12.dp) else 1
+        val actions: (@Composable () -> Unit)? = if (tab == NovelTab.SHELF) ({
             MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
             }
@@ -727,130 +752,163 @@ private fun NovelPersonalPane(
             MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
             }
-        }) else null)
-        if (tab == NovelTab.DOWNLOADS) {
-            BrowseTabs(downloadFilter, listOf("全部", "未完成", "已下载"), rememberHazeState(),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { downloadFilter = it }
-            transferNotice?.let { notice ->
-                Text(notice, Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-        }
+        }) else null
         val populated = when (tab) {
             NovelTab.SHELF -> library.saved.isNotEmpty()
             NovelTab.HISTORY -> library.progress.isNotEmpty() || library.bookmarks.isNotEmpty()
             NovelTab.DOWNLOADS -> savedDownloads.isNotEmpty() || pendingDownloads.isNotEmpty()
             else -> false
         }
-        if (library.readUnavailable || importing || !populated) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                when {
-                    library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
-                    importing -> QuietLoading("正在导入轻小说")
-                    tab == NovelTab.DOWNLOADS && transfersLoading -> QuietLoading("正在恢复下载队列")
-                    tab == NovelTab.SHELF -> EmptyMessage("书架还没有轻小说", "从发现或搜索加入，也可以导入本地文件。", "导入小说", onImport)
-                    tab == NovelTab.HISTORY -> EmptyMessage("还没有阅读记录", "打开一章后，可以在这里继续阅读。")
-                    else -> EmptyMessage(if (downloadFilter == 1) "没有未完成的下载" else "还没有离线章节",
-                        "在作品目录里选择要下载的章节。")
+        val catalogue: @Composable (Modifier) -> Unit = { area ->
+            if (library.readUnavailable || importing || !populated) {
+                Box(area.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    when {
+                        library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
+                        importing -> QuietLoading("正在导入轻小说")
+                        tab == NovelTab.DOWNLOADS && transfersLoading -> QuietLoading("正在恢复下载队列")
+                        tab == NovelTab.SHELF -> EmptyMessage("书架还没有轻小说", "从发现或搜索加入，也可以导入本地文件。",
+                            "导入小说".takeUnless { landscape }, onImport)
+                        tab == NovelTab.HISTORY -> EmptyMessage("还没有阅读记录", "打开一章后，可以在这里继续阅读。")
+                        else -> EmptyMessage(if (downloadFilter == 1) "没有未完成的下载" else "还没有离线章节",
+                            "在作品目录里选择要下载的章节。")
+                    }
+                }
+            } else LazyVerticalGrid(
+                columns = GridCells.Fixed(columns),
+                modifier = area.widthIn(max = if (landscape) MangaLayout.DesktopWorkspaceWidth else MangaLayout.ListWidth)
+                    .fillMaxSize().padding(horizontal = if (landscape) 12.dp else 16.dp),
+                state = gridState, verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when (tab) {
+                    NovelTab.SHELF -> items(library.saved, key = { "s/" + it.sourceId + "/" + it.id }) { book ->
+                        val resume = resumableBooks[book.key]
+                        val status = following[book.key].takeIf { book.key in library.following }
+                        val tracking = when {
+                            status?.checking == true -> "正在检查"
+                            status?.problem != null -> status.problem
+                            status?.updated == true -> "有更新 · " + book.latest
+                            book.key in library.following -> "追更"
+                            else -> null
+                        }
+                        val subtitle = listOfNotNull(resume?.chapter?.title, tracking)
+                            .joinToString(" · ").ifBlank { book.author }
+                        NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), compact, onOpen = { onOpenBook(book) }) {
+                            if (resume != null) MotionTextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
+                        }
+                    }
+                    NovelTab.HISTORY -> {
+                        items(library.progress, key = { "h/" + it.book.sourceId + "/" + it.book.id }) { entry ->
+                            NovelPersonalRow(entry.book, entry.chapter.title, sourceLabel(entry.book.sourceId), compact,
+                                onOpen = { onResume(entry) }) {
+                                MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
+                                    Icon(Icons.Outlined.DeleteOutline, "删除历史")
+                                }
+                            }
+                        }
+                        if (library.bookmarks.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                            Text("书签", Modifier.padding(top = 16.dp, bottom = 6.dp), style = MaterialTheme.typography.titleMedium)
+                        }
+                        items(library.bookmarks, key = {
+                            "b/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id + "/" + it.blockIndex
+                        }) { entry ->
+                            NovelPersonalRow(entry.book, entry.chapter.title + " · 第 " + (entry.blockIndex + 1) + " 段",
+                                sourceLabel(entry.book.sourceId), compact, onOpen = { onOpenBookmark(entry) }) { }
+                        }
+                    }
+                    NovelTab.DOWNLOADS -> {
+                        val workKeys = (pendingDownloads.values.map { it.book.key } + savedDownloads.map { it.book.key }).distinct()
+                        for (key in workKeys) {
+                            val workJobs = pendingDownloads.values.filter { it.book.key == key }
+                            val workDownloads = savedDownloads.filter { it.book.key == key }
+                            items(workJobs, key = { "p/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id }) { job ->
+                                val status = when (job.status) {
+                                    NovelDownloadStatus.QUEUED -> "排队中"
+                                    NovelDownloadStatus.DOWNLOADING -> "正在下载"
+                                    NovelDownloadStatus.PAUSED -> "已暂停"
+                                    NovelDownloadStatus.FAILED -> job.error ?: "下载失败"
+                                }
+                                NovelPersonalRow(job.book, job.chapter.title + " · " + status,
+                                    sourceLabel(job.book.sourceId), compact, onOpen = { onOpenBook(job.book) }) {
+                                    when (job.status) {
+                                        NovelDownloadStatus.FAILED, NovelDownloadStatus.PAUSED ->
+                                            MotionTextButton(onClick = { onResumeDownload(job) }) {
+                                                Text(if (job.status == NovelDownloadStatus.FAILED) "重试" else "继续")
+                                            }
+                                        NovelDownloadStatus.QUEUED, NovelDownloadStatus.DOWNLOADING ->
+                                            MotionTextButton(onClick = { onPauseDownload(job) }) { Text("暂停") }
+                                    }
+                                    if (job.status == NovelDownloadStatus.FAILED) {
+                                        MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp)) {
+                                            Icon(Icons.Outlined.DeleteOutline, "移除失败记录")
+                                        }
+                                    } else MotionTextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
+                                }
+                            }
+                            items(workDownloads, key = { "d/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id }) { entry ->
+                                NovelPersonalRow(entry.book, entry.chapter.title + " · 已下载",
+                                    sourceLabel(entry.book.sourceId), compact, onOpen = { onOpenDownload(entry) }) {
+                                    MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp)) {
+                                        Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
-        } else LazyColumn(
-            Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxSize().padding(horizontal = 16.dp),
-            state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            when (tab) {
-                NovelTab.SHELF -> items(library.saved, key = { "s/" + it.sourceId + "/" + it.id }) { book ->
-                    val resume = resumableBooks[book.key]
-                    val status = following[book.key].takeIf { book.key in library.following }
-                    val tracking = when {
-                        status?.checking == true -> "正在检查"
-                        status?.problem != null -> status.problem
-                        status?.updated == true -> "有更新 · " + book.latest
-                        book.key in library.following -> "追更"
-                        else -> null
-                    }
-                    val subtitle = listOfNotNull(resume?.chapter?.title, tracking)
-                        .joinToString(" · ").ifBlank { book.author }
-                    NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), onOpen = { onOpenBook(book) }) {
-                        if (resume != null) MotionTextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
-                    }
-                }
-                NovelTab.HISTORY -> {
-                    items(library.progress, key = { "h/" + it.book.sourceId + "/" + it.book.id }) { entry ->
-                    NovelPersonalRow(entry.book, entry.chapter.title, sourceLabel(entry.book.sourceId), onOpen = { onResume(entry) }) {
-                            MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Outlined.DeleteOutline, "删除历史")
+        }
+        Column(Modifier.fillMaxSize().mangaHazeSource(backdrop),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            NovelWorkspaceHeader(tab, onTab, navigation,
+                modifier = Modifier.padding(horizontal = if (compact) 8.dp else 0.dp), actions = actions,
+                backdrop = backdrop, compactLandscape = compact, horizontalWorkspace = landscape)
+            if (usesSideFilter) Row(Modifier.weight(1f).fillMaxWidth().padding(start = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.width(filterWidth).fillMaxHeight().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    filterLabels.forEachIndexed { index, label ->
+                        MotionTextButton(onClick = { downloadFilter = index },
+                            modifier = Modifier.fillMaxWidth().semantics { selected = downloadFilter == index }) {
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (downloadFilter == index) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    }
-                    if (library.bookmarks.isNotEmpty()) item {
-                        Text("书签", Modifier.padding(top = 16.dp, bottom = 6.dp), style = MaterialTheme.typography.titleMedium)
-                    }
-                    items(library.bookmarks, key = {
-                        "b/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id + "/" + it.blockIndex
-                    }) { entry ->
-                        NovelPersonalRow(entry.book, entry.chapter.title + " · 第 " + (entry.blockIndex + 1) + " 段",
-                            sourceLabel(entry.book.sourceId), onOpen = { onOpenBookmark(entry) }) { }
+                    transferNotice?.let { Text(it, color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall) }
+                }
+                catalogue(Modifier.weight(1f))
+            } else {
+                if (tab == NovelTab.DOWNLOADS) {
+                    BrowseTabs(downloadFilter, filterLabels, backdrop,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { downloadFilter = it }
+                    transferNotice?.let { notice ->
+                        Text(notice, Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
                 }
-                NovelTab.DOWNLOADS -> {
-                    val workKeys = (pendingDownloads.values.map { it.book.key } + savedDownloads.map { it.book.key }).distinct()
-                    for (key in workKeys) {
-                        val workJobs = pendingDownloads.values.filter { it.book.key == key }
-                        val workDownloads = savedDownloads.filter { it.book.key == key }
-                        items(workJobs, key = { "p/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id }) { job ->
-                            val status = when (job.status) {
-                                NovelDownloadStatus.QUEUED -> "排队中"
-                                NovelDownloadStatus.DOWNLOADING -> "正在下载"
-                                NovelDownloadStatus.PAUSED -> "已暂停"
-                                NovelDownloadStatus.FAILED -> job.error ?: "下载失败"
-                            }
-                            NovelPersonalRow(job.book, job.chapter.title + " · " + status,
-                                sourceLabel(job.book.sourceId), onOpen = { onOpenBook(job.book) }) {
-                                when (job.status) {
-                                    NovelDownloadStatus.FAILED, NovelDownloadStatus.PAUSED ->
-                                        MotionTextButton(onClick = { onResumeDownload(job) }) {
-                                            Text(if (job.status == NovelDownloadStatus.FAILED) "重试" else "继续")
-                                        }
-                                    NovelDownloadStatus.QUEUED, NovelDownloadStatus.DOWNLOADING ->
-                                        MotionTextButton(onClick = { onPauseDownload(job) }) { Text("暂停") }
-                                }
-                                if (job.status == NovelDownloadStatus.FAILED) {
-                                    MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp)) {
-                                        Icon(Icons.Outlined.DeleteOutline, "移除失败记录")
-                                    }
-                                } else MotionTextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
-                            }
-                        }
-                        items(workDownloads, key = { "d/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id }) { entry ->
-                            NovelPersonalRow(entry.book, entry.chapter.title + " · 已下载",
-                                sourceLabel(entry.book.sourceId), onOpen = { onOpenDownload(entry) }) {
-                                MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp)) {
-                                    Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
-                                }
-                            }
-                        }
-                    }
-                }
-                else -> Unit
+                catalogue(Modifier.weight(1f))
             }
         }
     }
 }
 
 @Composable
-private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, onOpen: () -> Unit,
+private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, compact: Boolean, onOpen: () -> Unit,
                              actions: @Composable () -> Unit) {
     val interaction = remember(book.key) { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 48.dp)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                 onClick = onOpen)
             .motionPress(interaction, pressedScale = .985f)
-            .padding(vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            NovelCover(book, Modifier.size(width = 44.dp, height = 62.dp).mangaCoverCard(6.dp, shadowRadius = 4.dp),
+            .padding(vertical = if (compact) 3.dp else 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            NovelCover(book, Modifier.size(width = if (compact) 35.dp else 44.dp, height = if (compact) 51.dp else 62.dp)
+                .mangaCoverCard(6.dp, shadowRadius = 4.dp),
                 contentScale = ContentScale.Fit)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)

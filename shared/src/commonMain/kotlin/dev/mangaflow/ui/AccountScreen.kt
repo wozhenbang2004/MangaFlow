@@ -190,8 +190,8 @@ fun AccountScreen(
             top = contentTopPadding + 18.dp, bottom = 16.dp + bottomInset, sideInset = 24.dp,
             overview = { wide ->
                 if (desktop) DesktopAccountIdentity(state, wide)
-                else AccountIdentity("匿名阅读已启用", "连接账号可导入拷贝收藏。阅读进度可在漫画详情中选择采用。")
-            }) {
+                else AccountIdentity("匿名阅读已启用", "连接账号可导入拷贝收藏。阅读进度可在漫画详情中选择采用。", wide)
+            }) { wide ->
             if (state.savedCredentialPresent) {
                 if (desktop) PreferenceSectionLabel("连接状态", Modifier.padding(bottom = 10.dp))
                 Text(if (state.autoRestorePending)
@@ -226,10 +226,11 @@ fun AccountScreen(
                 }
             }
             if (showLoginChoices && (!desktop || showDirectLogin)) Column(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
+                Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (wide && !desktop) 8.dp else 12.dp),
             ) {
                 val formActive = active
-                if (desktop) PreferenceSectionLabel("密码登录")
+                if (desktop || wide) PreferenceSectionLabel("密码登录")
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     OutlinedTextField(
                         value = username, onValueChange = { if (formActive) username = it },
@@ -267,7 +268,7 @@ fun AccountScreen(
                 Button(
                     onClick = submitPassword,
                     enabled = formActive && !busy && username.isNotBlank() && password.isNotEmpty(),
-                    modifier = (if (desktop) Modifier.align(Alignment.End).widthIn(min = 136.dp) else Modifier.fillMaxWidth())
+                    modifier = (if (desktop || wide) Modifier.align(Alignment.End).widthIn(min = 136.dp) else Modifier.fillMaxWidth())
                         .heightIn(min = 48.dp), shape = RoundedCornerShape(if (desktop) 12.dp else 16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary,
                         disabledContainerColor = colors.surfaceVariant, disabledContentColor = colors.onSurfaceVariant),
@@ -294,15 +295,15 @@ fun AccountScreen(
                     if (desktop) DesktopAccountIdentity(state, wide)
                     else AccountIdentity(if (profile.locallyRestored) "本地会话已恢复" else "拷贝已连接",
                         if (profile.locallyRestored) "尚未联网确认有效性，收藏和历史请求会显示各自实际结果。"
-                        else "本机与拷贝收藏已汇入同一个书架。云端独有作品可直接查看，删除、同步与阅读进度仍分别管理。")
-                }) {
-                if (desktop) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        else "本机与拷贝收藏已汇入同一个书架。云端独有作品可直接查看，删除、同步与阅读进度仍分别管理。", wide)
+                }) { wide ->
+                if (desktop || wide) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     PreferenceSectionLabel("书架与同步", Modifier.padding(bottom = 6.dp))
                     SettingsLinkRow("统一书架", "本机收藏 ${localFavorites.size} 本", Icons.AutoMirrored.Outlined.MenuBook,
-                        inlineDetail = true, enabled = active, onClick = onGoShelf)
+                        inlineDetail = true, compact = !desktop, enabled = active, onClick = onGoShelf)
                     if (onOpenSync != null) SettingsLinkRow("拷贝同步差异",
                         state.syncMessage.orEmpty().ifBlank { if (state.canRetrySync) "有待同步内容" else "比较本机与拷贝收藏" },
-                        Icons.Outlined.Sync, enabled = active, onClick = onOpenSync)
+                        Icons.Outlined.Sync, inlineDetail = !desktop, compact = !desktop, enabled = active, onClick = onOpenSync)
                     if (state.favoritesError != null) TextButton(onClick = onRefreshFavorites, enabled = active && !state.favoritesLoading) {
                         Text("拷贝收藏读取失败 · 重试", color = colors.error)
                     }
@@ -381,7 +382,15 @@ private fun DesktopAccountIdentity(state: AccountUiState, wide: Boolean) {
 }
 
 @Composable
-private fun AccountIdentity(title: String, detail: String) {
+private fun AccountIdentity(title: String, detail: String, wide: Boolean) {
+    if (wide) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ChapterSourceLogo("copy", "拷贝", Modifier.size(38.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
     Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 18.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
         ChapterSourceLogo("copy", "拷贝", Modifier.size(44.dp))

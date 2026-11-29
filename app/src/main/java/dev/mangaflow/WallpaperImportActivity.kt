@@ -16,9 +16,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,7 +30,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -52,6 +58,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
@@ -301,50 +309,100 @@ private class WallpaperImportModel(private val app: Application) : ViewModel() {
 private fun WallpaperImportContent(state: WallpaperImportState, onAdd: () -> Unit, onStop: () -> Unit,
     onClose: () -> Unit, onOpen: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(Modifier.fillMaxSize(), color = colors.background) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 640.dp).fillMaxSize().safeDrawingPadding().padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(stringResource(R.string.wallpaper_import_title), style = MaterialTheme.typography.headlineSmall)
-                if (state.phase == ImportPhase.CHECKING) {
-                    CircularProgressIndicator(Modifier.size(24.dp))
+    val queueState = rememberLazyListState()
+    val statusScroll = rememberScrollState()
+
+    @Composable
+    fun Status(modifier: Modifier, compact: Boolean) {
+        Column(modifier.verticalScroll(statusScroll), verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
+            Text(stringResource(R.string.wallpaper_import_title), Modifier.semantics { heading() },
+                style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+            if (state.phase == ImportPhase.CHECKING) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                     Text(stringResource(R.string.wallpaper_import_checking), color = colors.onSurfaceVariant)
-                } else {
-                    Text(stringResource(R.string.wallpaper_import_count, state.items.size), color = colors.onSurfaceVariant)
                 }
-                state.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
-                if (state.phase == ImportPhase.CONFIRM && state.ready > 0)
-                    Text(stringResource(R.string.wallpaper_import_confirm_hint), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                if (state.phase == ImportPhase.IMPORTING) {
-                    Text(stringResource(R.string.wallpaper_import_progress, state.importingIndex + 1, state.items.size),
-                        style = MaterialTheme.typography.bodySmall)
-                    LinearProgressIndicator(progress = {
-                        state.items.count { it.result in setOf(ImportResult.SAVED, ImportResult.FAILED) }.toFloat() /
-                            state.items.size.coerceAtLeast(1)
-                    }, modifier = Modifier.fillMaxWidth())
+            } else {
+                Text(stringResource(R.string.wallpaper_import_count, state.items.size), color = colors.onSurfaceVariant)
+            }
+            state.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
+            if (state.phase == ImportPhase.CONFIRM && state.ready > 0) {
+                Text(stringResource(R.string.wallpaper_import_confirm_hint), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+            }
+            if (state.phase == ImportPhase.IMPORTING) {
+                Text(stringResource(R.string.wallpaper_import_progress, state.importingIndex + 1, state.items.size),
+                    style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = {
+                    state.items.count { it.result in setOf(ImportResult.SAVED, ImportResult.FAILED) }.toFloat() /
+                        state.items.size.coerceAtLeast(1)
+                }, modifier = Modifier.fillMaxWidth())
+            }
+            if (state.phase == ImportPhase.STOPPED) {
+                Text(stringResource(R.string.wallpaper_import_stopped), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+            }
+            if (state.phase in setOf(ImportPhase.FINISHED, ImportPhase.STOPPED)) {
+                Text(stringResource(R.string.wallpaper_import_result, state.saved, state.items.size - state.saved),
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+
+    @Composable
+    fun Actions(landscape: Boolean) {
+        val alignment = if (landscape) Alignment.Start else Alignment.End
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, alignment),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            when (state.phase) {
+                ImportPhase.CHECKING -> TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_cancel)) }
+                ImportPhase.CONFIRM -> {
+                    TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_cancel)) }
+                    Button(onClick = onAdd, enabled = state.ready > 0) { Text(stringResource(R.string.wallpaper_import_confirm, state.ready)) }
                 }
-                if (state.phase == ImportPhase.STOPPED)
-                    Text(stringResource(R.string.wallpaper_import_stopped), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                if (state.phase in setOf(ImportPhase.FINISHED, ImportPhase.STOPPED))
-                    Text(stringResource(R.string.wallpaper_import_result, state.saved, state.items.size - state.saved), style = MaterialTheme.typography.bodyMedium)
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    itemsIndexed(state.items) { _, item -> SharedWallpaperRow(item, state.phase == ImportPhase.CONFIRM) }
+                ImportPhase.IMPORTING -> TextButton(onClick = onStop) { Text(stringResource(R.string.wallpaper_import_stop)) }
+                else -> {
+                    TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_done)) }
+                    Button(onClick = onOpen) { Text(stringResource(R.string.wallpaper_import_open)) }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    when (state.phase) {
-                        ImportPhase.CHECKING -> TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_cancel)) }
-                        ImportPhase.CONFIRM -> {
-                            TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_cancel)) }
-                            Spacer(Modifier.weight(1f))
-                            Button(onClick = onAdd, enabled = state.ready > 0) { Text(stringResource(R.string.wallpaper_import_confirm, state.ready)) }
-                        }
-                        ImportPhase.IMPORTING -> TextButton(onClick = onStop) { Text(stringResource(R.string.wallpaper_import_stop)) }
-                        else -> {
-                            TextButton(onClick = onClose) { Text(stringResource(R.string.wallpaper_import_done)) }
-                            Spacer(Modifier.weight(1f))
-                            Button(onClick = onOpen) { Text(stringResource(R.string.wallpaper_import_open)) }
-                        }
+            }
+        }
+    }
+
+    @Composable
+    fun Queue(modifier: Modifier, compact: Boolean, padding: PaddingValues = PaddingValues()) {
+        LazyColumn(modifier, state = queueState, contentPadding = padding,
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
+            itemsIndexed(state.items) { _, item -> SharedWallpaperRow(item, state.phase == ImportPhase.CONFIRM, compact) }
+        }
+    }
+
+    Surface(Modifier.fillMaxSize(), color = colors.background) {
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+            val landscape = maxWidth >= 460.dp && maxWidth >= maxHeight * 1.20f
+            val compact = landscape && maxHeight < 420.dp
+            if (landscape) {
+                val edge = if (compact) 12.dp else 20.dp
+                Row(Modifier.widthIn(max = 960.dp).fillMaxSize().padding(edge),
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 14.dp else 22.dp)) {
+                    Column(Modifier.weight(.41f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Status(Modifier.weight(1f).fillMaxWidth(), compact)
+                        Actions(landscape = true)
                     }
+                    if (state.items.isNotEmpty()) {
+                        Surface(Modifier.weight(.59f).fillMaxHeight(), shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerLow) {
+                            Queue(Modifier.fillMaxSize(), compact, PaddingValues(if (compact) 8.dp else 12.dp))
+                        }
+                    } else {
+                        // Keep the status/actions column anchored while the incoming files are inspected.
+                        Box(Modifier.weight(.59f).fillMaxHeight())
+                    }
+                }
+            } else {
+                Column(Modifier.widthIn(max = 640.dp).fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Status(Modifier.weight(1f, fill = false).fillMaxWidth(), compact = false)
+                    Queue(Modifier.weight(2f).fillMaxWidth(), compact = false)
+                    Actions(landscape = false)
                 }
             }
         }
@@ -352,11 +410,12 @@ private fun WallpaperImportContent(state: WallpaperImportState, onAdd: () -> Uni
 }
 
 @Composable
-private fun SharedWallpaperRow(item: SharedWallpaper, preview: Boolean) {
+private fun SharedWallpaperRow(item: SharedWallpaper, preview: Boolean, compact: Boolean) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).background(colors.surfaceContainerLow), contentAlignment = Alignment.Center) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(if (compact) 44.dp else 56.dp).clip(RoundedCornerShape(8.dp)).background(colors.surfaceContainerLow), contentAlignment = Alignment.Center) {
             Icon(if (item.video) Icons.Outlined.VideoFile else Icons.Outlined.Image, null, tint = colors.onSurfaceVariant)
             if (preview && !item.video && item.uri != null) {
                 val request = remember(item.uri, context) {

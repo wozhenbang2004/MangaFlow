@@ -2,6 +2,7 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -27,6 +28,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -48,6 +51,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -840,68 +844,8 @@ private fun GalgameEditor(
     val canSave = !busy && draft.title.isNotBlank() && executableValid &&
         (stored || preview.folderUri != null || availableRunners.isNotEmpty() || preview.onlinePage != null)
 
-    GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, dismissEnabled = !busy, footer = {
-        if (!deleteConfirmation) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionButton(onClick = { onSave(draft) }, enabled = canSave) { Text("保存到游戏库") }
-            MotionTextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
-        }
-    }) {
-        if (deleteConfirmation) {
-            Text("从漫流移除《${draft.title}》的游戏库记录？本地文件会保留。")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton(onClick = { deleteConfirmation = false }) { Text("返回") }
-                MotionButton(onClick = onRemove, enabled = !busy) { Text("移除记录") }
-            }
-            return@GalPanel
-        }
-        if (onPlay != null) MotionButton(onClick = onPlay, enabled = !busy) { Text("启动已保存的游戏") }
-        OutlinedTextField(draft.title, { onChange(draft.copy(title = it.take(200))) },
-            label = { Text("作品名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-
-        if (device == GalDownloadPlatform.ANDROID && (draft.game.androidPackageName != null || draft.game.pspDocumentUri != null)) {
-            Text(draft.game.androidPackageName ?: "本机 PSP 文件", style = MaterialTheme.typography.bodySmall)
-        } else if (draft.steamOnly && draft.game.folderUri == null) {
-            MotionTextButton(onClick = onFolder, enabled = !busy) { Text("绑定本地游戏目录") }
-        } else {
-            Text("游戏位置", style = MaterialTheme.typography.titleSmall)
-            Text(draft.folder?.title ?: draft.game.folderUri?.substringAfterLast('/')?.take(140).orEmpty(),
-                style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onFolder, enabled = !busy) { Text(if (draft.game.folderUri == null) "选择目录" else "重新选择目录") }
-            if (device == GalDownloadPlatform.ANDROID && draft.folder?.runnerPathAvailable == false) {
-                Text("这个文件夹可读取库信息。要交给运行器，请选手机内部存储或 SD 卡上的实际游戏文件夹。",
-                    color = MaterialTheme.colorScheme.error)
-            }
-            if (device == GalDownloadPlatform.ANDROID && GalRunner.ENGINEHOST in availableRunners) {
-                Text("作品引擎 · ${preview.engine.title}")
-            }
-            if (device == GalDownloadPlatform.WINDOWS || GalRunner.WINLATOR in availableRunners) {
-                OutlinedTextField(draft.executable, { onChange(draft.copy(executable = it.take(1024))) },
-                    label = { Text("启动文件 · 相对于游戏目录") }, singleLine = true, isError = !executableValid,
-                    supportingText = { if (!executableValid) Text("请输入游戏目录下的 .exe 路径") },
-                    modifier = Modifier.fillMaxWidth())
-                val choices = draft.folder?.executables.orEmpty()
-                if (choices.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    choices.forEach { file -> MotionTextButton(onClick = { onChange(draft.copy(executable = file)) }) { Text(file) } }
-                }
-            }
-        }
-
-        if (availableRunners.isNotEmpty()) {
-            Text("启动方式", style = MaterialTheme.typography.titleSmall)
-            if (availableRunners.size == 1) Text(selectedRunner.displayTitle())
-            else FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                availableRunners.forEach { runner ->
-                    if (selectedRunner == runner) Text(runner.displayTitle(), Modifier.padding(10.dp),
-                        color = MaterialTheme.colorScheme.primary)
-                    else MotionTextButton(onClick = { onChange(draft.copy(runner = runner)) }) { Text(runner.displayTitle()) }
-                }
-            }
-        }
-        if (selectedRunner == GalRunner.WINDOWS_JAPANESE) {
-            val launcherName = draft.game.localeLauncherUri?.substringAfterLast('/') ?: "还未选择"
-            Text("日语启动工具 · $launcherName", style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onPickLocale, enabled = !busy) { Text("选择 LEProc.exe 或 LRProc.exe") }
-        }
+    @Composable
+    fun RecordDetails() {
         if (saves != null) CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) { saves() }
         HorizontalDivider()
         Text("封面与横版原画", style = MaterialTheme.typography.titleSmall)
@@ -963,6 +907,72 @@ private fun GalgameEditor(
 
         if (stored) MotionTextButton(onClick = { deleteConfirmation = true }, enabled = !busy) { Text("移除游戏记录") }
     }
+
+    GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, dismissEnabled = !busy,
+        supportingContent = if (deleteConfirmation) null else ({ RecordDetails() }),
+        footerInHeader = !deleteConfirmation,
+        footer = {
+            if (!deleteConfirmation) {
+                MotionButton(onClick = { onSave(draft) }, enabled = canSave) { Text("保存到游戏库") }
+            }
+        }) {
+        if (deleteConfirmation) {
+            Text("从漫流移除《${draft.title}》的游戏库记录？本地文件会保留。")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton(onClick = { deleteConfirmation = false }) { Text("返回") }
+                MotionButton(onClick = onRemove, enabled = !busy) { Text("移除记录") }
+            }
+            return@GalPanel
+        }
+        if (onPlay != null) MotionButton(onClick = onPlay, enabled = !busy) { Text("启动已保存的游戏") }
+        OutlinedTextField(draft.title, { onChange(draft.copy(title = it.take(200))) },
+            label = { Text("作品名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+
+        if (device == GalDownloadPlatform.ANDROID && (draft.game.androidPackageName != null || draft.game.pspDocumentUri != null)) {
+            Text(draft.game.androidPackageName ?: "本机 PSP 文件", style = MaterialTheme.typography.bodySmall)
+        } else if (draft.steamOnly && draft.game.folderUri == null) {
+            MotionTextButton(onClick = onFolder, enabled = !busy) { Text("绑定本地游戏目录") }
+        } else {
+            Text("游戏位置", style = MaterialTheme.typography.titleSmall)
+            Text(draft.folder?.title ?: draft.game.folderUri?.substringAfterLast('/')?.take(140).orEmpty(),
+                style = MaterialTheme.typography.bodySmall)
+            MotionTextButton(onClick = onFolder, enabled = !busy) { Text(if (draft.game.folderUri == null) "选择目录" else "重新选择目录") }
+            if (device == GalDownloadPlatform.ANDROID && draft.folder?.runnerPathAvailable == false) {
+                Text("这个文件夹可读取库信息。要交给运行器，请选手机内部存储或 SD 卡上的实际游戏文件夹。",
+                    color = MaterialTheme.colorScheme.error)
+            }
+            if (device == GalDownloadPlatform.ANDROID && GalRunner.ENGINEHOST in availableRunners) {
+                Text("作品引擎 · ${preview.engine.title}")
+            }
+            if (device == GalDownloadPlatform.WINDOWS || GalRunner.WINLATOR in availableRunners) {
+                OutlinedTextField(draft.executable, { onChange(draft.copy(executable = it.take(1024))) },
+                    label = { Text("启动文件 · 相对于游戏目录") }, singleLine = true, isError = !executableValid,
+                    supportingText = { if (!executableValid) Text("请输入游戏目录下的 .exe 路径") },
+                    modifier = Modifier.fillMaxWidth())
+                val choices = draft.folder?.executables.orEmpty()
+                if (choices.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    choices.forEach { file -> MotionTextButton(onClick = { onChange(draft.copy(executable = file)) }) { Text(file) } }
+                }
+            }
+        }
+
+        if (availableRunners.isNotEmpty()) {
+            Text("启动方式", style = MaterialTheme.typography.titleSmall)
+            if (availableRunners.size == 1) Text(selectedRunner.displayTitle())
+            else FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                availableRunners.forEach { runner ->
+                    if (selectedRunner == runner) Text(runner.displayTitle(), Modifier.padding(10.dp),
+                        color = MaterialTheme.colorScheme.primary)
+                    else MotionTextButton(onClick = { onChange(draft.copy(runner = runner)) }) { Text(runner.displayTitle()) }
+                }
+            }
+        }
+        if (selectedRunner == GalRunner.WINDOWS_JAPANESE) {
+            val launcherName = draft.game.localeLauncherUri?.substringAfterLast('/') ?: "还未选择"
+            Text("日语启动工具 · $launcherName", style = MaterialTheme.typography.bodySmall)
+            MotionTextButton(onClick = onPickLocale, enabled = !busy) { Text("选择 LEProc.exe 或 LRProc.exe") }
+        }
+    }
 }
 
 @Composable
@@ -973,26 +983,58 @@ internal fun GalPanel(
     footer: (@Composable () -> Unit)? = null,
     maximumWidth: Dp = 620.dp,
     scrollContent: Boolean = true,
+    supportingContent: (@Composable () -> Unit)? = null,
+    footerInHeader: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val mainContent by rememberUpdatedState(content)
+    val secondaryContent by rememberUpdatedState(supportingContent)
+    val placeContent = remember { movableContentOf { mainContent() } }
+    val placeSupportingContent = remember { movableContentOf { secondaryContent?.invoke() } }
     MotionDialog(visible = true, onDismissRequest = { if (dismissEnabled) onDismiss() }, maximumWidth = maximumWidth,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    MotionIconButton(onClick = onDismiss, enabled = dismissEnabled, tooltip = "关闭") {
-                        Icon(Icons.Outlined.Close, contentDescription = "关闭")
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = isCompactLandscapeViewport(maxWidth, maxHeight)
+            val split = supportingContent != null && maxWidth >= 480.dp && maxWidth >= maxHeight * 1.15f
+            val inlineFooter = footerInHeader && compact && maxWidth >= 480.dp && LocalDensity.current.fontScale <= 1.6f
+            val mainScroll = rememberScrollState()
+            val secondaryScroll = rememberScrollState()
+            val space = if (compact) 5.dp else 10.dp
+            Surface(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp,
+                vertical = if (compact) 4.dp else 12.dp), shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
+                color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 680.dp)
+                    .padding(horizontal = if (compact) 12.dp else 22.dp, vertical = if (compact) 5.dp else 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(space)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(title, style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
+                            maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        if (inlineFooter && footer != null) footer()
+                        MotionIconButton(onClick = onDismiss, enabled = dismissEnabled, tooltip = "关闭") {
+                            Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                        }
                     }
+                    if (split) {
+                        Row(Modifier.fillMaxWidth().weight(1f, fill = false),
+                            horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 24.dp)) {
+                            Column(Modifier.weight(1f).verticalScroll(mainScroll), verticalArrangement = Arrangement.spacedBy(space)) {
+                                placeContent()
+                            }
+                            Column(Modifier.weight(1f).verticalScroll(secondaryScroll), verticalArrangement = Arrangement.spacedBy(space)) {
+                                placeSupportingContent()
+                            }
+                        }
+                    } else {
+                        val scroll = if (scrollContent) Modifier.verticalScroll(mainScroll) else Modifier
+                        Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(scroll),
+                            verticalArrangement = Arrangement.spacedBy(space)) {
+                            placeContent()
+                            if (supportingContent != null) placeSupportingContent()
+                        }
+                    }
+                    if (!inlineFooter && footer != null) footer()
                 }
-                val scroll = if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier
-                Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(scroll),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
-                if (footer != null) footer()
             }
         }
     }

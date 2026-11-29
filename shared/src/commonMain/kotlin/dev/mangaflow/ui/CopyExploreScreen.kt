@@ -138,11 +138,21 @@ internal fun CopyExploreScreen(
     // An inner topic return keeps this route alive; do not complete the outer frame's back state.
     MotionBackHandler(enabled = active && state.topic != null && !directoryOpen, state = null, onBack = goBack)
 
-    BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+        .screenFitViewport().windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
         val desktop = platformKind == PlatformKind.DESKTOP
         val wide = fitsDesktopIndex(maxWidth, 880.dp)
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val touchLandscape = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight * 1.08f
+        val filterLane = when {
+            wide -> 214.dp * fontScale
+            touchLandscape && maxHeight >= 190.dp + 26.dp * (fontScale - 1f) ->
+                MangaLayout.landscapeLeadingWidth(maxWidth, leadingMin = 142.dp + 48.dp * (fontScale - 1f),
+                    mainMin = 264.dp + 66.dp * (fontScale - 1f), leadingMax = 246.dp, fraction = .28f)
+            else -> null
+        }
         val openDirectory = { if (active) { releaseInput(); directoryOpen = true } }
-        Column(Modifier.fillMaxSize().screenFitViewport()
+        Column(Modifier.fillMaxSize()
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .mangaHazeSource(backdrop).motionInputGate(active)
             .semantics { paneTitle = state.topic?.title ?: "拷贝分类与专题" }) {
@@ -177,7 +187,7 @@ internal fun CopyExploreScreen(
                     else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(20.dp))
                 }
             }
-            if (state.section == CopyExploreSection.CATALOG && !wide) {
+            if (state.section == CopyExploreSection.CATALOG && filterLane == null) {
                 CopyCatalogControls(state, controller, backdrop, active,
                     onDirectory = openDirectory)
             } else if (state.section == CopyExploreSection.TOPICS && state.topic == null && !wide) {
@@ -194,9 +204,9 @@ internal fun CopyExploreScreen(
             }
 
             Row(Modifier.weight(1f).fillMaxWidth()) {
-            if (wide && state.section == CopyExploreSection.CATALOG) DesktopCopyFilters(state, controller,
+            if (filterLane != null && state.section == CopyExploreSection.CATALOG) CopyFilterRail(state, controller,
                 enabled = active && !directoryOpen, onDirectory = openDirectory,
-                modifier = Modifier.width(214.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)))
+                modifier = Modifier.width(filterLane).fillMaxHeight())
             MotionTabContent(selected = state, modifier = Modifier.weight(1f).fillMaxHeight(),
                 contentKey = { it.contentKey }, order = {
                     if (it.section == CopyExploreSection.CATALOG) 0 else if (it.topic == null) 1 else 2
@@ -353,7 +363,7 @@ internal fun CopyExploreScreen(
 }
 
 @Composable
-private fun DesktopCopyFilters(state: CopyExploreState, controller: CopyExploreController, enabled: Boolean,
+private fun CopyFilterRail(state: CopyExploreState, controller: CopyExploreController, enabled: Boolean,
     onDirectory: () -> Unit, modifier: Modifier) {
     val selection = state.selection
     DesktopCatalogueSidebar(modifier) {

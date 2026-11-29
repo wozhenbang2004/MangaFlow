@@ -166,19 +166,22 @@ internal actual fun AppOrientation(readingManga: Boolean): Boolean {
         }
     }
 
-    val awaitingPortrait = readingManga && phoneWidth && !windowed.value && !activity.isInMultiWindowMode &&
-        (configuration.orientation != Configuration.ORIENTATION_PORTRAIT ||
-            LocalMangaWindow.current.let { it.width > it.height })
-    val readerReady = remember(activity, readingManga) { mutableStateOf(!awaitingPortrait) }
-    LaunchedEffect(activity, readingManga, awaitingPortrait) {
-        if (!readerReady.value) {
-            // Restore saved page pixels in the final viewport. Allow an OEM that ignores
-            // the orientation request to open the chapter after a short bounded wait.
-            if (awaitingPortrait) delay(700L)
-            readerReady.value = true
+    val viewport = LocalMangaWindow.current
+    val awaitingOrientation = !windowed.value && !activity.isInMultiWindowMode && if (readingManga && phoneWidth) {
+        configuration.orientation != Configuration.ORIENTATION_PORTRAIT || viewport.width > viewport.height
+    } else {
+        configuration.orientation != Configuration.ORIENTATION_LANDSCAPE || viewport.width < viewport.height
+    }
+    val ready = remember(activity, orientation) { mutableStateOf(!awaitingOrientation) }
+    LaunchedEffect(activity, orientation, awaitingOrientation) {
+        if (!ready.value) {
+            // Mount the destination in its intended viewport. Window managers that ignore
+            // the orientation request still receive an interactive, measured fallback.
+            if (awaitingOrientation) delay(700L)
+            ready.value = true
         }
     }
-    return readerReady.value || !awaitingPortrait
+    return ready.value || !awaitingOrientation
 }
 
 @Composable

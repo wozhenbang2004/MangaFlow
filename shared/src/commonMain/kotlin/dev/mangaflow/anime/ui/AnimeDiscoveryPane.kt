@@ -8,6 +8,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -133,9 +134,8 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                 // week's rows as this week's. Refresh is explicit if the saved feed is stale.
                 val visibleFeed = if (staleWeek && feed != null) feed.copy(items = emptyList(), hasMore = false,
                     error = if (feed.loading) null else feed.error ?: "上次记录不是本周番表，请刷新。") else feed
-                // Controls scroll with the works; only workspace navigation stays floating.
-                val catalogueHeader: (@Composable (Dp, Boolean) -> Unit)? = if (today != null || feed != null) {
-                    { gridWidth, inRail ->
+                val catalogueHeader: (@Composable (Dp, Boolean, Boolean) -> Unit)? = if (today != null || feed != null) {
+                    { gridWidth, inRail, shortRail ->
                         val gridActions: @Composable () -> Unit = {
                             AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
                                 controller::setDiscoveryColumns,
@@ -158,7 +158,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                                     live.discoveryFeeds[key]?.query == feed?.query) {
                                     controller.configureDiscovery(nextTab, query)
                                 }
-                            }, gridActions = gridActions, weekdayList = inRail)
+                            }, gridActions = gridActions, weekdayList = inRail && !shortRail, datesFirst = shortRail)
                         else if (feed != null) AnimeDiscoveryControls(tab, feed.query, tabActive, showFilters,
                             onOpenFilters = { if (ownsCurrentFeed()) showFilters = true },
                             onConfigure = ::configure, gridActions = gridActions)
@@ -187,7 +187,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                         onPreparePage = { if (ownsCurrentFeed()) controller.prepareCachedDiscoveryPage(key) },
                         onClearTag = { feed?.let { configure(it.query.withTags(emptyList())) } },
                         onShowFullWeek = { feed?.let { configure(it.query.copy(weekday = null)) } },
-                        catalogueHeader = if (pinnedControls || catalogueHeader == null) null else ({ width -> catalogueHeader(width, false) }),
+                        catalogueHeader = if (pinnedControls || catalogueHeader == null) null else ({ width -> catalogueHeader(width, false, false) }),
                         contentTopPadding = topInset, calendarDate = calendarDate)
                 }
                 val providers: @Composable (Dp) -> Unit = { inset ->
@@ -196,23 +196,33 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                             if (provider != feed.query.provider && ownsCurrentFeed()) controller.selectRankingProvider(provider)
                         }
                 }
-                BoxWithConstraints(Modifier.fillMaxSize()) {
+                BoxWithConstraints(Modifier.fillMaxSize()
+                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
                     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                    val pinned = platformKind == PlatformKind.DESKTOP && (broadcast || ranking) &&
-                        maxWidth >= 924.dp * scale && maxHeight - contentTopPadding >= 348.dp * scale
-                    if (pinned && catalogueHeader != null) {
-                        val railWidth = (maxWidth * .29f).coerceIn(278.dp * scale, 338.dp * scale)
-                        val gridWidth = maxWidth - railWidth - 36.dp
-                        Row(Modifier.fillMaxSize().padding(start = 20.dp, top = contentTopPadding + 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
+                    val availableHeight = (maxHeight - contentTopPadding - safeBottom).coerceAtLeast(0.dp)
+                    val compactRail = animeCompactControlRail(maxWidth, availableHeight)
+                    val desktopRail = platformKind == PlatformKind.DESKTOP &&
+                        maxWidth >= 924.dp * scale && availableHeight >= 348.dp * scale
+                    if ((broadcast || ranking) && (compactRail || desktopRail) && catalogueHeader != null) {
+                        val railWidth = if (compactRail) (maxWidth * .39f).coerceIn(216.dp, 300.dp)
+                            else (maxWidth * .29f).coerceIn(278.dp * scale, 338.dp * scale)
+                        val start = if (compactRail) 12.dp else 20.dp
+                        val gap = if (compactRail) 10.dp else 16.dp
+                        val gridWidth = maxWidth - railWidth - start - gap
+                        Row(Modifier.fillMaxSize().padding(start = start, top = contentTopPadding + if (compactRail) 2.dp else 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(gap)) {
                             val controlScroll = rememberScrollState()
                             Box(Modifier.width(railWidth).fillMaxHeight()) {
-                                Column(Modifier.fillMaxWidth().verticalScroll(controlScroll).padding(end = 8.dp, bottom = 18.dp),
+                                Column(Modifier.fillMaxWidth().focusGroup().verticalScroll(controlScroll)
+                                    .padding(end = if (compactRail) 4.dp else 8.dp,
+                                        bottom = if (compactRail) safeBottom + 8.dp else 18.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     providers(0.dp)
-                                    catalogueHeader(gridWidth, true)
+                                    catalogueHeader(gridWidth, true, compactRail)
                                 }
-                                DesktopVerticalScrollbar(controlScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                                if (desktopRail) DesktopVerticalScrollbar(controlScroll,
+                                    Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                             }
                             grid(Modifier.weight(1f).fillMaxHeight(), 0.dp, true)
                         }
@@ -232,6 +242,9 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
         }
     }
 }
+
+internal fun animeCompactControlRail(width: Dp, usableHeight: Dp): Boolean = platformKind == PlatformKind.ANDROID &&
+    width >= 536.dp && usableHeight >= 144.dp && isCompactLandscapeViewport(width, usableHeight)
 
 @Composable
 private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
@@ -288,29 +301,45 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                 onOpen = { if (contentActive) onOpen(it.discoveryItem) }, wide = true,
                 navigationInset = contentTopPadding, viewportHeight = viewportHeight, stageBottomInset = safeBottom,
                 onOpenCatalogue = { if (contentActive) onOpenCatalogue() })
-        } else AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
-            modifier = Modifier.fillMaxSize(), active = contentActive,
-            onOpen = onOpen, onScores = onScores, onManage = onManage,
-            onRefresh = controller::refreshDiscovery, onRetry = { controller.retryDiscovery(key) },
-            onMore = { controller.loadMoreDiscovery(key) },
-            onPreparePage = { controller.prepareCachedDiscoveryPage(key) },
-            onClearTag = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.withTags(emptyList())) },
-            featured = if (horizontalStage || catalogueVisible) emptyList() else featured, contentTopPadding = contentTopPadding,
-            watchShelf = if (recent.isEmpty()) null else {
-                { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive,
-                    continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
-                    onResume = onResume) }
-            },
-            catalogueHeader = { gridWidth ->
+        } else BoxWithConstraints(Modifier.fillMaxSize()
+            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
+            val compactRail = catalogueVisible && animeCompactControlRail(maxWidth, safeStageHeight)
+            val controls: @Composable (Dp) -> Unit = { gridWidth ->
                 AnimeHomeCatalogueHeader(query, backdrop, contentActive, refreshing = feed?.loading == true && feed.items.isNotEmpty(),
                     onOrder = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.copy(order = it)) },
-                    onFilter = { showFilters = true }, onOpenRanking = onOpenRanking,
+                    onFilter = { showFilters = true }, onOpenRanking = onOpenRanking, controlRail = compactRail,
                     gridActions = {
                         AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
                             controller::setDiscoveryColumns, onRefresh = controller::refreshDiscovery,
                             loading = feed?.loading == true || feed?.loadingMore == true)
                     })
-            })
+            }
+            val works: @Composable (Modifier, Dp) -> Unit = { modifier, topInset ->
+                AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
+                    modifier = modifier, active = contentActive,
+                    onOpen = onOpen, onScores = onScores, onManage = onManage,
+                    onRefresh = controller::refreshDiscovery, onRetry = { controller.retryDiscovery(key) },
+                    onMore = { controller.loadMoreDiscovery(key) },
+                    onPreparePage = { controller.prepareCachedDiscoveryPage(key) },
+                    onClearTag = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.withTags(emptyList())) },
+                    featured = if (horizontalStage || catalogueVisible) emptyList() else featured, contentTopPadding = topInset,
+                    watchShelf = if (recent.isEmpty()) null else {
+                        { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive,
+                            continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
+                            onResume = onResume) }
+                    }, catalogueHeader = controls.takeUnless { compactRail })
+            }
+            if (compactRail) {
+                val railWidth = (maxWidth * .29f).coerceIn(176.dp, 240.dp)
+                val gridWidth = maxWidth - railWidth - 22.dp
+                Row(Modifier.fillMaxSize().padding(start = 12.dp, top = contentTopPadding + 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.width(railWidth).fillMaxHeight().focusGroup().verticalScroll(rememberScrollState())
+                        .padding(bottom = safeBottom + 8.dp)) { controls(gridWidth) }
+                    works(Modifier.weight(1f).fillMaxHeight(), 0.dp)
+                }
+            } else works(Modifier.fillMaxSize(), contentTopPadding)
+        }
     }
     if (active && showFilters) AnimeDiscoveryFilterPanel(AnimeDiscoveryTab.HOME, query, controller, backdrop,
         rememberedOptions = { controller.rememberedDiscoveryOptions(AnimeDiscoveryTab.HOME, it) },
@@ -321,6 +350,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
 @Composable
 private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeState, active: Boolean,
     refreshing: Boolean, onOrder: (AnimeDiscoveryOrder) -> Unit, onFilter: () -> Unit, onOpenRanking: (() -> Unit)?,
+    controlRail: Boolean,
     gridActions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val window = LocalMangaWindow.current
@@ -334,51 +364,63 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
     }
     var showOrders by remember { mutableStateOf(false) }
     LaunchedEffect(active) { if (!active) showOrders = false }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box(Modifier.weight(1f)) {
-                Row(Modifier.clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = active, role = Role.Button, onClickLabel = "更改番剧排序") { showOrders = true }
-                    .semantics(mergeDescendants = true) { heading() }
-                    .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(title(query.order), Modifier.weight(1f, fill = false),
-                        style = if (compactLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-                }
-                CompactGlassPopover(showOrders && active, backdrop, onDismiss = { showOrders = false },
-                    alignToStart = true, maximumWidth = 184.dp) {
-                    Column(Modifier.selectableGroup()) {
-                        orders.forEach { order ->
-                            val selected = order == query.order
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                                .selectable(selected = selected, role = Role.RadioButton, onClick = {
-                                    showOrders = false
-                                    if (!selected) onOrder(order)
-                                }).heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text(title(order), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                                if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.onSurface)
-                            }
+    val orderMenu: @Composable (Modifier) -> Unit = { modifier ->
+        Box(modifier) {
+            Row(Modifier.clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = active, role = Role.Button, onClickLabel = "更改番剧排序") { showOrders = true }
+                .semantics(mergeDescendants = true) { heading() }
+                .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title(query.order), Modifier.weight(1f, fill = false),
+                    style = if (compactLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            }
+            CompactGlassPopover(showOrders && active, backdrop, onDismiss = { showOrders = false },
+                alignToStart = true, maximumWidth = 184.dp) {
+                Column(Modifier.selectableGroup()) {
+                    orders.forEach { order ->
+                        val selected = order == query.order
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .selectable(selected = selected, role = Role.RadioButton, onClick = {
+                                showOrders = false
+                                if (!selected) onOrder(order)
+                            }).heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(title(order), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                            if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.onSurface)
                         }
                     }
                 }
             }
+        }
+    }
+    val tools: @Composable () -> Unit = {
+        gridActions()
+        if (onOpenRanking != null) MotionIconButton(onClick = onOpenRanking, enabled = active,
+            modifier = Modifier.size(44.dp), tooltip = "番剧榜单") {
+            Icon(Icons.Outlined.Leaderboard, "番剧榜单", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+        }
+        val filterLabel = if (restrictions.isBlank()) "筛选番剧" else "筛选 · $restrictions"
+        MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
+            Icon(if (restrictions.isBlank()) Icons.Outlined.Tune else Icons.Outlined.FilterAlt,
+                filterLabel, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+        }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        if (controlRail) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                orderMenu(Modifier.weight(1f))
+                if (refreshing) Icon(Icons.Outlined.Sync, "正在更新", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { tools() }
+        } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            orderMenu(Modifier.weight(1f))
             if (refreshing) Icon(Icons.Outlined.Sync, "正在更新", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
-            gridActions()
-            if (onOpenRanking != null) MotionIconButton(onClick = onOpenRanking, enabled = active,
-                modifier = Modifier.size(44.dp), tooltip = "番剧榜单") {
-                Icon(Icons.Outlined.Leaderboard, "番剧榜单", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-            }
-            val filterLabel = if (restrictions.isBlank()) "筛选番剧" else "筛选 · $restrictions"
-            MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
-                Icon(if (restrictions.isBlank()) Icons.Outlined.Tune else Icons.Outlined.FilterAlt,
-                    filterLabel, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-            }
+            tools()
         }
         if (restrictions.isNotBlank()) AnimeQuietLabel(restrictions, Modifier.padding(bottom = 2.dp))
     }
@@ -832,7 +874,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
     seasonQuery: AnimeDiscoveryQuery?, calendarQuery: AnimeDiscoveryQuery?, active: Boolean,
     filtersOpen: Boolean, onOpenFilters: () -> Unit,
     onConfigure: (AnimeDiscoveryTab, AnimeDiscoveryQuery) -> Unit, gridActions: @Composable () -> Unit,
-    weekdayList: Boolean = false) {
+    weekdayList: Boolean = false, datesFirst: Boolean = false) {
     val current = today.animeQuarterIndex()
     val season = seasonQuery ?: AnimeDiscoveryQuery().withAnimeQuarter(current)
     val calendar = calendarQuery ?: AnimeDiscoveryQuery(calendar = true)
@@ -864,27 +906,44 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
     }
 
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        val center = selected ?: season.year?.let { it * 4 + current % 4 } ?: current
-        if (useAnimeBroadcastDial) {
-            AnimeBroadcastDial("季度", "上一个季度", "下一个季度",
-                noSelection = if (inWeek) "当前显示周表" else animeDiscoverySeasonTitle(season),
-                pageCount = AnimeQuarterCount, anchor = (center - FirstAnimeQuarter).coerceIn(0, AnimeQuarterCount - 1),
-                selectionVisible = selected != null, owner = Triple(activeTab, calendarQuery, seasonQuery),
-                active = enabled, pageKey = { it + FirstAnimeQuarter }, mark = { page ->
-                    val quarter = page + FirstAnimeQuarter
-                    val year = quarter / 4
-                    val name = animeSeasonLabel(AnimeSeason.entries[quarter % 4])
-                    AnimeDialMark("$year", name, "$year 年$name" + if (quarter == current) "，本季" else "")
-                }, onSelect = { selectQuarter(it + FirstAnimeQuarter) })
-        } else {
-            val quarters = remember(center) { (center - 1..center + 1).filter { it / 4 in 1..9998 } }
-            val quarterLabels = remember(quarters) { quarters.map { animeDiscoverySeasonTitle(season.withAnimeQuarter(it)) } }
-            BoxWithConstraints(Modifier.fillMaxWidth().semantics { contentDescription = "季度" }) {
-                AnimeBroadcastRail(quarterLabels, quarters.indexOf(center), selected != null, maxWidth,
-                    owner = Triple(activeTab, if (inWeek) calendar else season, current), enabled = enabled,
-                    onSelect = { index -> selectQuarter(quarters[index]) })
+        val quarters: @Composable () -> Unit = {
+            val center = selected ?: season.year?.let { it * 4 + current % 4 } ?: current
+            if (useAnimeBroadcastDial) {
+                AnimeBroadcastDial("季度", "上一个季度", "下一个季度",
+                    noSelection = if (inWeek) "当前显示周表" else animeDiscoverySeasonTitle(season),
+                    pageCount = AnimeQuarterCount, anchor = (center - FirstAnimeQuarter).coerceIn(0, AnimeQuarterCount - 1),
+                    selectionVisible = selected != null, owner = Triple(activeTab, calendarQuery, seasonQuery),
+                    active = enabled, pageKey = { it + FirstAnimeQuarter }, mark = { page ->
+                        val quarter = page + FirstAnimeQuarter
+                        val year = quarter / 4
+                        val name = animeSeasonLabel(AnimeSeason.entries[quarter % 4])
+                        AnimeDialMark("$year", name, "$year 年$name" + if (quarter == current) "，本季" else "")
+                    }, onSelect = { selectQuarter(it + FirstAnimeQuarter) })
+            } else {
+                val quarters = remember(center) { (center - 1..center + 1).filter { it / 4 in 1..9998 } }
+                val quarterLabels = remember(quarters) { quarters.map { animeDiscoverySeasonTitle(season.withAnimeQuarter(it)) } }
+                BoxWithConstraints(Modifier.fillMaxWidth().semantics { contentDescription = "季度" }) {
+                    AnimeBroadcastRail(quarterLabels, quarters.indexOf(center), selected != null, maxWidth,
+                        owner = Triple(activeTab, if (inWeek) calendar else season, current), enabled = enabled,
+                        onSelect = { index -> selectQuarter(quarters[index]) })
+                }
             }
         }
+        val dates: @Composable () -> Unit = {
+            AnimatedVisibility(visible = inWeek,
+                modifier = Modifier.fillMaxWidth().motionInputGate(enabled && inWeek),
+                enter = expandVertically(
+                    animationSpec = if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
+                    expandFrom = Alignment.Bottom),
+                exit = shrinkVertically(
+                    animationSpec = if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
+                    shrinkTowards = Alignment.Bottom), label = "broadcast-week") {
+                if (weekdayList) AnimeDesktopWeekdays(today, calendar.weekday, enabled && inWeek, ::openWeek)
+                else if (useAnimeBroadcastDial) AnimeWeeklyDial(today, calendar, enabled && inWeek, ::openWeek)
+                else AnimeWeeklyDays(today, calendar.weekday, enabled && inWeek, ::openWeek)
+            }
+        }
+        if (!datesFirst) quarters()
 
         // Only the live weekly feed owns dated controls. A seasonal list never presents
         // a weekday selector that cannot change the works beneath it.
@@ -908,6 +967,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                 Icon(Icons.Outlined.Tune, "筛选季度番单", Modifier.size(19.dp))
             }
         }
+        if (datesFirst) dates()
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (inWeek) {
                 if (calendar.weekday != null) AnimeBroadcastAction("查看全周", enabled) { openWeek(null) }
@@ -918,20 +978,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                 AnimeBroadcastAction("回到本季", enabled) { openWeek(calendar.weekday) }
             }
         }
-        // Retain the dated controls through exit and reverse the same height on return.
-        // Only the live weekly feed can receive input, including during a partial exit.
-        AnimatedVisibility(visible = inWeek,
-            modifier = Modifier.fillMaxWidth().motionInputGate(enabled && inWeek),
-            enter = expandVertically(
-                animationSpec = if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
-                expandFrom = Alignment.Bottom),
-            exit = shrinkVertically(
-                animationSpec = if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
-                shrinkTowards = Alignment.Bottom), label = "broadcast-week") {
-            if (weekdayList) AnimeDesktopWeekdays(today, calendar.weekday, enabled && inWeek, ::openWeek)
-            else if (useAnimeBroadcastDial) AnimeWeeklyDial(today, calendar, enabled && inWeek, ::openWeek)
-            else AnimeWeeklyDays(today, calendar.weekday, enabled && inWeek, ::openWeek)
-        }
+        if (datesFirst) quarters() else dates()
     }
 }
 

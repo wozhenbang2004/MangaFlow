@@ -39,7 +39,12 @@ import androidx.compose.ui.window.PopupProperties
 
 import androidx.compose.material.icons.outlined.ViewList
 
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 
 import dev.mangaflow.ui.platform.*
 
@@ -518,10 +523,14 @@ internal fun DiscoverySearchResults(
         }, onMore = onMore)
     CompositionLocalProvider(LocalBrowseWarmupEnabled provides contentActive) {
     BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
-        val splitResults = !tagsOnly && showResults && search.items.isNotEmpty() &&
-            (desktopMainContent || platformKind == PlatformKind.ANDROID && scopeInToolbar) &&
-            maxWidth >= 512.dp + 124.dp * (fontScale - 1f) && this.maxHeight >= 142.dp + 34.dp * (fontScale - 1f) &&
-            maxWidth >= this.maxHeight * 1.12f
+        val mobileLandscape = platformKind == PlatformKind.ANDROID && scopeInToolbar && maxWidth > this.maxHeight
+        val largeText = (fontScale - 1f).coerceIn(0f, 1f)
+        val desktopSplit = desktopMainContent && maxWidth >= 512.dp + 124.dp * (fontScale - 1f) &&
+            this.maxHeight >= 142.dp + 34.dp * (fontScale - 1f) && maxWidth >= this.maxHeight * 1.12f
+        val mobileSplit = mobileLandscape && maxWidth >= 460.dp + 44.dp * largeText &&
+            this.maxHeight >= 142.dp + 34.dp * largeText
+        val splitResults = !tagsOnly && showResults && search.items.isNotEmpty() && (desktopSplit || mobileSplit)
+        val compactSearchRows = mobileLandscape && isCompactLandscapeViewport(maxWidth, this.maxHeight)
         val selectedWork = if (splitResults)
             search.items.firstOrNull { it.id == selectedResultId } ?: search.items.firstOrNull()
         else null
@@ -686,6 +695,7 @@ internal fun DiscoverySearchResults(
                                         adultProfile = adultProfile,
                                         bodySources = direct, alignedSources = aligned,
                                         tagSearch = search.searchTarget == SearchTarget.TAG,
+                                        compactLandscape = compactSearchRows,
                                         onSource = if (federated) openSource else null,
                                         previewSelection = if (splitResults) selectedWork?.id == manga.id else null) {
                                         if (splitResults) selectedResultId = manga.id else openResult(manga)
@@ -1093,33 +1103,46 @@ private fun DiscoveryPane(
         showRefreshingIndicator = false,
     ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-    val safeInsets = screenFitContentInsets().asPaddingValues()
+    val contentInsets = screenFitContentInsets()
+    val safeInsets = contentInsets.asPaddingValues()
+    val android = platformKind == PlatformKind.ANDROID
+    val direction = LocalLayoutDirection.current
+    val horizontalSafety = if (android)
+        Modifier.windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal)) else Modifier
+    val sideClearance = if (android)
+        safeInsets.calculateStartPadding(direction) + safeInsets.calculateEndPadding(direction) else 0.dp
+    val contentWidth = (maxWidth - sideClearance).coerceAtLeast(0.dp)
     val safeBottom = safeInsets.calculateBottomPadding()
     val usableHeight = (maxHeight - safeInsets.calculateTopPadding() - safeBottom).coerceAtLeast(1.dp)
-    val compactLandscape = !ranking && platformKind == PlatformKind.ANDROID &&
-        isCompactLandscapeViewport(maxWidth, usableHeight)
-    val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(maxWidth)
+    val androidLandscape = android && contentWidth > maxHeight
+    val compactLandscape = androidLandscape && usableHeight < 420.dp
+    val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(contentWidth)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val indexed = fitsDesktopIndex(maxWidth)
+    val indexed = fitsDesktopIndex(contentWidth)
     val gap = if (desktop && indexed) 18.dp else if (desktop) 12.dp else if (columns == 4) 8.dp else 10.dp
     // A saved count is a maximum. Desktop artwork keeps a readable target size,
     // and sparse/list modes get their own line width instead of enlarging posters.
+    val compactCellMinimum = 144.dp * fontScale.coerceAtMost(1.45f)
     val visibleColumns = when {
+        ranking && androidLandscape -> MangaLayout.columns(contentWidth, 2,
+            266.dp + 76.dp * (fontScale - 1f).coerceIn(0f, 1f), gap, sidePadding)
         ranking || columns == 1 -> 1
-        desktop && columns == 0 -> MangaLayout.automaticDesktopColumns(maxWidth, fontScale, gap, sidePadding)
-        else -> MangaLayout.columns(maxWidth, columns,
+        desktop && columns == 0 -> MangaLayout.automaticDesktopColumns(contentWidth, fontScale, gap, sidePadding)
+        compactLandscape -> MangaLayout.columns(contentWidth, columns, compactCellMinimum, gap, sidePadding)
+        else -> MangaLayout.columns(contentWidth, columns,
             (if (desktop) 156.dp else if (columns == 4) 68.dp else 88.dp) * fontScale, gap, sidePadding)
     }
     val preferredWidth = when {
-        indexed -> maxWidth
-        ranking || desktop && columns == 1 -> MangaLayout.ListWidth
+        indexed -> contentWidth
+        ranking && visibleColumns == 1 || desktop && columns == 1 -> MangaLayout.ListWidth
         desktop && columns > 1 -> 240.dp * fontScale * visibleColumns +
             gap * (visibleColumns - 1) + sidePadding * 2
-        else -> maxWidth
+        else -> contentWidth
     }
-    val inset = sidePadding + ((maxWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
+    val inset = sidePadding + ((contentWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
     val supportsArtworkStage = platformKind == PlatformKind.ANDROID || desktop
-    val wideStage = supportsArtworkStage && maxWidth >= 540.dp && maxWidth > maxHeight * 1.12f
+    val wideStage = if (desktop) contentWidth >= 540.dp && contentWidth > maxHeight * 1.12f
+        else androidLandscape && contentWidth >= 448.dp + 52.dp * (fontScale - 1f).coerceIn(0f, 1f)
     val scopedGallery = adultProfile && (aggregateAdult || wideStage)
     val featured = remember(recommended, scopedGallery, adultProfile, displayedBooks, featuredIds, stageSelection) {
         when {
@@ -1145,9 +1168,12 @@ private fun DiscoveryPane(
         }
     }
     val afterHeader = (maxHeight - topPadding - safeBottom).coerceAtLeast(0.dp)
-    val sourceAllowance = if (sourceHeader == null) 0.dp else 48.dp
+    val sourceAllowance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
+        sourceHeaderHeight.toDp().coerceAtLeast(48.dp)
+    }
+    val sceneFloor = if (androidLandscape) 152.dp else 138.dp
     val hasLandscapeStage = recommended && wideStage && featured.isNotEmpty() &&
-        afterHeader >= 138.dp + 52.dp * (fontScale - 1f) + sourceAllowance
+        afterHeader >= sceneFloor + 52.dp * (fontScale - 1f) + sourceAllowance
     val showLandscapeStage = hasLandscapeStage && !openCatalogue
     SideEffect { onArtworkVisibility(showLandscapeStage) }
     val inputMode = LocalInputModeManager.current
@@ -1169,11 +1195,13 @@ private fun DiscoveryPane(
         }
     }
     // The recommendation and its catalogue reuse the same query and retained grid position.
-    val showFeatured = !hasLandscapeStage && recommended && (!adultProfile || scopedGallery) &&
+    // A short horizontal window still gets the compact catalogue when it cannot
+    // fit the scene's title, actions and rail together.
+    val showFeatured = !hasLandscapeStage && !androidLandscape && recommended && (!adultProfile || scopedGallery) &&
         (featured.isNotEmpty() || state.loading)
     val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
     val embeddedArtworkStage = supportsArtworkStage && scopedGallery && showFeatured
-    val stageWindow = MangaWindowSize(maxWidth,
+    val stageWindow = MangaWindowSize(contentWidth,
         if (compactLandscape) (maxHeight - safeBottom).coerceAtLeast(1.dp) else maxHeight, fontScale)
     val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
     SideEffect {
@@ -1200,12 +1228,13 @@ private fun DiscoveryPane(
                 (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >=
                     info.totalItemsCount - visibleColumns * 2 - 1
         }, onMore = onMore)
-    val sectionWidth = (maxWidth - inset * 2).coerceAtLeast(0.dp)
+    val sectionWidth = (contentWidth - inset * 2).coerceAtLeast(0.dp)
     val cellWidth = (sectionWidth - gap * (visibleColumns - 1)) / visibleColumns
     // Keep the chosen column count on a short screen without turning the first row into
     // posters taller than the viewport. The same work actions remain on the bounded tiles.
-    val compactRows = compactLandscape && (columns == 1 || cellWidth >= 130.dp * fontScale)
-    val compactCoverHeight = if (compactRows) (usableHeight * .245f).coerceIn(66.dp, 84.dp) else null
+    val compactRows = compactLandscape && !ranking
+    val compactCoverHeight = if (compactRows || ranking && androidLandscape)
+        (usableHeight * .245f).coerceIn(64.dp, 84.dp) else null
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
@@ -1337,20 +1366,17 @@ private fun DiscoveryPane(
     if (showLandscapeStage) {
         val sceneWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
         val gutter = discoverySceneGutter(sceneWindow.width)
-        val sourceClearance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
-            sourceHeaderHeight.toDp().takeIf { it > 0.dp } ?: sourceAllowance
-        }
         Box(Modifier.fillMaxSize()) {
             DiscoverArtworkStage(featured, selectedFeature, repository,
-                sceneWindow, 0.dp, topPadding + sourceClearance,
+                sceneWindow, 0.dp, topPadding + sourceAllowance,
                 active = active, visible = true, onSelect = onSelectFeatured, onOpen = onOpen,
                 onRatings = null, desktopActions = desktopActions,
                 showSource = aggregateAdult, landscapeSceneHeight = sceneWindow.height, sceneBottomInset = safeBottom,
-                catalogueButton = Modifier.focusRequester(catalogueEntry),
+                sceneForeground = horizontalSafety, catalogueButton = Modifier.focusRequester(catalogueEntry),
                 onBrowseCatalogue = { switchCatalogue(true) },
             )
             if (sourceHeader != null) DiscoverySceneSourceBar(
-                Modifier.padding(start = gutter, end = gutter, top = topPadding)
+                horizontalSafety.padding(start = gutter, end = gutter, top = topPadding)
                     .onSizeChanged { sourceHeaderHeight = it.height },
                 sourceHeader,
             )
@@ -1437,7 +1463,7 @@ private fun DiscoveryPane(
         }
         if (initialLoad) {
             if (ranking || columns == 1 || compactRows) {
-                items(if (compactRows) visibleColumns * 2 else 4,
+                items(if (compactRows || ranking && visibleColumns > 1) visibleColumns * 2 else 4,
                     key = { "loading-row:$it" }, contentType = { "list-placeholder" }) { index ->
                     val label = loadingLabel.takeIf { index == 0 && !showFeatured }
                     if (indexed) DesktopBrowsePlaceholder(if (ranking) rankGutter.coerceAtLeast(44.dp) else 0.dp,
@@ -1490,26 +1516,26 @@ private fun DiscoveryPane(
                                 style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
                         }
                         itemsIndexed(sourceItems, key = { _, manga -> manga.id },
-                            contentType = { _, _ -> "source-ranking-book" },
-                            span = { _, _ -> GridItemSpan(maxLineSpan) }) { index, manga ->
+                            contentType = { _, _ -> "source-ranking-book" }) { index, manga ->
                             Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                                 placementSpec = bookPlacement)) {
                                 DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
                                     RankRow(manga.copy(rank = index + 1), repository, state.period, paneKey, rankGutter,
-                                        showProvider = false, indexed = indexed, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
+                                        showProvider = false, indexed = indexed, compactCoverHeight = compactCoverHeight,
+                                        onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
                                 }
                             }
                         }
                     }
                 } else {
-                    itemsIndexed(state.items, key = { _, manga -> manga.id }, contentType = { _, _ -> "ranking-book" },
-                        span = { _, _ -> GridItemSpan(maxLineSpan) }) { index, manga ->
+                    itemsIndexed(state.items, key = { _, manga -> manga.id }, contentType = { _, _ -> "ranking-book" }) { index, manga ->
                         Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                             placementSpec = bookPlacement)
                             .rankingRowEntrance(index - firstEntranceIndex)) {
                             DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
                                 RankRow(manga, repository, state.period, paneKey, rankGutter,
-                                    indexed = indexed, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
+                                    indexed = indexed, compactCoverHeight = compactCoverHeight,
+                                    onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
                             }
                         }
                     }
@@ -1583,7 +1609,7 @@ private fun DiscoveryPane(
     }
     }
     if (hasLandscapeStage) {
-        Column(Modifier.fillMaxSize().padding(top = topPadding)) {
+        Column(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = inset),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 sourceHeader?.invoke()
@@ -1597,7 +1623,7 @@ private fun DiscoveryPane(
                     Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
             }
         }
-    } else {
+    } else Box(Modifier.fillMaxSize().then(horizontalSafety)) {
         catalogue(false)
         if (desktop) DesktopVerticalScrollbar(grid,
             Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
@@ -1687,10 +1713,10 @@ private fun Modifier.placeholderLines(ink: Color, vararg fractions: Float): Modi
 @Composable
 private fun DiscoveryListPlaceholder(ranked: Boolean, rankGutter: Dp, loadingLabel: String?, compactCoverHeight: Dp?) {
     val ink = MaterialTheme.colorScheme.onSurface
-    val coverHeight = if (ranked) BrowseRankCoverHeight else compactCoverHeight ?: BrowseListCoverHeight
+    val coverHeight = compactCoverHeight ?: if (ranked) BrowseRankCoverHeight else BrowseListCoverHeight
     val coverFrame = when {
-        ranked -> BrowseRankCoverFrame
         compactCoverHeight != null -> Modifier.size(coverHeight * (2f / 3f), coverHeight)
+        ranked -> BrowseRankCoverFrame
         else -> BrowseListCoverFrame
     }
     Row(Modifier.fillMaxWidth().padding(vertical = if (ranked) 6.dp else 0.dp).clearAndSetSemantics {},
@@ -1875,7 +1901,8 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     alignedSources: List<Manga> = emptyList(), tagSearch: Boolean = false,
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "",
-    modifier: Modifier = Modifier, previewSelection: Boolean? = null, onOpen: () -> Unit) {
+    modifier: Modifier = Modifier, previewSelection: Boolean? = null,
+    compactLandscape: Boolean = false, onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
     val interaction = remember { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
@@ -1891,8 +1918,10 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
             })
         .motionPress(interaction, pressedScale = if (desktop) .996f else .985f)
     val secondary = browseNoteColor()
+    val coverHeight = if (compactLandscape) 60.dp else SearchResultCoverHeight
+    val coverFrame = if (compactLandscape) Modifier.size(42.dp, coverHeight) else SearchResultCoverFrame
     val cover: @Composable () -> Unit = {
-        MangaCover(manga, repository, SearchResultCoverFrame.mangaSharedCover(manga.id, placement)
+        MangaCover(manga, repository, coverFrame.mangaSharedCover(manga.id, placement)
             .mangaCoverCard(if (desktop) 5.dp else 8.dp, shadowRadius = if (desktop) 3.dp else 6.dp))
     }
     if (desktop) {
@@ -1939,13 +1968,14 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         }
         return
     }
-    Row(target.padding(horizontal = horizontalInset, vertical = 7.dp), verticalAlignment = Alignment.Top) {
+    Row(target.padding(horizontal = horizontalInset, vertical = if (compactLandscape) 4.dp else 7.dp),
+        verticalAlignment = Alignment.Top) {
         cover()
-        Column(Modifier.weight(1f).heightIn(min = SearchResultCoverHeight).padding(start = 13.dp,
+        Column(Modifier.weight(1f).heightIn(min = coverHeight).padding(start = if (compactLandscape) 9.dp else 13.dp,
             end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp),
             verticalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(manga.title, style = browseTitleStyle(16.sp, 21.sp),
+                Text(manga.title, style = if (compactLandscape) browseTitleStyle(14.sp, 19.sp) else browseTitleStyle(16.sp, 21.sp),
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (manga.authors.isNotEmpty()) Text(manga.authors.take(2).joinToString(" / "),
                     style = MaterialTheme.typography.bodySmall, color = secondary,
@@ -2286,7 +2316,7 @@ private fun DiscoveryRefresh(state: BrowseState, onRefresh: () -> Unit, active: 
 @Composable
 private fun RankRow(manga: Manga, repository: MangaRepository, period: RankPeriod, listKey: String, rankGutter: Dp,
     modifier: Modifier = Modifier, showProvider: Boolean = true, indexed: Boolean = false,
-    onRatings: () -> Unit, onClick: () -> Unit) {
+    compactCoverHeight: Dp? = null, onRatings: () -> Unit, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
     val colors = MaterialTheme.colorScheme
@@ -2318,7 +2348,7 @@ private fun RankRow(manga: Manga, repository: MangaRepository, period: RankPerio
             onClick()
         })
         .motionPress(interaction, pressedScale = .985f)
-        .padding(vertical = 6.dp), verticalAlignment = Alignment.Top) {
+        .padding(vertical = if (compactCoverHeight == null) 6.dp else 4.dp), verticalAlignment = Alignment.Top) {
         val note = browseNoteColor()
         val rank = manga.rank
         val ordinalInk = if (rank != null && rank in 1..3 && !LocalPlatformAccessibilityPreferences.current.increaseContrast)
@@ -2326,13 +2356,17 @@ private fun RankRow(manga: Manga, repository: MangaRepository, period: RankPerio
         Text(rank?.toString()?.padStart(2, '0') ?: "—", style = browseRankStyle(), color = ordinalInk,
             textAlign = TextAlign.End, maxLines = 1, softWrap = false,
             modifier = Modifier.width(rankGutter).padding(end = 8.dp).alignByBaseline())
-        MangaCover(manga, repository, BrowseRankCoverFrame
+        val coverFrame = if (compactCoverHeight == null) BrowseRankCoverFrame
+            else Modifier.size(compactCoverHeight * (2f / 3f), compactCoverHeight)
+        MangaCover(manga, repository, coverFrame
             .mangaSharedCover(manga.id, "ranking-$listKey").mangaCoverCard(9.dp, shadowRadius = 7.dp))
-        Column(Modifier.weight(1f).alignByBaseline().padding(start = 14.dp,
-                end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp).heightIn(min = BrowseRankCoverHeight),
+        Column(Modifier.weight(1f).alignByBaseline().padding(start = if (compactCoverHeight == null) 14.dp else 9.dp,
+                end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp)
+            .heightIn(min = compactCoverHeight ?: BrowseRankCoverHeight),
             verticalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(manga.title, style = browseTitleStyle(17.sp, 23.sp), color = colors.onSurface,
+                Text(manga.title, style = if (compactCoverHeight == null) browseTitleStyle(17.sp, 23.sp)
+                    else browseTitleStyle(15.sp, 20.sp), color = colors.onSurface,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (manga.authors.isNotEmpty()) Text(manga.authors.take(2).joinToString(" / "),
                     style = MaterialTheme.typography.bodySmall, color = note, maxLines = 1, overflow = TextOverflow.Ellipsis)

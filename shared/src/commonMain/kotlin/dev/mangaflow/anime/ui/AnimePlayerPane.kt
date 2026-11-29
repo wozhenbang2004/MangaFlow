@@ -181,7 +181,10 @@ internal fun AnimePlayerPane(
     }.value
     val fillVideo = fullscreen || playback.inPictureInPicture
     val desktop = platformKind == PlatformKind.DESKTOP
-    val headerOverVideo = fillVideo || desktop
+    val playerWindow = LocalMangaWindow.current
+    val compactVideoWorkspace = platformKind == PlatformKind.ANDROID &&
+        isCompactLandscapeViewport(playerWindow.width, playerWindow.height)
+    val headerOverVideo = fillVideo || desktop || compactVideoWorkspace
     val detail = state.detail
     val activeId = state.selectedEpisodeId ?: playback.episodeId
     val activeEpisode = remember(detail?.episodes, activeId) { detail?.episodes?.firstOrNull { it.id == activeId } }
@@ -575,7 +578,7 @@ internal fun AnimePlayerPane(
         keepScreenOn = state.resolving || playback.playWhenReady &&
             playback.phase in listOf(AnimePlayerPhase.OPENING, AnimePlayerPhase.READY),
         controlsVisible = !fillVideo || showChrome || panelPresent || obscured,
-        lightChrome = !fillVideo && colors.background.luminance() > .5f,
+        lightChrome = !headerOverVideo && colors.background.luminance() > .5f,
     )
     val videoColors = colors.copy(
         background = Color(0xFF101014), surface = Color(0xFF1C1D23),
@@ -972,9 +975,9 @@ internal fun AnimePlayerPane(
                     .motionInputGate(active && headerInteractive && !obscured && !settingsPresent && !watchPanelPresent)
                     .onFocusChanged { headerFocused = it.hasFocus }.focusGroup()
                     .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                    .padding(horizontal = 8.dp, vertical = if (compactVideoWorkspace) 2.dp else 5.dp)
                 Row(headerShell, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    AnimePlaybackSurface(headerBackdrop, Modifier.weight(1f, fill = false).widthIn(max = 440.dp)
+                    AnimePlaybackSurface(headerBackdrop, Modifier.weight(1f, fill = false).widthIn(max = if (compactVideoWorkspace) 348.dp else 440.dp)
                         .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
                         overVideo = headerOverVideo) {
                         Row(Modifier.heightIn(min = 46.dp).padding(start = 2.dp, end = 14.dp),
@@ -992,7 +995,8 @@ internal fun AnimePlayerPane(
                                 AnimeGlassIcon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                             }
                             Column(Modifier.weight(1f, fill = false).padding(vertical = 3.dp)) {
-                                AnimeGlassLabel(subject?.title ?: "播放", style = MaterialTheme.typography.titleMedium.copy(
+                                AnimeGlassLabel(subject?.title ?: "播放", style = (if (compactVideoWorkspace)
+                                    MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium).copy(
                                     fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontWeight = FontWeight.SemiBold),
                                     modifier = Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val caption = listOfNotNull(episode?.let(::animeEpisodeLabel),
@@ -1066,7 +1070,9 @@ internal fun AnimePlayerPane(
                     .motionInputGate(active && showChrome && !locked && !obscured && !settingsPresent && !watchPanelPresent)
                     .onFocusChanged { transportFocused = it.hasFocus }.focusGroup()
                     .then(if (fillVideo) Modifier.windowInsetsPadding(
-                        safeInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)) else Modifier)
+                        safeInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                        else if (compactVideoWorkspace) Modifier.windowInsetsPadding(safeInsets.only(WindowInsetsSides.Horizontal))
+                        else Modifier)
                     .padding(horizontal = if (desktop) 14.dp else 8.dp, vertical = if (desktop) 7.dp else 4.dp),
                     contentAlignment = Alignment.BottomCenter) {
                     val hasTimeline = canControl && playback.hasTimeline
@@ -1149,14 +1155,14 @@ internal fun AnimePlayerPane(
         }
         if (settingsPresent && !playback.inPictureInPicture) AnimePlaybackObservation(observations) { current ->
             AnimePlayerSettings(settingsVisible, AnimePlayerPanel.GENERAL, controller, state, current, backdrop,
-                artwork = artwork.takeIf { fillVideo }, overVideo = headerOverVideo,
+                artwork = artwork.takeIf { headerOverVideo }, overVideo = headerOverVideo,
                 pictureInPictureFullscreen = fullscreen.takeIf { active && !obscured },
                 onDismiss = { settingsVisible = false; interact() }, onClosed = { settingsPresent = false },
                 onPlayDownload = onPlayDownload, onSources = onSources,
                 onStorage = onStorage, readingsVisible = readingsVisible, onReadingsVisible = { readingsVisible = it })
         }
         if (watchPanelPresent && !playback.inPictureInPicture) AnimePlaybackPanel(watchPanelOpen, headerOverVideo,
-            artwork.takeIf { fillVideo }, onDismiss = { watchPanelOpen = false; interact() }, onClosed = {
+            artwork.takeIf { headerOverVideo }, onDismiss = { watchPanelOpen = false; interact() }, onClosed = {
                 val wasPresent = watchPanelPresent
                 watchPanelPresent = false
                 val catalogue = detail?.episodes.orEmpty()
@@ -1180,7 +1186,7 @@ internal fun AnimePlayerPane(
                 active = active && watchPanelOpen && !obscured, rail = desktop,
                 modifier = Modifier.fillMaxWidth().height(LocalMangaWindow.current.height)
                     .semantics { paneTitle = "选集与本集评论" },
-                onClose = { watchPanelOpen = false; interact() })
+                onClose = { watchPanelOpen = false; interact() }, shortPanel = compactVideoWorkspace)
         }
     }
 }
@@ -1243,7 +1249,7 @@ private fun AnimeWatchingPane(
     state: AnimeScreenState, episode: AnimeEpisode?, sourceName: String?, controller: AnimeController, backdrop: HazeState,
     tab: Int, onTabChange: (Int) -> Unit, episodeListState: SaveableStateHolder,
     onEpisode: (AnimeEpisode) -> Unit, onSources: (AnimeEpisode) -> Unit, active: Boolean,
-    rail: Boolean, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null,
+    rail: Boolean, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null, shortPanel: Boolean = false,
 ) {
     val detail = state.detail
     val entry = remember(detail?.subject?.id, state.library) {
@@ -1260,8 +1266,8 @@ private fun AnimeWatchingPane(
                 Box(Modifier.weight(1f)) {
                     MotionTabs(tab, tabs, onSelect = onTabChange,
                         modifier = Modifier.widthIn(max = 208.dp).fillMaxWidth(),
-                        controlHeight = 46.dp, treatment = MotionTabTreatment.Underline,
-                        fontSize = 15.sp, selectedFontWeight = FontWeight.SemiBold,
+                        controlHeight = if (shortPanel) 44.dp else 46.dp, treatment = MotionTabTreatment.Underline,
+                        fontSize = if (shortPanel) 13.sp else 15.sp, selectedFontWeight = FontWeight.SemiBold,
                         unselectedFontWeight = FontWeight.Normal, indicator = colors.primary,
                         tooltips = listOf("选集", "本集评论"))
                 }
@@ -1292,7 +1298,8 @@ private fun AnimeWatchingPane(
                 if (item == 0) AnimePlayerEpisodes(detail?.episodes.orEmpty(), episode?.id,
                     entry?.completedEpisodeIds.orEmpty(), onEpisode, episodeProgress = state.episodeProgress,
                     episodeAvailability = { controller.episodeAvailability(it, state) },
-                    onSources = onSources, active = paneActive, desktopRail = rail, modifier = Modifier.fillMaxSize())
+                    onSources = onSources, active = paneActive, desktopRail = rail, modifier = Modifier.fillMaxSize(),
+                    collapseControls = shortPanel)
                 else if (episode != null) {
                     val focusedDetail = detail?.takeIf { it.subject.id == episode.subjectId }
                     val reference = focusedDetail?.let { shown ->
@@ -1747,7 +1754,7 @@ private fun AnimePlayerEpisodes(
     onEpisode: (AnimeEpisode) -> Unit, episodeProgress: Map<String, AnimeWatchProgress>,
     episodeAvailability: (String) -> AnimeEpisodeAvailability,
     onSources: (AnimeEpisode) -> Unit,
-    active: Boolean, desktopRail: Boolean, modifier: Modifier = Modifier,
+    active: Boolean, desktopRail: Boolean, modifier: Modifier = Modifier, collapseControls: Boolean = false,
 ) {
     val subjectId = episodes.firstOrNull()?.subjectId
     var group by rememberSaveable(subjectId) { mutableIntStateOf(0) }
@@ -1785,11 +1792,16 @@ private fun AnimePlayerEpisodes(
             animeEpisodeLabel(it).contains(term, ignoreCase = true) || it.title.contains(term, ignoreCase = true)
         }
     }
+    val hasGroup = main.isNotEmpty() && extra.isNotEmpty()
+    val hasRange = term.isBlank() && ranges.size > 1
+    val hasFilterControls = hasGroup || searchVisible || hasRange
     LaunchedEffect(currentId, shown, lastScrolledEpisodeId) {
         if (currentId == lastScrolledEpisodeId) return@LaunchedEffect
         val index = shown.indexOfFirst { it.id == currentId }
         if (index >= 0) {
-            if (scroll.layoutInfo.visibleItemsInfo.none { it.key == currentId }) scroll.scrollToItem(index)
+            if (scroll.layoutInfo.visibleItemsInfo.none { it.key == currentId }) {
+                scroll.scrollToItem(index + if (collapseControls && hasFilterControls) 1 else 0)
+            }
             lastScrolledEpisodeId = currentId
         }
     }
@@ -1819,6 +1831,7 @@ private fun AnimePlayerEpisodes(
                 MotionIconButton(onClick = {
                     searchVisible = !searchVisible
                     if (!searchVisible) query = ""
+                    if (collapseControls && searchVisible) scroll.requestScrollToItem(0)
                 }, modifier = Modifier.size(44.dp), tooltip = searchLabel) {
                     Icon(if (searchVisible) Icons.Outlined.Close else Icons.Outlined.Search, searchLabel, Modifier.size(19.dp))
                 }
@@ -1828,27 +1841,30 @@ private fun AnimePlayerEpisodes(
                 }
             }
         }
-        if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedGroup, listOf("正片", "特别篇等"),
-            onSelect = { group = it }, modifier = Modifier.padding(horizontal = panelPadding).widthIn(max = 280.dp).fillMaxWidth(),
-            controlHeight = 44.dp, compact = true, treatment = MotionTabTreatment.Soft)
-        if (searchVisible) AnimeTextField(query, { query = it }, "集号或标题",
-            Modifier.padding(horizontal = panelPadding, vertical = 4.dp))
-        if (term.isBlank() && ranges.size > 1) {
-            val displayOrder = if (reversed) ranges.indices.reversed() else ranges.indices
-            AnimeChoiceStrip(displayOrder.map { index ->
-                val range = ranges[index]
-                val first = range.first().number
-                val last = range.last().number
-                when {
-                    first <= 0 || last <= 0 || !first.isFinite() || !last.isFinite() || first > last -> "第 ${index + 1} 组"
-                    first == last -> animeEpisodeNumber(first)
-                    else -> "${animeEpisodeNumber(first)}–${animeEpisodeNumber(last)}"
-                }
-            }, displayOrder.indexOf(shownRange), onSelect = { index ->
-                rangeChoice = displayOrder.elementAt(index)
-                scroll.requestScrollToItem(0)
-            }, modifier = Modifier.padding(horizontal = panelPadding, vertical = 4.dp), active = active)
+        val filterControls: @Composable () -> Unit = {
+            if (hasGroup) MotionTabs(selectedGroup, listOf("正片", "特别篇等"),
+                onSelect = { group = it }, modifier = Modifier.padding(horizontal = panelPadding).widthIn(max = 280.dp).fillMaxWidth(),
+                controlHeight = 44.dp, compact = true, treatment = MotionTabTreatment.Soft)
+            if (searchVisible) AnimeTextField(query, { query = it }, "集号或标题",
+                Modifier.padding(horizontal = panelPadding, vertical = 4.dp))
+            if (hasRange) {
+                val displayOrder = if (reversed) ranges.indices.reversed() else ranges.indices
+                AnimeChoiceStrip(displayOrder.map { index ->
+                    val range = ranges[index]
+                    val first = range.first().number
+                    val last = range.last().number
+                    when {
+                        first <= 0 || last <= 0 || !first.isFinite() || !last.isFinite() || first > last -> "第 ${index + 1} 组"
+                        first == last -> animeEpisodeNumber(first)
+                        else -> "${animeEpisodeNumber(first)}–${animeEpisodeNumber(last)}"
+                    }
+                }, displayOrder.indexOf(shownRange), onSelect = { index ->
+                    rangeChoice = displayOrder.elementAt(index)
+                    scroll.requestScrollToItem(0)
+                }, modifier = Modifier.padding(horizontal = panelPadding, vertical = 4.dp), active = active)
+            }
         }
+        if (!collapseControls) filterControls()
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val columns = if (desktopRail) 1 else animeEpisodeGridColumns(maxWidth - panelPadding * 2, fontScale)
             LazyVerticalGrid(GridCells.Fixed(columns),
@@ -1856,6 +1872,9 @@ private fun AnimePlayerEpisodes(
                 contentPadding = PaddingValues(start = panelPadding, end = panelPadding, top = 4.dp, bottom = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(if (desktopRail) 3.dp else 8.dp)) {
+                if (collapseControls && hasFilterControls) item(key = "episode-filters", span = { GridItemSpan(maxLineSpan) }) {
+                    Column(Modifier.fillMaxWidth()) { filterControls() }
+                }
                 if (shown.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                     AnimeMessage(if (term.isBlank()) "暂无集数" else "没有匹配的集数",
                         action = if (term.isNotBlank()) "清除查找" else null, onAction = { query = "" })

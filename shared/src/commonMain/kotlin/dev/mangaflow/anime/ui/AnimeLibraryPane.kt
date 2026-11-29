@@ -231,15 +231,19 @@ internal fun AnimeLibrary(
     }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val split = platformKind == PlatformKind.DESKTOP && !state.libraryReadUnavailable &&
-            maxWidth >= 825.dp * scale && maxHeight >= 385.dp * scale
-        val previewWidth = (minOf(maxWidth, 1400.dp) * .43f).coerceIn(330.dp, 516.dp * scale)
+        val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
+        val compactSplit = animeCompactControlRail(maxWidth, (maxHeight - safeBottom).coerceAtLeast(0.dp)) &&
+            maxWidth >= 536.dp + 100.dp * (scale - 1f)
+        val desktopSplit = platformKind == PlatformKind.DESKTOP && maxWidth >= 825.dp * scale && maxHeight >= 385.dp * scale
+        val split = !state.libraryReadUnavailable && (compactSplit || desktopSplit)
+        val previewWidth = if (compactSplit) (maxWidth * .42f).coerceIn(228.dp, 328.dp)
+            else (minOf(maxWidth, 1400.dp) * .43f).coerceIn(330.dp, 516.dp * scale)
         val preview = if (split) entries.firstOrNull { it.subject.id == viewState.previewId } ?: continuation ?: entries.firstOrNull() else null
         val historyByWork = if (preview == null) emptyMap() else remember(state.episodeProgress) {
             state.episodeProgress.values.groupBy { it.subjectId }
         }
         Row(Modifier.widthIn(max = if (preview != null) 1400.dp else MangaLayout.ListWidth).fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(if (preview != null) 20.dp else 0.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(if (preview == null) 0.dp else if (compactSplit) 10.dp else 20.dp)) {
         Column(Modifier.weight(1f).fillMaxHeight()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -371,7 +375,7 @@ internal fun AnimeLibrary(
                                 AnimeLibraryWorkRow(entry, action,
                                     onOpen = { if (split) viewState.previewId = entry.subject.id else activate() },
                                     onActivate = activate.takeIf { split },
-                                    onHistory = if (historyRecord != null) {
+                                    onHistory = if (historyRecord != null && !compactSplit) {
                                         { historyId = entry.subject.id }
                                     } else null,
                                     onManage = { entryPresent = true; selectedId = entry.subject.id },
@@ -399,7 +403,7 @@ internal fun AnimeLibrary(
             }
             val canResume = record != null && playback != AnimeHistoryPlayback.UNAVAILABLE
             val records = historyByWork[preview.subject.id].takeUnless { preview.subject.id in pendingHistory }.orEmpty()
-            AnimeDesktopLibraryPreview(preview, records, state.episodeProgress, state.detail, contentActive,
+            AnimeLibraryPreview(preview, records, state.episodeProgress, state.detail, contentActive,
                 actionLabel = if (canResume) playback?.label ?: animeContinuationLabel(preview, controller.continuationEpisode(preview.subject.id)) else null,
                 onPlay = {
                     if (contentActive && record != null) {
@@ -407,8 +411,9 @@ internal fun AnimeLibrary(
                     }
                 }, onOpen = { onOpen(preview.subject) },
                 onEpisode = { playHistoryEpisode(preview, it) },
-                modifier = Modifier.width(previewWidth)
-                    .fillMaxHeight().padding(end = 18.dp))
+                modifier = Modifier.width(previewWidth).fillMaxHeight()
+                    .padding(end = if (compactSplit) 8.dp else 18.dp, bottom = if (compactSplit) safeBottom else 0.dp),
+                compact = compactSplit)
         }
         }
         MangaSnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp)

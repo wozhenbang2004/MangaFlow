@@ -124,8 +124,12 @@ internal fun DownloadBookRow(
     val manga = entries.first().manga
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val coverFrame = if (inspectMode) Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
-        else Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
+    val touchDirectory = inspectMode && !desktop
+    val coverFrame = when {
+        touchDirectory -> Modifier.size(32.dp, 44.dp).mangaCoverCard(5.dp, shadowRadius = 2.dp)
+        inspectMode -> Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
+        else -> Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
+    }
     val chosen = if (managing) selected else expanded
     val directoryRow = if (!inspectMode) Modifier else Modifier.clip(RoundedCornerShape(9.dp))
         .then(if (chosen) Modifier.background(colors.primary.copy(alpha = .105f)) else Modifier)
@@ -142,7 +146,8 @@ internal fun DownloadBookRow(
             onClick = if (managing) onSelect else if (inspectMode) onExpand else onRead,
             onDoubleClick = if (inspectMode && !managing) onRead else null,
             onLongClickLabel = "管理这部作品的下载", onLongClick = onManage,
-        ).motionPress(interaction, pressedScale = .99f).padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = 8.dp),
+        ).motionPress(interaction, pressedScale = .99f).heightIn(min = 48.dp)
+            .padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = if (touchDirectory) 4.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             if (manga.sourceUrl == LOCAL_SOURCE_URL) {
                 AsyncImage(manga.coverUrl, null, contentScale = ContentScale.Crop,
@@ -152,10 +157,11 @@ internal fun DownloadBookRow(
                 MangaCover(manga, repository, coverFrame,
                     scale = ContentScale.Crop)
             }
-            Spacer(Modifier.width(13.dp))
+            Spacer(Modifier.width(if (touchDirectory) 8.dp else 13.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontSize = if (inspectMode) 15.sp else 17.sp,
-                    lineHeight = if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
+                Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
+                    fontSize = if (touchDirectory) 14.sp else if (inspectMode) 15.sp else 17.sp,
+                    lineHeight = if (touchDirectory) 19.sp else if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (inspectMode) {
                     val complete = entries.count { it.status == DownloadStatus.COMPLETED }

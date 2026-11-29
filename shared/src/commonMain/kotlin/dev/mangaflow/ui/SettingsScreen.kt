@@ -1045,9 +1045,26 @@ private fun WebDavBackupDialog(
     }
     val colors = MaterialTheme.colorScheme
     val dismissStep = { if (pendingUpload != null) pendingUpload = null else onDismiss() }
+    val appWindow = LocalMangaWindow.current
+    val androidLandscape = platformKind == PlatformKind.ANDROID && appWindow.width > appWindow.height * 1.10f
+    val connectionActions: @Composable () -> Unit = {
+        CopyShelfReveal(editing) {
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (config.configured) MotionIconButton(onClick = onClear, enabled = active,
+                    modifier = Modifier.size(44.dp), tooltip = "清除本机连接配置，保留远端备份") {
+                    Icon(Icons.Outlined.DeleteOutline, "清除本机连接配置，保留远端备份", Modifier.size(18.dp), tint = colors.error)
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { if (config.configured) resetDraft() else onDismiss() }, enabled = active) { Text("取消") }
+                Button(onClick = { savingRequested = true; onSave(draft()) }, enabled = enabled,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)) { Text("保存连接") }
+            }
+        }
+    }
     MotionDialog(visible = visible, onDismissRequest = dismissStep, onClosed = onClosed, maximumWidth = 520.dp) {
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp).imePadding()) {
             val height = minOf(maxHeight, LocalMangaWindow.current.height * .88f, 680.dp)
+            val actionsScrollWithForm = androidLandscape && height < 240.dp
             ReadingBackupPanel(backdrop, Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 16.dp, vertical = 8.dp)) dialogBody@{
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1157,19 +1174,9 @@ private fun WebDavBackupDialog(
                         Text(if (connectionOnly) "成人阅读进度使用此目录中的独立文件。"
                             else "书架、阅读位置与偏好；不含账号、缓存和漫画文件。手动备份，不自动双向同步。",
                             style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        if (actionsScrollWithForm) connectionActions()
                     }
-                    CopyShelfReveal(editing) {
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (config.configured) MotionIconButton(onClick = onClear, enabled = active,
-                                modifier = Modifier.size(44.dp), tooltip = "清除本机连接配置，保留远端备份") {
-                                Icon(Icons.Outlined.DeleteOutline, "清除本机连接配置，保留远端备份", Modifier.size(18.dp), tint = colors.error)
-                            }
-                            Spacer(Modifier.weight(1f))
-                            TextButton(onClick = { if (config.configured) resetDraft() else onDismiss() }, enabled = active) { Text("取消") }
-                            Button(onClick = { savingRequested = true; onSave(draft()) }, enabled = enabled,
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)) { Text("保存连接") }
-                        }
-                    }
+                    if (!actionsScrollWithForm) connectionActions()
                 }
             }
         }

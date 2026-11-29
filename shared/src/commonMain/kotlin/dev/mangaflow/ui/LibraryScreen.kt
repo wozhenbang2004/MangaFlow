@@ -32,6 +32,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
@@ -47,6 +48,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -437,9 +439,18 @@ fun LibraryScreen(
     val shelfWidth = (maxWidth - 140.dp).coerceAtMost((if (adultProfile) 284 else 196).dp).coerceAtLeast(112.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     val historyFontScale = density.fontScale.coerceAtLeast(1f)
-    val phoneHistory = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.20f &&
-        maxWidth >= 548.dp + 118.dp * (historyFontScale - 1f) &&
-        maxHeight - headerPadding - bottomInset >= 174.dp + 35.dp * (historyFontScale - 1f)
+    val phoneLandscape = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.08f
+    val shelfRoom = maxHeight - headerPadding - bottomInset
+    val phoneHistory = phoneLandscape && maxWidth >= 490.dp + 96.dp * (historyFontScale - 1f) &&
+        shelfRoom >= 138.dp + 34.dp * (historyFontScale - 1f)
+    val lastRead = visibleHistory.firstOrNull().takeIf {
+        phoneLandscape && shelfScope == UnifiedShelfScope.LOCAL && visibleFavorites.isNotEmpty() &&
+            shelfRoom >= 146.dp + 36.dp * (historyFontScale - 1f)
+    }
+    val resumeLane = if (lastRead == null) null else MangaLayout.landscapeLeadingWidth(
+        maxWidth, leadingMin = 166.dp + 44.dp * (historyFontScale - 1f),
+        mainMin = 294.dp + 58.dp * (historyFontScale - 1f), leadingMax = 300.dp, fraction = .32f,
+    )
     val splitHistory = visibleHistory.isNotEmpty() && (phoneHistory ||
         desktop && maxWidth >= 720.dp * historyFontScale && maxHeight - headerPadding > 300.dp)
     val warmCovers = active && libraryReady && ordinaryCovers &&
@@ -520,7 +531,20 @@ fun LibraryScreen(
                         }
                     }
                 } else {
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxSize().padding(top = if (resumeLane != null) headerPadding else 0.dp)) {
+                    if (resumeLane != null && lastRead != null) {
+                        Column(Modifier.width(resumeLane).fillMaxHeight()
+                            .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = bottomInset + 6.dp)
+                            .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("接着读", style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.semantics { heading() })
+                            ReadingWorkLead(lastRead, repository, active && !showHistory, onContinue, onDetails,
+                                prominent = true, compact = true,
+                                onHistory = { if (active && !showHistory) chapterHistoryManga = lastRead.manga })
+                        }
+                    }
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                         val shelfInset = if (desktop) maxOf((maxWidth - 1360.dp) / 2f, when {
                             maxWidth >= 900.dp -> 32.dp
@@ -555,12 +579,13 @@ fun LibraryScreen(
                             state = favoritesPosition,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(start = shelfInset, end = shelfInset,
-                                top = headerPadding + if (desktop) 16.dp else 8.dp, bottom = 32.dp + bottomInset),
+                                top = if (resumeLane != null) 4.dp else headerPadding + if (desktop) 16.dp else 8.dp,
+                                bottom = 32.dp + bottomInset),
                             horizontalArrangement = Arrangement.spacedBy(gap),
                             verticalArrangement = Arrangement.spacedBy(if (desktop) 14.dp else 8.dp),
                         ) {
                             val recent = visibleHistory.take(if (desktop) 3 else 1)
-                            if (shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
+                            if (resumeLane == null && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -862,6 +887,7 @@ fun LibraryScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

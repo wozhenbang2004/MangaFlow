@@ -176,7 +176,7 @@ internal fun GalWorkDetailLayout(
             val startInset = padding.calculateStartPadding(direction)
             val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
             val usableHeight = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
-            val landscape = usableWidth >= 480.dp && usableHeight >= 160.dp && usableWidth >= usableHeight * 1.15f
+            val landscape = usableWidth >= 480.dp && usableHeight > 0.dp && usableWidth >= usableHeight * 1.15f
             val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(usableWidth, usableHeight)
             val short = usableHeight < 340.dp
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)

@@ -855,7 +855,8 @@ private fun AnimeWorkspaceContent(
                     val shownDetail = shownState?.detail
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
                     AnimeHeaderViewport(header = {
-                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        BoxWithConstraints(Modifier.fillMaxWidth()
+                            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
                             val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
                             val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
                             val cataloguePage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue
@@ -963,12 +964,15 @@ private fun AnimeWorkspaceContent(
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding())
                                     AnimeWorkspacePane.DIRECTORY -> Box(Modifier.fillMaxSize()
+                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
                                         .padding(top = headerInset).mangaHazeSource(backdrop)) {
                                         AnimeSourceBrowsePane(controller, backdrop, discoveryScrolls,
                                             columns = state.discoveryColumns, active = paneActive,
                                             onChooseTitle = ::chooseReference, contentBottomPadding = 24.dp)
                                     }
-                                    AnimeWorkspacePane.LIBRARY -> Box(Modifier.fillMaxSize().padding(top = headerInset)) {
+                                    AnimeWorkspacePane.LIBRARY -> Box(Modifier.fillMaxSize()
+                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
+                                        .padding(top = headerInset)) {
                                         AnimeLibrary(state,
                                             if (libraryViewState.filter == 2) historyScroll else libraryScroll, controller, backdrop,
                                             onOpen = ::open, onResume = ::resume,
@@ -980,7 +984,8 @@ private fun AnimeWorkspaceContent(
                                 }
                             }
                         } else if (shownState != null && shownDetail != null) {
-                            Box(Modifier.fillMaxSize()) {
+                            Box(Modifier.fillMaxSize()
+                                .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
                                 detailState.SaveableStateProvider(shown.key) {
                                     AnimeDetailPane(shownDetail, shownState, controller, backdrop,
                                         remember(shownDetail.subject.id) {
@@ -994,7 +999,9 @@ private fun AnimeWorkspaceContent(
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
                                 }
                             }
-                        } else Box(Modifier.fillMaxSize().padding(top = headerInset)) {
+                        } else Box(Modifier.fillMaxSize()
+                            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
+                            .padding(top = headerInset)) {
                             AnimeMessage(if (state.detailLoading) "正在载入番剧" else "番剧详情未取得",
                                 state.detailError ?: openingSubject?.title ?: openingReference?.title,
                                 action = if (state.detailLoading) null else "重试",
@@ -1048,7 +1055,7 @@ private fun AnimeWorkspaceContent(
                 collapsedTriggerInk = AnimeStageInk.takeIf { discoveryScene },
                 showEmptyResults = true, focusInputOnExpand = focusSearchInput,
                 modifier = Modifier.fillMaxSize()
-                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(vertical = 2.dp)) { height, inputActive ->
                 val keyboard = LocalSoftwareKeyboardController.current
                 val focus = LocalFocusManager.current
@@ -1110,10 +1117,12 @@ private fun AnimeWorkspaceContent(
                     }, onMore = controller::loadMoreCatalog)
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = height)) {
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val twoColumns = desktop && maxWidth >= 720.dp * searchScale && height >= 246.dp * searchScale
+                val shortResults = animeCompactControlRail(maxWidth, maxHeight) &&
+                    maxWidth >= 536.dp + 112.dp * (searchScale - 1f)
+                val twoColumns = shortResults || desktop && maxWidth >= 720.dp * searchScale && height >= 246.dp * searchScale
                 val previousColumns = remember(searchScroll, search.query) { mutableStateOf(twoColumns) }
                 val anchor = remember(twoColumns, searchScroll, search.query) {
-                    if (!desktop || !ownsResults || previousColumns.value == twoColumns) null else {
+                    if (!ownsResults || previousColumns.value == twoColumns) null else {
                         val first = searchScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.index == searchScroll.firstVisibleItemIndex }
                         val index = search.groups.indexOfFirst { it.key == first?.key }
                         if (index < 0) null else {
@@ -1131,7 +1140,7 @@ private fun AnimeWorkspaceContent(
                     .fillMaxWidth().heightIn(max = height).motionInputGate(inputActive)
                     .then(if (desktop) Modifier else Modifier.bottomPullLoad(searchPull)),
                     state = searchScroll, userScrollEnabled = inputActive,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = if (shortResults) 4.dp else 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     browseCandidate?.let { candidate -> item(key = "source-association") {
                         AnimeSectionTitle("选择对应番剧", candidate.title + " · " +
@@ -1157,7 +1166,7 @@ private fun AnimeWorkspaceContent(
                         else -> animeSearchResults(search, controller, matchingReference, inputActive,
                             onOpenGroup = { openSearchResult(it) }, onManage = ::showWorkActions,
                             onShowSources = { releaseSearchInput(); searchProgressVisible = true }, pull = searchPull,
-                            twoColumns = twoColumns)
+                            twoColumns = twoColumns, compact = shortResults)
                     }
                 }
                 if (desktop) Box(Modifier.matchParentSize()) {

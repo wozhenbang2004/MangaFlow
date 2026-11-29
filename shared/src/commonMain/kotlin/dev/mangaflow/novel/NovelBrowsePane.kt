@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,11 +49,15 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ButtonDefaults
@@ -88,6 +93,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.InputMode
@@ -98,7 +104,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -107,6 +115,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
@@ -133,6 +142,7 @@ import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.ExpandingSearchBar
 import dev.mangaflow.ui.FeaturedCoverColors
 import dev.mangaflow.ui.GlassSurfaceRole
+import dev.mangaflow.ui.HeaderGlassSurface
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
@@ -142,13 +152,13 @@ import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
-import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.mangaCoverCard
-import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
@@ -163,13 +173,19 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 
 internal fun isCompactNovelLandscape(width: Dp, usableHeight: Dp): Boolean =
-    platformKind == PlatformKind.ANDROID && width in 500.dp..920.dp &&
-        isCompactLandscapeViewport(width, usableHeight)
+    platformKind == PlatformKind.ANDROID && width in 400.dp..920.dp &&
+        usableHeight < 420.dp && isNovelLandscapeWorkspace(width, usableHeight, 1f)
 
-internal fun isNovelLandscapeWorkspace(width: Dp, height: Dp, fontScale: Float): Boolean =
-    (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP) &&
-        height > 0.dp && width >= height * 1.22f &&
-        width >= 512.dp + 94.dp * (fontScale - 1f).coerceAtLeast(0f)
+internal fun isNovelLandscapeWorkspace(width: Dp, height: Dp, fontScale: Float): Boolean {
+    if (height <= 0.dp) return false
+    val android = platformKind == PlatformKind.ANDROID
+    val fontAllowance = (fontScale - 1f).coerceAtLeast(0f)
+    val minimumWidth = if (android) 400.dp + 44.dp * fontAllowance.coerceAtMost(1f)
+        else 512.dp + 94.dp * fontAllowance
+    return (android || platformKind == PlatformKind.DESKTOP) &&
+        width >= height * (if (android) 1.14f else 1.22f) &&
+        width >= minimumWidth
+}
 
 internal val NovelSceneGround = Color(0xFF151920)
 private val NovelSceneInk = Color(0xFFF7F6F3)
@@ -201,7 +217,9 @@ internal fun NovelLandscapeSceneTheme(enabled: Boolean, content: @Composable () 
     }
 }
 
-private fun novelCatalogueWidth(width: Dp): Dp = (width * .34f).coerceIn(174.dp, 430.dp)
+private fun novelCatalogueWidth(width: Dp): Dp =
+    if (platformKind == PlatformKind.ANDROID && width < 560.dp) (width * .31f).coerceIn(116.dp, 170.dp)
+    else (width * .34f).coerceIn(174.dp, 430.dp)
 
 private fun novelCatalogueColumns(width: Dp, layout: Int, scale: Float): Int =
     MangaLayout.columns(width, if (layout == 0) 3 else layout,
@@ -232,10 +250,17 @@ internal fun NovelWorkspaceHeader(
                 val tabFont = if (compactLandscape) 12.sp else 14.sp
                 val labelWidth = maxOf(48.dp, with(density) { (tabFont.value * 2f).sp.toDp() } + 16.dp)
                 val minimum = labelWidth * NovelTab.entries.size
+                val available = maxWidth
+                val scroll = rememberScrollState()
+                if (available < minimum) LaunchedEffect(tab, available, labelWidth) {
+                    val start = with(density) { (labelWidth * tab.ordinal).roundToPx() }
+                    val end = with(density) { (labelWidth * (tab.ordinal + 1) - available).roundToPx() }
+                    scroll.scrollTo(scroll.value.coerceIn(end.coerceAtMost(start).coerceAtLeast(0), start))
+                }
                 MotionTabs(
                     tab.ordinal, NovelTab.entries.map { it.label }, onSelect = { onTab(NovelTab.entries[it]) },
-                    modifier = if (maxWidth >= minimum) Modifier.fillMaxWidth()
-                        else Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).width(minimum),
+                    modifier = if (available >= minimum) Modifier.fillMaxWidth()
+                        else Modifier.fillMaxWidth().horizontalScroll(scroll).width(minimum),
                     treatment = MotionTabTreatment.Soft, selectionBackdrop = backdrop,
                     fontSize = tabFont, selectedFontWeight = FontWeight.SemiBold,
                     unselectedFontWeight = FontWeight.Normal,
@@ -291,6 +316,8 @@ internal fun NovelBrowsePane(
         sourceOptions.none { it.available && it.id in selectedSources }
     val desktop = platformKind == PlatformKind.DESKTOP
     val input = LocalInputModeManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
     val window = LocalMangaWindow.current
     var discoveryLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
     var updatesLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
@@ -303,9 +330,14 @@ internal fun NovelBrowsePane(
     }
     LaunchedEffect(Unit) { savedFeaturedFocus = null }
     val names = remember(sourceOptions) { sourceOptions.associate { it.id to it.label } }
+    val finishEditing: () -> Unit = {
+        keyboard?.hide()
+        focus.clearFocus(force = true)
+        editing = false
+    }
     fun openGroup(group: List<NovelBook>, returnFocus: String? = null) {
         val book = group.firstOrNull() ?: return
-        editing = false
+        finishEditing()
         savedFeaturedFocus = returnFocus
         onOpen(book, group)
     }
@@ -330,8 +362,14 @@ internal fun NovelBrowsePane(
         }) {
         val compactLandscape = isCompactNovelLandscape(maxWidth, maxHeight)
         val horizontalWorkspace = isNovelLandscapeWorkspace(maxWidth, maxHeight, window.fontScale)
-        PublishNovelArtworkVisibility(horizontalWorkspace && !editing && !searchPresent && !sourcesOpen,
-            onArtworkVisibility)
+        val inlineSearch = horizontalWorkspace && platformKind == PlatformKind.ANDROID
+        val showInlineSearch = inlineSearch && (editing || searchActive)
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        BackHandler(inlineSearch && editing && !imeVisible && !sourcesOpen) { finishEditing() }
+        PublishNovelArtworkVisibility(
+            horizontalWorkspace && !editing && !sourcesOpen && (if (inlineSearch) !imeVisible else !searchPresent),
+            onArtworkVisibility,
+        )
         val catalogueWidth = novelCatalogueWidth(maxWidth)
         val actualColumns = if (horizontalWorkspace)
             novelCatalogueColumns(catalogueWidth, layout, window.fontScale)
@@ -350,7 +388,11 @@ internal fun NovelBrowsePane(
         NovelLandscapeSceneTheme(horizontalWorkspace) {
             Column(Modifier.fillMaxSize().mangaHazeSource(backdrop)
                 .background(if (horizontalWorkspace) NovelSceneGround else Color.Transparent)) {
-                NovelWorkspaceHeader(
+                if (showInlineSearch) NovelLandscapeSearchHeader(query, onQuery,
+                    autoFocus = editing, active = !sourcesOpen, backdrop = backdrop,
+                    onSubmit = finishEditing, onClose = { finishEditing(); onQuery("") },
+                    sourceStatus = sourceStatus, sourceFailed = state.errors.isNotEmpty(), onSources = showSources)
+                else NovelWorkspaceHeader(
                     tab = tab, onTab = {
                         editing = false
                         onTab(it)
@@ -363,10 +405,12 @@ internal fun NovelBrowsePane(
                         if (!compactLandscape) layoutControl?.invoke()
                         NovelSourceControl(sourceStatus, state.errors.isNotEmpty(), showSources,
                             label = if (compactLandscape && layoutControl != null) "浏览选项" else "小说来源")
-                        Box(Modifier.size(44.dp))
+                        if (inlineSearch) MotionIconButton(onClick = { editing = true }, modifier = Modifier.size(44.dp),
+                            tooltip = "搜索轻小说") { Icon(Icons.Outlined.Search, "搜索轻小说", Modifier.size(20.dp)) }
+                        else Box(Modifier.size(44.dp))
                     },
                 )
-                if (!editing && !searchPresent && searchActive) Row(
+                if (!inlineSearch && !editing && !searchPresent && searchActive) Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -377,8 +421,8 @@ internal fun NovelBrowsePane(
                         Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(17.dp))
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth().motionInputGate(chromeReady)) {
-                    if (!editing || !searchActive) positions.SaveableStateProvider("main") {
+                Box(Modifier.weight(1f).fillMaxWidth().motionInputGate((inlineSearch || chromeReady) && !sourcesOpen)) {
+                    if (inlineSearch || !editing || !searchActive) positions.SaveableStateProvider("main") {
                         key(tab, resultQuery.trim(), selectedSources) {
                             NovelBrowseResults(state, names, searchActive, tab == NovelTab.POPULAR, layout,
                                 onOpen = { openGroup(it) }, onLoadMore = onLoadMore, onSources = showSources,
@@ -398,7 +442,7 @@ internal fun NovelBrowsePane(
                     }
                 }
             }
-            ExpandingSearchBar(
+            if (!inlineSearch) ExpandingSearchBar(
                 expanded = editing, query = query, active = !sourcesOpen,
                 backdrop = backdrop, onExpandedChange = { editing = it }, onPresenceChange = { searchPresent = it },
                 onForegroundState = { searchForeground = it }, onQuery = onQuery, onSearch = { editing = false },
@@ -434,6 +478,65 @@ internal fun NovelBrowsePane(
             ) { sourcesOpen = false }
         }
     }
+}
+
+@Composable
+private fun NovelLandscapeSearchHeader(
+    query: String,
+    onQuery: (String) -> Unit,
+    autoFocus: Boolean,
+    active: Boolean,
+    backdrop: HazeState,
+    onSubmit: () -> Unit,
+    onClose: () -> Unit,
+    sourceStatus: String?,
+    sourceFailed: Boolean,
+    onSources: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val requester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(autoFocus, active) {
+        if (autoFocus && active) {
+            withFrameNanos {}
+            if (requester.requestFocus()) keyboard?.show()
+        }
+    }
+    PageTitleHeader(
+        "搜索轻小说", backdrop, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            .motionInputGate(active),
+        navigation = {
+            MotionIconButton(onClose, Modifier.size(44.dp), tooltip = "退出搜索") {
+                Icon(Icons.Outlined.Close, "退出搜索", Modifier.size(19.dp))
+            }
+        },
+        summary = {
+            HeaderGlassSurface(backdrop, Modifier.fillMaxWidth(), quietShadow = true) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Search, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                    BasicTextField(query, { if (active) onQuery(it) }, enabled = active, singleLine = true,
+                        modifier = Modifier.weight(1f).focusRequester(requester).padding(horizontal = 8.dp)
+                            .semantics { contentDescription = "搜索轻小说" },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                        cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                        decorationBox = { input ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (query.isEmpty()) Text("搜索轻小说", color = colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
+                                input()
+                            }
+                        })
+                    if (query.isNotEmpty()) MotionIconButton({ onQuery("") }, Modifier.size(44.dp), tooltip = "清空搜索") {
+                        Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(16.dp))
+                    } else Spacer(Modifier.width(44.dp))
+                }
+            }
+        },
+        actions = { NovelSourceControl(sourceStatus, sourceFailed, onSources) },
+    )
 }
 
 @Composable
@@ -821,7 +924,10 @@ private fun NovelSelectedWork(
                     MotionButton(onClick = onOpen, modifier = Modifier.heightIn(min = 48.dp).focusRequester(focus),
                         shape = shape, interactionSource = interaction,
                         colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = ink),
-                        contentPadding = PaddingValues(horizontal = if (compactCopy) 14.dp else 19.dp, vertical = 8.dp)) {
+                        contentPadding = PaddingValues(
+                            horizontal = if (width < 320.dp) 9.dp else if (compactCopy) 14.dp else 19.dp,
+                            vertical = 8.dp,
+                        )) {
                         Text("查看详情", maxLines = 1)
                     }
                 }

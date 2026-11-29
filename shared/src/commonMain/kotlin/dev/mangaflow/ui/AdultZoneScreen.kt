@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,6 +49,8 @@ import dev.mangaflow.data.sources.BodySourceInfo
 import dev.mangaflow.data.sources.SourceAccountState
 import dev.mangaflow.data.sources.SourceCapabilities
 import dev.mangaflow.data.sources.SourceFeature
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -75,21 +78,26 @@ internal fun ContentProfileAccountScreen(
     val selected = if (selectedId == null) installed.firstOrNull() else installed.firstOrNull { it.id == selectedId }
     val enabled = active && !busy
     val densityScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val android = platformKind == PlatformKind.ANDROID
+    val bottomInset = if (android) screenFitContentInsets().asPaddingValues().calculateBottomPadding() else 0.dp
 
     AccountWorkspace(Modifier.fillMaxSize().padding(top = contentTopPadding).imePadding(),
-        mobileWidth = MangaLayout.ListWidth, top = 12.dp, bottom = 12.dp, sideInset = 20.dp,
+        mobileWidth = MangaLayout.ListWidth, top = 12.dp, bottom = 12.dp + bottomInset, sideInset = 20.dp,
         allowSplit = installed.isNotEmpty(), detailKey = selected?.id, overview = { wide ->
             if (wide) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("来源账号", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Text(if (android) "来源" else "来源账号", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                         MotionIconButton(onClick = onSources, enabled = enabled, tooltip = "管理来源",
-                            modifier = Modifier.size(38.dp)) { Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(17.dp)) }
+                            modifier = Modifier.size(if (android) 48.dp else 38.dp)) {
+                            Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(17.dp))
+                        }
                     }
                     installed.forEach { source ->
                         val current = source.id == selected?.id
                         MotionTextButton(onClick = { if (enabled) selectedId = source.id }, enabled = enabled,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { this.selected = current },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = if (android) 48.dp else 44.dp)
+                                .semantics { this.selected = current },
                             colors = ButtonDefaults.textButtonColors(
                                 contentColor = MaterialTheme.colorScheme.onSurface,
                                 containerColor = if (current) MaterialTheme.colorScheme.surface else Color.Transparent),
@@ -119,7 +127,8 @@ internal fun ContentProfileAccountScreen(
                         modifier = Modifier.size(44.dp)) { Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(18.dp)) }
                 }
             }
-        }) {
+        }) { wide ->
+            val compact = wide && android
             if (selected != null) key(selected.id, selected.revision) {
                 val source = selected
                 var capabilities by remember { mutableStateOf<SourceCapabilities?>(null) }
@@ -139,12 +148,12 @@ internal fun ContentProfileAccountScreen(
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) { capabilities = null; capabilityUnavailable = true }
                 }
-                Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    ChapterSourceLogo(source.id, source.name, Modifier.size(44.dp))
+                Row(Modifier.fillMaxWidth().padding(top = if (compact) 4.dp else 16.dp, bottom = if (compact) 6.dp else 16.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
+                    ChapterSourceLogo(source.id, source.name, Modifier.size(if (compact) 34.dp else 44.dp))
                     PreferenceHeading(source.name, Modifier.weight(1f))
                     MotionIconButton(onClick = { onInspect(source.id) }, enabled = enabled,
-                        modifier = Modifier.size(44.dp), tooltip = "${source.name}设置") {
+                        modifier = Modifier.size(if (compact) 48.dp else 44.dp), tooltip = "${source.name}设置") {
                         Icon(Icons.Outlined.Tune, "${source.name}设置", Modifier.size(19.dp))
                     }
                 }

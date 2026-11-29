@@ -1197,7 +1197,7 @@ private fun MangaFlowContent(
     }
     val frame: Frame = reading?.let { Frame.Reader(it, profileKey) } ?: detailFrame ?:
         if (copyExploreOpen && !restrictedMode) Frame.CopyExplore else Frame.Root(section, profileKey)
-    val readerOrientationReady = AppOrientation(readingManga = frame is Frame.Reader)
+    val frameOrientationReady = AppOrientation(readingManga = frame is Frame.Reader)
     LaunchedEffect(frame.key) {
         if (desktopFindOwner != frame.key) desktopFindOwner = null
     }
@@ -1950,9 +1950,9 @@ private fun MangaFlowContent(
                 // Its covers, search results and inspection panes must retire with its profile.
                 if (current.profile != profileKey) return@AnimatedContent
                 val pendingDrawerSelection = drawerAction
-                LaunchedEffect(current.key, pendingDrawerSelection, motion) {
+                LaunchedEffect(current.key, pendingDrawerSelection, motion, frameOrientationReady) {
                     val selection = pendingDrawerSelection ?: return@LaunchedEffect
-                    if (current is Frame.Root && current.key == frame.key &&
+                    if (frameOrientationReady && current is Frame.Root && current.key == frame.key &&
                         (selection.destination == null || selection.destination == current.section) &&
                         (selection.profile == null || selection.profile.key == current.profile)) {
                         // Only the foreground reveal waits for a committed target frame.
@@ -2001,8 +2001,12 @@ private fun MangaFlowContent(
                     MangaCoverTransition(coverScope, this, selectedCover) { selectedCover = it },
                     LocalMotionBackState provides currentBack) {
                 Box(Modifier.fillMaxSize().motionBackPreview(currentBack)
-                    .motionInputGate(current.key == frame.key && !currentBack.gesturing && !currentBack.completed)) {
-                when (current) {
+                    .motionInputGate(frameOrientationReady && current.key == frame.key &&
+                        !currentBack.gesturing && !currentBack.completed)) {
+                if (!frameOrientationReady && current.key == frame.key && current !is Frame.Reader) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        contentAlignment = Alignment.Center) { QuietLoading("正在切回横屏") }
+                } else when (current) {
                     Frame.CopyExplore -> savedState.SaveableStateProvider(current.key) {
                         CopyExploreScreen(
                             controller = model.copyExplore, repository = model.repository,
@@ -2015,7 +2019,7 @@ private fun MangaFlowContent(
                     }
                     is Frame.Reader -> {
                         var mounted by remember(current.key) { mutableStateOf(false) }
-                        if (mounted || current.key == frame.key && readerOrientationReady) {
+                        if (mounted || current.key == frame.key && frameOrientationReady) {
                             SideEffect { if (!mounted) mounted = true }
                             ReaderScreen(
                                 manga = current.session.manga, chapters = current.session.chapters,
@@ -2238,7 +2242,8 @@ private fun MangaFlowContent(
                         val playerOwnsScreen = current.section == Section.ANIME && animeImmersive
                         val rootWallpaperActive = current.key == frame.key && !recentReadingOpen && !tagSearchVisible
                         val chromeDensity = LocalDensity.current
-                        val chromeTopInset = screenFitContentInsets().asPaddingValues().calculateTopPadding()
+                        val chromeInsets = screenFitContentInsets().asPaddingValues()
+                        val chromeTopInset = chromeInsets.calculateTopPadding()
                         val discoveryBackground = browseActions.browseBackground(browse)
                         val displayedDiscovery = if (!browse.isSearch) browse else discoveryBackground
                         val discoveryModes = DiscoveryMode.entries
@@ -2301,7 +2306,9 @@ private fun MangaFlowContent(
                         val contentBounds = when {
                             playerOwnsScreen || current.section == Section.GALGAME || current.section == Section.HOME -> Modifier
                             desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
-                            desktop || current.section == Section.ANIME -> Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
+                            desktop || current.section == Section.ANIME ||
+                                platformKind == PlatformKind.ANDROID && landscapeWindow ->
+                                Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
                             else -> Modifier.widthIn(max = when (current.section) {
                                 Section.SETTINGS -> MangaLayout.SettingsWidth
                                 Section.ACCOUNT -> MangaLayout.AccountWidth
@@ -2310,10 +2317,22 @@ private fun MangaFlowContent(
                             })
                         }
                         val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) + 16.dp
-                        val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null
-                            else phoneChromeInset * 2 + 44.dp + 12.dp + discoveryTabsWidth + discoveryActionsWidth
+                        val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null else {
+                            val direction = LocalLayoutDirection.current
+                            val sideInsets = chromeInsets.calculateLeftPadding(direction) + chromeInsets.calculateRightPadding(direction)
+                            phoneChromeInset * 2 + sideInsets + 44.dp + 12.dp + discoveryTabsWidth + discoveryActionsWidth
+                        }
+                        val keepLandscapeControlsClear = platformKind == PlatformKind.ANDROID && landscapeWindow &&
+                            when (current.section) {
+                                Section.BOARDS, Section.LIBRARY, Section.DOWNLOADS,
+                                Section.ACCOUNT, Section.SETTINGS -> true
+                                else -> false
+                            }
+                        val interactiveInsets = if (keepLandscapeControlsClear)
+                            Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))
+                        else Modifier
                         CatalogueViewport(Modifier
-                            .screenFitViewport()
+                            .screenFitViewport().then(interactiveInsets)
                             .then(contentBounds).fillMaxSize().align(Alignment.TopCenter).graphicsLayer {
                             // Only the incoming foreground settles; the real backdrop never disappears.
                             alpha = rootOpacity.value
@@ -2837,7 +2856,7 @@ private fun MangaFlowContent(
                                     overArtwork = artworkChrome,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
-                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                                         .padding(horizontal = phoneChromeInset, vertical = 2.dp),
                                     controlsAlpha = {
                                         if (current.section != Section.DISCOVER) 1f
@@ -2918,7 +2937,7 @@ private fun MangaFlowContent(
                             onQuery = browseActions::setQuery,
                             onSearch = browseActions::submitSearch,
                             modifier = Modifier.fillMaxSize()
-                                .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                                .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                                 .padding(horizontal = phoneChromeInset, vertical = 2.dp),
                         ) { maxHeight, searchActive ->
                             DiscoverySearchResults(

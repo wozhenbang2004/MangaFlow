@@ -230,17 +230,17 @@ internal fun NovelDetailPane(
         val short = maxHeight < 416.dp
         // Decide from the safe viewport before IME padding. The same keyed chapter
         // list stays beside the stage and retains its query and scroll position.
-        val split = isNovelLandscapeWorkspace(maxWidth, maxHeight, scale) &&
-            maxWidth >= 524.dp + 94.dp * (scale - 1f)
+        val split = isNovelLandscapeWorkspace(maxWidth, maxHeight, scale)
         PublishNovelArtworkVisibility(split && sheet == null && !sourceSheetOpen && !searchOpen, onArtworkVisibility)
         val workspaceMaxWidth = if (split) MangaLayout.DesktopWorkspaceWidth else MangaLayout.DetailWidth
         val width = minOf(maxWidth, workspaceMaxWidth)
         val inset = if (compactLandscape) 12.dp else MangaLayout.sidePadding(width)
-        val overviewWidth = if (compactLandscape) (width * .34f).coerceIn(182.dp, 272.dp)
+        val overviewWidth = if (compactLandscape) (width * .34f).coerceIn(144.dp, 272.dp)
             else (width * .40f).coerceIn(212.dp, 530.dp)
         val paneGap = if (compactLandscape) 12.dp else 26.dp
         val catalogueWidth = width - inset * 2 - (if (split) overviewWidth + paneGap else 0.dp)
         val compactTools = catalogueWidth < 435.dp * scale
+        val iconVolume = split && catalogueWidth < 312.dp * scale
         val wideArtwork = !split && !short && width >= 740.dp * scale
         val catalogueIndex = if (split) 0 else 1
         val showHeaderTitle by remember(chapterList, split) {
@@ -265,7 +265,7 @@ internal fun NovelDetailPane(
             }
         }
         val coverHeight = when {
-            compactLandscape -> (maxHeight * .29f).coerceIn(72.dp, 104.dp)
+            compactLandscape -> (maxHeight * .29f).coerceIn(56.dp, 104.dp)
             split -> (maxHeight * .36f).coerceIn(96.dp, 244.dp)
             short -> 100.dp
             wideArtwork && maxHeight >= 630.dp -> 226.dp
@@ -382,12 +382,16 @@ internal fun NovelDetailPane(
                                     style = if (compactLandscape) MaterialTheme.typography.labelLarge
                                         else MaterialTheme.typography.titleSmall,
                                     maxLines = 1)
-                                if (chapters.isNotEmpty()) {
+                                if (chapters.isNotEmpty() && !iconVolume) {
                                     Text(chapters.size.toString(), color = DetailSecondary,
                                         style = MaterialTheme.typography.labelSmall)
                                 }
                                 Spacer(Modifier.weight(1f))
-                                if (detail.volumes.size > 1) {
+                                if (detail.volumes.size > 1 && iconVolume) {
+                                    val volumeLabel = activeVolume?.title?.takeIf(String::isNotBlank)
+                                    DetailAction(Icons.Outlined.ExpandMore, volumeLabel?.let { "分卷 · $it" } ?: "选择分卷",
+                                        onClick = { sheet = NovelDetailSheet.VOLUMES })
+                                } else if (detail.volumes.size > 1) {
                                     MotionTextButton(onClick = { sheet = NovelDetailSheet.VOLUMES },
                                         modifier = Modifier.widthIn(max = if (compactTools) 108.dp else 176.dp),
                                         contentPadding = PaddingValues(horizontal = 6.dp)) {
@@ -396,7 +400,7 @@ internal fun NovelDetailPane(
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = DetailSecondary)
                                     }
-                                } else if (activeVolume?.title?.isNotBlank() == true) {
+                                } else if (!iconVolume && activeVolume?.title?.isNotBlank() == true) {
                                     Text(activeVolume.title, Modifier.widthIn(max = if (compactTools) 92.dp else 138.dp),
                                         color = DetailSecondary,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)

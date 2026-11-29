@@ -804,27 +804,29 @@ internal fun DiscoverArtworkStage(
     surroundingChrome: Dp = 0.dp,
     landscapeSceneHeight: Dp? = null,
     sceneBottomInset: Dp = 0.dp,
+    sceneForeground: Modifier = Modifier,
     catalogueButton: Modifier = Modifier,
     onBrowseCatalogue: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val access = LocalPlatformAccessibilityPreferences.current
-    val landscape = window.width > window.height * 1.12f
+    val standalone = landscapeSceneHeight != null
+    val landscape = standalone || window.width > window.height * 1.12f
     val shape = when {
         platformKind == PlatformKind.DESKTOP && window.width >= 1000.dp && window.height >= 480.dp -> DiscoverStageShape.Desktop
         landscape && window.width >= 650.dp && window.height >= 520.dp -> DiscoverStageShape.TabletLandscape
-        landscape && window.width >= 470.dp -> DiscoverStageShape.PhoneLandscape
+        landscape && (standalone || window.width >= 470.dp) -> DiscoverStageShape.PhoneLandscape
         window.width >= 600.dp -> DiscoverStageShape.TabletPortrait
         else -> DiscoverStageShape.PhonePortrait
     }
     val short = shape == DiscoverStageShape.PhoneLandscape
-    val standalone = landscapeSceneHeight != null
     val stacked = !standalone && (shape == DiscoverStageShape.PhonePortrait || shape == DiscoverStageShape.TabletPortrait ||
         window.width - gridInset * 2 < 390.dp * window.fontScale)
     val railAbove = !standalone && !stacked && landscape
-    val compactPhone = platformKind == PlatformKind.ANDROID && short && !stacked &&
-        isCompactLandscapeViewport(window.width, window.height)
+    val compactPhone = platformKind == PlatformKind.ANDROID && short && !stacked && (
+        if (standalone) window.height < 420.dp else isCompactLandscapeViewport(window.width, window.height)
+    )
     val tightPhone = compactPhone && window.height < 325.dp && window.fontScale <= 1.18f
     val desiredHeight = if (compactPhone) {
         val cataloguePreview = if (tightPhone) 64.dp else 82.dp
@@ -1078,7 +1080,7 @@ internal fun DiscoverArtworkStage(
             }
         }
         val gutter = if (standalone) discoverySceneGutter(window.width) else 0.dp
-        Column(Modifier.fillMaxSize().padding(start = gutter, end = gutter,
+        Column(Modifier.fillMaxSize().then(sceneForeground).padding(start = gutter, end = gutter,
             top = chromeClearance, bottom = sceneBottomInset + if (standalone) 5.dp else 0.dp),
             verticalArrangement = Arrangement.spacedBy(if (compactPhone) 4.dp else if (short) 6.dp else 12.dp)) {
             if (railAbove) strip()

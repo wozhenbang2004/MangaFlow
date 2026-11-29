@@ -40,14 +40,31 @@ internal fun AccountWorkspace(
     allowSplit: Boolean = true,
     detailKey: String? = null,
     overview: @Composable (wide: Boolean) -> Unit,
-    content: @Composable () -> Unit,
+    content: @Composable (wide: Boolean) -> Unit,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
+    val window = LocalMangaWindow.current
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val wide = desktop && allowSplit && constraints.hasBoundedHeight &&
-            maxWidth >= 768.dp * scale
-        val width = if (wide) 1024.dp * scale else if (desktop) 624.dp * scale else mobileWidth
+        val androidLandscape = platformKind == PlatformKind.ANDROID && window.width > window.height * 1.10f
+        val wide = allowSplit && constraints.hasBoundedHeight && when {
+            desktop -> maxWidth >= 768.dp * scale
+            androidLandscape -> maxWidth >= 500.dp * scale.coerceAtMost(1.25f)
+            else -> false
+        }
+        val width = when {
+            desktop -> (if (wide) 1024.dp else 624.dp) * scale
+            wide -> 1024.dp
+            else -> mobileWidth
+        }
+        val laneInset = if (wide && !desktop) sideInset.coerceAtMost(14.dp) else sideInset
+        val topInset = when {
+            wide && desktop -> top + 12.dp
+            wide -> top.coerceAtMost(10.dp)
+            else -> top
+        }
+        val laneGap = if (!wide) 0.dp else if (desktop) 26.dp else 14.dp
+        val overviewInset = if (desktop) 20.dp else 10.dp
         val rule = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .44f)
         val scroll = key(if (desktop) detailKey else null) { rememberScrollState() }
         val overviewScroll = rememberScrollState()
@@ -55,19 +72,22 @@ internal fun AccountWorkspace(
         Box(Modifier.widthIn(max = width).fillMaxSize()) {
             val layoutBounds = if (wide) Modifier.fillMaxSize() else Modifier.fillMaxWidth().verticalScroll(scroll)
             Layout(modifier = layoutBounds.padding(
-                start = sideInset, end = sideInset, top = if (wide) top + 12.dp else top, bottom = bottom),
+                start = laneInset, end = laneInset, top = topInset, bottom = bottom),
                 content = {
                     AccountLane(wide, overviewScroll) {
                         Box(if (wide) Modifier.fillMaxWidth().drawBehind {
                             val x = if (layoutDirection == LayoutDirection.Ltr) size.width - .5.dp.toPx() else .5.dp.toPx()
                             drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-                        }.padding(end = 20.dp, top = 4.dp, bottom = 8.dp) else Modifier) { overview(wide) }
+                        }.padding(end = overviewInset, top = 4.dp, bottom = 8.dp) else Modifier) { overview(wide) }
                     }
-                    AccountLane(wide, detailScroll, content)
+                    AccountLane(wide, detailScroll) { content(wide) }
                 }) { slots, bounds ->
-                val gap = if (wide) 26.dp.roundToPx() else 0
-                val overviewWidth = if (wide) ((bounds.maxWidth - gap) / 3).coerceAtMost((292.dp * scale).roundToPx())
-                    else bounds.maxWidth
+                val gap = laneGap.roundToPx()
+                val overviewWidth = when {
+                    !wide -> bounds.maxWidth
+                    desktop -> ((bounds.maxWidth - gap) / 3).coerceAtMost((292.dp * scale).roundToPx())
+                    else -> ((bounds.maxWidth - gap) * .29f).toInt().coerceAtMost((224.dp * scale).roundToPx())
+                }
                 val detailWidth = if (wide) bounds.maxWidth - gap - overviewWidth else bounds.maxWidth
                 val first = slots[0].measure(bounds.copy(minWidth = overviewWidth, maxWidth = overviewWidth, minHeight = 0))
                 val second = slots[1].measure(bounds.copy(minWidth = detailWidth, maxWidth = detailWidth, minHeight = 0))
@@ -84,11 +104,13 @@ internal fun AccountWorkspace(
 
 @Composable
 private fun AccountLane(wide: Boolean, scroll: ScrollState, content: @Composable () -> Unit) {
+    val scrollbar = wide && platformKind == PlatformKind.DESKTOP
     Box {
-        Column(if (wide) Modifier.fillMaxWidth().verticalScroll(scroll).padding(end = 10.dp) else Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().then(if (wide) Modifier.verticalScroll(scroll) else Modifier)
+            .padding(end = if (scrollbar) 10.dp else 0.dp)) {
             content()
         }
-        if (wide) Box(Modifier.matchParentSize()) {
+        if (scrollbar) Box(Modifier.matchParentSize()) {
             DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
         }
     }
@@ -129,15 +151,16 @@ internal fun AccountDifferencePanel(
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val window = LocalMangaWindow.current
-    val short = desktop && window.height < 350.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val short = (desktop && window.height < 350.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) ||
+        platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(window.width, window.height)
     val cap = if (desktop) window.height.coerceAtMost(720.dp)
         else (window.height - 64.dp).coerceAtLeast(160.dp)
     Column(Modifier.fillMaxWidth().heightIn(max = cap)
         .padding(horizontal = if (desktop) 22.dp else 20.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         header()
-        if (desktop) {
-            AccountReviewList(Modifier.weight(1f, fill = false),
+        if (desktop || short) {
+            AccountReviewList(Modifier.weight(1f, fill = false).fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 3.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item(key = "review-summary") { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { summary() } }

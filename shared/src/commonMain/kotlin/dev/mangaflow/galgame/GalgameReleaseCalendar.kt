@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -16,7 +17,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.FilterChip
@@ -56,6 +60,7 @@ import dev.mangaflow.anime.sources.objects
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
@@ -225,62 +230,90 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
     val result = results[request]
     val ready = (result as? GalCalendarResult.Ready)?.data
 
+    val monthWindow = ready?.window?.takeIf { view == GalCalendarView.MONTH }
+    val monthWorks = ready?.groups?.firstOrNull()?.works.orEmpty()
+    val selectedDay = focusedDay.takeIf { day -> monthWorks.any {
+        it.precision == GalReleasePrecision.DAY && it.release?.dayOfMonth == day
+    } } ?: 0
+
+    @Composable
+    fun CalendarOptions() {
+        GalCalendarToolbar(view, ready, request.window, doujin, { doujin = it; focusedDay = 0 },
+            onMonth = { month = it; focusedDay = 0 }, onYear = { year = it })
+        if (monthWindow != null) GalCalendarMonthGrid(monthWindow, ready?.today, monthWorks, selectedDay) { day ->
+            focusedDay = if (selectedDay == day) 0 else day
+        }
+    }
+
     MotionDialog(visible = true, onDismissRequest = onDismiss, maximumWidth = 680.dp,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 740.dp).padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("发售日历", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    MotionIconButton(onClick = onDismiss, tooltip = "关闭") { Icon(Icons.Outlined.Close, "关闭") }
-                }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = isCompactLandscapeViewport(maxWidth, maxHeight)
+            val split = view == GalCalendarView.MONTH && maxWidth >= 525.dp && maxWidth >= maxHeight * 1.25f
+            val inlineTabs = compact && maxWidth >= 500.dp
+            val listState = key(request) { rememberLazyListState() }
+            val calendarScroll = key(request) { rememberScrollState() }
+            @Composable
+            fun Tabs(modifier: Modifier) {
                 MotionTabs(view.ordinal, GalCalendarView.entries.map(GalCalendarView::title),
-                    { view = GalCalendarView.entries[it] }, modifier = Modifier.fillMaxWidth(), compact = true,
-                    treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary, controlHeight = 42.dp)
-                HorizontalDivider()
-                key(request) {
-                    LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        item {
-                            GalCalendarToolbar(view, ready, request.window, doujin, { doujin = it; focusedDay = 0 },
-                                onMonth = { month = it; focusedDay = 0 }, onYear = { year = it })
+                    { view = GalCalendarView.entries[it] }, modifier = modifier, compact = !inlineTabs,
+                    treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,
+                    controlHeight = if (inlineTabs) 44.dp else 42.dp)
+            }
+            @Composable
+            fun Releases(modifier: Modifier) {
+                LazyColumn(modifier, state = listState, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (!split) item("calendar-controls") { Column { CalendarOptions() } }
+                    when (result) {
+                        null -> item {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("正在读取鲲 Galgame 日历…", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
                         }
-                        when (result) {
-                            null -> item {
-                                LinearProgressIndicator(Modifier.fillMaxWidth())
-                                Text("正在读取鲲 Galgame 日历…", Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall)
+                        GalCalendarResult.Failed -> item {
+                            Text("暂时无法读取鲲 Galgame 日历。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            MotionTextButton(onClick = { results.remove(request); refresh++ }) { Text("重试") }
+                        }
+                        is GalCalendarResult.Ready -> {
+                            val data = result.data
+                            val visible = if (monthWindow == null) data.groups else calendarMonthGroups(data, selectedDay)
+                            if (visible.none { it.works.isNotEmpty() }) item {
+                                Text(view.empty, Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            GalCalendarResult.Failed -> item {
-                                Text("暂时无法读取鲲 Galgame 日历。", color = MaterialTheme.colorScheme.error)
-                                MotionTextButton(onClick = { results.remove(request); refresh++ }) { Text("重试") }
-                            }
-                            is GalCalendarResult.Ready -> {
-                                val data = result.data
-                                val monthWindow = data.window.takeIf { view == GalCalendarView.MONTH }
-                                val monthWorks = data.groups.firstOrNull()?.works.orEmpty()
-                                val hasDay = monthWorks.any { it.precision == GalReleasePrecision.DAY && it.release?.dayOfMonth == focusedDay }
-                                val selectedDay = focusedDay.takeIf { hasDay } ?: 0
-                                if (monthWindow != null) item {
-                                    GalCalendarMonthGrid(monthWindow, data.today, monthWorks, selectedDay) { day ->
-                                        focusedDay = if (selectedDay == day) 0 else day
-                                    }
+                            visible.forEach { group ->
+                                group.title?.takeIf { group.works.isNotEmpty() }?.let { title ->
+                                    item(key = "heading:${group.id}") { GalCalendarGroupTitle(title) }
                                 }
-                                val visible = if (monthWindow == null) data.groups else calendarMonthGroups(data, selectedDay)
-                                if (visible.none { it.works.isNotEmpty() }) item {
-                                    Text(view.empty, Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                items(group.works, key = { "row:${group.id}:${it.game.stageId}" }) { entry ->
+                                    GalCalendarWorkRow(entry, data.today, showDate = view == GalCalendarView.UPCOMING, onWork = onWork)
                                 }
-                                visible.forEach { group ->
-                                    group.title?.takeIf { group.works.isNotEmpty() }?.let { title ->
-                                        item(key = "heading:${group.id}") { GalCalendarGroupTitle(title) }
-                                    }
-                                    items(group.works, key = { "row:${group.id}:${it.game.stageId}" }) { entry ->
-                                        GalCalendarWorkRow(entry, data.today, showDate = view == GalCalendarView.UPCOMING, onWork = onWork)
-                                    }
-                                    if (group.truncated) item(key = "limit:${group.id}") {
-                                        Text("该时间段已达到来源的返回上限。", style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
+                                if (group.truncated) item(key = "limit:${group.id}") {
+                                    Text("该时间段已达到来源的返回上限。", style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }
+                    }
+                }
+            }
+            Surface(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp,
+                vertical = if (compact) 4.dp else 12.dp), shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
+                color = MaterialTheme.colorScheme.surface) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 740.dp)
+                    .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 5.dp else 10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("发售日历", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                        if (inlineTabs) Tabs(Modifier.weight(2.8f))
+                        MotionIconButton(onClick = onDismiss, tooltip = "关闭") { Icon(Icons.Outlined.Close, "关闭") }
+                    }
+                    if (!inlineTabs) Tabs(Modifier.fillMaxWidth())
+                    HorizontalDivider()
+                    if (split) {
+                        Row(Modifier.fillMaxWidth().weight(1f, fill = false), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Column(Modifier.weight(1.2f).verticalScroll(calendarScroll)) { CalendarOptions() }
+                            Releases(Modifier.weight(1f))
+                        }
+                    } else {
+                        Releases(Modifier.fillMaxWidth().weight(1f, fill = false))
                     }
                 }
             }

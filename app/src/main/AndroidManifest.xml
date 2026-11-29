@@ -72,6 +72,7 @@
         <activity android:name=".WallpaperImportActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
             android:label="@string/wallpaper_import_target">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

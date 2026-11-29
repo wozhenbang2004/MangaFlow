@@ -50,6 +50,13 @@ object MangaLayout {
 
     fun sidePadding(width: Dp): Dp = if (width < 360.dp) 12.dp else 20.dp
 
+    /** Keep both task regions usable before admitting a side-by-side layout. */
+    internal fun landscapeLeadingWidth(width: Dp, leadingMin: Dp, mainMin: Dp,
+        leadingMax: Dp, fraction: Float): Dp? {
+        val available = minOf(leadingMax, width - mainMin)
+        return if (available < leadingMin) null else (width * fraction).coerceIn(leadingMin, available)
+    }
+
     fun columns(width: Dp, maximum: Int, minimum: Dp, gap: Dp, inset: Dp = 0.dp): Int {
         val available = (width - inset * 2).coerceAtLeast(0.dp)
         return ((available + gap) / (minimum + gap)).toInt().coerceIn(1, maximum.coerceAtLeast(1))

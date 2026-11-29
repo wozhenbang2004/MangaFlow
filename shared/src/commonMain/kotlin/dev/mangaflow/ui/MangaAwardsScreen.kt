@@ -196,37 +196,44 @@ internal fun MangaAwardsScreen(
                     lookupVisible = true
                 }
                 if (desktop) DesktopAwardArchive(pane, rows, backdrop, contentReady && pane == selection, choose)
-                else LazyColumn(state = rememberLazyListState(),
-                    modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop)
-                        .motionInputGate(contentReady && pane == selection),
-                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp,
-                        bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    rows.groupBy { it.year }.forEach { (announcementYear, yearRows) ->
-                        if (pane.year == null) item(key = "award-year:$announcementYear", contentType = "award-year") {
-                            Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 5.dp)
-                                .semantics(mergeDescendants = true) { heading() },
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(announcementYear.toString(), Modifier.alignByBaseline(),
-                                    style = mangaMetricValueStyle(27.sp, 33.sp), fontWeight = FontWeight.SemiBold)
-                                Text("年公布", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
-                                    color = colors.onSurfaceVariant)
+                else BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop)
+                    .motionInputGate(contentReady && pane == selection)) {
+                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                    val columns = if (platformKind == PlatformKind.ANDROID && maxWidth > maxHeight + 100.dp)
+                        MangaLayout.columns(maxWidth, 2, 224.dp * scale.coerceAtMost(1.45f), 14.dp, 20.dp)
+                    else 1
+                    LazyVerticalGrid(GridCells.Fixed(columns), state = rememberLazyGridState(), modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp,
+                            bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        rows.groupBy { it.year }.forEach { (announcementYear, yearRows) ->
+                            if (pane.year == null) item(key = "award-year:$announcementYear", contentType = "award-year",
+                                span = { GridItemSpan(maxLineSpan) }) {
+                                Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 5.dp)
+                                    .semantics(mergeDescendants = true) { heading() },
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(announcementYear.toString(), Modifier.alignByBaseline(),
+                                        style = mangaMetricValueStyle(27.sp, 33.sp), fontWeight = FontWeight.SemiBold)
+                                    Text("年公布", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
+                                        color = colors.onSurfaceVariant)
+                                }
+                            }
+                            yearRows.groupBy { it.award to it.edition }.forEach { (group, works) ->
+                                val (source, edition) = group
+                                if (pane.award == null || edition != null) item(
+                                    key = "award-group:$announcementYear:${source.id}:$edition", contentType = "award-group",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    MangaAwardGroupHeading(source.takeIf { pane.award == null }, edition)
+                                }
+                                gridItems(works, key = { it.key }, contentType = { "award-work" }) { entry ->
+                                    MangaAwardRow(entry, contentReady && pane == selection) { choose(entry) }
+                                }
                             }
                         }
-                        yearRows.groupBy { it.award to it.edition }.forEach { (group, works) ->
-                            val (source, edition) = group
-                            if (pane.award == null || edition != null) item(
-                                key = "award-group:$announcementYear:${source.id}:$edition", contentType = "award-group",
-                            ) {
-                                MangaAwardGroupHeading(source.takeIf { pane.award == null }, edition)
-                            }
-                            items(works, key = { it.key }, contentType = { "award-work" }) { entry ->
-                                MangaAwardRow(entry, contentReady && pane == selection) { choose(entry) }
-                            }
+                        if (rows.isEmpty()) item("empty-awards", span = { GridItemSpan(maxLineSpan) }) {
+                            EmptyMessage("当前年份尚未收录", "可以选择其他年份，或查看目录说明。")
                         }
-                    }
-                    if (rows.isEmpty()) item("empty-awards") {
-                        EmptyMessage("当前年份尚未收录", "可以选择其他年份，或查看目录说明。")
                     }
                 }
             }

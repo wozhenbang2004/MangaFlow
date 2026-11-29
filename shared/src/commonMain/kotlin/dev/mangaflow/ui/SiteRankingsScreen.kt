@@ -505,13 +505,18 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             DesktopIndexLabels(rankingValueLabel(selection.kind),
                 if (selection.kind == SiteRankingKind.NEWEST) "站点评分" else "首发日期", ordinalWidth)
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-        LazyVerticalGrid(columns = if (indexed) GridCells.Fixed(1)
-            else GridCells.Adaptive(344.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)),
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val landscape = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight + maxOf(top, 44.dp)
+        val shortLandscape = landscape && maxHeight < 380.dp
+        val minimumColumn = if (landscape) 266.dp + 76.dp * (fontScale - 1f).coerceIn(0f, 1f)
+            else 344.dp * fontScale
+        LazyVerticalGrid(columns = if (indexed) GridCells.Fixed(1) else GridCells.Adaptive(minimumColumn),
             state = grid, modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = if (indexed) 20.dp else 16.dp, end = if (indexed) 26.dp else if (desktop) 24.dp else 16.dp,
                 top = if (indexed) top else top + 6.dp, bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
-            horizontalArrangement = Arrangement.spacedBy(28.dp), verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else 14.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(if (landscape) 14.dp else 28.dp),
+            verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else if (shortLandscape) 8.dp else 14.dp)) {
             if (empty || state.refreshing || firstError != null) item(key = "rank-status", span = { GridItemSpan(maxLineSpan) }) {
                 val site = state.selection.site.title
                 val observed = state.fetchedAt.takeIf { it > 0 }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
@@ -545,7 +550,7 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
                 if (indexed) DesktopRankingRow(entry, selection.kind, selectionKey, entry.work.key in state.linkedIds, ordinalWidth,
                     onOpen, onInspect, item)
                 else SiteRankingRow(entry, selection.kind, entry.work.key in state.linkedIds, ordinalWidth,
-                    selectionKey, onOpen, onInspect, modifier = item)
+                    selectionKey, onOpen, onInspect, modifier = item, compact = shortLandscape)
             }
             if (!empty && (state.loadingMore || state.error != null && firstError == null ||
                     state.hasMore && firstError == null)) item(
@@ -631,14 +636,15 @@ private fun rankingValueLabel(kind: SiteRankingKind): String = when (kind) {
 
 @Composable
 private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linked: Boolean, ordinalWidth: Dp,
-    selectionKey: String, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
+    selectionKey: String, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit,
+    modifier: Modifier, compact: Boolean) {
     val w = entry.work
     val colors = MaterialTheme.colorScheme
     val lead = entry.position == 1
     val coverEmphasis by animateFloatAsState(if (lead) 1f else 0f, if (LocalMotionEnabled.current)
         spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap(), label = "rank-cover-size")
-    val coverHeight = 96.dp + 16.dp * coverEmphasis
-    val coverWidth = 66.dp + 12.dp * coverEmphasis
+    val coverHeight = (if (compact) 70.dp else 96.dp) + (if (compact) 8.dp else 16.dp) * coverEmphasis
+    val coverWidth = (if (compact) 48.dp else 66.dp) + (if (compact) 6.dp else 12.dp) * coverEmphasis
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
     val placement = "ranking-site-" + selectionKey
@@ -659,7 +665,7 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
             color = if (entry.position <= 3) colors.primary else colors.onSurfaceVariant)
         CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
             .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
-        Column(Modifier.weight(1f).padding(start = 13.dp).heightIn(min = coverHeight),
+        Column(Modifier.weight(1f).padding(start = if (compact) 8.dp else 13.dp).heightIn(min = coverHeight),
             verticalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(w.manga.title, style = if (lead) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(17.sp, 22.sp),
@@ -773,10 +779,13 @@ internal fun RankedWorkDetailScreen(
             onSearch(work.key, query)
         }
     }
-    Box(Modifier.fillMaxSize().background(colors.background).screenFitViewport().motionInputGate(active)) {
+    Box(Modifier.fillMaxSize().background(colors.background).motionInputGate(active)) {
         // Wallpaper supplies atmosphere; dense text never shares its contrast with the artwork.
         Box(Modifier.matchParentSize().graphicsLayer { alpha = .08f }) { wallpaper() }
-        RankingPageFrame(Modifier.widthIn(max = 880.dp).fillMaxSize().align(Alignment.TopCenter)
+        Box(Modifier.fillMaxSize().screenFitViewport()
+            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal)),
+            contentAlignment = Alignment.TopCenter) {
+        RankingPageFrame(Modifier.widthIn(max = 880.dp).fillMaxSize()
             .background(colors.background.copy(alpha = .96f)).semantics { paneTitle = work.manga.title },
             header = {
                 RankingCatalogueHeader("作品资料", backdrop, navigation = {
@@ -839,35 +848,37 @@ internal fun RankedWorkDetailScreen(
                 }
             }
             val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-            Box(Modifier.fillMaxSize()) {
-                LazyColumn(state = scroll, modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop),
-                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 24.dp + bottom),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item(key = "catalogue-work") {
-                        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
-                            CatalogueCover(work.manga, Modifier.width(92.dp).height(134.dp)
-                                .mangaSharedCover(work.manga.id).mangaCoverCard(11.dp, shadowRadius = 8.dp))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Text(work.manga.title, style = browseTitleStyle(23.sp, 30.sp),
-                                    maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                if (work.manga.authors.isNotEmpty()) Text(work.manga.authors.take(2).joinToString(" / "),
-                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    work.score?.let {
-                                        Text(it.toString().removeSuffix(".0"), Modifier.alignByBaseline(),
-                                            style = mangaMetricValueStyle(18.sp, 24.sp))
-                                        Text("/ " + work.scoreScale, Modifier.alignByBaseline(),
-                                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                    }
-                                    work.ratingCount?.let { Text(rankingCount(it.toLong()) + "人评分", Modifier.alignByBaseline(),
-                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
-                                }
+            val workSummary: @Composable (Boolean) -> Unit = { compact ->
+                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 9.dp else 14.dp), verticalAlignment = Alignment.Top) {
+                    CatalogueCover(work.manga, Modifier.size(if (compact) 72.dp else 92.dp, if (compact) 106.dp else 134.dp)
+                        .mangaSharedCover(work.manga.id).mangaCoverCard(11.dp, shadowRadius = 8.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(work.manga.title, style = if (compact) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(23.sp, 30.sp),
+                            maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        if (work.manga.authors.isNotEmpty()) Text(work.manga.authors.take(2).joinToString(" / "),
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            work.score?.let {
+                                Text(it.toString().removeSuffix(".0"), Modifier.alignByBaseline(),
+                                    style = mangaMetricValueStyle(18.sp, 24.sp))
+                                Text("/ " + work.scoreScale, Modifier.alignByBaseline(),
+                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                             }
+                            work.ratingCount?.let { Text(rankingCount(it.toLong()) + "人评分", Modifier.alignByBaseline(),
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
                         }
                     }
+                }
+            }
+            val sourceList: @Composable (Modifier, Boolean) -> Unit = { listModifier, split ->
+                LazyColumn(state = scroll, modifier = listModifier,
+                    contentPadding = PaddingValues(start = if (split) 8.dp else 20.dp, end = if (split) 12.dp else 20.dp,
+                        top = if (split) 8.dp else 14.dp, bottom = 24.dp + bottom),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!split) item(key = "catalogue-work") { workSummary(false) }
                     item(key = "source-search") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -989,9 +1000,23 @@ internal fun RankedWorkDetailScreen(
                         }
                     }
                 }
+            }
+            BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop)) {
+                val largeText = (LocalDensity.current.fontScale - 1f).coerceIn(0f, 1f)
+                val split = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight + 48.dp &&
+                    maxWidth >= 500.dp + 80.dp * largeText && maxHeight >= 112.dp
+                if (split) Row(Modifier.fillMaxSize().imePadding().padding(horizontal = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(.36f).fillMaxHeight().verticalScroll(rememberScrollState())
+                        .padding(start = 6.dp, top = 12.dp, bottom = bottom + 8.dp)) {
+                        workSummary(true)
+                    }
+                    sourceList(Modifier.weight(.64f).fillMaxHeight(), true)
+                } else sourceList(Modifier.fillMaxSize(), false)
                 if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(scroll,
                     Modifier.align(Alignment.CenterEnd).padding(bottom = bottom))
             }
+        }
         }
     }
 }

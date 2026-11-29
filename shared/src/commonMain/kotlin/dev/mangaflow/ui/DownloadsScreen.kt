@@ -806,7 +806,7 @@ fun DownloadsScreen(
             true
         } else false
     }.background(if (LocalWallpaperActive.current) Color.Transparent else MaterialTheme.colorScheme.background)) {
-        val filterWidth = preferredFilterWidth.coerceAtMost(
+        val menuFilterWidth = preferredFilterWidth.coerceAtMost(
             (maxWidth - if (managing) 224.dp else 180.dp).coerceAtLeast(70.dp))
         val contentInset = MangaLayout.sidePadding(maxWidth)
         val desktopScale = density.fontScale.coerceAtLeast(1f)
@@ -815,13 +815,20 @@ fun DownloadsScreen(
         val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, usableHeight)
         val desktopSplit = desktop && maxWidth >= 780.dp * desktopScale && workspaceHeight >= 230.dp * desktopScale &&
             orderedBooks.getValue(filter).isNotEmpty()
-        val androidSplit = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.12f &&
-            maxWidth >= 560.dp * desktopScale.coerceAtMost(1.2f) && workspaceHeight >= 166.dp &&
-            orderedBooks.getValue(filter).isNotEmpty()
+        val touchLandscape = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.08f
+        val touchDirectory = if (touchLandscape && workspaceHeight >= 132.dp + 36.dp * (desktopScale - 1f) &&
+            orderedBooks.getValue(filter).isNotEmpty()) MangaLayout.landscapeLeadingWidth(
+                maxWidth, leadingMin = 176.dp + 44.dp * (desktopScale - 1f),
+                mainMin = 276.dp + 60.dp * (desktopScale - 1f), leadingMax = 300.dp, fraction = .36f,
+            ) else null
+        val androidSplit = touchDirectory != null
         val splitQueue = desktopSplit || androidSplit
         val listTop = if (desktop || androidSplit) 0.dp else contentTopPadding
-        val directoryWidth = if (androidSplit) (maxWidth * .36f).coerceIn(210.dp, 300.dp)
-            else (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
+        val directoryWidth = touchDirectory ?: (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
+        val inlineFilterWidth = 202.dp + 94.dp * (desktopScale - 1f)
+        val inlineFilters = touchLandscape && !managing && maxWidth >= inlineFilterWidth + 182.dp
+        val filterWidth = if (inlineFilters) inlineFilterWidth else menuFilterWidth
+        LaunchedEffect(inlineFilters) { if (inlineFilters) filterMenuExpanded = false }
         val alignedChapters = desktopSplit && maxWidth - directoryWidth >= 576.dp * desktopScale &&
             workspaceHeight >= 300.dp * desktopScale
         // A short wide window also needs the original scrollable dialog rather than a clipped inspector.
@@ -1101,7 +1108,13 @@ fun DownloadsScreen(
             PageTitleHeader("下载", backdrop, navigation,
                 leadingWidth = filterWidth,
                 leading = {
-                    Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
+                    if (inlineFilters) MotionTabs(
+                        filter.ordinal, DownloadFilter.entries.map { it.label },
+                        { index -> if (active) selectFilter(DownloadFilter.entries[index]) },
+                        modifier = Modifier.width(filterWidth).motionInputGate(active),
+                        treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
+                        fontSize = 13.sp, indicatorHeight = 30.dp,
+                    ) else Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
                 }, actions = {
                 toolbar {
                     queueActions()
@@ -1110,7 +1123,7 @@ fun DownloadsScreen(
 
         }
 
-        if (!desktop) MorphGlassTabSelector(backdrop, filterChoices, filter.ordinal, filterWidth,
+        if (!desktop && !inlineFilters) MorphGlassTabSelector(backdrop, filterChoices, filter.ordinal, filterWidth,
             maximumHeight = maxHeight,
             onToggle = { if (active) {
                 pendingNetworkSettings = false
