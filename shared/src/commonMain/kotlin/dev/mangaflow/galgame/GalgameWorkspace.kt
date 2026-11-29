@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -111,6 +112,7 @@ internal fun GalgameWorkspace(
     var editableFolderTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var artTargetName by rememberSaveable { mutableStateOf<String?>(null) }
     var launchIssue by remember { mutableStateOf<GalLaunchIssue?>(null) }
+    LaunchedEffect(library) { library.load() }
     val items = library.items.orEmpty()
     val acceptsStageInput = active && !importing && editor == null && launchIssue == null
 
@@ -197,20 +199,22 @@ internal fun GalgameWorkspace(
         editor = editor?.let { if (target == ArtTarget.COVER) it.copy(cover = uri) else it.copy(artwork = uri) }
     }
 
-    val filtered = remember(items, view, query) {
-        val visible = when (view) {
+    val ordered = remember(items, view) {
+        when (view) {
             GalView.STAGE -> items.sortedWith(compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt })
             GalView.RECENT -> items.filter { it.lastOpenedAt > 0 }.sortedByDescending { it.lastOpenedAt }
             GalView.FAVORITES -> items.filter { it.favorite }.sortedBy { it.title.lowercase() }
             GalView.LIBRARY -> items.sortedBy { it.title.lowercase() }
         }
+    }
+    val filtered = remember(ordered, query) {
         val term = query.trim()
-        if (term.isEmpty()) visible else visible.filter { it.title.contains(term, ignoreCase = true) ||
+        if (term.isEmpty()) ordered else ordered.filter { it.title.contains(term, ignoreCase = true) ||
             it.engine.title.contains(term, ignoreCase = true) }
     }
     val selected = filtered.firstOrNull { it.id == selectedId } ?: filtered.firstOrNull()
 
-    GalgameStage(filtered, selected, view, query, working,
+    GalgameStage(filtered, selected, view, query, working || !library.loaded,
         onNavigate = onNavigate, onView = { viewName = it.name }, onQuery = { query = it.take(160) },
         onImport = {
             if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else importing = true
@@ -218,7 +222,7 @@ internal fun GalgameWorkspace(
         onSelect = { selectedId = it }, onPlay = { play(it) },
         onDetails = { editor = GalEditor(it, steamOnly = it.folderUri == null && it.steamId != null) },
         onToggleFavorite = { game -> scope.launch { save { library.toggleFavorite(game.id) } } }, modifier = modifier,
-        active = acceptsStageInput, searchRequest = searchRequest)
+        active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !library.loaded)
 
     if (importing) GalPanel("添加游戏", { if (!working) importing = false }) {
         Text("选择解压后的游戏目录，漫流会查找启动文件和可以使用的插画。")

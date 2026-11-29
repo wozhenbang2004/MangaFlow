@@ -238,7 +238,11 @@ kotlin {
                 osName.contains("mac") -> if (arm) "macos-arm64" else "macos-x64"
                 else -> null
             }
-            mpvPlatform?.let { runtimeOnly("org.openani.mediamp:mediamp-mpv-runtime-$it:$mediampVersion") }
+            val windowsMpvRuntime = providers.gradleProperty("mangaWindowsMpvRuntime").orNull
+            mpvPlatform?.let {
+                if (it == "windows-x64" && windowsMpvRuntime != null) runtimeOnly(project.files(windowsMpvRuntime))
+                else runtimeOnly("org.openani.mediamp:mediamp-mpv-runtime-$it:$mediampVersion")
+            }
             val javafxPlatform = when {
                 osName.contains("win") -> if (arm) "win-aarch64" else "win"
                 osName.contains("mac") -> if (arm) "mac-aarch64" else "mac"

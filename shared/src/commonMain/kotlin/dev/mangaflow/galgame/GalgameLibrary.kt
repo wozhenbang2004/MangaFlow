@@ -161,11 +161,19 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
 )
 
 internal class GalGameLibrary(context: PlatformContext) {
-    private val prefs = preferences(context, "galgame_library_v1")
+    private val prefs by lazy { preferences(context, "galgame_library_v1") }
     private val writeLock = Mutex()
-    var items by mutableStateOf(readGames(prefs.getString("games", null)))
+    var items by mutableStateOf<List<GalGame>?>(null)
         private set
-    val unreadable: Boolean get() = items == null
+    var loaded by mutableStateOf(false)
+        private set
+    val unreadable: Boolean get() = loaded && items == null
+
+    suspend fun load() = writeLock.withLock {
+        if (loaded) return@withLock
+        items = withContext(Dispatchers.IO) { runCatching { readGames(prefs.getString("games", null)) }.getOrNull() }
+        loaded = true
+    }
 
     fun matchFolder(uri: String, executable: String? = null): GalGame? {
         val matches = items.orEmpty().filter { game ->

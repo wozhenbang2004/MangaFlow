@@ -62,7 +62,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
@@ -90,7 +89,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
@@ -140,6 +138,7 @@ internal fun GalgameStage(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     searchRequest: Int = 0,
+    loadingLibrary: Boolean = false,
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -191,7 +190,7 @@ internal fun GalgameStage(
             )
 
             when {
-                current == null -> GalStageEmpty(view, query, busy, onImport, { onQuery("") }, { onView(GalView.LIBRARY) },
+                current == null -> GalStageEmpty(view, query, busy, loadingLibrary, onImport, { onQuery("") }, { onView(GalView.LIBRARY) },
                     Modifier.weight(1f).fillMaxWidth().padding(horizontal = side))
                 view != GalView.STAGE -> GalGameGrid(
                     games, current.id, side, onSelect, onDetails, Modifier.weight(1f).fillMaxWidth(),
@@ -326,17 +325,15 @@ private fun GalStageBackdrop(game: GalGame?, wide: Boolean, modifier: Modifier) 
             animationSpec = if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
             label = "gal-stage-art",
         ) { source ->
-            Box(Modifier.fillMaxSize()) {
-                if (source.cover != null && source.cover != source.artwork) {
-                    AsyncImage(model = source.cover, contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = if (wide) Modifier.fillMaxSize().blur(24.dp).graphicsLayer { alpha = .72f }
-                        else Modifier.fillMaxSize().graphicsLayer { alpha = .84f })
-                }
-                if (source.artwork != null) {
-                    AsyncImage(model = source.artwork, contentDescription = null,
-                        contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                }
+            var artworkFailed by remember(source) { mutableStateOf(false) }
+            val useArtwork = source.artwork != null && !artworkFailed
+            val image = if (useArtwork) source.artwork else source.cover
+            if (image != null) {
+                AsyncImage(model = image, contentDescription = null, contentScale = ContentScale.Crop,
+                    onError = { if (useArtwork) artworkFailed = true },
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        alpha = if (useArtwork) 1f else if (wide) .58f else .84f
+                    })
             }
         }
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
@@ -438,7 +435,7 @@ private fun GalCoverShelf(
 
     LaunchedEffect(pager, idOrder, selectedId, motion) {
         val target = idOrder.indexOf(selectedId)
-        if (target >= 0 && pager.currentPage != target) {
+        if (target >= 0 && pager.currentPage != target && !pager.layoutInfo.visiblePagesInfo.any { it.index == target }) {
             if (motion) pager.animateScrollToPage(target, animationSpec = tween(MangaMotion.Content,
                 easing = MangaMotion.EnterEasing))
             else pager.scrollToPage(target)
@@ -588,6 +585,7 @@ private fun GalStageEmpty(
     view: GalView,
     query: String,
     busy: Boolean,
+    loadingLibrary: Boolean,
     onImport: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenLibrary: () -> Unit,
@@ -595,6 +593,7 @@ private fun GalStageEmpty(
 ) {
     val hasQuery = query.isNotBlank()
     val title = when {
+        loadingLibrary -> "正在读取游戏库…"
         hasQuery -> "没有匹配的游戏"
         view == GalView.RECENT -> "还没有最近启动的游戏"
         view == GalView.FAVORITES -> "还没有收藏的游戏"
@@ -614,7 +613,7 @@ private fun GalStageEmpty(
     Box(modifier, contentAlignment = Alignment.Center) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, color = GalInk, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-            MotionButton(onClick = onClick, enabled = !busy,
+            if (!loadingLibrary) MotionButton(onClick = onClick, enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = GalAccent, contentColor = GalOnAccent)) {
                 Text(action)
             }
