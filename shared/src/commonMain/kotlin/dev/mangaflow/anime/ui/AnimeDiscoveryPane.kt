@@ -82,6 +82,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
     onResume: (AnimeLibraryEntry) -> Unit,
     contentBottomPadding: Dp, contentTopPadding: Dp,
     catalogueVisible: Boolean, onOpenCatalogue: () -> Unit,
+    onStagePresence: (Boolean) -> Unit,
     onOpenRanking: (() -> Unit)? = null) {
     val ratings = LocalAnimeRatings.current
     val browseActive = active
@@ -97,6 +98,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                 onOpen = onOpenItem, onScores = ::openScores, onManage = onManage,
                 onResume = onResume, onOpenRanking = onOpenRanking,
                 catalogueVisible = catalogueVisible, onOpenCatalogue = onOpenCatalogue,
+                onStagePresence = onStagePresence,
                 active = browseActive && state.discoveryTab == tab)
             AnimeDiscoveryTab.SOURCES -> Unit
             else -> {
@@ -236,7 +238,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
     scrolls: AnimeDiscoveryScrolls, contentBottomPadding: Dp, contentTopPadding: Dp, onOpen: (AnimeDiscoveryItem) -> Unit,
     onScores: (AnimeDiscoveryItem) -> Unit, onManage: (AnimeSubject) -> Unit,
     onResume: (AnimeLibraryEntry) -> Unit, onOpenRanking: (() -> Unit)?,
-    catalogueVisible: Boolean, onOpenCatalogue: () -> Unit, active: Boolean) {
+    catalogueVisible: Boolean, onOpenCatalogue: () -> Unit, onStagePresence: (Boolean) -> Unit, active: Boolean) {
     val key = animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)
     val feed = state.discoveryFeeds[key]
     val query = feed?.query ?: AnimeDiscoveryQuery(provider = AnimeDiscoveryProvider.DOUBAN)
@@ -267,19 +269,24 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             .sortedByDescending { it.resume?.updatedAt ?: 0L }
             .take(WATCH_HISTORY_PREVIEW).toList()
     }
+    val reportStagePresence by rememberUpdatedState(onStagePresence)
     BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(contentActive)) {
         val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-        val viewportHeight = (maxHeight - safeBottom).coerceAtLeast(1.dp)
-        val safeStageHeight = (viewportHeight - contentTopPadding).coerceAtLeast(1.dp)
+        val viewportHeight = maxHeight.coerceAtLeast(1.dp)
+        val safeStageHeight = (viewportHeight - safeBottom - contentTopPadding).coerceAtLeast(1.dp)
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val horizontalStage = featured.isNotEmpty() && maxWidth >= 490.dp && maxWidth >= safeStageHeight * 1.18f &&
             safeStageHeight >= 126.dp + 22.dp * fontScale
         if (horizontalStage && !catalogueVisible) {
+            DisposableEffect(Unit) {
+                reportStagePresence(true)
+                onDispose { reportStagePresence(false) }
+            }
             AnimeFeaturedCarousel(featured, active = contentActive, visible = contentActive,
                 selectedKey = scrolls.featuredKey, onSelected = { scrolls.featuredKey = it },
                 onOpenScores = { if (contentActive) onScores(it.discoveryItem) },
                 onOpen = { if (contentActive) onOpen(it.discoveryItem) }, wide = true,
-                navigationInset = contentTopPadding, viewportHeight = viewportHeight,
+                navigationInset = contentTopPadding, viewportHeight = viewportHeight, stageBottomInset = safeBottom,
                 onOpenCatalogue = { if (contentActive) onOpenCatalogue() })
         } else AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
             modifier = Modifier.fillMaxSize(), active = contentActive,

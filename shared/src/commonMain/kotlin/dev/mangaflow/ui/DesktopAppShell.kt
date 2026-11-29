@@ -772,6 +772,7 @@ internal fun DesktopDiscoveryHeader(
     title: String, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
     onEnterSearch: () -> Unit, onLeaveSearch: () -> Unit, navigation: @Composable () -> Unit, input: @Composable (Modifier) -> Unit,
     recent: @Composable () -> Unit, ranking: @Composable () -> Unit, backdrop: HazeState, modifier: Modifier = Modifier,
+    overArtwork: Boolean = false,
 ) {
     val searchTrigger = remember { FocusRequester() }
     var returnFocus by remember { mutableStateOf(false) }
@@ -792,7 +793,7 @@ internal fun DesktopDiscoveryHeader(
             } else return@onKeyEvent false
             true
         }) {
-        val inset = MangaLayout.sidePadding(maxWidth)
+        val inset = if (overArtwork) discoverySceneGutter(maxWidth) else MangaLayout.sidePadding(maxWidth)
         val available = maxWidth - inset * 2
         Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 5.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -812,21 +813,27 @@ internal fun DesktopDiscoveryHeader(
                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.width(leadingWidth), contentAlignment = Alignment.CenterStart) {
-                        HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) { navigation() }
+                        if (overArtwork) Box(Modifier.size(44.dp)) { navigation() }
+                        else HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) { navigation() }
                     }
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
+                        if (overArtwork) BrowseTabs(selectedTab, tabLabels, backdrop, Modifier.width(tabContentWidth),
+                            overArtwork = true, onSelect = onSelectTab)
+                        else DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
                             Modifier.width(tabContentWidth), minimumWidth = tabContentWidth)
                     }
-                    HeaderGlassSurface(backdrop, Modifier, quietShadow = true) {
+                    val controls: @Composable () -> Unit = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             recent()
                             MotionIconButton(onClick = onEnterSearch,
                                 modifier = Modifier.size(44.dp).focusRequester(searchTrigger), tooltip = "搜索 · Ctrl+K") {
-                                Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp))
+                                Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp),
+                                    tint = if (overArtwork) DiscoverySceneInk else androidx.compose.material3.LocalContentColor.current)
                             }
                         }
                     }
+                    if (overArtwork) controls()
+                    else HeaderGlassSurface(backdrop, Modifier, quietShadow = true) { controls() }
                 }
                 LaunchedEffect(returnFocus) {
                     if (returnFocus) {

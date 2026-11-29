@@ -341,8 +341,11 @@ internal fun GalgameStage(
             else -> 20.dp
         }
         val shelfHeight = if (games.size < 2) 0.dp else cardHeight + shelfInsets
+        val stackedStageTitle = wideStage && (!short || availableHeight >= 252.dp &&
+            availableWidth >= 560.dp && typeScale <= 1.35f)
         val footerMaxWidth = if (compactLandscape) 560.dp else if (short) 690.dp else 570.dp
-        val footerWidth = (availableWidth - side * 2).coerceIn(1.dp, footerMaxWidth)
+        val footerWidth = if (stackedStageTitle) (availableWidth * .51f - side).coerceIn(1.dp, footerMaxWidth)
+            else (availableWidth - side * 2).coerceIn(1.dp, footerMaxWidth)
         val gridMinWidth = if (compactLandscape) 84.dp else 108.dp
         val gridGap = if (compactLandscape) 8.dp else 12.dp
         val gridHeight = if (compactLandscape) (availableHeight * .31f).coerceIn(84.dp, 108.dp) else null
@@ -421,11 +424,12 @@ internal fun GalgameStage(
                         .windowInsetsPadding(contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))) {
                         GalStageTitle(
                             game = current,
-                            inlineActions = wideStage && short,
+                            inlineActions = wideStage && !stackedStageTitle,
                             short = short,
                             compactTitleSize = if (compactLandscape) {
-                                if (availableHeight >= 332.dp) 22.sp else 19.sp
+                                if (stackedStageTitle) 23.sp else 19.sp
                             } else null,
+                            titleLines = if (!short || stackedStageTitle && availableHeight >= 296.dp && typeScale <= 1.2f) 2 else 1,
                             showMetadata = !compactLandscape || (availableHeight >= 332.dp && typeScale <= 1.35f),
                             busy = !enabled || draggingShelf || pendingGameId?.let { it != current.id } == true,
                             discover = discover,
@@ -599,6 +603,9 @@ private fun GalStageIcon(
     )
 }
 
+internal fun galSceneArtworkFillsFrame(imageRatio: Float, frameRatio: Float): Boolean =
+    imageRatio >= 1.35f && imageRatio / frameRatio in .62f..1.42f
+
 @Composable
 private fun GalStageBackdrop(game: GalGame?, wide: Boolean, compactLandscape: Boolean, highContrast: Boolean, modifier: Modifier) {
     val motion = LocalMotionEnabled.current
@@ -639,7 +646,7 @@ private fun GalStageBackdrop(game: GalGame?, wide: Boolean, compactLandscape: Bo
                 val opacity = animateFloatAsState(if (ratio > 0f) 1f else 0f, if (motion)
                     tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-stage-artwork")
                 if (ratio > 0f) {
-                    val fullScene = wide && source == artwork && ratio >= 1.35f && ratio / frameRatio in .72f..1.42f
+                    val fullScene = wide && source == artwork && galSceneArtworkFillsFrame(ratio, frameRatio)
                     val picture = when {
                         fullScene -> Modifier.fillMaxSize()
                         compactLandscape -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.59f).fillMaxHeight(.82f)
@@ -698,6 +705,7 @@ private fun GalStageTitle(
     inlineActions: Boolean,
     short: Boolean,
     compactTitleSize: TextUnit?,
+    titleLines: Int,
     showMetadata: Boolean,
     busy: Boolean,
     discover: Boolean,
@@ -719,7 +727,7 @@ private fun GalStageTitle(
                 else -> MaterialTheme.typography.displaySmall
             }.copy(shadow = GalTitleShadow)
             Text(game.title, Modifier.semantics { heading() }, color = GalInk, style = style, fontWeight = FontWeight.Bold,
-                maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
+                maxLines = titleLines, overflow = TextOverflow.Ellipsis)
             val metadata = if (discover) game.onlineSource?.title else game.engine.takeUnless { it == GalEngine.UNKNOWN }?.title
             if (showMetadata && metadata != null) {
                 val metadataStyle = if (compactLandscape) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge

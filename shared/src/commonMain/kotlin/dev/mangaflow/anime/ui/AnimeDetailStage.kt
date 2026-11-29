@@ -16,6 +16,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -116,7 +118,6 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
     val imageState by painter.state.collectAsState()
     val image = (imageState as? AsyncImagePainter.State.Success)?.result?.image
     val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
-    val landscape = aspect != null && aspect >= 1.18f
     val expectsArtwork = url.isNotBlank() && imageState !is AsyncImagePainter.State.Error
     val hue = rememberAnimePosterTint(url, source, image)
     val accessibility = LocalGlassAccessibilitySettings.current
@@ -132,15 +133,19 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(paper)) {
             if (expectsArtwork) {
-                BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
-                    .fillMaxWidth(if (artworkPane) 1f else if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
+                BoxWithConstraints(Modifier.matchParentSize()) {
                     val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
-                    val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
-                    // A sideways image only bleeds when its original proportions fit the actual art region.
-                    // Otherwise it stays on its own side of the text, entirely visible.
-                    val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
-                        .fillMaxWidth(if (artworkPane) .82f else if (landscape && !opaque) .60f else 1f).fillMaxHeight()
-                        .padding(top = topInset + 4.dp, end = if (artworkPane) 8.dp else if (compact) 16.dp else 28.dp,
+                    val bleed = aspect != null && aspect >= 1.40f && !opaque && viewportRatio in (aspect * .77f)..(aspect * 1.30f)
+                    if (!bleed && hue != null && !opaque) Spacer(Modifier.matchParentSize().drawWithCache {
+                        val rtl = layoutDirection == LayoutDirection.Rtl
+                        val glow = Brush.radialGradient(listOf(lerp(paper, hue, .19f), paper),
+                            center = Offset(size.width * if (rtl) .23f else .77f, size.height * .52f),
+                            radius = size.width.coerceAtLeast(1f) * .70f)
+                        onDrawBehind { drawRect(glow) }
+                    })
+                    val artSlot = if (bleed) Modifier.matchParentSize() else Modifier.align(Alignment.CenterEnd)
+                        .fillMaxWidth(if (artworkPane) .78f else .55f).fillMaxHeight()
+                        .padding(top = topInset + 10.dp, end = if (artworkPane) 8.dp else if (compact) 16.dp else 28.dp,
                             bottom = if (artworkPane) 30.dp else 14.dp)
                     Box(artSlot, contentAlignment = Alignment.Center) {
                         if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
@@ -148,18 +153,25 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                             alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
                             contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
                     }
-                    if (bleed && !artworkPane) Box(Modifier.matchParentSize().drawWithCache {
+                    if (image != null && !opaque) Box(Modifier.matchParentSize().drawWithCache {
                         val rtl = layoutDirection == LayoutDirection.Rtl
+                        val width = size.width.coerceAtLeast(1f)
                         val protection = Brush.horizontalGradient(
-                            0f to paper, .38f to paper, .52f to paper.copy(alpha = .46f),
-                            .72f to paper.copy(alpha = 0f),
-                            startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
-                        onDrawBehind { drawRect(protection) }
+                            0f to paper.copy(alpha = if (bleed) .96f else .80f),
+                            .57f to paper.copy(alpha = if (bleed) .70f else .40f), 1f to Color.Transparent,
+                            startX = if (rtl) width else 0f, endX = width * (if (rtl) .25f else .75f))
+                        val throughHeader = Brush.verticalGradient(
+                            listOf(paper.copy(alpha = if (bleed) .61f else .38f), Color.Transparent),
+                            endY = (topInset + 18.dp).toPx().coerceAtLeast(1f))
+                        onDrawBehind {
+                            drawRect(throughHeader)
+                            drawRect(protection)
+                        }
                     })
                 }
             }
             if (artworkPane || !opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .height(if (artworkPane) 116.dp else if (compact) 12.dp else 22.dp).drawWithCache {
+                .height(if (artworkPane) 94.dp else if (compact) 38.dp else 66.dp).drawWithCache {
                     val edge = if (artworkPane) Brush.verticalGradient(0f to paper.copy(alpha = 0f),
                         .56f to paper.copy(alpha = if (opaque) .98f else .86f), 1f to paper)
                     else Brush.verticalGradient(listOf(colors.surface.copy(alpha = 0f), colors.surface))

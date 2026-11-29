@@ -92,6 +92,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -779,6 +780,11 @@ private fun featuredCaptionHeight(cardHeight: Dp, titleLines: Int, fontScale: Fl
 /** The five compositions follow usable constraints, not a hardware model or orientation setting. */
 private enum class DiscoverStageShape { PhonePortrait, PhoneLandscape, TabletPortrait, TabletLandscape, Desktop }
 
+internal val DiscoverySceneBase = Color(0xFF151920)
+internal val DiscoverySceneInk = Color(0xFFFDFBF8)
+internal val DiscoverySceneMuted = Color(0xFFD2CED4)
+internal fun discoverySceneGutter(width: Dp): Dp = (width * .038f).coerceIn(18.dp, 44.dp)
+
 @Composable
 internal fun DiscoverArtworkStage(
     works: List<Manga>,
@@ -797,6 +803,7 @@ internal fun DiscoverArtworkStage(
     showSource: Boolean = false,
     surroundingChrome: Dp = 0.dp,
     landscapeSceneHeight: Dp? = null,
+    sceneBottomInset: Dp = 0.dp,
     catalogueButton: Modifier = Modifier,
     onBrowseCatalogue: (() -> Unit)? = null,
 ) {
@@ -868,7 +875,7 @@ internal fun DiscoverArtworkStage(
     val placement = "discovery-featured"
     val visibleAction = active && visible
     val openWork: (Manga) -> Unit = { work ->
-        if (work.id == selected.id) coverTransition?.select?.invoke(MangaCoverKey(work.id, placement))
+        coverTransition?.select?.invoke(if (!standalone && work.id == selected.id) MangaCoverKey(work.id, placement) else null)
         onOpen(work)
     }
     val artworkIdentity = mangaCoverIdentity(selected, repository)
@@ -896,9 +903,13 @@ internal fun DiscoverArtworkStage(
         if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
         label = "discover-scene-pigment",
     )
-    val paper = colors.surface
+    val paper = if (standalone) DiscoverySceneBase else colors.surface
     val opaqueScene = access.increaseContrast || access.reduceTransparency
-    val field = if (opaqueScene) paper else lerp(paper, pigment, if (paper.luminance() > .5f) .18f else .26f)
+    val field = when {
+        opaqueScene -> paper
+        standalone -> lerp(paper, pigment, .30f)
+        else -> lerp(paper, pigment, if (paper.luminance() > .5f) .18f else .26f)
+    }
     val intrinsic = decoded.painter.intrinsicSize
     val ratio = if (decoded.ready && intrinsic.isSpecified &&
         intrinsic.width.isFinite() && intrinsic.height.isFinite() && intrinsic.height > 0f)
@@ -907,12 +918,17 @@ internal fun DiscoverArtworkStage(
     // similarly shaped image can fill the scene; unfamiliar artwork keeps its full bounds.
     val compositionRatio = window.width / stageHeight.coerceAtLeast(1.dp)
     val fullScene = !stacked && ratio >= 1.45f &&
-        ratio / compositionRatio in (if (standalone) .72f..1.35f else .85f..1.18f) && !opaqueScene
-    val sceneInk = Color(0xFFFDFBF7)
+        ratio / compositionRatio in (if (standalone) .66f..1.36f else .85f..1.18f) && !opaqueScene
+    val scenicCrop = standalone && !opaqueScene && (decoded.ready || decoded.hasPreview)
+    val artworkInk = standalone || fullScene
+    val sceneInk = DiscoverySceneInk
     // Composite a small, consistently dark surface only under ink. Even a white
     // patch of artwork behind it stays readable; the surrounding scene is untouched.
     val sceneShade = lerp(Color(0xFF12151B), pigment, .08f).copy(alpha = .88f)
-    val showMeta = !short && window.fontScale <= 1.35f
+    val featureHeight = stageHeight - chromeClearance - sceneBottomInset - posterStripHeight - 14.dp
+    val tightCaption = if (standalone) featureHeight < 122.dp * window.fontScale else tightPhone
+    val showMeta = window.fontScale <= 1.35f && if (standalone)
+        featureHeight >= 138.dp * window.fontScale else !short
     val titleSize = when (shape) {
         DiscoverStageShape.PhoneLandscape -> if (tightPhone) 19.sp else if (compactPhone) 21.sp else 24.sp
         DiscoverStageShape.PhonePortrait -> 30.sp
@@ -921,7 +937,7 @@ internal fun DiscoverArtworkStage(
     }
     val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.15f).sp)
     val actionSpacing = if (compactPhone) 4.dp else if (short) 5.dp else 8.dp
-    val subtitleInk = if (fullScene) sceneInk.copy(alpha = .84f) else colors.onSurfaceVariant
+    val subtitleInk = if (artworkInk) DiscoverySceneMuted else colors.onSurfaceVariant
     val chapter = selected.latestChapter.trim()
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
     val titleBlock: @Composable (Modifier) -> Unit = { modifier ->
@@ -931,8 +947,8 @@ internal fun DiscoverArtworkStage(
                 .padding(horizontal = 10.dp, vertical = 6.dp) else Modifier,
                 verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
                 Text(selected.title, Modifier.semantics { heading() },
-                    color = if (fullScene) sceneInk else colors.onSurface,
-                    style = titleStyle, maxLines = if (tightPhone) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    color = if (artworkInk) sceneInk else colors.onSurface,
+                    style = titleStyle, maxLines = if (tightCaption) 1 else 2, overflow = TextOverflow.Ellipsis)
                 if (showSource && !compactPhone) MangaBrowseSource(selected, foreground = subtitleInk)
                 if (showMeta && (supporting.isNotEmpty() || chapter.isNotEmpty())) {
                     Text(listOf(supporting, chapter).filter(String::isNotBlank).joinToString(" · "),
@@ -945,8 +961,10 @@ internal fun DiscoverArtworkStage(
                 MotionButton(onClick = { openWork(selected) }, enabled = visibleAction,
                     modifier = Modifier.weight(1f, fill = false),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                        containerColor = if (fullScene) sceneInk else colors.onSurface,
-                        contentColor = if (fullScene) Color(0xFF181B21) else colors.surface),
+                        containerColor = if (artworkInk) sceneInk else colors.onSurface,
+                        contentColor = if (artworkInk) DiscoverySceneBase else colors.surface,
+                        disabledContainerColor = if (artworkInk) sceneInk.copy(alpha = .14f) else colors.onSurface.copy(alpha = .12f),
+                        disabledContentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface.copy(alpha = .38f)),
                     contentPadding = if (compactPhone) PaddingValues(horizontal = 12.dp, vertical = 5.dp)
                         else PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
                     Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
@@ -977,33 +995,58 @@ internal fun DiscoverArtworkStage(
         } else if (!fullScene) {
             Box(modifier, contentAlignment = Alignment.Center) {
                 Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp),
-                    tint = colors.onSurfaceVariant.copy(alpha = .45f))
+                    tint = subtitleInk.copy(alpha = .45f))
             }
         }
     }
     val strip: @Composable () -> Unit = {
         DiscoverArtworkStrip(works, selected.id, repository, posterStripHeight, visibleAction,
-            onSelect, openWork, desktopActions, onArtwork = fullScene, compact = compactPhone)
+            onSelect, openWork, desktopActions, onArtwork = artworkInk, compact = compactPhone,
+            sceneSelection = standalone)
     }
 
+    val reverseScene = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val sceneKeys = remember(works) { works.map(Manga::id) }
+    val currentWork by rememberUpdatedState(selected.id)
+    val selectSceneWork by rememberUpdatedState(onSelect)
+    val sceneSwipe = if (standalone && visibleAction && sceneKeys.size > 1)
+        Modifier.pointerInput(sceneKeys, reverseScene) {
+            var travel = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { travel = 0f },
+                onDragEnd = {
+                    if (kotlin.math.abs(travel) >= 40.dp.toPx()) {
+                        val index = sceneKeys.indexOf(currentWork)
+                        if (index >= 0) {
+                            val step = if ((travel < 0f) != reverseScene) 1 else -1
+                            sceneKeys.getOrNull(index + step)?.let(selectSceneWork)
+                        }
+                    }
+                },
+            ) { _, distance -> travel += distance }
+        }
+    else Modifier
+
     Box(Modifier.fillMaxWidth().height(stageHeight)) {
-        // Only the non-interactive background can draw into the grid's cross-axis gutter.
+        // Only the background can paint into the grid's cross-axis gutter.
         // Hit targets stay in the normal item bounds, and the rest of the catalogue is unchanged.
         Box(Modifier.matchParentSize().layout { measurable, bounds ->
             val bleed = gridInset.roundToPx()
             val child = measurable.measure(Constraints.fixed(bounds.maxWidth + bleed * 2, bounds.maxHeight))
             layout(bounds.maxWidth, bounds.maxHeight) { child.place(-bleed, 0) }
         }.clipToBounds().drawWithCache {
-            val ground = Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
+            val ground = if (standalone) Brush.verticalGradient(0f to paper, .30f to field,
+                .70f to lerp(field, paper, .38f), 1f to paper)
+                else Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
             val posterCenter = when {
                 stacked -> .5f
                 layoutDirection == LayoutDirection.Rtl -> .28f
                 else -> .72f
             }
-            // The fitted jacket remains the only picture. Its palette extends around it
-            // without stretching the cover or carving the recommendation into a card.
+            // Color from the current work connects the scene to the artwork's edge.
             val atmosphere = Brush.radialGradient(
-                colors = listOf(pigment.copy(alpha = if (paper.luminance() > .5f) .28f else .38f), Color.Transparent),
+                colors = if (standalone) listOf(field, Color.Transparent) else
+                    listOf(pigment.copy(alpha = if (paper.luminance() > .5f) .28f else .38f), Color.Transparent),
                 center = Offset(size.width * posterCenter, size.height * .56f),
                 radius = maxOf(1f, size.width * .48f, size.height * .65f),
             )
@@ -1012,36 +1055,48 @@ internal fun DiscoverArtworkStage(
                 if (!opaqueScene && !fullScene) drawRect(atmosphere)
             }
         }) {
-            if (fullScene) {
-                Image(decoded.painter, null, Modifier.fillMaxSize().mangaSharedCover(selected.id, placement)
-                    .graphicsLayer { alpha = if (motion && !decoded.immediateArrival) artworkArrival.value else 1f },
+            if (fullScene || scenicCrop) {
+                val framing = if (fullScene) Modifier.fillMaxSize()
+                    else Modifier.align(Alignment.CenterEnd).fillMaxWidth(.73f).fillMaxHeight()
+                Image(decoded.painter, null,
+                    framing.then(if (standalone) Modifier else Modifier.mangaSharedCover(selected.id, placement))
+                        .graphicsLayer {
+                            alpha = if (motion && decoded.ready && !decoded.immediateArrival) artworkArrival.value else 1f
+                        },
+                    alignment = if (fullScene) Alignment.Center else BiasAlignment(0f, -.30f),
                     contentScale = ContentScale.Crop)
                 if (standalone) {
-                    val ink = Color(0xFF111218)
-                    val fades = listOf(ink.copy(alpha = .91f), ink.copy(alpha = .68f), ink.copy(alpha = .04f))
+                    val fades = if (fullScene) listOf(paper.copy(alpha = .89f), paper.copy(alpha = .58f),
+                        paper.copy(alpha = .12f), Color.Transparent)
+                    else listOf(paper, paper, paper, paper.copy(alpha = .50f), paper.copy(alpha = .08f), Color.Transparent)
                     Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
-                        if (LocalLayoutDirection.current == LayoutDirection.Rtl) fades.reversed() else fades)))
+                        if (reverseScene) fades.reversed() else fades)))
                     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-                        .65f to Color.Transparent, 1f to ink.copy(alpha = .88f))))
+                        0f to paper.copy(alpha = .77f), .25f to Color.Transparent,
+                        .68f to Color.Transparent, 1f to paper.copy(alpha = .91f))))
                 }
-            } else if (standalone && (decoded.ready || decoded.hasPreview) && !opaqueScene) {
-                Image(decoded.painter, null, Modifier.fillMaxSize().graphicsLayer { alpha = .12f },
-                    contentScale = ContentScale.Crop)
             }
         }
-        Column(Modifier.fillMaxSize().padding(top = chromeClearance),
+        val gutter = if (standalone) discoverySceneGutter(window.width) else 0.dp
+        Column(Modifier.fillMaxSize().padding(start = gutter, end = gutter,
+            top = chromeClearance, bottom = sceneBottomInset + if (standalone) 5.dp else 0.dp),
             verticalArrangement = Arrangement.spacedBy(if (compactPhone) 4.dp else if (short) 6.dp else 12.dp)) {
             if (railAbove) strip()
             if (stacked) {
                 artwork(Modifier.weight(1f).fillMaxWidth())
                 titleBlock(Modifier.fillMaxWidth())
             } else {
-                Row(Modifier.weight(1f).fillMaxWidth(),
+                Row(Modifier.weight(1f).fillMaxWidth().then(sceneSwipe),
                     horizontalArrangement = Arrangement.spacedBy(if (short) 12.dp else 22.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    titleBlock(Modifier.weight(if (fullScene) .42f else .41f).widthIn(max = 465.dp))
-                    if (fullScene) Spacer(Modifier.weight(.58f))
-                    else artwork(Modifier.weight(.59f).fillMaxHeight())
+                    val titleWeight = if (standalone) .48f else if (fullScene) .42f else .41f
+                    if (standalone) Box(Modifier.weight(titleWeight).align(Alignment.Bottom)
+                        .padding(bottom = if (tightCaption) 4.dp else 14.dp)) {
+                        titleBlock(Modifier.widthIn(max = 465.dp))
+                    } else titleBlock(Modifier.weight(titleWeight).widthIn(max = 465.dp))
+                    if (fullScene || scenicCrop) Spacer(Modifier.weight(1f - titleWeight))
+                    else artwork(Modifier.weight(1f - titleWeight).fillMaxHeight()
+                        .padding(top = if (standalone) 3.dp else 0.dp, bottom = if (standalone) 6.dp else 0.dp))
                 }
             }
             if (!railAbove) {
@@ -1052,7 +1107,7 @@ internal fun DiscoverArtworkStage(
                     dev.mangaflow.ui.motion.MotionTextButton(onClick = onBrowseCatalogue, enabled = visibleAction,
                         modifier = catalogueButton.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp),
                         colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                            contentColor = if (fullScene) sceneInk else colors.onSurface)
+                            contentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface)
                     ) {
                         Icon(Icons.Outlined.GridView, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
@@ -1078,6 +1133,7 @@ private fun DiscoverArtworkStrip(
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     onArtwork: Boolean,
     compact: Boolean,
+    sceneSelection: Boolean,
 ) {
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
@@ -1189,12 +1245,12 @@ private fun DiscoverArtworkStrip(
                         .semantics { contentDescription = work.title }) {
                         val shape = RoundedCornerShape(6.dp)
                         val ring = if (onArtwork) Color.White else colors.onSurface
-                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp)
+                        val artwork = Modifier.fillMaxSize().padding(bottom = if (sceneSelection) 1.dp else 6.dp)
                             .then(if (chosen || focused) Modifier.border(if (focused) 2.dp else 1.dp,
                                 ring.copy(alpha = if (focused) 1f else .78f), shape) else Modifier)
                             .padding(2.dp).clip(shape)
                         MangaCover(work, repository, artwork, scale = ContentScale.Fit)
-                        if (chosen) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
+                        if (chosen && !sceneSelection) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
                             .height(if (onArtwork) 4.dp else 2.dp)
                             .background(if (onArtwork) Color(0xFF161923) else colors.onSurface, RoundedCornerShape(2.dp)),
                             contentAlignment = Alignment.Center) {

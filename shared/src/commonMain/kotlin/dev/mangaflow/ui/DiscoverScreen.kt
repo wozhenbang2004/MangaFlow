@@ -100,6 +100,7 @@ import androidx.compose.material.icons.outlined.StarOutline
 import dev.mangaflow.ui.motion.MotionButton as Button
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
@@ -236,7 +237,10 @@ fun DiscoverScreen(
     adultProfile: Boolean = false,
     active: Boolean = true,
     prepareNextPage: (suspend (BrowseState) -> Unit)? = null,
+    onArtworkVisibility: (Boolean) -> Unit = {},
 ) {
+    val reportArtwork by rememberUpdatedState(onArtworkVisibility)
+    DisposableEffect(Unit) { onDispose { reportArtwork(false) } }
     val browse = if (!state.isSearch) state else backgroundState
     val browseKey = browseContentKey(browse)
     val featuredIds = rememberFeaturedIds(browse, adultProfile)
@@ -321,6 +325,7 @@ fun DiscoverScreen(
                 desktopActions = desktopActions,
                 openCatalogue = landscapeCatalogueOpen,
                 onCatalogueChange = { if (selectedPane) landscapeCatalogueOpen = it },
+                onArtworkVisibility = { shown -> if (selectedPane) reportArtwork(shown) },
                 topPadding = if (selectedPane) contentTopPadding else exitTopPadding)
         }
     }
@@ -1016,6 +1021,7 @@ private fun DiscoveryPane(
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     openCatalogue: Boolean,
     onCatalogueChange: (Boolean) -> Unit,
+    onArtworkVisibility: (Boolean) -> Unit,
     topPadding: Dp,
 ) {
     val paneKey = browseContentKey(state)
@@ -1143,6 +1149,7 @@ private fun DiscoveryPane(
     val hasLandscapeStage = recommended && wideStage && featured.isNotEmpty() &&
         afterHeader >= 138.dp + 52.dp * (fontScale - 1f) + sourceAllowance
     val showLandscapeStage = hasLandscapeStage && !openCatalogue
+    SideEffect { onArtworkVisibility(showLandscapeStage) }
     val inputMode = LocalInputModeManager.current
     val catalogueEntry = remember { FocusRequester() }
     val returnEntry = remember { FocusRequester() }
@@ -1328,18 +1335,24 @@ private fun DiscoveryPane(
             viewportStill = !grid.isScrollInProgress)
     }
     if (showLandscapeStage) {
-        Column(Modifier.fillMaxSize().padding(start = inset, end = inset, top = topPadding, bottom = safeBottom)) {
-            sourceHeader?.invoke()
-            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                DiscoverArtworkStage(featured, selectedFeature, repository,
-                    MangaWindowSize(maxWidth, maxHeight, fontScale), inset, 0.dp,
-                    active = active, visible = true, onSelect = onSelectFeatured, onOpen = onOpen,
-                    onRatings = onRatings.takeUnless { adultProfile }, desktopActions = desktopActions,
-                    showSource = aggregateAdult, landscapeSceneHeight = maxHeight,
-                    catalogueButton = Modifier.focusRequester(catalogueEntry),
-                    onBrowseCatalogue = { switchCatalogue(true) },
-                )
-            }
+        val gutter = discoverySceneGutter(maxWidth)
+        val sourceClearance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
+            sourceHeaderHeight.toDp().takeIf { it > 0.dp } ?: sourceAllowance
+        }
+        Box(Modifier.fillMaxSize()) {
+            DiscoverArtworkStage(featured, selectedFeature, repository,
+                MangaWindowSize(maxWidth, maxHeight, fontScale), 0.dp, topPadding + sourceClearance,
+                active = active, visible = true, onSelect = onSelectFeatured, onOpen = onOpen,
+                onRatings = null, desktopActions = desktopActions,
+                showSource = aggregateAdult, landscapeSceneHeight = maxHeight, sceneBottomInset = safeBottom,
+                catalogueButton = Modifier.focusRequester(catalogueEntry),
+                onBrowseCatalogue = { switchCatalogue(true) },
+            )
+            if (sourceHeader != null) DiscoverySceneSourceBar(
+                Modifier.padding(start = gutter, end = gutter, top = topPadding)
+                    .onSizeChanged { sourceHeaderHeight = it.height },
+                sourceHeader,
+            )
         }
         return@BoxWithConstraints
     }
@@ -1589,6 +1602,22 @@ private fun DiscoveryPane(
             Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
     }
     }
+    }
+}
+
+@Composable
+private fun DiscoverySceneSourceBar(modifier: Modifier, content: @Composable () -> Unit) {
+    val base = MaterialTheme.colorScheme
+    MaterialTheme(colorScheme = base.copy(surface = DiscoverySceneBase, background = DiscoverySceneBase,
+        onSurface = DiscoverySceneInk, onBackground = DiscoverySceneInk, onSurfaceVariant = DiscoverySceneMuted,
+        surfaceContainer = Color(0xFF242934), surfaceContainerLow = Color(0xFF1C202A),
+        surfaceContainerHigh = Color(0xFF2A2F3A), surfaceContainerHighest = Color(0xFF323946),
+        primary = DiscoverySceneInk, onPrimary = DiscoverySceneBase,
+        primaryContainer = Color(0xFF353D4B), onPrimaryContainer = DiscoverySceneInk,
+        outline = DiscoverySceneMuted.copy(alpha = .70f), outlineVariant = Color(0xFF363B46))) {
+        CompositionLocalProvider(LocalContentColor provides DiscoverySceneInk) {
+            Box(modifier.fillMaxWidth()) { content() }
+        }
     }
 }
 

@@ -46,18 +46,22 @@ internal fun rememberBrowseTabInk(labels: List<String>, fontSize: TextUnit = Bro
 /** Keep the compact toolbar geometry while sharing interruptible, draw-time tab motion. */
 @Composable
 internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState, modifier: Modifier = Modifier,
-    fontSize: TextUnit = BrowseTabSize, indicatorHeight: Dp? = null, onSelect: (Int) -> Unit) {
+    fontSize: TextUnit = BrowseTabSize, indicatorHeight: Dp? = null,
+    overArtwork: Boolean = false, onSelect: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
     MotionTabs(
         selected = selected,
         labels = labels,
         onSelect = onSelect,
         modifier = modifier,
-        foreground = MaterialTheme.colorScheme.onSurface,
+        foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface,
+        muted = if (overArtwork) DiscoverySceneMuted.copy(alpha = .80f) else colors.onSurfaceVariant,
+        indicator = if (overArtwork) DiscoverySceneInk.copy(alpha = .88f) else colors.onSurface.copy(alpha = .10f),
         controlHeight = 44.dp,
-        treatment = MotionTabTreatment.Soft,
-        selectionBackdrop = backdrop,
+        treatment = if (overArtwork) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+        selectionBackdrop = if (overArtwork) null else backdrop,
         fontSize = fontSize,
-        indicatorHeight = indicatorHeight,
+        indicatorHeight = if (overArtwork) 2.dp else indicatorHeight,
         selectedFontWeight = FontWeight.SemiBold,
         unselectedFontWeight = FontWeight.Normal,
     )

@@ -1706,10 +1706,9 @@ private fun AnimeEpisodeCell(
     val surface = if (railCard) {
         val shape = RoundedCornerShape(12.dp)
         Modifier.onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
-            .background(if (resume) colors.primaryContainer.copy(alpha = .48f) else colors.surfaceContainerLow, shape)
-            .border(if (cardFocused) 2.dp else 1.dp,
-                if (cardFocused) colors.primary else if (resume) colors.primary.copy(alpha = .46f)
-                else colors.outlineVariant.copy(alpha = .54f), shape)
+            .background(if (resume) Color.Transparent else colors.onSurface.copy(alpha = .045f), shape)
+            .then(if (cardFocused || resume) Modifier.border(if (cardFocused) 2.dp else 1.dp,
+                colors.primary.copy(alpha = if (cardFocused) 1f else .56f), shape) else Modifier)
     } else Modifier
     Box(modifier.then(surface)) {
         val openMenu = { if (active && !menuMounted) { menuMounted = true; menuVisible = true } }

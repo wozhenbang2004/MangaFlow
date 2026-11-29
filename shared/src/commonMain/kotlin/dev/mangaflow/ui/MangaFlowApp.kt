@@ -24,6 +24,7 @@ import dev.mangaflow.galgame.GalgameWorkspace
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
+import dev.mangaflow.novel.NovelSceneGround
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.SportsEsports
@@ -1551,7 +1552,16 @@ private fun MangaFlowContent(
         }
     }
     val darkSystem = isSystemInDarkTheme()
-    val lightRootBars = !darkSystem && section != Section.GALGAME && section != Section.HOME
+    var discoveryArtworkVisible by remember { mutableStateOf(false) }
+    var animeArtworkVisible by remember { mutableStateOf(false) }
+    var novelArtworkVisible by remember { mutableStateOf(false) }
+    val artworkUnderSystemBars = when (section) {
+        Section.DISCOVER -> discoveryArtworkVisible
+        Section.ANIME -> animeArtworkVisible
+        Section.NOVEL -> novelArtworkVisible
+        else -> false
+    }
+    val lightRootBars = !darkSystem && section != Section.GALGAME && section != Section.HOME && !artworkUnderSystemBars
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
@@ -2248,6 +2258,17 @@ private fun MangaFlowContent(
                         }
                         var searchPresent by remember { mutableStateOf(searchExpanded) }
                         val searchVisible = !animeMode && !galMode && (if (desktop) searchExpanded else searchExpanded || searchPresent)
+                        val discoveryArtwork = current.section == Section.DISCOVER && discoveryArtworkVisible &&
+                            displayedDiscovery.mode == DiscoveryMode.RECOMMENDED
+                        val artworkChrome = discoveryArtwork && (!desktop || !searchVisible)
+                        val sceneBacking = when {
+                            discoveryArtwork -> DiscoverySceneBase
+                            current.section == Section.ANIME && animeArtworkVisible -> DiscoverySceneBase
+                            current.section == Section.NOVEL && novelArtworkVisible -> NovelSceneGround
+                            else -> null
+                        }
+                        val phoneChromeInset = if (!desktop && current.section == Section.DISCOVER && landscapeWindow)
+                            discoverySceneGutter(window.value.width) else 8.dp
                         val desktopSearchContent = !animeMode && !galMode && desktop && searchExpanded && (restrictedMode || browse.query.isNotBlank() ||
                             browse.selectedTags.isNotEmpty() || browse.searchTarget == SearchTarget.TAG || copyGroupSearch)
                         var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
@@ -2270,8 +2291,8 @@ private fun MangaFlowContent(
                         // The persistent lower source holds the real media; foreground page
                         // sources and headers sample it without owning the player lifecycle.
                         if (!desktopRoot) Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop, zIndex = -1f)
-                            .background(MaterialTheme.colorScheme.background)) {
-                            if (!playerOwnsScreen && hasWallpaper &&
+                            .background(sceneBacking ?: MaterialTheme.colorScheme.background)) {
+                            if (!playerOwnsScreen && hasWallpaper && sceneBacking == null &&
                                 current.section != Section.HOME && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
@@ -2290,7 +2311,7 @@ private fun MangaFlowContent(
                         }
                         val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) + 16.dp
                         val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null
-                            else 16.dp + 44.dp + 12.dp + discoveryTabsWidth + discoveryActionsWidth
+                            else phoneChromeInset * 2 + 44.dp + 12.dp + discoveryTabsWidth + discoveryActionsWidth
                         CatalogueViewport(Modifier
                             .screenFitViewport()
                             .then(contentBounds).fillMaxSize().align(Alignment.TopCenter).graphicsLayer {
@@ -2300,7 +2321,8 @@ private fun MangaFlowContent(
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
                         }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
                             val discoveryTabHeight = with(chromeDensity) {
-                                maxOf(44.dp, discoveryTabFontSize.toDp() * (if (fontScale > 1.3f) 2.6f else 1.3f) + 16.dp)
+                                val lines = if (!artworkChrome && fontScale > 1.3f) 2.6f else 1.3f
+                                maxOf(44.dp, discoveryTabFontSize.toDp() * lines + 16.dp)
                             }
                             val discoveryChromeBase = (if (discoveryStacked) 44.dp + 4.dp + discoveryTabHeight
                                 else maxOf(44.dp, discoveryTabHeight)) + 4.dp + chromeTopInset
@@ -2323,11 +2345,13 @@ private fun MangaFlowContent(
                                         drawerAction = DrawerAction(DrawerValue.Open)
                                     }) {
                                         Icon(if (useKayoNavigation) Icons.Outlined.MoreHoriz else Icons.Outlined.Menu,
-                                            description, Modifier.size(if (compactLandscape) 19.dp else 22.dp))
+                                            description, Modifier.size(if (compactLandscape) 19.dp else 22.dp),
+                                            tint = if (artworkChrome) DiscoverySceneInk else androidx.compose.material3.LocalContentColor.current)
                                     }
                                     if (showUpdate) Box(
                                         Modifier.align(Alignment.TopEnd).padding(8.dp).size(5.dp)
-                                            .background(MaterialTheme.colorScheme.onSurface, CircleShape))
+                                            .background(if (artworkChrome) DiscoverySceneInk else MaterialTheme.colorScheme.onSurface,
+                                                CircleShape))
                                 }
                             }
                             val toolbar: @Composable (@Composable () -> Unit) -> Unit = { actions ->
@@ -2438,6 +2462,7 @@ private fun MangaFlowContent(
                                                         onOpenSourceAccount = recoverProfileAccount, compactHomeToolbar = true)
                                                 } } else null,
                                                 onRetrySourceFilters = retrySourceFilters,
+                                                onArtworkVisibility = { shown -> discoveryArtworkVisible = shown },
                                                 onOpen = { model.openManga(it) },
                                                 isFavorite = { manga -> manga.id in favoriteIds },
                                                 onToggleFavorite = model::toggleFavorite,
@@ -2491,6 +2516,7 @@ private fun MangaFlowContent(
                                         active = rootActive,
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigation = navigation, onNestedBackChange = { novelNestedBack = it },
+                                        onArtworkVisibility = { shown -> novelArtworkVisible = shown },
                                         onFindAvailable = { novelFindAvailable = it },
                                         homeResumeBookKey = homeRequest?.takeIf { it.module == KayoHomeModule.NOVEL }?.targetId,
                                         onHomeResumeConsumed = { if (homeRequest?.module == KayoHomeModule.NOVEL) homeRequest = null },
@@ -2520,6 +2546,7 @@ private fun MangaFlowContent(
                                             }
                                         },
                                         onNestedBackChange = { animeNestedBack = it },
+                                        onArtworkVisibility = { shown -> animeArtworkVisible = shown },
                                         onPlaybackVisibility = { animeImmersive = it },
                                         onOpenMangaDownloads = {
                                             model.services.anime.closePlayback()
@@ -2750,6 +2777,7 @@ private fun MangaFlowContent(
                                 DesktopDiscoveryHeader(
                                     title = if (restrictedMode) "成人漫画" else "发现漫画",
                                     editingSearch = searchVisible, tabLabels = discoveryLabels, backdrop = searchBackdrop,
+                                    overArtwork = artworkChrome,
                                     selectedTab = discoveryModes.indexOf(displayedDiscovery.mode).coerceAtLeast(0),
                                     onSelectTab = { index ->
                                         if (discoveryModes[index] != displayedDiscovery.mode) {
@@ -2784,7 +2812,8 @@ private fun MangaFlowContent(
                                             onClick = { feedback.perform(FeelEvent.Selection); recentReadingOpen = true },
                                         ) {
                                             HistoryActionIcon(active = recentReadingOpen, description = "最近阅读",
-                                                modifier = Modifier.size(21.dp), tint = MaterialTheme.colorScheme.onSurface)
+                                                modifier = Modifier.size(21.dp),
+                                                tint = if (artworkChrome) DiscoverySceneInk else MaterialTheme.colorScheme.onSurface)
                                         }
                                     },
                                     ranking = {
@@ -2805,10 +2834,11 @@ private fun MangaFlowContent(
                                     actionsWidth = discoveryActionsWidth,
                                     tabInk = rememberBrowseTabInk(discoveryLabels, discoveryTabFontSize), actionInset = 8.dp,
                                     centeredTabs = compactLandscape,
+                                    overArtwork = artworkChrome,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
-                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        .padding(horizontal = phoneChromeInset, vertical = 2.dp),
                                     controlsAlpha = {
                                         if (current.section != Section.DISCOVER) 1f
                                         else 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
@@ -2824,7 +2854,7 @@ private fun MangaFlowContent(
                                             }) {
                                                 HistoryActionIcon(active = recentReadingOpen, description = "最近阅读",
                                                     modifier = Modifier.size(if (compactLandscape) 19.dp else 22.dp),
-                                                    tint = MaterialTheme.colorScheme.onSurface)
+                                                    tint = if (artworkChrome) DiscoverySceneInk else MaterialTheme.colorScheme.onSurface)
                                             }
                                             // Match the fixed search trigger's 8dp inset in the root overlay.
                                             Spacer(Modifier.size(44.dp))
@@ -2851,7 +2881,8 @@ private fun MangaFlowContent(
                                                 val left = bounds.left + slot * discoveryModes.indexOf(DiscoveryMode.RANKING).coerceAtLeast(0)
                                                 rankingAnchor = Rect(left, bounds.top, left + slot, bounds.bottom)
                                             }.motionInputGate(rootActive && chromeReady),
-                                        fontSize = discoveryTabFontSize, indicatorHeight = if (compactLandscape) 30.dp else null) { index ->
+                                        fontSize = discoveryTabFontSize, indicatorHeight = if (compactLandscape) 30.dp else null,
+                                        overArtwork = artworkChrome) { index ->
                                         closeSearch()
                                         browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
                                     }
@@ -2881,13 +2912,14 @@ private fun MangaFlowContent(
                             },
                             focusInputOnExpand = !retainAndroidSearch || !androidSearchReturnedFromDetail,
                             landscapeWorkspace = platformKind == PlatformKind.ANDROID && landscapeWindow,
+                            collapsedTriggerInk = DiscoverySceneInk.takeIf { discoveryArtwork },
                             onPresenceChange = { searchPresent = it },
                             onForegroundState = { searchForeground = it },
                             onQuery = browseActions::setQuery,
                             onSearch = browseActions::submitSearch,
                             modifier = Modifier.fillMaxSize()
                                 .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                .padding(horizontal = phoneChromeInset, vertical = 2.dp),
                         ) { maxHeight, searchActive ->
                             DiscoverySearchResults(
                                 sourceControls = if (restrictedMode) { { onPresence -> SourceCapabilityBrowseControls(scopedBrowse,

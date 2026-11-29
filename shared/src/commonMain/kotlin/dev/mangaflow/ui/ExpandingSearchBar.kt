@@ -123,6 +123,7 @@ internal fun ExpandingSearchBar(
     titleAndTagsOnly: Boolean = false,
     collapsedLabel: String? = null,
     landscapeWorkspace: Boolean = false,
+    collapsedTriggerInk: Color? = null,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -371,17 +372,18 @@ internal fun ExpandingSearchBar(
                     stateDescription = if (expanded) "已展开" else "已收起"
                 },
         ) {
-            SearchTriggerGlyph(progress)
+            SearchTriggerGlyph(progress, collapsedTriggerInk)
         }
     }
 }
 
 /** The magnifier's ring folds into one arm of the close mark, including during a back swipe. */
 @Composable
-private fun SearchTriggerGlyph(progress: State<Float>) {
-    val ink = LocalContentColor.current
+private fun SearchTriggerGlyph(progress: State<Float>, collapsedInk: Color?) {
+    val normalInk = LocalContentColor.current
     Canvas(Modifier.size(22.dp)) {
         val t = searchRevealWindow(progress.value, 0f, .83f)
+        val ink = collapsedInk?.let { androidx.compose.ui.graphics.lerp(it, normalInk, t) } ?: normalInk
         val c = 9.5f + 2.5f * t
         val radius = 6.45f + 2.15f * t
         val thickness = 6.45f * (1f - t)

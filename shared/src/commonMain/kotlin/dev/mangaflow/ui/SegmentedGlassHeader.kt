@@ -123,6 +123,7 @@ internal fun SegmentedGlassHeader(
     tabInk: HeaderInkCells? = null,
     actionInset: Dp = 0.dp,
     centeredTabs: Boolean = false,
+    overArtwork: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val actionInk = if (tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset)
@@ -130,7 +131,35 @@ internal fun SegmentedGlassHeader(
         BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
         val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + actionsWidth
         val centerFits = maxWidth >= controlsWidth + (maxOf(44.dp, actionsWidth) + 8.dp) * 2
-        if (centeredTabs && centerFits) {
+        if (overArtwork) {
+            val controls: @Composable (Modifier) -> Unit = { placement ->
+                Column(placement.graphicsLayer {
+                    alpha = controlsAlpha()
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }, content = content)
+            }
+            val utilities: @Composable (Modifier) -> Unit = { placement ->
+                Box(placement.width(actionsWidth).graphicsLayer { alpha = controlsAlpha() }) { actions() }
+            }
+            if (stacked) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(Modifier.fillMaxWidth()) {
+                    Box(Modifier.size(44.dp)) { navigation() }
+                    Spacer(Modifier.weight(1f))
+                    utilities(Modifier)
+                }
+                controls(Modifier.fillMaxWidth())
+            } else if (centerFits) Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                Box(Modifier.align(Alignment.TopStart).size(44.dp)) { navigation() }
+                controls(Modifier.align(Alignment.TopCenter).width(controlsWidth))
+                utilities(Modifier.align(Alignment.TopEnd))
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(44.dp)) { navigation() }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
+                    controls(Modifier.width(controlsWidth))
+                }
+                utilities(Modifier)
+            }
+        } else if (centeredTabs && centerFits) {
             Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
                 HeaderGlassSurface(backdrop, Modifier.align(Alignment.TopStart).size(44.dp),
                     quietShadow = true, ink = NavigationMenuInk) { navigation() }

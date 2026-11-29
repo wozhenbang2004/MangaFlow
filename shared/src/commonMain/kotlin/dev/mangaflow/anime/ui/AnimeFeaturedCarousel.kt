@@ -134,6 +134,10 @@ internal data class AnimeFeaturedEntry(
 
 private data class FeaturedPosterInfo(val aspect: Float, val cacheKey: MemoryCache.Key?)
 
+internal val AnimeStageGround = Color(0xFF151920)
+internal val AnimeStageInk = Color(0xFFFDFBF8)
+private val AnimeStageSecondary = Color(0xFFD2CED4)
+
 private const val DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS = 6_000L
 
 /** Keep the selected work prominent while its neighbors prepare. */
@@ -150,6 +154,7 @@ internal fun AnimeFeaturedCarousel(
     wide: Boolean,
     navigationInset: Dp,
     viewportHeight: Dp,
+    stageBottomInset: Dp = 0.dp,
     onOpenCatalogue: (() -> Unit)? = null,
 ) {
     if (entries.isEmpty()) return
@@ -160,7 +165,7 @@ internal fun AnimeFeaturedCarousel(
         val desktop = platformKind == PlatformKind.DESKTOP
         val catalogueStage = onOpenCatalogue != null
         val fontScale = density.fontScale.coerceAtLeast(1f)
-        val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
+        val bodyHeight = (viewportHeight - navigationInset - stageBottomInset).coerceAtLeast(1.dp)
         val compactLandscape = platformKind == PlatformKind.ANDROID && wide &&
             isCompactLandscapeViewport(maxWidth, bodyHeight)
         // Keep a visible return to the catalogue below the artwork on a phone-sized fold.
@@ -188,13 +193,13 @@ internal fun AnimeFeaturedCarousel(
         val preferredWidth = (maxWidth - galleryInset * 2 - peek).coerceAtLeast(1.dp)
         val compactLayout = !wide && (preferredWidth < 272.dp * fontScale || fontScale > 1.35f)
         val footerHeight = when {
-            catalogueStage -> tileHeight + if (compactLandscape) 6.dp else 12.dp
+            catalogueStage -> tileHeight + stageBottomInset + if (compactLandscape) 6.dp else 12.dp
             entries.size == 1 || upperStrip -> 0.dp
             edgeToEdge || desktop -> 48.dp
             else -> 10.dp
         }
         val itemHeight = when {
-            catalogueStage -> (viewportHeight - footerHeight).coerceAtLeast(1.dp)
+            catalogueStage -> viewportHeight
             compactLandscape -> navigationInset + (showcaseBody - footerHeight - 4.dp).coerceAtLeast(1.dp)
             shortWideStage -> navigationInset + (bodyHeight - footerHeight - 6.dp).coerceAtLeast(1.dp)
             stage -> navigationInset + minOf(bodyHeight - footerHeight - 22.dp, preferredWidth * 1.65f)
@@ -202,7 +207,7 @@ internal fun AnimeFeaturedCarousel(
             window.shortHeight -> (window.height * .42f).coerceIn(136.dp, 192.dp)
             else -> (preferredWidth * .63f).coerceIn(174.dp, 270.dp)
         }
-        val galleryHeight = itemHeight + footerHeight + if (edgeToEdge) 0.dp else 8.dp
+        val galleryHeight = if (catalogueStage) itemHeight else itemHeight + footerHeight + if (edgeToEdge) 0.dp else 8.dp
         val state = rememberPagerState(
             initialPage = entries.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0),
         ) { entries.size }
@@ -341,7 +346,8 @@ internal fun AnimeFeaturedCarousel(
                 MotionIconButton(onClick = { rotationRequested = !rotationRequested },
                     modifier = Modifier.size(44.dp), enabled = active, tooltip = rotationAction) {
                     Icon(if (rotationRequested) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                        rotationAction, Modifier.size(17.dp))
+                        rotationAction, Modifier.size(17.dp),
+                        tint = if (catalogueStage) AnimeStageInk else MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
@@ -380,7 +386,7 @@ internal fun AnimeFeaturedCarousel(
                 val acceptTap = active && !state.isScrollInProgress
                 val key = artworkKeys[index]
                 AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage, compactLandscape,
-                    navigationInset, if (upperStrip) stripHeight else 0.dp,
+                    navigationInset, if (upperStrip) stripHeight else 0.dp, if (catalogueStage) footerHeight else null,
                     imageWidthPx, imageHeightPx, readyCovers[key],
                     onReady = { readyCovers[key] = it }, onTint = { coverTints[key] = it },
                     modifier = Modifier.fillMaxWidth().height(itemHeight).graphicsLayer {
@@ -402,28 +408,23 @@ internal fun AnimeFeaturedCarousel(
                     })
             }
             if (onOpenCatalogue != null) {
-                val colors = MaterialTheme.colorScheme
-                val access = LocalGlassAccessibilitySettings.current
-                val tint = coverTints[artworkKeys[settledPage]]
-                val railColor by animateColorAsState(
-                    if (access.reduceTransparency || access.increaseContrast || tint == null) colors.surface else lerp(colors.surface, tint, .12f),
-                    if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(), label = "anime-catalogue-rail")
-                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(footerHeight).background(railColor)
-                    .padding(horizontal = controlsInset), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(footerHeight)
+                    .padding(start = controlsInset, end = controlsInset, bottom = stageBottomInset),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     AnimeFeaturedPosterStrip(entries, settledPage, requestedKey, active, visible,
                         tileWidth = tileWidth, tileHeight = tileHeight,
                         onSelect = { selectPage(it) }, onPreviewFocus = ::previewFocusedPage, rotationButton = rotationButton,
                         modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
-                            .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup())
+                            .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup(), overArtwork = true)
                     if (catalogueShowsLabel) MotionTextButton(onClick = onOpenCatalogue, enabled = active,
                         modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
-                        Icon(Icons.Outlined.ViewModule, null, Modifier.size(19.dp))
+                        Icon(Icons.Outlined.ViewModule, null, Modifier.size(19.dp), tint = AnimeStageSecondary)
                         Spacer(Modifier.width(6.dp))
-                        Text("浏览目录", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        Text("浏览目录", color = AnimeStageSecondary, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                     } else MotionIconButton(onClick = onOpenCatalogue, enabled = active, modifier = Modifier.size(44.dp),
                         tooltip = "浏览目录") {
-                        Icon(Icons.Outlined.ViewModule, "浏览目录", Modifier.size(20.dp))
+                        Icon(Icons.Outlined.ViewModule, "浏览目录", Modifier.size(20.dp), tint = AnimeStageSecondary)
                     }
                 }
             } else if (entries.size > 1 && !upperStrip) Row(Modifier.align(Alignment.BottomStart)
@@ -523,8 +524,10 @@ private fun AnimeFeaturedPosterStrip(
     onPreviewFocus: (Int) -> Unit,
     rotationButton: @Composable () -> Unit,
     modifier: Modifier,
+    overArtwork: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
+    val frameInk = if (overArtwork) AnimeStageInk else colors.onSurface
     val context = LocalMangaContext.current
     val accessibility = LocalGlassAccessibilitySettings.current
     val outline = RoundedCornerShape(9.dp)
@@ -539,9 +542,9 @@ private fun AnimeFeaturedPosterStrip(
                 val pending = requestedKey == entry.key && !settled
                 val highlighted = requestedKey?.let { it == entry.key } ?: settled
                 val ring = when {
-                    focused -> colors.primary
-                    accessibility.increaseContrast || highlighted -> colors.onSurface
-                    else -> colors.onSurface.copy(alpha = .22f)
+                    focused -> if (overArtwork) AnimeStageInk else colors.primary
+                    accessibility.increaseContrast || highlighted -> frameInk
+                    else -> frameInk.copy(alpha = if (overArtwork) .14f else .22f)
                 }
                 Box(Modifier.size(tileWidth, tileHeight).onFocusChanged {
                     focused = it.isFocused
@@ -555,10 +558,11 @@ private fun AnimeFeaturedPosterStrip(
                     }
                     .motionPress(interaction, enabled = active, pressedScale = .97f)
                     .border(if (focused || highlighted) 2.dp else 1.dp, ring, outline)
-                    .padding(2.dp).clip(tileShape).background(colors.surfaceVariant),
+                    .padding(2.dp).clip(tileShape).background(if (overArtwork) AnimeStageGround else colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
                     var photoReady by remember(entry.sourceId, entry.coverUrl) { mutableStateOf(false) }
-                    if (!photoReady) Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                    if (!photoReady) Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp),
+                        tint = if (overArtwork) AnimeStageSecondary else colors.onSurfaceVariant)
                     if (visible && entry.coverUrl.isNotBlank()) {
                         // This is a thumbnail, never a second hero bitmap. Keep the original artwork
                         // proportion, even when a source supplied a wide image rather than a poster.
@@ -586,6 +590,7 @@ private fun AnimeFeaturedCard(
     compactLandscape: Boolean,
     navigationInset: Dp,
     stripInset: Dp,
+    bottomRailInset: Dp?,
     imageWidthPx: Int,
     imageHeightPx: Int,
     previousPoster: FeaturedPosterInfo?,
@@ -634,6 +639,11 @@ private fun AnimeFeaturedCard(
     val showPlaceholder = deliveredPainter == null && imageState.painter == null &&
         (previousPoster == null || imageState != AsyncImagePainter.State.Empty)
     val colors = MaterialTheme.colorScheme
+    val singleScene = bottomRailInset != null
+    val railClearance = bottomRailInset ?: 0.dp
+    val sceneGround = if (singleScene) AnimeStageGround else colors.surface
+    val sceneInk = if (singleScene) AnimeStageInk else colors.onSurface
+    val secondaryInk = if (singleScene) AnimeStageSecondary else colors.onSurfaceVariant
     val artworkAlpha = key(entry.sourceId, entry.coverUrl) {
         animateFloatAsState(if (deliveredPainter != null || previousPoster != null) 1f else 0f,
             if (fadeFirstDelivery && motion && !solidCaption) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
@@ -644,9 +654,9 @@ private fun AnimeFeaturedCard(
     LaunchedEffect(entry.key, hue) { hue?.let(reportTint) }
     val lightPaper = colors.surface.luminance() > .5f
     val paperTarget = hue?.takeUnless { solidCaption }?.let {
-        lerp(colors.surface, it, if (stage) .12f else if (wide) .27f else if (lightPaper) .085f else .12f)
+        lerp(sceneGround, it, if (singleScene) .32f else if (stage) .12f else if (wide) .27f else if (lightPaper) .085f else .12f)
     }
-        ?: colors.surface
+        ?: sceneGround
     val paletteMotion = motion && !solidCaption
     val paper = animateColorAsState(paperTarget, if (paletteMotion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)
         else snap(), label = "featured-paper")
@@ -669,8 +679,10 @@ private fun AnimeFeaturedCard(
             val frameAspect = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
             val fullArtwork = sideBySide && aspect >= 1.40f && !solidCaption &&
                 frameAspect in (aspect * .77f)..(aspect * 1.30f)
+            val scenicCrop = singleScene && !fullArtwork && !solidCaption &&
+                (deliveredPainter != null || previousPoster != null && imageState.painter != null)
             val spacious = maxWidth >= 840.dp * textScale
-            val bodyHeight = (maxHeight - navigationInset - stripInset).coerceAtLeast(1.dp)
+            val bodyHeight = (maxHeight - navigationInset - stripInset - railClearance).coerceAtLeast(1.dp)
             val roomy = bodyHeight >= 335.dp * textScale
             val condensed = sideBySide && bodyHeight < 138.dp * textScale
             val gutter = if (compactLandscape) 14.dp else if (spacious && !shortWideStage) 32.dp else 20.dp
@@ -678,7 +690,7 @@ private fun AnimeFeaturedCard(
             val titleWidth = minOf(maxWidth * (if (condensed) .55f else .48f), 530.dp * textScale)
             val artworkSlot: @Composable (Modifier) -> Unit = { area ->
                 Box(area.clipToBounds(), contentAlignment = Alignment.Center) {
-                    if (showPlaceholder) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
+                    if (showPlaceholder) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = secondaryInk)
                     Image(artwork, null, Modifier.matchParentSize().graphicsLayer {
                         alpha = artworkAlpha.value
                         if (fullArtwork && motion) {
@@ -688,8 +700,11 @@ private fun AnimeFeaturedCard(
                             scaleY = scale
                             translationX = -distance * minOf(size.width * .013f, 9.dp.toPx())
                         }
-                    }, alignment = if (fullArtwork) BiasAlignment(0f, -.24f) else Alignment.Center,
-                        contentScale = if (fullArtwork) ContentScale.Crop else ContentScale.Fit)
+                    }, alignment = when {
+                        fullArtwork -> BiasAlignment(0f, -.24f)
+                        scenicCrop -> BiasAlignment(0f, -.30f)
+                        else -> Alignment.Center
+                    }, contentScale = if (fullArtwork || scenicCrop) ContentScale.Crop else ContentScale.Fit)
                 }
             }
             val facts: @Composable (Modifier) -> Unit = { area ->
@@ -700,17 +715,19 @@ private fun AnimeFeaturedCard(
                             .then(if (wide) Modifier else Modifier.clearAndSetSemantics { }),
                         style = (if (compactLandscape) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium)
                             .copy(fontFeatureSettings = "tnum"),
-                        color = if (compactLandscape) colors.onSurfaceVariant else colors.onSurface,
+                        color = if (compactLandscape || singleScene) secondaryInk else colors.onSurface,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface,
+                    if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = sceneInk,
                         onScores = ({ onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores))) }).takeIf { scoresEnabled })
                 }
             }
             val openAction: @Composable () -> Unit = {
                 MotionButton(onClick = { onOpen(entry) }, enabled = enabled,
                     modifier = Modifier.semantics { onClick(label = "查看${entry.title}的详情", action = null) },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface,
-                        contentColor = colors.inverseOnSurface),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (singleScene) AnimeStageInk else colors.inverseSurface,
+                        contentColor = if (singleScene) AnimeStageGround else colors.inverseOnSurface,
+                        disabledContainerColor = if (singleScene) AnimeStageInk.copy(alpha = .18f) else colors.onSurface.copy(alpha = .12f),
+                        disabledContentColor = if (singleScene) AnimeStageSecondary else colors.onSurface.copy(alpha = .38f)),
                     contentPadding = PaddingValues(horizontal = if (condensed || compactLandscape) 12.dp else 16.dp,
                         vertical = if (compactLandscape) 4.dp else 6.dp)) {
                     Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -735,7 +752,7 @@ private fun AnimeFeaturedCard(
                         else -> 29.sp
                     }
                     val titleSemantics = if (wide) Modifier.semantics { heading() } else Modifier.clearAndSetSemantics { }
-                    Text(entry.title, titleSemantics, color = colors.onSurface,
+                    Text(entry.title, titleSemantics, color = sceneInk,
                         style = animeWorkTitleStyle(large = true).copy(fontSize = titleSize, lineHeight = titleSize * 1.15f),
                         maxLines = if (!sideBySide || bodyHeight >= (if (compactLandscape) 112.dp else 150.dp) * textScale) 2 else 1,
                         overflow = TextOverflow.Ellipsis)
@@ -761,7 +778,52 @@ private fun AnimeFeaturedCard(
                     }
                 }
             }
-            if (sideBySide) {
+            if (singleScene) {
+                val stageArea = Modifier.matchParentSize().padding(top = navigationInset, bottom = railClearance)
+                if (scenicCrop) Spacer(Modifier.matchParentSize().drawWithCache {
+                    val glow = Brush.radialGradient(listOf(imageGround.value, paper.value),
+                        center = Offset(size.width * if (rtl) .23f else .77f, size.height * .53f),
+                        radius = size.width.coerceAtLeast(1f) * .70f)
+                    onDrawBehind { drawRect(glow) }
+                })
+                if (fullArtwork) artworkSlot(Modifier.matchParentSize())
+                else if (scenicCrop) artworkSlot(Modifier.align(Alignment.CenterEnd).fillMaxWidth(.73f).fillMaxHeight())
+
+                if (fullArtwork || scenicCrop) Spacer(Modifier.matchParentSize().drawWithCache {
+                    val width = size.width.coerceAtLeast(1f)
+                    val height = size.height.coerceAtLeast(1f)
+                    val topEnd = (navigationInset + 20.dp).toPx().coerceAtLeast(1f)
+                    val railFadeStart = (height - (railClearance + 38.dp).toPx()).coerceIn(0f, height - 1f)
+                    val leading = if (rtl) width else 0f
+                    val trailing = if (rtl) 0f else width
+                    // Keep the portrait crop's leading edge under the same color as the title field.
+                    val copyShade = if (scenicCrop) {
+                        val ground = paper.value
+                        Brush.horizontalGradient(.30f to ground, .48f to ground.copy(alpha = .86f),
+                            .68f to ground.copy(alpha = .12f), .86f to Color.Transparent,
+                            startX = leading, endX = trailing)
+                    } else Brush.horizontalGradient(0f to sceneGround.copy(alpha = .78f),
+                        .55f to sceneGround.copy(alpha = .30f), .82f to Color.Transparent,
+                        startX = leading, endX = trailing)
+                    val chromeShade = Brush.verticalGradient(0f to sceneGround.copy(alpha = .80f),
+                        .34f to sceneGround.copy(alpha = .69f), 1f to Color.Transparent, endY = topEnd)
+                    val railShade = Brush.verticalGradient(listOf(Color.Transparent, sceneGround.copy(alpha = .82f)),
+                        startY = railFadeStart, endY = height)
+                    onDrawBehind {
+                        drawRect(copyShade)
+                        drawRect(chromeShade)
+                        drawRect(railShade)
+                    }
+                })
+
+                if (!fullArtwork && !scenicCrop) Box(stageArea.padding(top = 4.dp, end = gutter, bottom = stageMargin),
+                    contentAlignment = Alignment.CenterEnd) {
+                    artworkSlot(Modifier.fillMaxWidth(.56f).fillMaxHeight())
+                }
+                Box(stageArea, contentAlignment = Alignment.CenterStart) {
+                    stageCaption(Modifier.width(titleWidth).heightIn(max = bodyHeight))
+                }
+            } else if (sideBySide) {
                 if (fullArtwork) {
                     artworkSlot(Modifier.matchParentSize())
                     Spacer(Modifier.matchParentSize().drawWithCache {

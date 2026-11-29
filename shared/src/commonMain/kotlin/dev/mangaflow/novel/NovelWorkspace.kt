@@ -1,5 +1,6 @@
 package dev.mangaflow.novel
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,7 +58,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.reader.NovelReaderPane
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.ChapterSourceLogo
@@ -118,6 +122,7 @@ internal fun NovelWorkspace(
     onFindAvailable: (Boolean) -> Unit,
     homeResumeBookKey: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
+    onArtworkVisibility: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -405,7 +410,18 @@ internal fun NovelWorkspace(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    var browseArtworkVisible by remember(tab) { mutableStateOf(false) }
+    var detailArtworkVisible by remember(currentKey) { mutableStateOf(false) }
+    val darkArtworkVisible = platformKind == PlatformKind.ANDROID && active &&
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && LocalWindowInfo.current.isWindowFocused &&
+        readingTarget == null && personalSheet == null && discussion == null && trackingBook == null &&
+        sourceSheetOwner == null && problem == null && saveConfirmation == null && historyConfirmation == null &&
+        !importing && (if (current == null) tab.feed != null && browseArtworkVisible
+            else detail != null && detailArtworkVisible)
+    PublishNovelArtworkVisibility(darkArtworkVisible, onArtworkVisibility)
+    // This surface precedes the child pane's system-bar/cutout padding.
+    val artworkBackground = if (darkArtworkVisible) Modifier.background(NovelSceneGround) else Modifier
+    Box(Modifier.fillMaxSize().then(artworkBackground)) {
         if (readingTarget != null) {
             val target = readingTarget
             val document = documentResult?.getOrNull()
@@ -494,6 +510,7 @@ internal fun NovelWorkspace(
                     }) else null,
                     onOpenTracking = { trackingBook = detail.book },
                     findRequest = findRequest,
+                    onArtworkVisibility = { detailArtworkVisible = it },
                     sourceLabel = services::label,
                     onRetryVolume = { chapterRetry++ },
                     downloadErrors = workTransfers.mapNotNull { (key, job) ->
@@ -526,6 +543,7 @@ internal fun NovelWorkspace(
                     onLoadMore = { scope.launch { catalogue.more() } },
                     onRefresh = { scope.launch { catalogue.refresh() } },
                     onNavigation = navigation, searchRequest = searchRequest,
+                    onArtworkVisibility = { browseArtworkVisible = it },
                 )
             }
         } else saveable.SaveableStateProvider("personal/" + tab.name) {

@@ -5,11 +5,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import dev.mangaflow.ui.MangaSnackbarHost
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.data.SearchTarget
@@ -117,13 +120,14 @@ internal fun AnimeWorkspace(
     onNestedBackChange: (Boolean) -> Unit = {},
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
+    onArtworkVisibility: (Boolean) -> Unit = {},
 ) {
     AnimeRatingHost(controller, backdrop, active,
         listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
-            homeResumeId, onHomeResumeConsumed)
+            homeResumeId, onHomeResumeConsumed, onArtworkVisibility)
     }
 }
 
@@ -148,6 +152,7 @@ private fun AnimeWorkspaceContent(
     onNestedBackChange: (Boolean) -> Unit = {},
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
+    onArtworkVisibility: (Boolean) -> Unit = {},
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val playbackPhase by controller.playbackPhase.collectAsStateWithLifecycle()
@@ -155,6 +160,7 @@ private fun AnimeWorkspaceContent(
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
     var discoveryCatalogue by rememberSaveable { mutableStateOf(false) }
+    var discoveryStagePresent by remember(controller) { mutableStateOf(false) }
     var lastBroadcastTab by rememberSaveable { mutableStateOf(AnimeDiscoveryTab.CALENDAR.name) }
     var consumedNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
     var handledHomeResumeRequest by rememberSaveable { mutableIntStateOf(0) }
@@ -260,6 +266,12 @@ private fun AnimeWorkspaceContent(
     val overlayVisible = downloadsVisible || sourcesVisible || sourceManagerVisible || trackingVisible || reviewsVisible ||
         storagePresent || storageModelsVisible || ratingUi.obscured || actionSubject != null ||
         searchVersionChoice != null || searchProgressVisible
+    val discoveryScene = discoveryStagePresent && route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME &&
+        !discoveryCatalogue && !directoryDetailOpen
+    val artworkVisible = active && discoveryScene && !playing && !overlayVisible && !searchExpanded && !searchPresent
+    val reportArtworkVisibility by rememberUpdatedState(onArtworkVisibility)
+    LaunchedEffect(artworkVisible) { reportArtworkVisibility(artworkVisible) }
+    DisposableEffect(controller) { onDispose { reportArtworkVisibility(false) } }
     val displayedDestination = when {
         sourceManagerVisible -> AnimeWorkspaceDestination.SOURCES
         downloadsVisible -> AnimeWorkspaceDestination.DOWNLOADS
@@ -853,10 +865,11 @@ private fun AnimeWorkspaceContent(
                             val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
                             val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
-                            val artPage = shownDetail != null || shown.depth == 0 &&
+                            val sceneHeader = shown.key == route.key && discoveryScene
+                            val wideHeader = maxWidth >= 490.dp && maxHeight >= 198.dp && maxWidth >= maxHeight * 1.14f
+                            val discoveryHeader = wideHeader && shown.depth == 0 && !cataloguePage &&
                                 baseDestination == AnimeWorkspaceDestination.HOME && !directoryDetailOpen
-                            val artworkHeader = artPage && maxWidth >= 600.dp * fontScale.coerceAtMost(1.5f) &&
-                                maxHeight >= 230.dp * fontScale.coerceAtMost(1.5f)
+                            val artworkHeader = discoveryHeader || wideHeader && shownDetail != null
                             val desktopBar = platformKind == PlatformKind.DESKTOP && !navigationVisible && !artworkHeader
                             val stackDesktopTabs = workspaceTabs && !navigationVisible &&
                                 (headerRoom < tabsWidth || desktopBar && headerRoom < tabsWidth + 100.dp * fontScale)
@@ -882,10 +895,13 @@ private fun AnimeWorkspaceContent(
                                 }
                                 if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
                                     Modifier.width(tabsWidth).motionInputGate(rootActive))
+                                else if (sceneHeader) BrowseTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, backdrop,
+                                    Modifier.motionInputGate(rootActive), fontSize = animePrimaryTypeSize, overArtwork = true,
+                                    onSelect = select)
                                 else MotionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, onSelect = select,
                                     modifier = Modifier.motionInputGate(rootActive),
-                                    treatment = MotionTabTreatment.Capsule,
-                                    selectionBackdrop = backdrop,
+                                    treatment = if (discoveryHeader) MotionTabTreatment.Underline else MotionTabTreatment.Capsule,
+                                    selectionBackdrop = backdrop.takeUnless { discoveryHeader },
                                     selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
                                     controlHeight = 44.dp, fontSize = animePrimaryTypeSize)
                             }
@@ -897,6 +913,7 @@ private fun AnimeWorkspaceContent(
                                         else "番剧 · ${baseDestination.label}") else
                                         shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情",
                                     backdrop = backdrop, navigationVisible = navigationVisible, artworkHeader = artworkHeader,
+                                    sceneHeader = sceneHeader,
                                     primary = primaryTabs.takeIf { workspaceTabs && !stackDesktopTabs },
                                     showTitle = shownDetail == null || heroCollapsed,
                                     tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
@@ -941,6 +958,7 @@ private fun AnimeWorkspaceContent(
                                         onResume = ::resume,
                                         catalogueVisible = discoveryCatalogue,
                                         onOpenCatalogue = { if (paneActive) discoveryCatalogue = true },
+                                        onStagePresence = { discoveryStagePresent = it },
                                         onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding())
@@ -1027,6 +1045,7 @@ private fun AnimeWorkspaceContent(
                     }
                 },
                 titleAndTagsOnly = true, collapsedLabel = "搜索番剧或标签",
+                collapsedTriggerInk = AnimeStageInk.takeIf { discoveryScene },
                 showEmptyResults = true, focusInputOnExpand = focusSearchInput,
                 modifier = Modifier.fillMaxSize()
                     .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
@@ -1279,12 +1298,26 @@ private fun AnimeHeaderViewport(header: @Composable () -> Unit, content: @Compos
 /** Desktop has a permanent navigation rail, so it must not receive an empty menu surface. */
 @Composable
 private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeState,
-    navigationVisible: Boolean, artworkHeader: Boolean, navigation: @Composable () -> Unit,
+    navigationVisible: Boolean, artworkHeader: Boolean, sceneHeader: Boolean, navigation: @Composable () -> Unit,
     primary: (@Composable () -> Unit)?, showTitle: Boolean,
     tabsWidth: Dp, actionsWidth: Dp, controlsAlpha: () -> Float,
     actions: (@Composable () -> Unit)?) {
     val headerModifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .padding(horizontal = 8.dp, vertical = 2.dp)
+    if (sceneHeader) {
+        val accessibility = LocalGlassAccessibilitySettings.current
+        val chip = AnimeStageGround.copy(alpha = if (accessibility.reduceTransparency || accessibility.increaseContrast) 1f else .42f)
+        Box(headerModifier.fillMaxWidth().heightIn(min = 44.dp).semantics { paneTitle = title }) {
+            if (navigationVisible) Box(Modifier.align(Alignment.CenterStart).background(chip, CircleShape)) {
+                CompositionLocalProvider(LocalContentColor provides AnimeStageInk) { navigation() }
+            }
+            if (primary != null) Box(Modifier.align(Alignment.Center).width(tabsWidth)
+                .graphicsLayer { alpha = controlsAlpha() }) { primary() }
+            if (actions != null) Box(Modifier.align(Alignment.CenterEnd).width(actionsWidth)
+                .graphicsLayer { alpha = controlsAlpha() }.background(chip, CircleShape)) { actions() }
+        }
+        return
+    }
     if (artworkHeader) {
         Box(headerModifier.fillMaxWidth().heightIn(min = 44.dp).semantics { paneTitle = title }) {
             if (!root || navigationVisible) HeaderGlassSurface(backdrop, Modifier.align(Alignment.CenterStart),
@@ -1300,6 +1333,7 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
                 quietShadow = true, ink = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp)) {
                 primary()
             }
+            // The collapsed trigger is a glyph; its expanded shell takes over this glass during the reveal.
             if (actions != null) HeaderGlassSurface(backdrop,
                 Modifier.align(Alignment.CenterEnd).width(actionsWidth).graphicsLayer { alpha = controlsAlpha() },
                 quietShadow = true, ink = rememberHeaderActionInk(actionsWidth)) { actions() }

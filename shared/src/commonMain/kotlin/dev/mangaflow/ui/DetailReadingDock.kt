@@ -12,9 +12,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,12 +31,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -76,11 +81,19 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+
+private val LandscapeReadColors = lightColorScheme(
+    primary = Color(0xFF352C3C),
+    surface = Color(0xFFFDFBF8),
+    onSurface = Color(0xFF151920),
+    onSurfaceVariant = Color(0xFF554F59),
+)
 
 @Composable
 internal fun DetailReadingDock(
@@ -94,6 +107,7 @@ internal fun DetailReadingDock(
     active: Boolean,
     persistent: Boolean = false,
     compactLandscape: Boolean = false,
+    scenePrimary: Boolean = false,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit = {},
     onContinue: (ReadingProgress) -> Unit,
@@ -138,7 +152,7 @@ internal fun DetailReadingDock(
         fraction = detailReadingFraction(displayedResume), percent = percent,
     ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
         persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
-        compactLandscape = compactLandscape,
+        compactLandscape = compactLandscape, scenePrimary = scenePrimary,
         optionsLabel = "阅读选项", options = options, onActivate = {
             if (preferred != null) onContinuePreferred?.invoke()
             else if (resume != null) onContinue(resume)
@@ -179,6 +193,7 @@ internal fun DetailActionDock(
     collapseProgress: () -> Float = { 0f },
     persistent: Boolean = false,
     compactLandscape: Boolean = false,
+    scenePrimary: Boolean = false,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit = {},
     optionsLabel: String,
@@ -286,20 +301,16 @@ internal fun DetailActionDock(
             }.motionInputGate(active && shown && visibility > .4f)) {
             DesktopContextMenuArea(desktopActions) {
                 Box(readTarget, contentAlignment = Alignment.Center) {
-                    LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().graphicsLayer {
+                    val surfaceModifier = Modifier.fillMaxWidth().graphicsLayer {
                         val reach = if (motion) pull else 0f
                         transformOrigin = TransformOrigin(.5f, 1f)
                         translationY = -5.dp.toPx() * reach
                         scaleX = 1f - .015f * reach
                         scaleY = 1f + .045f * reach
-                    },
-                        cornerRadius = if (fixedDesktop) 14.dp else lerp(if (compactLandscape) 23.dp else 28.dp, 18.dp, collapse),
-                        role = GlassSurfaceRole.READING_DOCK,
-                        surfaceColor = if (fixedDesktop) androidx.compose.ui.graphics.lerp(
-                            colors.surface, colors.primary, if (canActivate) .14f else .045f) else null,
-                        elevation = if (fixedDesktop) 3.dp else null,
-                        interactionSource = interaction.takeIf { enabled }, preferSource = true,
-                        softCard = true) {
+                    }
+                    val cornerRadius = if (fixedDesktop) 14.dp
+                        else lerp(if (compactLandscape) 23.dp else 28.dp, 18.dp, collapse)
+                    val actionContent: @Composable () -> Unit = {
                         Row(Modifier.fillMaxWidth().heightIn(min = minimumHeight)
                             .padding(horizontal = lerp(if (compactLandscape) 12.dp else 16.dp, 10.dp, collapse),
                                 vertical = if (compactLandscape) 3.dp else 4.dp),
@@ -370,6 +381,25 @@ internal fun DetailActionDock(
                                 DesktopMoreButton(desktopActions, label = optionsLabel)
                             }
                         }
+                    }
+                    if (scenePrimary && canActivate) {
+                        val focused by interaction.collectIsFocusedAsState()
+                        val shape = RoundedCornerShape(cornerRadius)
+                        val focusRing = if (enabled && motionFocusVisible(focused))
+                            Modifier.border(2.dp, LandscapeReadColors.primary, shape) else Modifier
+                        MaterialTheme(colorScheme = LandscapeReadColors) {
+                            Box(surfaceModifier.background(LandscapeReadColors.surface, shape).then(focusRing)) {
+                                actionContent()
+                            }
+                        }
+                    } else {
+                        LiquidGlassSurface(backdrop, surfaceModifier, cornerRadius = cornerRadius,
+                            role = GlassSurfaceRole.READING_DOCK,
+                            surfaceColor = if (fixedDesktop) androidx.compose.ui.graphics.lerp(
+                                colors.surface, colors.primary, if (canActivate) .14f else .045f) else null,
+                            elevation = if (fixedDesktop) 3.dp else null,
+                            interactionSource = interaction.takeIf { enabled }, preferSource = true,
+                            softCard = true) { actionContent() }
                     }
                 }
             }
