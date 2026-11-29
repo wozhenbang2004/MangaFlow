@@ -634,6 +634,48 @@ class CopyAccountRepository(context: Context) {
         }
     }
 
+    /** Read Kira's nullable collection association only for a verified, committed session. */
+    suspend fun novelFavorite(bookId: String): Boolean {
+        val lease = requireSession()
+        val queryUrl = novelQueryUrl(bookId)
+        return withContext(Dispatchers.IO) {
+            requests.withLock { novelCollected(lease, queryUrl) }
+        }
+    }
+
+    /** Only an explicit favorite action can reach the write; success requires a fresh account readback. */
+    suspend fun setNovelFavorite(bookId: String, bookUuid: String, favorite: Boolean,
+        beforeWrite: suspend () -> Unit = {}): Boolean {
+        val lease = requireSession()
+        val queryUrl = novelQueryUrl(bookId)
+        val id = bookUuid.takeIf { UUID_PATTERN.matches(it) && it.any { char -> char != '0' && char != '-' } }
+            ?: throw SourceException("拷贝小说的作品标识格式无效。")
+        return withContext(Dispatchers.IO) {
+            requests.withLock {
+                beforeWrite()
+                if (novelCollected(lease, queryUrl) == favorite) return@withLock true
+                val body = FormBody.Builder().add("book_id", id).add("is_collect", if (favorite) "1" else "0").build()
+                accountRequest(lease, apiUrl("member/collect/book", "platform" to "3"), "更新小说收藏",
+                    body = body, beforeSend = beforeWrite)
+                novelCollected(lease, queryUrl) == favorite
+            }
+        }
+    }
+
+    private fun novelQueryUrl(bookId: String): HttpUrl {
+        val slug = bookId.takeIf(SEGMENT_PATTERN::matches) ?: throw SourceException("拷贝小说的作品路径无效。")
+        return apiUrl("book/$slug/query", "platform" to "3")
+    }
+
+    private suspend fun novelCollected(lease: SessionLease, url: HttpUrl): Boolean {
+        val data = accountObject(lease, url, "小说收藏状态")
+        ensureLease(lease)
+        if (data.opt("is_login") != true) throw SourceException("拷贝未确认小说账号状态，请重新登录。")
+        if (data.isNull("collect")) return false
+        if (data.integer("collect") == null) throw SourceException("拷贝小说收藏状态无法识别。")
+        return true
+    }
+
     /** Only chapter identity is synced. Page images and exact page progress remain on the public/local paths. */
     suspend fun syncChapter(mangaId: String, chapterId: String, beforeWrite: suspend () -> Unit = {}) {
         val lease = requireSession()
@@ -804,10 +846,10 @@ class CopyAccountRepository(context: Context) {
         if (url == CopyAppAccountProtocol.profileUrl || url == relayProfileUrl) return method == "GET"
         if (url.host != apiOrigin.host) return false
         val path = url.encodedPath
-        if (method == "POST") return path == "/api/v3/member/collect/comic"
+        if (method == "POST") return path == "/api/v3/member/collect/comic" || path == "/api/v3/member/collect/book"
         if (method != "GET") return false
         if (path in setOf("/api/v3/member/collect/comics", "/api/v3/member/browse/comics")) return true
-        return QUERY_PATH.matches(path) || CHAPTER_PATH.matches(path)
+        return QUERY_PATH.matches(path) || NOVEL_QUERY_PATH.matches(path) || CHAPTER_PATH.matches(path)
     }
 
     private fun pageRows(data: JSONObject, offset: Int, limit: Int, operation: String, strict: Boolean = false): AccountRows {
@@ -952,6 +994,7 @@ class CopyAccountRepository(context: Context) {
         val SEGMENT_PATTERN = Regex("[A-Za-z0-9_-]{1,160}")
         val UUID_PATTERN = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         val QUERY_PATH = Regex("/api/v3/comic2/[A-Za-z0-9_-]{1,160}/query")
+        val NOVEL_QUERY_PATH = Regex("/api/v3/book/[A-Za-z0-9_-]{1,160}/query")
         val CHAPTER_PATH = Regex("/api/v3/comic/[A-Za-z0-9_-]{1,160}/chapter2/[0-9a-fA-F-]{36}")
     }
 }

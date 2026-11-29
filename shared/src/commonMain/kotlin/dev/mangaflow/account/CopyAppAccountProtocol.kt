@@ -37,16 +37,17 @@ internal class CopyAppAccountProtocol(private val identity: CopyAnonymousIdentit
         // No endpoint fallback or credential replay occurs after a rejected submission.
         val profileUrl = "https://api.copy202601.com/api/v3/member/info?platform=3".toHttpUrl()
         private val queryPath = Regex("/api/v3/comic2/[A-Za-z0-9_-]{1,160}/query")
+        private val novelQueryPath = Regex("/api/v3/book/[A-Za-z0-9_-]{1,160}/query")
         private val chapterPath = Regex("/api/v3/comic/[A-Za-z0-9_-]{1,160}/chapter2/[0-9a-fA-F-]{36}")
 
         fun allowed(url: HttpUrl, method: String): Boolean {
             if (url.scheme != "https" || url.host != profileUrl.host || url.port != 443 ||
                 url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null) return false
-            if (method == "POST") return url.encodedPath == "/api/v3/member/collect/comic"
+            if (method == "POST") return url.encodedPath in setOf("/api/v3/member/collect/comic", "/api/v3/member/collect/book")
             if (method != "GET") return false
             return url == profileUrl || url.encodedPath in setOf(
                 "/api/v3/member/collect/comics", "/api/v3/member/browse/comics",
-            ) || queryPath.matches(url.encodedPath) || chapterPath.matches(url.encodedPath)
+            ) || queryPath.matches(url.encodedPath) || novelQueryPath.matches(url.encodedPath) || chapterPath.matches(url.encodedPath)
         }
     }
 }

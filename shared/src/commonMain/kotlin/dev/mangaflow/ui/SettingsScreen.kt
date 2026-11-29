@@ -1190,12 +1190,18 @@ private fun BackupRestoreDialog(
                                 }
                             }
                             Text(listOfNotNull(info.animeEntries?.let { "追番记录 $it 部" } ?: "当前追番记录将保留",
-                                info.animeSources?.let { "动漫源 $it 个" }).joinToString(" · "),
+                                info.animeSources?.let { "动漫源 $it 个" },
+                                info.novelSaved?.let { "小说书架 $it 本" } ?: "当前小说记录将保留",
+                                info.novelHistory?.let { "小说历史 $it 条" },
+                                info.novelBookmarks?.let { "小说书签 $it 枚" }).joinToString(" · "),
                                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         } else Text(
                             "${restore.info.favorites} 本收藏 · ${restore.info.history} 条阅读记录 · ${restore.info.bookmarks} 项画面收藏" +
                                 (restore.info.animeEntries?.let { " · $it 部追番记录" } ?: " · 现有追番记录保留") +
-                                (restore.info.animeSources?.let { " · $it 个动漫源" } ?: ""),
+                                (restore.info.animeSources?.let { " · $it 个动漫源" } ?: "") +
+                                (restore.info.novelSaved?.let { " · $it 本小说" } ?: " · 现有小说记录保留") +
+                                (restore.info.novelHistory?.let { " · $it 条小说历史" } ?: "") +
+                                (restore.info.novelBookmarks?.let { " · $it 枚小说书签" } ?: ""),
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         )
                         Text(

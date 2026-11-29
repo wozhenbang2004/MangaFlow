@@ -1,0 +1,437 @@
+package dev.mangaflow.novel
+
+import dev.mangaflow.background.ApplicationOperations
+import dev.mangaflow.json.JSONArray
+import dev.mangaflow.json.JSONObject
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.applicationContext
+import dev.mangaflow.platform.randomUuid
+import dev.mangaflow.platform.storage.StorageAtomicFile
+import dev.mangaflow.platform.storage.StorageFile
+import dev.mangaflow.platform.storage.StorageLock
+import dev.mangaflow.platform.storage.filesDir
+import dev.mangaflow.platform.storage.syncStorageFile
+import dev.mangaflow.platform.wallTimeMillis
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal data class NovelCheckpoint(
+    val book: NovelBook,
+    val volumeId: String,
+    val chapter: NovelChapter,
+    val blockIndex: Int,
+    val updatedAt: Long,
+)
+
+internal data class NovelDownload(
+    val book: NovelBook,
+    val volumeId: String,
+    val chapter: NovelChapter,
+    val savedAt: Long,
+)
+
+internal data class NovelBookmark(
+    val book: NovelBook,
+    val volumeId: String,
+    val chapter: NovelChapter,
+    val blockIndex: Int,
+    val savedAt: Long,
+)
+
+internal data class NovelLibraryState(
+    val saved: List<NovelBook> = emptyList(),
+    val progress: List<NovelCheckpoint> = emptyList(),
+    val downloads: List<NovelDownload> = emptyList(),
+    val following: Set<NovelBookKey> = emptySet(),
+    val readUnavailable: Boolean = false,
+    val chapterProgress: List<NovelCheckpoint> = emptyList(),
+    val bookmarks: List<NovelBookmark> = emptyList(),
+)
+
+internal data class NovelLibraryBackupCounts(val saved: Int, val history: Int, val bookmarks: Int)
+
+/** One process-owned library. An offline chapter becomes visible only after its entire generation is saved. */
+internal class NovelLibraryStore private constructor(context: PlatformContext) {
+    private val application = applicationContext(context)
+    private val file = StorageAtomicFile(StorageFile(application.filesDir, "novel-library.json"))
+    private val offlineRoot = StorageFile(application.filesDir, "novel-offline")
+    private val ready = CompletableDeferred<Unit>()
+    private val writer = Mutex()
+    private val mutableState = MutableStateFlow(NovelLibraryState())
+    val state: StateFlow<NovelLibraryState> = mutableState.asStateFlow()
+
+    private data class ChapterKey(val book: NovelBookKey, val chapter: String)
+    private data class Archive(val entry: NovelDownload, val generation: String) {
+        val key get() = ChapterKey(entry.book.key, entry.chapter.id)
+    }
+
+    private var archives: Map<ChapterKey, Archive> = emptyMap()
+    private val activeInstalls = mutableMapOf<ChapterKey, String>()
+
+    init {
+        ApplicationOperations.get(application).scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val base = file.baseFile
+                    if (base.exists() || StorageFile(base.path + ".bak").exists()) {
+                        val document = file.openRead().use { JSONObject(it.bufferedReader().readText()) }
+                        val loaded = decode(document)
+                        archives = loaded.second.filterValues { archiveManifest(it).isFile }
+                        mutableState.value = loaded.first.copy(downloads = downloadEntries(archives))
+                    }
+                    // A process can stop after staging the body or before retiring a replaced generation.
+                    val committed = archives.values.mapTo(mutableSetOf()) { it.generation }
+                    offlineRoot.listFiles()?.forEach { directory ->
+                        if (directory.isDirectory && GENERATION.matches(directory.name) &&
+                            directory.name !in committed) directory.deleteRecursively()
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Preserve the unreadable file so a failed read cannot replace the user's library.
+                mutableState.value = NovelLibraryState(readUnavailable = true)
+            } finally {
+                ready.complete(Unit)
+            }
+        }
+    }
+
+    suspend fun awaitLoaded() = ready.await()
+
+    suspend fun exportBackup(): JSONObject = withContext(Dispatchers.IO) {
+        awaitLoaded()
+        writer.withLock {
+            requireReadable()
+            encodeReading(mutableState.value, portable = true)
+        }
+    }
+
+    fun validateBackup(document: JSONObject): NovelLibraryBackupCounts {
+        val reading = decodeReading(document, portable = true)
+        return NovelLibraryBackupCounts(reading.saved.size, reading.progress.size, reading.bookmarks.size)
+    }
+
+    suspend fun awaitRestoreReady() {
+        awaitLoaded()
+        // The same on-device file indexes offline generations. Keep it intact if it cannot be read.
+        requireReadable()
+    }
+
+    suspend fun restoreBackup(document: JSONObject): Unit = withContext(Dispatchers.IO) {
+        val restored = decodeReading(document, portable = true)
+        awaitRestoreReady()
+        writer.withLock {
+            requireReadable()
+            persist(restored, archives)
+        }
+    }
+
+    suspend fun setSaved(book: NovelBook, saved: Boolean) = change { before ->
+        if (saved) {
+            val entries = before.saved
+            val index = entries.indexOfFirst { it.key == book.key }
+            before.copy(saved = if (index < 0) listOf(book) + entries
+                else entries.mapIndexed { i, item -> if (i == index) book else item })
+        } else {
+            before.copy(saved = before.saved.filterNot { it.key == book.key },
+                following = before.following - book.key)
+        }
+    }
+
+    suspend fun setFollowing(book: NovelBook, following: Boolean) = change { before ->
+        if (following) {
+            before.copy(
+                saved = if (before.saved.any { it.key == book.key }) before.saved else listOf(book) + before.saved,
+                following = before.following + book.key,
+            )
+        } else before.copy(following = before.following - book.key)
+    }
+
+    suspend fun refreshSavedBook(book: NovelBook): Unit = change { before ->
+        before.copy(saved = before.saved.map { if (it.key == book.key) book else it })
+    }
+
+    suspend fun saveProgress(book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int) =
+        change { before ->
+            require(blockIndex >= 0)
+            val point = NovelCheckpoint(book, volumeId, chapter, blockIndex, wallTimeMillis())
+            val chapters = listOf(point) + before.chapterProgress.filterNot {
+                it.book.key == book.key && it.chapter.id == chapter.id
+            }
+            before.copy(progress = chapters.distinctBy { it.book.key }, chapterProgress = chapters)
+        }
+
+    suspend fun removeProgress(key: NovelBookKey) = change { before ->
+        before.copy(progress = before.progress.filterNot { it.book.key == key },
+            chapterProgress = before.chapterProgress.filterNot { it.book.key == key })
+    }
+
+    suspend fun setBookmark(
+        book: NovelBook, volumeId: String, chapter: NovelChapter, blockIndex: Int, saved: Boolean,
+    ) = change { before ->
+        require(blockIndex >= 0)
+        val match = before.bookmarks.any {
+            it.book.key == book.key && it.chapter.id == chapter.id && it.blockIndex == blockIndex
+        }
+        if (saved == match) before
+        else if (saved) before.copy(bookmarks =
+            listOf(NovelBookmark(book, volumeId, chapter, blockIndex, wallTimeMillis())) + before.bookmarks)
+        else before.copy(bookmarks = before.bookmarks.filterNot {
+            it.book.key == book.key && it.chapter.id == chapter.id && it.blockIndex == blockIndex
+        })
+    }
+
+    suspend fun installDownload(
+        book: NovelBook, volumeId: String, chapter: NovelChapter, document: NovelDocument,
+    ): Unit = withContext(Dispatchers.IO) {
+        require(!chapter.locked && document.blocks.isNotEmpty()) { "章节尚未取得可保存的正文。" }
+        awaitLoaded()
+        val key = ChapterKey(book.key, chapter.id)
+        val generation = randomUuid()
+        val reserved = writer.withLock {
+            requireReadable()
+            if (archives[key]?.let { runCatching { readArchive(it) }.isSuccess } == true) false
+            else {
+                check(key !in activeInstalls) { "这一章正在下载。" }
+                activeInstalls[key] = generation
+                true
+            }
+        }
+        if (!reserved) return@withContext
+        val archive = Archive(NovelDownload(book, volumeId, chapter, wallTimeMillis()), generation)
+        val folder = directory(archive)
+        var published = false
+        try {
+            check(offlineRoot.isDirectory || offlineRoot.mkdirs()) { "无法创建小说下载目录。" }
+            check(folder.mkdir()) { "无法建立章节下载文件。" }
+            val blocks = JSONArray()
+            document.blocks.forEachIndexed { index, block ->
+                currentCoroutineContext().ensureActive()
+                when (block) {
+                    is NovelBlock.Text -> blocks.put(JSONObject().put("text", block.text))
+                    is NovelBlock.Image -> {
+                        val bytes = novelImageBytes(block, book.sourceId)
+                        require(bytes.isNotEmpty()) { "有插图未能下载，章节尚未保存。" }
+                        val filename = "image-$index.data"
+                        val image = StorageFile(folder, filename)
+                        image.writeBytes(bytes)
+                        syncStorageFile(image)
+                        blocks.put(JSONObject().put("image", filename).put("bytes", bytes.size))
+                    }
+                }
+            }
+            writeAtomic(StorageAtomicFile(archiveManifest(archive)),
+                JSONObject().put("format", FORMAT).put("blocks", blocks))
+            writer.withLock {
+                currentCoroutineContext().ensureActive()
+                if (activeInstalls[key] != generation) throw CancellationException("章节下载已移除。")
+                val previous = archives[key]
+                persist(mutableState.value, archives + (key to archive))
+                published = true
+                previous?.let { directory(it).deleteRecursively() }
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                writer.withLock {
+                    if (activeInstalls[key] == generation) activeInstalls.remove(key)
+                }
+                if (!published) folder.deleteRecursively()
+            }
+        }
+    }
+
+    suspend fun downloaded(key: NovelBookKey, chapterId: String): NovelDocument? = withContext(Dispatchers.IO) {
+        awaitLoaded()
+        writer.withLock {
+            val archive = archives[ChapterKey(key, chapterId)] ?: return@withLock null
+            runCatching { readArchive(archive) }.getOrNull()
+        }
+    }
+
+    suspend fun removeDownload(key: NovelBookKey, chapterId: String): Unit = withContext(Dispatchers.IO) {
+        awaitLoaded()
+        writer.withLock {
+            requireReadable()
+            val chapter = ChapterKey(key, chapterId)
+            activeInstalls.remove(chapter)
+            val removed = archives[chapter] ?: return@withLock
+            persist(mutableState.value, archives - chapter)
+            directory(removed).deleteRecursively()
+        }
+    }
+
+    private suspend fun change(transform: (NovelLibraryState) -> NovelLibraryState): Unit =
+        withContext(Dispatchers.IO) {
+            awaitLoaded()
+            writer.withLock {
+                requireReadable()
+                val before = mutableState.value
+                val after = transform(before)
+                if (after != before) persist(after, archives)
+            }
+        }
+
+    private fun requireReadable() {
+        check(!mutableState.value.readUnavailable) { "小说记录读取失败，原文件已保留。" }
+    }
+
+    private fun persist(next: NovelLibraryState, nextArchives: Map<ChapterKey, Archive>) {
+        val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map {
+            val item = it.entry
+            chapterRow(item.book, item.volumeId, item.chapter).put("at", item.savedAt)
+                .put("generation", it.generation)
+        }))
+        writeAtomic(file, document)
+        archives = nextArchives
+        mutableState.value = next.copy(downloads = downloadEntries(nextArchives))
+    }
+
+    private fun encodeReading(next: NovelLibraryState, portable: Boolean = false): JSONObject =
+        JSONObject().put("format", FORMAT)
+            .put("saved", JSONArray(next.saved.map { encodeBook(it, portable) }))
+            .put("following", JSONArray(next.following.map {
+                JSONObject().put("source", it.sourceId).put("id", it.id)
+            }))
+            .put("progress", JSONArray(next.chapterProgress.map {
+                chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.updatedAt)
+            }))
+            .put("bookmarks", JSONArray(next.bookmarks.map {
+                chapterRow(it.book, it.volumeId, it.chapter, portable).put("block", it.blockIndex).put("at", it.savedAt)
+            }))
+
+    private fun decodeReading(document: JSONObject, portable: Boolean = false): NovelLibraryState {
+        check(document.getInt("format") == FORMAT) { "小说书架版本不支持。" }
+        val saved = rows(document, "saved").map { decodeBook(it, portable) }.distinctBy(NovelBook::key)
+        val savedKeys = saved.mapTo(mutableSetOf(), NovelBook::key)
+        val following = rows(document, "following").map { NovelBookKey(it.getString("source"), it.getString("id")) }
+            .filterTo(mutableSetOf()) { it in savedKeys }
+        val progress = rows(document, "progress").map {
+            NovelCheckpoint(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
+                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
+        }.sortedByDescending(NovelCheckpoint::updatedAt).distinctBy { ChapterKey(it.book.key, it.chapter.id) }
+        val bookmarks = rows(document, "bookmarks").map {
+            NovelBookmark(decodeBook(it.getJSONObject("book"), portable), it.getString("volume"),
+                decodeChapter(it.getJSONObject("chapter"), portable), it.getInt("block").coerceAtLeast(0), it.getLong("at"))
+        }.sortedByDescending(NovelBookmark::savedAt).distinctBy { Triple(it.book.key, it.chapter.id, it.blockIndex) }
+        return NovelLibraryState(saved = saved, progress = progress.distinctBy { it.book.key }, following = following,
+            chapterProgress = progress, bookmarks = bookmarks)
+    }
+
+    private fun decode(document: JSONObject): Pair<NovelLibraryState, Map<ChapterKey, Archive>> {
+        val reading = decodeReading(document)
+        val stored = rows(document, "downloads").map {
+            val generation = it.getString("generation")
+            check(GENERATION.matches(generation)) { "离线章节归档编号异常。" }
+            Archive(NovelDownload(decodeBook(it.getJSONObject("book")), it.getString("volume"),
+                decodeChapter(it.getJSONObject("chapter")), it.getLong("at")), generation)
+        }.associateBy(Archive::key)
+        check(stored.values.map(Archive::generation).distinct().size == stored.size) { "离线章节归档重复。" }
+        return reading to stored
+    }
+
+    private fun directory(archive: Archive) = StorageFile(offlineRoot, archive.generation)
+    private fun archiveManifest(archive: Archive) = StorageFile(directory(archive), "chapter.json")
+
+    private fun readArchive(archive: Archive): NovelDocument {
+        val document = JSONObject(archiveManifest(archive).readText())
+        check(document.getInt("format") == FORMAT) { "离线章节版本不支持。" }
+        val folder = directory(archive)
+        val blocks = rows(document, "blocks").map { block ->
+            if (block.has("text")) NovelBlock.Text(block.getString("text"))
+            else {
+                val filename = block.getString("image")
+                check(IMAGE_FILENAME.matches(filename)) { "离线插图文件名异常。" }
+                val image = StorageFile(folder, filename)
+                check(image.isFile && image.length() == block.getLong("bytes") && image.length() > 0) {
+                    "离线插图文件不完整。"
+                }
+                NovelBlock.Image(image.toURI())
+            }
+        }
+        check(blocks.isNotEmpty()) { "离线章节没有正文。" }
+        return NovelDocument(blocks)
+    }
+
+    private fun downloadEntries(stored: Map<ChapterKey, Archive>): List<NovelDownload> =
+        stored.values.map(Archive::entry).sortedByDescending(NovelDownload::savedAt)
+
+    private fun rows(document: JSONObject, name: String): List<JSONObject> {
+        val array = document.getJSONArray(name)
+        return List(array.length()) { array.getJSONObject(it) }
+    }
+
+    private fun chapterRow(book: NovelBook, volume: String, chapter: NovelChapter, portable: Boolean = false) =
+        JSONObject().put("book", encodeBook(book, portable)).put("volume", volume)
+            .put("chapter", JSONObject().put("id", chapter.id).put("title", chapter.title)
+                .put("locator", chapterLocator(chapter.id, chapter.locator, portable)).put("locked", chapter.locked))
+
+    private fun decodeChapter(row: JSONObject, portable: Boolean = false): NovelChapter {
+        val id = row.getString("id")
+        return NovelChapter(id, row.getString("title"), chapterLocator(id, row.getString("locator"), portable),
+            row.optBoolean("locked"))
+    }
+
+    private fun encodeBook(book: NovelBook, portable: Boolean = false) = JSONObject().put("source", book.sourceId)
+        .put("id", book.id).put("title", book.title).put("author", book.author)
+        .put("cover", backupUrl(book.cover, portable)).put("summary", book.summary).put("url", backupUrl(book.url, portable))
+        .put("latest", book.latest).put("updated", book.updated).put("remoteUuid", book.remoteUuid)
+
+    private fun decodeBook(row: JSONObject, portable: Boolean = false) = NovelBook(
+        row.getString("source"), row.getString("id"), row.getString("title"), row.optString("author"),
+        backupUrl(row.optString("cover"), portable), row.optString("summary"), backupUrl(row.optString("url"), portable),
+        row.optString("latest"), row.optString("updated"), row.optString("remoteUuid"),
+    )
+
+    private fun backupUrl(value: String, portable: Boolean): String {
+        if (!portable) return value
+        val url = value.toHttpUrlOrNull()?.takeIf { it.username.isEmpty() && it.password.isEmpty() } ?: return ""
+        // A catalogue URL is informative in a backup. Search state, signed tokens and local files are not.
+        return url.toString().substringBefore('?').substringBefore('#')
+    }
+
+    private fun chapterLocator(id: String, locator: String, portable: Boolean): String {
+        if (!portable) return locator
+        if (locator.contains("://")) return backupUrl(locator, true).ifBlank { id }
+        return locator.substringBefore('?').substringBefore('#').ifBlank { id }
+    }
+
+    private fun writeAtomic(target: StorageAtomicFile, document: JSONObject) {
+        val bytes = document.toString().encodeToByteArray()
+        val output = target.startWrite()
+        try {
+            output.write(bytes)
+            target.finishWrite(output)
+        } catch (failure: Exception) {
+            target.failWrite(output)
+            throw failure
+        }
+    }
+
+    companion object {
+        private const val FORMAT = 1
+        private val GENERATION = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+        private val IMAGE_FILENAME = Regex("image-[0-9]+\\.data")
+        private val instancesLock = StorageLock()
+        private val instances = mutableMapOf<String, NovelLibraryStore>()
+
+        fun get(context: PlatformContext): NovelLibraryStore = synchronized(instancesLock) {
+            val application = applicationContext(context)
+            instances.getOrPut(application.filesDir.path) { NovelLibraryStore(application) }
+        }
+    }
+}

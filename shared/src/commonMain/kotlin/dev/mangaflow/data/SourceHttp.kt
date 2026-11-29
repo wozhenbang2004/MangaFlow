@@ -50,6 +50,7 @@ internal class SourceHttp(
     suspend fun request(request: Request, operation: String, publicUrl: String = "", readAccountErrors: Boolean = false,
         pinnedRoute: DownloadRouteSnapshot? = null, maximumBytes: Long = MAX_TEXT_BYTES,
         onTransfer: ((NetworkTransferObservation) -> Unit)? = null,
+        decodeText: ((ByteArray) -> String)? = null,
     ): SourceResponse {
         val remaining = pauses[request.url.origin()]?.minus(wallTimeMillis()) ?: 0
         if (remaining > 0) {
@@ -103,7 +104,7 @@ internal class SourceHttp(
             throw SourceException("$operation 暂时不可用（HTTP ${response.code}）。", publicUrl, httpStatus = response.code)
         }
         if (response.bytes.isEmpty()) throw SourceException("$operation 返回了空响应。", publicUrl)
-        return SourceResponse(response.text(), retry, response.code)
+        return SourceResponse(decodeText?.invoke(response.bytes) ?: response.text(), retry, response.code)
     }
     private fun HttpUrl.origin() = "$scheme://$host:$port"
 }

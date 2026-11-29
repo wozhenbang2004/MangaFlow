@@ -14,6 +14,8 @@ import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.plugins.SourcePluginStore
 import dev.mangaflow.anime.AnimeLibraryStore
 import dev.mangaflow.anime.sources.lanerc.LanercSourceStore
+import dev.mangaflow.novel.NovelLibraryBackupCounts
+import dev.mangaflow.novel.NovelLibraryStore
 import dev.mangaflow.sync.LanLibrarySnapshot
 import dev.mangaflow.sync.LanReadingBook
 import dev.mangaflow.sync.LanReadingItem
@@ -86,6 +88,10 @@ data class LibraryBackupInfo(
     /** Null means this older backup leaves the current anime library intact. */
     val animeEntries: Int? = null,
     val animeSources: Int? = null,
+    /** Null means this older backup leaves the current novel library intact. */
+    val novelSaved: Int? = null,
+    val novelHistory: Int? = null,
+    val novelBookmarks: Int? = null,
 )
 
 /** Device-local reading state. Neither favorites nor reading history require a source account. */
@@ -385,6 +391,7 @@ class LibraryStore(context: Context) {
             val sourcePackages = sourceStore.exportBackup()
             val animeLibrary = AnimeLibraryStore.get(application).exportBackup()
             val animeSourcePackages = LanercSourceStore.get(application).exportBackup()
+            val novelLibrary = NovelLibraryStore.get(application).exportBackup()
             val root = withProgressIdle {
                 val entries = JSONArray()
                 disk.all.entries.filter { it.key != RESUME_TARGETS_KEY && it.key != LAN_READING_LEDGER_KEY }
@@ -409,8 +416,8 @@ class LibraryStore(context: Context) {
                     .put("entries", entries)
             }
             root.put("sourcePackages", sourcePackages).put("animeLibrary", animeLibrary)
-                .put("animeSourcePackages", animeSourcePackages).toString().also {
-                requireBackupSize(it, "备份（含追番记录与漫画源代码）超过 8 MiB，已停止导出。")
+                .put("animeSourcePackages", animeSourcePackages).put("novelLibrary", novelLibrary).toString().also {
+                requireBackupSize(it, "阅读备份（含追番、轻小说记录与漫画源代码）超过 8 MiB，已停止导出。")
             }
         }
     }
@@ -425,6 +432,7 @@ class LibraryStore(context: Context) {
             // Validate every source package before either store changes. Validation never runs JS.
             val decoded = decodeBackup(encoded)
             val info = backupInfo(decoded)
+            if (decoded.novelLibrary != null) NovelLibraryStore.get(application).awaitRestoreReady()
             currentCoroutineContext().ensureActive()
             // Once the validated disk writes start, leaving the screen must not cancel
             // between the source index and library preferences.
@@ -494,6 +502,13 @@ class LibraryStore(context: Context) {
                             "；追番恢复未完成，原追番文件仍然保留。请检查存储空间后重试。", failure)
                     }
                 }
+                decoded.novelLibrary?.let { payload ->
+                    try { NovelLibraryStore.get(application).restoreBackup(payload.document) }
+                    catch (failure: Exception) {
+                        throw IllegalStateException("其他阅读记录已恢复；轻小说记录恢复未完成，原轻小说记录与离线章节保留。请检查存储空间后重试。",
+                            failure)
+                    }
+                }
                 info
             }
         }
@@ -532,7 +547,10 @@ class LibraryStore(context: Context) {
         val sourcePackages: JSONArray?,
         val animeLibrary: JSONObject?,
         val animeSourcePackages: JSONArray?,
+        val novelLibrary: NovelBackupPayload?,
     )
+
+    private data class NovelBackupPayload(val document: JSONObject, val counts: NovelLibraryBackupCounts)
 
     private suspend fun decodeBackup(encoded: String): DecodedBackup {
         requireBackupSize(encoded, "阅读备份超过 8 MiB，已停止读取。")
@@ -585,7 +603,12 @@ class LibraryStore(context: Context) {
             LanercSourceStore.get(application).validateBackup(packages)
             packages
         } else null
-        return DecodedBackup(root.optLong("createdAt").coerceAtLeast(0L), values, sourcePackages, animeLibrary, animeSources)
+        val novelLibrary = if (root.has("novelLibrary")) {
+            val document = root.optJSONObject("novelLibrary") ?: error("备份中的轻小说记录格式无效。")
+            NovelBackupPayload(document, NovelLibraryStore.get(application).validateBackup(document))
+        } else null
+        return DecodedBackup(root.optLong("createdAt").coerceAtLeast(0L), values, sourcePackages,
+            animeLibrary, animeSources, novelLibrary)
     }
 
     private fun requireBackupSize(encoded: String, message: String) {
@@ -604,6 +627,9 @@ class LibraryStore(context: Context) {
             history = arraySize("history"),
             animeEntries = decoded.animeLibrary?.getJSONArray("entries")?.length(),
             animeSources = decoded.animeSourcePackages?.length(),
+            novelSaved = decoded.novelLibrary?.counts?.saved,
+            novelHistory = decoded.novelLibrary?.counts?.history,
+            novelBookmarks = decoded.novelLibrary?.counts?.bookmarks,
             bookmarks = arraySize(PAGE_COLLECTIONS_KEY) + decoded.values.keys
                 .filter { it.startsWith(BOOKMARK_PREFIX) }
                 .sumOf { key ->

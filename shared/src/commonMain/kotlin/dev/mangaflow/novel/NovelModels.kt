@@ -1,0 +1,65 @@
+package dev.mangaflow.novel
+
+internal enum class NovelFeed { DISCOVER, LATEST, POPULAR }
+
+internal enum class NovelTab(val label: String, val feed: NovelFeed? = null) {
+    DISCOVER("发现", NovelFeed.DISCOVER),
+    LATEST("更新", NovelFeed.LATEST),
+    POPULAR("榜单", NovelFeed.POPULAR),
+    SHELF("书架"),
+    HISTORY("历史"),
+    DOWNLOADS("下载"),
+}
+
+internal data class NovelBookKey(val sourceId: String, val id: String)
+
+internal data class NovelBook(
+    val sourceId: String,
+    val id: String,
+    val title: String,
+    val author: String = "",
+    val cover: String = "",
+    val summary: String = "",
+    val url: String = "",
+    val latest: String = "",
+    val updated: String = "",
+    val remoteUuid: String = "",
+) {
+    val key: NovelBookKey get() = NovelBookKey(sourceId, id)
+}
+
+internal data class NovelComment(val id: String, val author: String, val text: String, val created: String = "")
+
+internal data class NovelPage(val books: List<NovelBook> = emptyList(), val hasMore: Boolean = false)
+internal data class NovelDetail(val book: NovelBook, val volumes: List<NovelVolume>)
+internal data class NovelVolume(val id: String, val title: String, val chapters: List<NovelChapter>)
+internal data class NovelChapter(val id: String, val title: String, val locator: String = id, val locked: Boolean = false)
+internal data class NovelDocument(val blocks: List<NovelBlock>)
+
+internal sealed interface NovelBlock {
+    data class Text(val text: String) : NovelBlock
+    data class Image(val url: String, val referer: String = "") : NovelBlock
+}
+
+internal class NovelAccessException(message: String) : Exception(message)
+
+internal interface NovelSource {
+    val id: String
+    val label: String
+    val feeds: Set<NovelFeed> get() = emptySet()
+    val canSearch: Boolean get() = true
+    suspend fun feed(kind: NovelFeed, page: Int): NovelPage = NovelPage()
+    suspend fun search(query: String, page: Int): NovelPage
+    suspend fun detail(bookId: String): NovelDetail
+    suspend fun chapters(bookId: String, volume: NovelVolume): List<NovelChapter> = volume.chapters
+    suspend fun read(bookId: String, chapter: NovelChapter): NovelDocument
+}
+
+internal data class NovelSourceOption(val id: String, val label: String, val available: Boolean)
+
+internal data class NovelBrowseState(
+    val groups: List<List<NovelBook>> = emptyList(),
+    val pending: Set<String> = emptySet(),
+    val errors: Map<String, String> = emptyMap(),
+    val hasMore: Boolean = false,
+)

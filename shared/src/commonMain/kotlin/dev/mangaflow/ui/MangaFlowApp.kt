@@ -4,6 +4,8 @@ import androidx.compose.material.icons.outlined.ViewList
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.ui.AnimeWorkspace
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
+import dev.mangaflow.novel.NovelWorkspace
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Tv
 
 import dev.mangaflow.data.sources.SourceFeature
@@ -196,6 +198,7 @@ import kotlinx.coroutines.withContext
 
 private enum class Section(val title: String, val icon: ImageVector) {
     DISCOVER("漫画", Icons.Outlined.Explore), ANIME("番剧", Icons.Outlined.Tv),
+    NOVEL("轻小说", Icons.AutoMirrored.Outlined.MenuBook),
     BOARDS("漫画榜单", Icons.Outlined.Leaderboard), LIBRARY("书架", Icons.Outlined.Bookmarks),
     DOWNLOADS("下载", Icons.Outlined.FileDownload), ACCOUNT("账号", Icons.Outlined.AccountCircle),
     SETTINGS("设置", Icons.Outlined.Settings),
@@ -238,12 +241,12 @@ private class DesktopSectionTrail(initial: SidebarDestination, private val home:
 }
 
 private val Section.usesCatalogueVeil: Boolean
-    get() = this == Section.DISCOVER || this == Section.ANIME || this == Section.LIBRARY || this == Section.BOARDS
+    get() = this == Section.DISCOVER || this == Section.ANIME || this == Section.NOVEL || this == Section.LIBRARY || this == Section.BOARDS
 
 private fun Section.availableIn(profile: ContentProfile): Boolean = when (profile) {
     ContentProfile.ANIME -> this == Section.ANIME || this == Section.SETTINGS
-    ContentProfile.RESTRICTED -> this != Section.ANIME && this != Section.BOARDS
-    ContentProfile.ORDINARY -> this != Section.ANIME
+    ContentProfile.RESTRICTED -> this != Section.ANIME && this != Section.BOARDS && this != Section.NOVEL
+    ContentProfile.ORDINARY -> this != Section.ANIME && (this != Section.NOVEL || platformKind != PlatformKind.IOS)
 }
 private fun Section.navigationTitle(restricted: Boolean): String =
     when {
@@ -691,6 +694,11 @@ private fun MangaFlowContent(
     var animeBackRequest by rememberSaveable { mutableIntStateOf(0) }
     var animeImmersive by remember { mutableStateOf(false) }
     var animeNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
+    var novelNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
+    var novelBackRequest by remember { mutableIntStateOf(0) }
+    var novelSearchRequest by remember { mutableIntStateOf(0) }
+    var novelFindRequest by remember { mutableIntStateOf(0) }
+    var novelReaderVisible by remember(section, contentProfile) { mutableStateOf(false) }
     var tagSearchVisible by rememberSaveable { mutableStateOf(false) }
     var recentReadingOpen by rememberSaveable { mutableStateOf(false) }
     val ordinaryBrowse = remember(model) { StandardBrowseActions(model) }
@@ -1123,6 +1131,8 @@ private fun MangaFlowContent(
         if (animeMode) {
             if (section != Section.ANIME) changeSection(Section.ANIME)
             animeSearchRequest++
+        } else if (section == Section.NOVEL) {
+            novelSearchRequest++
         } else {
             // The regular reader/detail close paths retain their own positions and cancellation.
             copyExploreOpen = false
@@ -1244,9 +1254,10 @@ private fun MangaFlowContent(
     val previousSection = desktopTrail?.target(-1)
     val nextSection = desktopTrail?.target(1)
     val animeOwnsBack = section == Section.ANIME && (animeNestedBack || animeImmersive)
-    val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack ||
+    val novelOwnsBack = section == Section.NOVEL && novelNestedBack
+    val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
         section == Section.DISCOVER && searchExpanded || previousSection != null
-    val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack &&
+    val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack && !novelOwnsBack &&
         (section != Section.DISCOVER || !searchExpanded) && nextSection != null
     val openDesktopRoot: (SidebarDestination) -> Unit = { destination ->
         destination.anime?.let(navigateAnime) ?: changeSection(destination.section)
@@ -1257,6 +1268,7 @@ private fun MangaFlowContent(
             detail != null -> model.closeDetail()
             copyExploreOpen -> backFromCopyExplore()
             animeOwnsBack -> animeBackRequest++
+            novelOwnsBack -> novelBackRequest++
             section == Section.DISCOVER && searchExpanded -> {
                 searchExpanded = false
                 browseActions.suspendBrowseSearch()
@@ -1276,7 +1288,7 @@ private fun MangaFlowContent(
             onSelectProfile = requestProfile, onNavigate = navigate@{ index ->
                 val destination = desktopSections[index]
                 if (destination == pendingSidebarDestination) return@navigate
-                if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack) {
+                if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack && !novelOwnsBack) {
                     if (section == Section.DISCOVER && searchExpanded) desktopBack()
                     if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                     return@navigate
@@ -1338,6 +1350,8 @@ private fun MangaFlowContent(
                         frame is Frame.Detail && frame.state.rankedWork == null)
                     if (event.key == Key.F && frame is Frame.Root && section == Section.SETTINGS) {
                         settingsFindRequest++
+                    } else if (event.key == Key.F && section == Section.NOVEL && novelReaderVisible) {
+                        novelFindRequest++
                     } else if (findInBook) {
                         desktopFindOwner = frame.key
                         desktopFindRequest++
@@ -1559,6 +1573,7 @@ private fun MangaFlowContent(
                         reading != null -> model.returnToMangaDetail()
                         detail != null -> model.closeDetail()
                         copyExploreOpen -> backFromCopyExplore()
+                        novelOwnsBack -> novelBackRequest++
                         else -> changeSection(Section.DISCOVER)
                     }
                 }
@@ -2001,6 +2016,12 @@ private fun MangaFlowContent(
                                             }
                                         }) else gallery()
                                     }
+                                    Section.NOVEL -> NovelWorkspace(
+                                        services = model.services.novels, active = rootActive,
+                                        backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
+                                        navigation = navigation, onNestedBackChange = { novelNestedBack = it },
+                                        onReadingVisible = { novelReaderVisible = it },
+                                    )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
                                         backdrop = searchBackdrop, navigation = navigation, active = rootActive,

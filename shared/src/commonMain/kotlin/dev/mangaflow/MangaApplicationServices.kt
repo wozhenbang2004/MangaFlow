@@ -97,6 +97,7 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
         }
     }
     val anime: AnimeController get() = animeOwner.value
+    val novels by lazy { dev.mangaflow.novel.NovelServices(application, scope, accountRepository) }
 
     /** Diagnostics must not initialize an unused anime controller or native player. */
     fun peekAnimeNativeVideoStatistics() =
