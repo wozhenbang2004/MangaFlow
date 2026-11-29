@@ -803,7 +803,7 @@ private fun NovelFeaturedScene(
     val ratio = if (dimensions != null && dimensions.isSpecified && dimensions.width > 0f && dimensions.height > 0f &&
         dimensions.width.isFinite() && dimensions.height.isFinite()) dimensions.width / dimensions.height else 0f
     val image = painter?.takeIf { ready != null && ratio > 0f }
-    val alpha by key(paletteKey) {
+    val artworkOpacity by key(paletteKey) {
         animateFloatAsState(if (image != null) 1f else 0f,
             if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
             label = "novel-preview-artwork")
@@ -818,7 +818,8 @@ private fun NovelFeaturedScene(
         if (image != null) {
             val wide = !opaque && ratio >= 1.42f && ratio / viewportRatio in .75f..1.28f
             if (wide) {
-                Image(image, null, Modifier.fillMaxSize().graphicsLayer { alpha = alpha }, contentScale = ContentScale.Crop)
+                Image(image, null, Modifier.fillMaxSize().graphicsLayer { alpha = artworkOpacity },
+                    contentScale = ContentScale.Crop)
                 Box(Modifier.matchParentSize().drawWithCache {
                     val rtl = layoutDirection == LayoutDirection.Rtl
                     val veil = Brush.horizontalGradient(
@@ -830,7 +831,7 @@ private fun NovelFeaturedScene(
                     onDrawBehind { drawRect(veil) }
                 })
             } else Image(image, null, Modifier.align(Alignment.CenterEnd).fillMaxWidth(.48f).fillMaxHeight(.92f)
-                .padding(horizontal = padding).graphicsLayer { alpha = alpha },
+                .padding(horizontal = padding).graphicsLayer { alpha = artworkOpacity },
                 alignment = Alignment.CenterEnd, contentScale = ContentScale.Fit)
         }
     }
