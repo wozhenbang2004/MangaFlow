@@ -13,9 +13,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -35,7 +35,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -44,6 +43,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.ui.motion.MotionButton
@@ -51,12 +51,13 @@ import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
-import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.platform.rememberFolderPicker
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 private enum class ArtTarget { COVER, BACKDROP }
@@ -73,6 +74,8 @@ private data class GalEditor(
     val artwork: String? = game.artwork,
     val synopsis: String = game.synopsis,
     val bangumiId: Int? = game.bangumiId,
+    val vndbId: String? = game.vndbId,
+    val aliases: List<String> = game.aliases,
 )
 
 private val galEditorSaver = Saver<GalEditor?, String>(
@@ -85,7 +88,8 @@ private val galEditorSaver = Saver<GalEditor?, String>(
         JSONObject().put("game", encodeGalGame(draft.game)).put("folder", folder).put("steamOnly", draft.steamOnly)
             .put("title", draft.title).put("exe", draft.executable).put("steam", draft.steam)
             .put("runner", draft.runner.name).put("cover", draft.cover).put("art", draft.artwork)
-            .put("summary", draft.synopsis).put("bangumi", draft.bangumiId ?: 0).toString()
+            .put("summary", draft.synopsis).put("bangumi", draft.bangumiId ?: 0)
+            .put("vndb", draft.vndbId).put("aliasTitles", JSONArray(draft.aliases)).toString()
     } },
     restore = { raw -> runCatching {
         val value = JSONObject(raw)
@@ -98,13 +102,21 @@ private val galEditorSaver = Saver<GalEditor?, String>(
         GalEditor(decodeGalGame(value.getJSONObject("game")), folder, value.optBoolean("steamOnly"),
             value.optString("title"), value.optString("exe"), value.optString("steam"),
             GalRunner.valueOf(value.optString("runner")), value.optString("cover", null), value.optString("art", null),
-            value.optString("summary"), value.optInt("bangumi").takeIf { it > 0 })
+            value.optString("summary"), value.optInt("bangumi").takeIf { it > 0 },
+            normalizedGalVndbId(value.optString("vndb", null)), value.optJSONArray("aliasTitles")?.let { names ->
+                normalizedGalAliases(List(names.length().coerceAtMost(24)) { index -> names.optString(index) })
+            }.orEmpty())
     }.getOrNull() },
 )
 
 private data class GalLaunchIssue(val game: GalGame, val runner: GalRunner, val result: GalLaunchResult)
-private data class GalBrowseRequest(val source: GalSource?, val query: String, val refresh: Int)
-private data class GalBrowseBatch(val request: GalBrowseRequest, val sources: Map<GalSource, GalSourceResults> = emptyMap())
+private data class GalBrowseRequest(val sources: List<GalSource>, val query: String)
+private data class GalBrowseBatch(
+    val request: GalBrowseRequest,
+    val refresh: Int = -1,
+    val results: Map<GalSource, GalSourceResults> = emptyMap(),
+    val pending: Set<GalSource> = emptySet(),
+)
 
 // Older Windows shells can load a newer Galgame module without rebuilding their renderer.
 @Deprecated("Use the workspace overload that accepts home navigation", level = DeprecationLevel.HIDDEN)
@@ -136,13 +148,24 @@ internal fun GalgameWorkspace(
     val view = GalView.entries.firstOrNull { it.name == viewName } ?: GalView.DISCOVER
     var query by rememberSaveable { mutableStateOf("") }
     var discoverQuery by rememberSaveable { mutableStateOf("") }
-    var sourceName by rememberSaveable { mutableStateOf<String?>(GalSource.KUNGAL.name) }
-    val source = if (sourceName == null) null else
-        GalSource.entries.firstOrNull { it.name == sourceName } ?: GalSource.KUNGAL
-    val sourceList = if (source == null) GalSource.entries else listOf(source)
+    val sourcePrefs = remember(context) { preferences(context, "galgame_discovery_v1") }
+    var sourceName by rememberSaveable { mutableStateOf(sourcePrefs.getString("source", GalSource.KUNGAL.name)) }
+    var hiddenSources by remember(sourcePrefs) { mutableStateOf(sourcePrefs.getStringSet("hidden", emptySet()).orEmpty()) }
+    var touchGalConfigured by remember(context) { mutableStateOf(false) }
+    var touchGalSettings by remember { mutableStateOf(false) }
+    LaunchedEffect(context) { touchGalConfigured = hasGalTouchGalToken(context) }
+    val enabledSources = remember(hiddenSources, touchGalConfigured) { GalSource.entries.filter { option ->
+        option.name !in hiddenSources && (option != GalSource.TOUCHGAL || touchGalConfigured)
+    } }
+    val source = enabledSources.firstOrNull { it.name == sourceName }
+    val sourceList = if (source == null) enabledSources else listOf(source)
     var sourcePickerOpen by remember { mutableStateOf(false) }
+    var libraryToolsOpen by remember { mutableStateOf(false) }
+    var downloadQueueOpen by remember { mutableStateOf(false) }
+    var libraryFilter by remember { mutableStateOf(GalLibraryFilter()) }
     var selectedOnlineDetail by remember { mutableStateOf<GalOnlineGame?>(null) }
     var refresh by remember { mutableStateOf(0) }
+    var refreshSource by remember { mutableStateOf<GalSource?>(null) }
     var browseBatch by remember { mutableStateOf<GalBrowseBatch?>(null) }
     var selectedDiscoverId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -153,10 +176,11 @@ internal fun GalgameWorkspace(
     var artTargetName by rememberSaveable { mutableStateOf<String?>(null) }
     var launchIssue by remember { mutableStateOf<GalLaunchIssue?>(null) }
     var runtimePanelOpen by remember { mutableStateOf(false) }
+    var appPickerOpen by remember { mutableStateOf(false) }
     LaunchedEffect(library) { library.load(); library.downloads.restore() }
     val items = library.items.orEmpty()
     val acceptsStageInput = active && !importing && editor == null && launchIssue == null &&
-        !sourcePickerOpen && !runtimePanelOpen && selectedOnlineDetail == null
+        !sourcePickerOpen && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen && !downloadQueueOpen && selectedOnlineDetail == null
     val acceptsHomeGame = acceptsStageInput && !working && library.loaded
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
 
@@ -164,15 +188,25 @@ internal fun GalgameWorkspace(
         val id = homeGameId ?: return@LaunchedEffect
         if (!acceptsHomeGame) return@LaunchedEffect
         // Home opens a library preview; starting the runner is still an explicit stage action.
-        if (library.items.orEmpty().any { it.id == id }) {
+        if (library.items.orEmpty().any { it.id == id && !it.hidden }) {
             viewName = GalView.STAGE.name
             query = ""
+            libraryFilter = GalLibraryFilter()
             selectedId = id
         }
         consumeHomeGame()
     }
 
     fun notify(message: String) = PlatformNotices.show(message)
+
+    fun chooseSource(option: GalSource?) {
+        sourceName = option?.name
+        selectedDiscoverId = null
+        scope.launch {
+            val stored = withContext(Dispatchers.IO) { sourcePrefs.edit().putString("source", option?.name ?: "all").commit() }
+            if (!stored) notify("无法保存来源选择。")
+        }
+    }
 
     suspend fun save(change: suspend () -> Unit): Boolean = try {
         change()
@@ -193,7 +227,7 @@ internal fun GalgameWorkspace(
         launchIssue = null
         val onlineSource = game.onlineSource
         val onlinePage = game.onlinePage?.let { url -> onlineSource?.let { galProviderPage(it, url) } }
-        if (onlinePage != null && game.folderUri == null && (game.browserPlayable || game.steamId == null)) {
+        if (onlinePage != null && !game.hasGalLaunchTarget()) {
             if (openPlatformUrl(context, onlinePage)) scope.launch { if (library.loaded && !library.unreadable) save { library.noteOpened(game.id) } }
             else notify("无法打开作品发行页。")
             return
@@ -267,6 +301,7 @@ internal fun GalgameWorkspace(
                     notify("已导入 ${games.size} 部游戏。")
                     importing = false
                     viewName = GalView.LIBRARY.name
+                    libraryFilter = GalLibraryFilter()
                     query = ""
                     selectedId = games.first().id
                 }
@@ -297,45 +332,79 @@ internal fun GalgameWorkspace(
         if (uri != null) editor = editor?.let { it.copy(game = it.game.copy(localeLauncherUri = uri)) }
     }
 
-    suspend fun registerArchive(online: GalOnlineGame, prepared: GalPreparedPackage): String {
-        library.load()
-        val stored = library.onlineEntry(online)
-        val draft = stored ?: online.asGame().copy(addedAt = library.newGame(online.title).addedAt)
-        val version = if (draft.folderUri == null) draft else {
-            val fresh = library.newGame(online.title)
-            online.asGame().copy(id = fresh.id, addedAt = fresh.addedAt)
+    fun addAndroidEntry(load: suspend () -> GalGame) {
+        if (working || library.unreadable) return
+        working = true
+        scope.launch {
+            try {
+                library.load()
+                val game = load()
+                appPickerOpen = false
+                importing = false
+                viewName = GalView.LIBRARY.name
+                libraryFilter = GalLibraryFilter()
+                query = ""
+                selectedId = game.id
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notify(failure.message?.take(140) ?: "暂时无法添加这个启动入口。")
+            } finally {
+                working = false
+            }
         }
-        val installed = version.withGalFolder(prepared.folder)
-        library.save(installed)
+    }
+
+    val apkPicker = rememberOpenDocumentPicker { uri ->
+        if (uri != null) addAndroidEntry {
+            val app = readGalApkShortcut(context, uri)
+            val game = library.registerAndroidApp(null, app)
+            if (!isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey) &&
+                !openGalApkInstaller(context, uri)) notify("已入库。系统暂时无法打开 APK 安装器。")
+            game
+        }
+    }
+    val pspPicker = rememberOpenDocumentPicker { uri ->
+        if (uri != null) addAndroidEntry {
+            val psp = readGalPspShortcut(context, uri)
+            val game = library.items.orEmpty().firstOrNull { it.pspDocumentUri == psp.documentUri }
+                ?: library.newGame(psp.title).copy(pspDocumentUri = psp.documentUri, runner = GalRunner.PPSSPP)
+            library.save(game)
+            game
+        }
+    }
+
+    suspend fun registerArchive(online: GalOnlineGame, prepared: GalPreparedPackage, platform: GalDownloadPlatform?): String {
+        library.load()
+        val runner = if (platformKind == PlatformKind.ANDROID && platform == GalDownloadPlatform.WINDOWS &&
+            prepared.folder.executables.isNotEmpty()) GalRunner.WINLATOR else GalRunner.AUTO
+        val installed = library.registerOnlineFolder(online, prepared.folder, runner)
         notify("《${installed.title}》已解压并加入游戏库。")
         return installed.id
     }
 
-    val ordered = remember(items, view) {
-        when (view) {
-            GalView.DISCOVER -> emptyList()
-            GalView.STAGE -> items.sortedWith(compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt })
-            GalView.RECENT -> items.filter { it.lastOpenedAt > 0 }.sortedByDescending { it.lastOpenedAt }
-            GalView.FAVORITES -> items.filter { it.favorite }.sortedBy { it.title.lowercase() }
-            GalView.LIBRARY -> items.sortedBy { it.title.lowercase() }
-        }
-    }
-    val filtered = remember(ordered, query) {
-        val term = query.trim()
-        if (term.isEmpty()) ordered else ordered.filter { it.title.contains(term, ignoreCase = true) ||
-            it.engine.title.contains(term, ignoreCase = true) }
+    val filtered = remember(items, view, query, libraryFilter) {
+        galLibraryResults(items, view, query, libraryFilter)
     }
     val discover = view == GalView.DISCOVER
-    val request = GalBrowseRequest(source, discoverQuery.trim(), refresh)
-    val feeds = browseBatch?.takeIf { it.request == request }?.sources.orEmpty()
-    LaunchedEffect(discover, active, request) {
+    val request = GalBrowseRequest(sourceList, discoverQuery.trim())
+    val feeds = browseBatch?.takeIf { it.request == request }?.results.orEmpty()
+    val pending = browseBatch?.takeIf { it.request == request }?.pending.orEmpty()
+    LaunchedEffect(discover, active, request, refresh) {
         if (!discover || !active) return@LaunchedEffect
-        if (browseBatch?.request == request && browseBatch?.sources?.keys?.containsAll(sourceList) == true) return@LaunchedEffect
-        if (request.query.isNotBlank()) delay(280)
-        browseBatch = GalBrowseBatch(request)
-        browseGalSources(context, sourceList, request.query) { provider, result ->
+        val last = browseBatch?.takeIf { it.request == request } ?: GalBrowseBatch(request)
+        val needed = request.sources.filter { option ->
+            option !in last.results || option in last.pending ||
+                (last.refresh != refresh && (refreshSource == null || refreshSource == option))
+        }
+        if (needed.isEmpty()) return@LaunchedEffect
+        if (last.results.isEmpty() && request.query.isNotBlank()) delay(280)
+        browseBatch = last.copy(refresh = refresh, pending = needed.toSet())
+        browseGalSources(context, needed, request.query) { provider, result ->
             val current = browseBatch?.takeIf { it.request == request } ?: return@browseGalSources
-            browseBatch = current.copy(sources = current.sources + (provider to result))
+            val preserved = current.results[provider]?.games.orEmpty()
+            val next = if (result.error != null) result.copy(games = preserved) else result
+            browseBatch = current.copy(results = current.results + (provider to next), pending = current.pending - provider)
         }
     }
 
@@ -346,7 +415,7 @@ internal fun GalgameWorkspace(
             val live = feeds[provider]?.games.orEmpty().associateBy(GalOnlineGame::stageId)
             val highlights = initial.map { seed ->
                 live[seed.stageId]?.let { fresh ->
-                    seed.copy(cover = seed.cover ?: fresh.cover, artwork = seed.artwork ?: fresh.artwork,
+                    fresh.copy(cover = seed.cover ?: fresh.cover, artwork = seed.artwork ?: fresh.artwork,
                         synopsis = fresh.synopsis.ifBlank { seed.synopsis }, platformNote = fresh.platformNote ?: seed.platformNote)
                 } ?: seed
             }
@@ -358,30 +427,48 @@ internal fun GalgameWorkspace(
             }
         }
     }
-    val discovered = discoveredGames.firstOrNull { it.stageId == selectedDiscoverId } ?: discoveredGames.firstOrNull()
-    val onlineById = remember(discoveredGames) { discoveredGames.associateBy(GalOnlineGame::stageId) }
-    val stageItems = if (discover) onlineById.values.map { online ->
-        online.asGame().copy(favorite = library.onlineEntry(online)?.favorite == true)
+    val groups = remember(discoveredGames) { groupGalCatalog(discoveredGames) }
+    val onlineById = remember(groups) { groups.associateBy(GalCatalogGroup::id) }
+    val stageItems = if (discover) groups.map { group ->
+        group.stageGame().copy(favorite = group.origins.any { library.onlineEntry(it)?.favorite == true })
     } else filtered
-    val activeSelection = if (discover) discovered?.stageId else selectedId
+    val activeSelection = if (discover) groups.firstOrNull { group ->
+        group.origins.any { it.stageId == selectedDiscoverId }
+    }?.id else selectedId
     val selected = stageItems.firstOrNull { it.id == activeSelection } ?: stageItems.firstOrNull()
-    val allDiscoverSourcesFailed = feeds.size == sourceList.size && feeds.values.all { it.error != null }
+    val allDiscoverSourcesFailed = sourceList.isNotEmpty() && pending.isEmpty() &&
+        feeds.size == sourceList.size && feeds.values.all { it.error != null }
 
-    fun retryDiscover() {
+    fun retryDiscover(option: GalSource? = null) {
+        refreshSource = option
         refresh++
-    }
-
-    fun storedDetail(game: GalGame): GalOnlineGame? {
-        val provider = game.onlineSource ?: return null
-        val page = game.onlinePage ?: return null
-        return galDirectCatalog.firstOrNull { it.pageUrl == page } ?:
-            GalOnlineGame(game.id.removePrefix("${provider.name}:"), provider, game.title, page,
-                game.cover, game.artwork, game.synopsis, game.browserPlayable)
     }
 
     fun openSourcePage(online: GalOnlineGame) {
         val destination = galProviderPage(online.source, online.pageUrl)
         if (destination == null || !openPlatformUrl(context, destination)) notify("无法打开这个来源的发行页。")
+    }
+
+    fun openLocalOrDetail(game: GalGame, launch: Boolean) {
+        val online = game.storedGalOnlineGame()
+        when {
+            launch && game.androidPackageName != null && online != null -> scope.launch {
+                if (isGalAppShortcutInstalled(context, game.androidPackageName, game.androidSigningKey)) play(game)
+                else selectedOnlineDetail = online
+            }
+            launch && (game.hasGalLaunchTarget() || game.browserPlayable) -> play(game)
+            !game.hasGalLaunchTarget() && online != null -> selectedOnlineDetail = online
+            else -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null)
+        }
+    }
+
+    suspend fun addDownloadedApk(owner: GalOnlineGame, key: String, file: GalDownloadedFile) {
+        library.load()
+        val app = readGalApkShortcut(context, file)
+        val game = library.registerAndroidApp(owner, app)
+        save { library.downloads.noteAndroidGame(key, file, game.id) }
+        val ready = isGalAppShortcutInstalled(context, app.packageName, app.signingKey)
+        if (!ready && !openGalDownloadedFile(context, file)) notify("已入库。系统暂时无法打开 APK 安装器。")
     }
 
     GalgameStage(stageItems, selected, view, if (discover) discoverQuery else query, working || (!discover && !library.loaded),
@@ -390,72 +477,125 @@ internal fun GalgameWorkspace(
         onImport = {
             if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else importing = true
         },
-        onSelect = { if (discover) selectedDiscoverId = it else selectedId = it },
+        onSelect = { if (discover) selectedDiscoverId = onlineById[it]?.main?.stageId else selectedId = it },
         onPlay = { game ->
-            val online = onlineById[game.id].takeIf { discover }
-            if (online != null) selectedOnlineDetail = online
-            else if (game.folderUri == null && game.onlineSource in setOf(GalSource.AUTHOR, GalSource.KUNGAL, GalSource.GALZY)) {
-                selectedOnlineDetail = storedDetail(game)
-            } else play(game)
+            val online = onlineById[game.id]?.main.takeIf { discover }
+            if (online != null) selectedOnlineDetail = online else openLocalOrDetail(game, launch = true)
         },
         onDetails = { game ->
-            val online = onlineById[game.id].takeIf { discover }
-            if (online != null) selectedOnlineDetail = online
-            else if (game.folderUri == null && game.onlinePage != null && game.onlineSource != null) selectedOnlineDetail = storedDetail(game)
-            else editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null)
+            val online = onlineById[game.id]?.main.takeIf { discover }
+            if (online != null) selectedOnlineDetail = online else openLocalOrDetail(game, launch = false)
         },
         onToggleFavorite = { game -> scope.launch { library.load(); save {
-            val online = onlineById[game.id].takeIf { discover }
-            val existing = if (online == null) null else library.onlineEntry(online)
+            val group = onlineById[game.id].takeIf { discover }
+            val online = group?.main
+            val known = group?.origins.orEmpty().mapNotNull(library::onlineEntry).distinctBy(GalGame::id)
+            val existing = known.firstOrNull { it.favorite } ?: known.firstOrNull()
             if (online != null && existing == null) library.addOnline(online, favorite = true)
             else library.toggleFavorite(existing?.id ?: game.id)
         } } }, modifier = modifier,
         active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !discover && !library.loaded,
         primaryLabel = { game ->
             if (discover) "查看详情" else when {
-                game.folderUri == null && game.onlineSource in setOf(GalSource.AUTHOR, GalSource.KUNGAL, GalSource.GALZY) -> "查看下载"
+                game.androidPackageName != null && game.onlinePage != null && !galGameReadyToOpen(game) -> "查看安装"
+                game.hasGalLaunchTarget() -> "开始游戏"
                 game.browserPlayable -> "网页版游玩"
-                game.steamId == null && game.folderUri == null && game.onlinePage != null -> "打开来源"
-                else -> "开始游戏"
+                game.onlinePage != null -> "查看资源"
+                else -> "关联游戏目录"
             }
         },
         sourceTools = if (discover) ({
             MotionTextButton(onClick = { sourcePickerOpen = true }) {
                 Text(source?.title ?: "全部来源", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-        }) else null,
+        }) else ({
+            MotionIconButton(onClick = { libraryToolsOpen = true }, tooltip = "游戏库工具") {
+                Icon(Icons.Outlined.Tune, contentDescription = "游戏库工具", tint = Color.White)
+            }
+        }),
         emptyMessage = if (!discover) {
             "暂时无法读取本机游戏库，已有数据未改动。".takeIf { library.unreadable }
         } else when {
-            source == GalSource.GALZY && request.query.isEmpty() -> "搜索作品标题，查看 GalZY 资源"
-            feeds.size < sourceList.size -> "正在加载线上作品…"
+            sourceList.isEmpty() -> "在来源菜单启用资源站或资料库"
+            pending.isNotEmpty() || feeds.size < sourceList.size -> "正在加载线上作品…"
             allDiscoverSourcesFailed -> "暂时连不上所选来源"
+            request.query.isBlank() && source in setOf(GalSource.BANGUMI, GalSource.TWO_D_FAN, GalSource.SAKUGAL, GalSource.TOUCHGAL) -> "搜索标题，查找${source?.title}作品"
             else -> "没有找到匹配的线上作品"
         },
         onRetryEmpty = if (discover && allDiscoverSourcesFailed) ({ retryDiscover() }) else null)
 
     if (sourcePickerOpen) GalPanel("线上来源", { sourcePickerOpen = false }) {
-        MotionTextButton(onClick = { sourceName = null; selectedDiscoverId = null; sourcePickerOpen = false }) { Text("全部来源") }
-        GalSource.entries.forEach { option ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionTextButton(onClick = { sourceName = option.name; selectedDiscoverId = null; sourcePickerOpen = false }) {
-                    Text(option.title + (feeds[option]?.error?.let { " · $it" } ?: ""))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MotionButton(onClick = { chooseSource(null); sourcePickerOpen = false }) { Text("全部来源") }
+            MotionTextButton(onClick = { retryDiscover() }) { Text("刷新当前来源") }
+            MotionTextButton(onClick = { sourcePickerOpen = false; downloadQueueOpen = true }) { Text("下载记录") }
+        }
+        for (kind in GalSourceKind.entries) {
+            HorizontalDivider()
+            Text(kind.title, style = MaterialTheme.typography.titleSmall)
+            for (option in GalSource.entries.filter { it.kind == kind }) {
+                val enabled = option in enabledSources
+                val result = feeds[option]
+                val status = when {
+                    option == GalSource.TOUCHGAL && !touchGalConfigured -> "待配置"
+                    !enabled -> "已停用"
+                    option in pending -> "读取中"
+                    result?.error != null -> result.error
+                    result != null -> "${result.games.size} 部"
+                    else -> null
                 }
-                MotionTextButton(onClick = { if (!openPlatformUrl(context, option.home)) notify("无法打开来源网站。") }) { Text("访问来源") }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MotionTextButton(onClick = { chooseSource(option); sourcePickerOpen = false }, enabled = enabled) {
+                        Text(listOfNotNull(option.title, status).joinToString(" · "))
+                    }
+                    if (result?.error != null && option !in pending) {
+                        MotionTextButton(onClick = { retryDiscover(option) }) { Text("重试") }
+                    }
+                    MotionTextButton(onClick = { if (!openPlatformUrl(context, option.home)) notify("无法打开来源网站。") }) { Text("原站") }
+                    if (option == GalSource.TOUCHGAL) {
+                        MotionTextButton(onClick = { touchGalSettings = !touchGalSettings }) { Text("授权设置") }
+                    }
+                    if (option != GalSource.TOUCHGAL || touchGalConfigured) {
+                        MotionTextButton(onClick = {
+                            val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
+                            hiddenSources = next
+                            if (enabled && source == option) chooseSource(null)
+                            scope.launch {
+                                val stored = withContext(Dispatchers.IO) { sourcePrefs.edit().putStringSet("hidden", next).commit() }
+                                if (!stored) notify("无法保存来源设置。")
+                            }
+                        }) { Text(if (enabled) "停用" else "启用") }
+                    }
+                }
+                if (option == GalSource.TOUCHGAL && touchGalSettings) GalTouchGalSettings { configured ->
+                    touchGalConfigured = configured
+                    if (configured) retryDiscover(GalSource.TOUCHGAL)
+                    else if (source == GalSource.TOUCHGAL) chooseSource(null)
+                }
             }
         }
-        MotionTextButton(onClick = { retryDiscover(); sourcePickerOpen = false }) { Text("刷新来源") }
     }
 
+    if (libraryToolsOpen) GalPanel("游戏库", { libraryToolsOpen = false }) {
+        MotionTextButton(onClick = { libraryToolsOpen = false; downloadQueueOpen = true }) { Text("下载记录") }
+        GalLibraryTools(library, libraryFilter, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
+    }
+
+    if (downloadQueueOpen) GalDownloadQueue(library, onDismiss = { downloadQueueOpen = false }, onViewWork = { work ->
+        downloadQueueOpen = false
+        selectedOnlineDetail = galDirectCatalog.firstOrNull { it.stageId == work.stageId } ?: work
+    }, onPlay = { game -> downloadQueueOpen = false; openLocalOrDetail(game, launch = true) }, onInstallApk = ::addDownloadedApk)
+
     selectedOnlineDetail?.let { online ->
-        val stored = library.onlineEntry(online)
-        GalOnlinePanel(online, stored, library.loaded && !library.unreadable, library.downloads,
-            onDismiss = { selectedOnlineDetail = null }, onOpen = { openSourcePage(online) },
-            findInstalled = { id -> library.items.orEmpty().firstOrNull { it.id == id && it.folderUri != null } },
-            onDownload = { item -> library.downloads.startGame(item) { registerArchive(online, it) } },
-            onPrepare = { downloadKey, password ->
-                library.downloads.prepare(downloadKey, password) { registerArchive(online, it) }
+        val catalogOrigins = groups.firstOrNull { group -> group.origins.any { it.stageId == online.stageId } }?.origins.orEmpty()
+        GalOnlinePanel(online, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
+            onDismiss = { selectedOnlineDetail = null }, onOpen = ::openSourcePage,
+            onDownload = { owner, item -> library.downloads.startGame(item, owner) { registerArchive(owner, it, item.platform) } },
+            onPrepare = { owner, downloadKey, password ->
+                val platform = library.downloads.states[downloadKey]?.platform
+                library.downloads.prepare(downloadKey, password) { registerArchive(owner, it, platform) }
             },
+            onApk = ::addDownloadedApk,
             onPlayInstalled = { game ->
                 selectedOnlineDetail = null
                 if (game.executable == null && resolveGalRunner(game) in
@@ -463,13 +603,15 @@ internal fun GalgameWorkspace(
                     editor = GalEditor(game)
                 } else play(game)
             },
-            onBind = {
+            onBind = { owner ->
+                val game = library.onlineEntry(owner) ?: owner.asGame()
                 selectedOnlineDetail = null
-                editor = GalEditor(stored ?: online.asGame(), steamOnly = false)
-                chooseFolder((stored ?: online.asGame()).id)
+                editor = GalEditor(game, steamOnly = false)
+                chooseFolder(game.id)
             },
-            onSave = { scope.launch {
-                if (save { library.addOnline(online) }) notify("已加入游戏库。")
+            onEdit = { game -> selectedOnlineDetail = null; editor = GalEditor(game) },
+            onSave = { owner -> scope.launch {
+                if (save { library.addOnline(owner) }) notify("已加入游戏库。")
             } })
     }
 
@@ -480,11 +622,19 @@ internal fun GalgameWorkspace(
         if (platformKind == PlatformKind.DESKTOP) MotionTextButton(onClick = { batchFolderPicker.launch(null) }, enabled = !working) {
             Text("批量扫描游戏文件夹")
         }
-        if (platformKind == PlatformKind.ANDROID) MotionTextButton(onClick = {
-            importing = false
-            runtimePanelOpen = true
-        }) { Text("管理运行引擎") }
+        if (platformKind == PlatformKind.ANDROID) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton(onClick = { importing = false; appPickerOpen = true }, enabled = !working) { Text("添加已安装游戏") }
+                MotionTextButton(onClick = { apkPicker.launch(arrayOf("application/vnd.android.package-archive")) }, enabled = !working) { Text("添加本地 APK") }
+                MotionTextButton(onClick = { pspPicker.launch(arrayOf("*/*")) }, enabled = !working) { Text("选择 PSP 游戏文件") }
+                MotionTextButton(onClick = { importing = false; runtimePanelOpen = true }, enabled = !working) { Text("管理运行引擎") }
+            }
+        }
     }
+
+    if (appPickerOpen) GalInstalledAppPicker(onDismiss = { appPickerOpen = false }, busy = working, onSelect = { app ->
+        addAndroidEntry { library.registerAndroidApp(null, app) }
+    })
 
     if (runtimePanelOpen) GalPanel("运行引擎", { runtimePanelOpen = false }) {
         GalRuntimeManagement(context, null, null, library.downloads, ::notify)
@@ -493,12 +643,27 @@ internal fun GalgameWorkspace(
     editor?.let { current -> key(current.game.id) {
         val storedGame = items.firstOrNull { it.id == current.game.id }
         val stored = storedGame != null
-        GalgameEditor(current, stored, working, onChange = { editor = it },
+        GalgameEditor(current, stored, working, metadataLocks = storedGame?.lockedMetadata.orEmpty(), onChange = { editor = it },
             onDismiss = { if (!working) editor = null }, onFolder = { chooseFolder(current.game.id) },
             onPickArt = { artTargetName = it.name; imagePicker.launch(arrayOf("image/*")) },
             onPickLocale = { localePicker.launch(null) },
-            saves = storedGame?.let { game -> { GalSaveControls(game, library, enabled = !working) } },
-            onPlay = storedGame?.let { game -> { editor = null; play(game) } },
+            saves = storedGame?.let { game -> {
+                GalLibraryRecordControls(game, library, enabled = !working)
+                GalSaveControls(game, library, enabled = !working)
+                GalWalkthroughControls(game.onlineSource, game.onlinePage)
+                GalTranslationControls(game, enabled = !working)
+                GalTrackingControls(game, library, enabled = !working)
+                MotionTextButton(onClick = {
+                    editor = null
+                    val origin = game.storedGalOnlineGame()
+                    if (origin != null) selectedOnlineDetail = origin else {
+                        chooseSource(null)
+                        discoverQuery = game.title
+                        viewName = GalView.DISCOVER.name
+                    }
+                }) { Text("查找资源与其他版本") }
+            } },
+            onPlay = storedGame?.takeIf { it.hasGalLaunchTarget() || it.browserPlayable }?.let { game -> { editor = null; play(game) } },
             onSave = { draft ->
                 val matching = draft.game.folderUri?.let { library.matchFolder(it, draft.executable) }
                     ?.takeIf { !stored && it.id != draft.game.id }
@@ -507,6 +672,7 @@ internal fun GalgameWorkspace(
                     executable = galRelativePath(draft.executable), steamId = draft.steam.trim().toIntOrNull(),
                     runner = draft.runner, cover = draft.cover, artwork = draft.artwork,
                     synopsis = draft.synopsis, bangumiId = draft.bangumiId,
+                    vndbId = draft.vndbId, aliases = draft.aliases,
                     favorite = previous.favorite, addedAt = previous.addedAt, lastOpenedAt = previous.lastOpenedAt)
                 if (!working) {
                     working = true
@@ -558,6 +724,8 @@ internal fun GalgameWorkspace(
         }
         val alternatives = galPlatformRunners().filter { runner -> runner != issue.runner && when (runner) {
             GalRunner.STEAM -> issue.game.steamId != null
+            GalRunner.ANDROID_APP -> issue.game.androidPackageName != null
+            GalRunner.PPSSPP -> issue.game.pspDocumentUri != null
             GalRunner.ENGINEHOST -> issue.game.folderUri != null
             GalRunner.KIRIKIRI_WEB -> issue.game.folderUri != null && issue.game.engine == GalEngine.KIRIKIRI
             GalRunner.WINLATOR, GalRunner.WINDOWS, GalRunner.WINDOWS_JAPANESE ->
@@ -573,24 +741,13 @@ internal fun GalgameWorkspace(
     } }
 }
 
-private fun GalGame.withGalFolder(folder: GalFolder): GalGame {
-    val entries = folder.executables.filter { suggestedGalExecutable(listOf(it)) != null }
-    val titleKey = title.lowercase().filter(Char::isLetterOrDigit)
-    val executable = entries.singleOrNull() ?: entries.singleOrNull {
-        it.substringAfterLast('/').substringBeforeLast('.').lowercase().filter(Char::isLetterOrDigit) == titleKey
-    } ?: entries.singleOrNull {
-        it.substringAfterLast('/').lowercase() in setOf("game.exe", "start.exe", "main.exe", "bgi.exe", "siglusengine.exe")
-    }
-    return copy(folderUri = folder.uri, executable = executable, engine = folder.engine,
-        cover = cover ?: folder.cover, artwork = artwork ?: folder.artwork)
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GalgameEditor(
     draft: GalEditor,
     stored: Boolean,
     busy: Boolean,
+    metadataLocks: Set<GalMetadataField>,
     onChange: (GalEditor) -> Unit,
     onDismiss: () -> Unit,
     onFolder: () -> Unit,
@@ -602,11 +759,6 @@ private fun GalgameEditor(
     onRemove: () -> Unit,
 ) {
     val context = LocalMangaContext.current
-    val scope = rememberCoroutineScope()
-    var metadataQuery by remember(draft.game.id) { mutableStateOf(draft.title) }
-    var metadataState by remember(draft.game.id) { mutableStateOf<List<GalMetadata>?>(null) }
-    var metadataError by remember(draft.game.id) { mutableStateOf<String?>(null) }
-    var searching by remember(draft.game.id) { mutableStateOf(false) }
     var deleteConfirmation by remember(draft.game.id) { mutableStateOf(false) }
     var coverUrl by remember(draft.game.id) { mutableStateOf("") }
     var artworkUrl by remember(draft.game.id) { mutableStateOf("") }
@@ -616,7 +768,7 @@ private fun GalgameEditor(
     val steamValid = draft.steam.isBlank() || draft.steam.trim().toIntOrNull()?.let { it > 0 } == true
     val executableValid = draft.executable.isBlank() || galRelativePath(draft.executable)?.endsWith(".exe", ignoreCase = true) == true
     val canSave = !busy && draft.title.isNotBlank() && steamValid && executableValid &&
-        (draft.game.folderUri != null || (draft.steam.trim().toIntOrNull() ?: 0) > 0)
+        (stored || draft.game.hasGalLaunchTarget() || draft.game.onlinePage != null || (draft.steam.trim().toIntOrNull() ?: 0) > 0)
 
     GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, dismissEnabled = !busy, footer = {
         if (!deleteConfirmation) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -636,13 +788,15 @@ private fun GalgameEditor(
         OutlinedTextField(draft.title, { onChange(draft.copy(title = it.take(200))) },
             label = { Text("作品名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
-        if (draft.steamOnly && draft.game.folderUri == null) {
+        if (draft.game.androidPackageName != null || draft.game.pspDocumentUri != null) {
+            Text(draft.game.androidPackageName ?: "本机 PSP 文件", style = MaterialTheme.typography.bodySmall)
+        } else if (draft.steamOnly && draft.game.folderUri == null) {
             MotionTextButton(onClick = onFolder, enabled = !busy) { Text("绑定本地游戏目录") }
         } else {
             Text("游戏位置", style = MaterialTheme.typography.titleSmall)
             Text(draft.folder?.title ?: draft.game.folderUri?.substringAfterLast('/')?.take(140).orEmpty(),
                 style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onFolder, enabled = !busy) { Text("重新选择目录") }
+            MotionTextButton(onClick = onFolder, enabled = !busy) { Text(if (draft.game.folderUri == null) "选择目录" else "重新选择目录") }
             if (draft.folder?.runnerPathAvailable == false) {
                 Text("这个文件夹可读取库信息。要交给运行器，请选手机内部存储或 SD 卡上的实际游戏文件夹。",
                     color = MaterialTheme.colorScheme.error)
@@ -663,7 +817,12 @@ private fun GalgameEditor(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val options = listOf(GalRunner.AUTO) + galPlatformRunners().filter {
                 val legacySteam = draft.game.steamId != null || draft.game.runner == GalRunner.STEAM
-                (it != GalRunner.STEAM || legacySteam) && (!draft.steamOnly || draft.game.folderUri != null || it == GalRunner.STEAM)
+                when (it) {
+                    GalRunner.STEAM -> legacySteam
+                    GalRunner.ANDROID_APP -> draft.game.androidPackageName != null
+                    GalRunner.PPSSPP -> draft.game.pspDocumentUri != null
+                    else -> draft.game.folderUri != null
+                }
             }
             options.forEach { runner ->
                 val action = { onChange(draft.copy(runner = runner)) }
@@ -713,283 +872,41 @@ private fun GalgameEditor(
 
         HorizontalDivider()
         Text("作品资料", style = MaterialTheme.typography.titleSmall)
-        draft.bangumiId?.let { id ->
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            draft.game.catalogReference?.let { ref ->
+                MotionTextButton(onClick = { openPlatformUrl(context, ref.page) }) { Text("查看${ref.source.title}关联资料") }
+                MotionTextButton(onClick = { onChange(draft.copy(game = draft.game.copy(catalogReference = null))) }) { Text("取消资料页关联") }
+            }
+            draft.bangumiId?.let { id ->
                 MotionTextButton(onClick = { openPlatformUrl(context, "https://bgm.tv/subject/$id") }) { Text("查看 Bangumi 条目") }
-                MotionTextButton(onClick = { onChange(draft.copy(bangumiId = null, synopsis = "")) }) { Text("解除关联") }
+                MotionTextButton(onClick = { onChange(draft.copy(bangumiId = null)) }) { Text("解除 Bangumi 关联") }
+            }
+            draft.vndbId?.let { id ->
+                MotionTextButton(onClick = { openPlatformUrl(context, "https://vndb.org/$id") }) { Text("查看 VNDB 条目") }
+                MotionTextButton(onClick = { onChange(draft.copy(vndbId = null)) }) { Text("解除 VNDB 关联") }
             }
         }
-        if (draft.synopsis.isNotBlank()) Text(draft.synopsis.take(1200), style = MaterialTheme.typography.bodyMedium)
-        OutlinedTextField(metadataQuery, { metadataQuery = it.take(160) }, label = { Text("搜索 Bangumi 游戏") },
-            singleLine = true, enabled = !searching, modifier = Modifier.fillMaxWidth())
-        MotionTextButton(onClick = {
-            searching = true
-            metadataError = null
-            metadataState = null
-            val query = metadataQuery.trim()
-            scope.launch {
-                try {
-                    metadataState = searchGalMetadata(context, query)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    metadataError = error.message?.take(160) ?: "暂时无法检索 Bangumi。"
-                } finally {
-                    searching = false
-                }
-            }
-        }, enabled = metadataQuery.isNotBlank() && !searching) { Text(if (searching) "正在查找…" else "搜索作品资料") }
-        metadataError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        metadataState?.let { matches ->
-            if (matches.isEmpty()) Text("没有找到对应的游戏条目。")
-            matches.forEach { match ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    HorizontalDivider()
-                    Text(match.title, style = MaterialTheme.typography.titleSmall)
-                    val subtitle = listOfNotNull(match.originalTitle.takeIf { it != match.title && it.isNotBlank() }, match.releaseDate).joinToString(" · ")
-                    if (subtitle.isNotEmpty()) Text(subtitle, style = MaterialTheme.typography.bodySmall)
-                    MotionTextButton(onClick = {
-                        onChange(draft.copy(title = draft.title.ifBlank { match.title }.take(200), synopsis = match.synopsis.take(6000),
-                            cover = draft.cover ?: match.coverUrl, bangumiId = match.id))
-                        metadataState = null
-                    }) { Text("关联这部作品") }
-                }
-            }
+        OutlinedTextField(draft.synopsis, { onChange(draft.copy(synopsis = it.take(6000))) },
+            label = { Text("简介") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
+        GalMetadataPicker(draft.game.id, draft.title) { match ->
+            val reference = galProviderPage(match.source, match.pageUrl)?.let { GalCatalogReference(match.source, it) }
+            onChange(draft.copy(game = draft.game.copy(catalogReference = reference), title = draft.title.ifBlank { match.title }.take(200),
+                synopsis = if (GalMetadataField.SYNOPSIS in metadataLocks) draft.synopsis else draft.synopsis.ifBlank { match.synopsis }.take(6000),
+                cover = if (GalMetadataField.COVER in metadataLocks) draft.cover else draft.cover ?: match.cover,
+                artwork = if (GalMetadataField.ARTWORK in metadataLocks) draft.artwork else draft.artwork ?: match.artwork,
+                bangumiId = match.bangumiId ?: draft.bangumiId, vndbId = match.vndbId ?: draft.vndbId,
+                aliases = normalizedGalAliases(draft.aliases + match.aliases + listOf(match.title).filterNot { it == draft.title })))
         }
+        GalPatchControls(draft.title, draft.vndbId, draft.aliases, draft.bangumiId,
+            draft.game.catalogReference?.takeIf { it.source == GalSource.TWO_D_FAN }?.page
+                ?: draft.game.onlinePage.takeIf { draft.game.onlineSource == GalSource.TWO_D_FAN })
 
         if (stored) MotionTextButton(onClick = { deleteConfirmation = true }, enabled = !busy) { Text("移除游戏记录") }
     }
 }
 
 @Composable
-private fun GalOnlinePanel(
-    game: GalOnlineGame,
-    stored: GalGame?,
-    canSave: Boolean,
-    downloads: GalDownloadCenter,
-    onDismiss: () -> Unit,
-    onOpen: () -> Unit,
-    findInstalled: (String) -> GalGame?,
-    onDownload: (GalDirectDownload) -> Unit,
-    onPrepare: (String, String?) -> Unit,
-    onPlayInstalled: (GalGame) -> Unit,
-    onBind: () -> Unit,
-    onSave: () -> Unit,
-) {
-    val context = LocalMangaContext.current
-    var releases by remember(game.stageId) { mutableStateOf<List<GalOnlineRelease>?>(null) }
-    var releaseFailed by remember(game.stageId) { mutableStateOf(false) }
-    var releaseAttempt by remember(game.stageId) { mutableStateOf(0) }
-    val detailScope = rememberCoroutineScope()
-    var resolvingResource by remember(game.stageId) { mutableStateOf<String?>(null) }
-    var resolvedResources by remember(game.stageId) { mutableStateOf<Map<String, GalKungalResolved>>(emptyMap()) }
-    val hasReleaseList = game.source in setOf(GalSource.CNGAL, GalSource.KUNGAL, GalSource.GALZY)
-    LaunchedEffect(game.stageId, releaseAttempt) {
-        if (!hasReleaseList) return@LaunchedEffect
-        releases = null
-        releaseFailed = false
-        try {
-            releases = withTimeoutOrNull(12_000L) {
-                when (game.source) {
-                    GalSource.KUNGAL -> loadGalKungalReleases(context, game)
-                    GalSource.GALZY -> loadGalGalzyReleases(context, game)
-                    else -> loadGalChineseReleases(context, game)
-                }
-            }
-            releaseFailed = releases == null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            releaseFailed = true
-        }
-    }
-    fun openDownloaded(key: String, file: GalDownloadedFile) {
-        detailScope.launch {
-            if (!galDownloadedFileAvailable(context, file)) {
-                downloads.forget(key)
-                PlatformNotices.show("下载文件已移动或删除，可以重新下载。")
-            } else if (!openGalDownloadedFile(context, file)) PlatformNotices.show("系统无法打开这个下载文件。")
-        }
-    }
-
-    GalPanel(game.title, onDismiss) {
-        Text(listOfNotNull(game.source.title, game.platformNote).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-        if (game.synopsis.isNotBlank()) Text(game.synopsis.take(1500))
-        stored?.takeIf { it.folderUri != null }?.let { installed ->
-            MotionButton(onClick = { onPlayInstalled(installed) }) { Text("启动已安装版本") }
-        }
-        val direct = game.directFiles.filter { it.isUsable() }
-        direct.forEach { item ->
-            val state = downloads.states[item.key]
-            GalFileActions(item.label, state, state?.installedGameId?.let(findInstalled),
-                onStart = { onDownload(item) }, onCancel = { downloads.cancel(item.key) },
-                onOpen = { file -> openDownloaded(item.key, file) }, onBind = onBind, canBind = canSave,
-                onPrepare = { password -> onPrepare(item.key, password ?: item.archivePassword) }, onPlay = onPlayInstalled)
-        }
-        if (game.directFiles.isNotEmpty() && direct.isEmpty()) Text("本机平台没有作者直发包。")
-        if (game.browserPlayable) MotionButton(onClick = onOpen) { Text("网页版游玩") }
-        if (hasReleaseList) {
-            when {
-                releaseFailed -> {
-                    Text("发行版本暂时无法读取。")
-                    MotionTextButton(onClick = { releaseAttempt++ }) { Text("重试") }
-                }
-                releases == null -> Text("正在查找发行版本…")
-                releases.orEmpty().isEmpty() -> Text("发行信息请查看作品来源页。")
-                else -> releases.orEmpty().forEach { release ->
-                    val resource = release.kungalResourceId
-                    val galzyFile = release.galzyFile
-                    val key = resource?.let { kungalKey(it, release.kungalKind) } ?: galzyFile?.let(::galzyKey)
-                    if (key == null) MotionButton(onClick = {
-                        if (!openPlatformUrl(context, release.url)) PlatformNotices.show("无法打开发行入口。")
-                    }) { Text(release.label) }
-                    else {
-                        val result = resolvedResources[key]
-                        val state = downloads.states[key]
-                        if (result == null || result.download != null || state != null) {
-                            GalFileActions(release.label, state, state?.installedGameId?.let(findInstalled),
-                                onStart = {
-                                    if (resolvingResource == null && state?.phase != GalDownloadPhase.TRANSFERRING) {
-                                        resolvingResource = key
-                                        detailScope.launch {
-                                            try {
-                                                val resolved = withTimeoutOrNull(16_000L) {
-                                                    if (resource != null) resolveGalKungalDownload(context, resource, release.kungalKind)
-                                                    else GalKungalResolved(
-                                                        download = galzyFile?.let { resolveGalGalzyDownload(context, it) }, pageUrl = release.url,
-                                                    )
-                                                }
-                                                if (resolved == null) PlatformNotices.show("资源站暂时没有返回下载地址。")
-                                                else {
-                                                    resolvedResources = resolvedResources + (key to resolved)
-                                                    resolved.download?.takeIf { it.isUsable() }
-                                                        ?.copy(archivePassword = resolved.archivePassword)?.let(onDownload)
-                                                }
-                                            } catch (cancelled: CancellationException) {
-                                                throw cancelled
-                                            } catch (_: Exception) {
-                                                PlatformNotices.show("暂时拿不到下载地址，请重试或打开原站。")
-                                            } finally {
-                                                resolvingResource = null
-                                            }
-                                        }
-                                    }
-                                }, onCancel = { downloads.cancel(key) },
-                                onOpen = { file -> openDownloaded(key, file) }, onBind = onBind,
-                                onPrepare = { password -> onPrepare(key, password ?: result?.archivePassword) }, onPlay = onPlayInstalled,
-                                canBind = canSave, resolving = resolvingResource == key,
-                                  canStart = resolvingResource == null)
-                        }
-                        if (result != null) GalResourceLinks(result, release.url)
-                    }
-                }
-            }
-        }
-        if (!game.browserPlayable) MotionTextButton(onClick = onOpen) { Text("打开${game.source.title}作品页") }
-        MotionTextButton(onClick = onSave, enabled = canSave && stored == null) { Text(if (stored == null) "加入游戏库" else "已在游戏库") }
-    }
-}
-
-@Composable
-private fun GalResourceLinks(result: GalKungalResolved, sourcePage: String) {
-    val context = LocalMangaContext.current
-    for ((label, code) in listOf("提取码" to result.extractionCode, "解压密码" to result.archivePassword)) {
-        if (!code.isNullOrBlank()) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("$label  $code", modifier = Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall)
-                MotionTextButton(onClick = {
-                    PlatformNotices.show(if (copyText(context, label, code)) "已复制$label。" else "复制${label}失败。")
-                }) { Text("复制$label") }
-            }
-        }
-    }
-    if (result.download == null) {
-        for (mirror in result.links) MotionButton(onClick = {
-            if (!openPlatformUrl(context, mirror.url)) PlatformNotices.show("无法打开下载链接。")
-        }) { Text(mirror.label) }
-        MotionTextButton(onClick = {
-            if (!openPlatformUrl(context, result.pageUrl ?: sourcePage)) PlatformNotices.show("无法打开资源页。")
-        }) { Text("打开原站资源页") }
-    }
-}
-
-@Composable
-private fun GalFileActions(
-    label: String,
-    state: GalDownloadState?,
-    installed: GalGame?,
-    onStart: () -> Unit,
-    onCancel: () -> Unit,
-    onOpen: (GalDownloadedFile) -> Unit,
-    onBind: () -> Unit,
-    onPrepare: (String?) -> Unit,
-    onPlay: (GalGame) -> Unit,
-    canBind: Boolean,
-    resolving: Boolean = false,
-    canStart: Boolean = true,
-) {
-    var password by remember(state?.file?.location) { mutableStateOf("") }
-    var enterPassword by remember(state?.file?.location) { mutableStateOf(false) }
-    fun amount(bytes: Long): String = when {
-        bytes >= 1024L * 1024 -> "${bytes / (1024L * 1024)} MB"
-        else -> "${bytes / 1024L} KB"
-    }
-    when (state?.phase) {
-        GalDownloadPhase.WAITING, GalDownloadPhase.TRANSFERRING -> {
-            val current = requireNotNull(state)
-            val total = current.total?.takeIf { it > 0 }
-            if (total != null) LinearProgressIndicator(progress = { (current.received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth())
-            else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Text(if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${amount(current.received)}" +
-                (total?.let { " / ${amount(it)}" } ?: ""), style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onCancel) { Text("取消下载") }
-        }
-        GalDownloadPhase.PREPARING -> {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Text("正在解压并入库 · ${amount(requireNotNull(state).received)}", style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onCancel) { Text("取消解压") }
-        }
-        GalDownloadPhase.READY -> state?.file?.let { file ->
-            Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",
-                style = MaterialTheme.typography.bodyMedium)
-            if (installed != null) MotionButton(onClick = { onPlay(installed) }) { Text("开始游戏") }
-            if (file.isArchive && installed == null) {
-                state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (enterPassword) OutlinedTextField(password, { password = it.take(200) },
-                    label = { Text("解压密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth())
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MotionButton(onClick = {
-                        onPrepare(password.takeIf(String::isNotEmpty))
-                        password = ""
-                        enterPassword = false
-                    }, enabled = canBind) { Text("解压并入库") }
-                    if (!enterPassword) MotionTextButton(onClick = { enterPassword = true }, enabled = canBind) { Text("输入解压密码") }
-                }
-            }
-            MotionTextButton(onClick = { onOpen(file) }) {
-                Text(when {
-                    platformKind == PlatformKind.DESKTOP -> "打开下载目录"
-                    file.fileName.endsWith(".apk", ignoreCase = true) -> "安装 APK"
-                    else -> "打开下载文件"
-                })
-            }
-            if (installed == null && !file.fileName.endsWith(".apk", ignoreCase = true)) {
-                MotionTextButton(onClick = onBind, enabled = canBind) { Text("关联已解压的游戏目录") }
-            }
-        }
-        GalDownloadPhase.FAILED, null -> {
-            if (state?.message != null) Text(state.message, color = MaterialTheme.colorScheme.error)
-            MotionButton(onClick = onStart, enabled = canStart && !resolving) {
-                Text(if (resolving) "正在获取下载地址…" else if (state?.phase == GalDownloadPhase.FAILED) "重新下载 · $label" else "下载 · $label")
-            }
-        }
-    }
-}
-
-@Composable
-private fun GalPanel(
+internal fun GalPanel(
     title: String,
     onDismiss: () -> Unit,
     dismissEnabled: Boolean = true,

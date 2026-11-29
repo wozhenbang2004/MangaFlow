@@ -27,6 +27,12 @@ import kotlinx.coroutines.withContext
 
 internal enum class GalDownloadPlatform { WINDOWS, ANDROID }
 
+internal fun GalDownloadPlatform.canDownloadGalFile(fileName: String): Boolean = when (this) {
+    GalDownloadPlatform.WINDOWS -> platformKind == PlatformKind.DESKTOP || (platformKind == PlatformKind.ANDROID &&
+        fileName.substringAfterLast('.', "").lowercase() in setOf("zip", "7z", "rar"))
+    GalDownloadPlatform.ANDROID -> platformKind == PlatformKind.ANDROID
+}
+
 internal data class GalDirectDownload(
     val label: String,
     val url: String,
@@ -37,10 +43,7 @@ internal data class GalDirectDownload(
     val archivePassword: String? = null,
 ) {
     val key: String get() = keyHint ?: url.substringBefore('?')
-    val availableHere: Boolean get() = when (platform) {
-        GalDownloadPlatform.WINDOWS -> platformKind == PlatformKind.DESKTOP
-        GalDownloadPlatform.ANDROID -> platformKind == PlatformKind.ANDROID
-    }
+    val availableHere: Boolean get() = platform.canDownloadGalFile(fileName)
 
     fun isUsable(): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
@@ -75,6 +78,9 @@ internal data class GalDownloadState(
     val file: GalDownloadedFile? = null,
     val message: String? = null,
     val installedGameId: String? = null,
+    val label: String? = null,
+    val work: GalOnlineGame? = null,
+    val platform: GalDownloadPlatform? = null,
 )
 
 internal expect suspend fun downloadGalPackage(
@@ -112,8 +118,19 @@ internal class GalDownloadCenter(context: PlatformContext) {
             val file = GalDownloadedFile(row.optString("location"), row.optString("name"),
                 row.optLong("nativeId").takeIf { it > 0 })
             if (file.location.isNotBlank() && galDownloadedFileAvailable(application, file)) {
+                val owner = row.optJSONObject("work")
+                val work = owner?.let { game ->
+                    val source = GalSource.entries.firstOrNull { it.name == game.optString("source") } ?: return@let null
+                    val page = galProviderPage(source, game.optString("page")) ?: return@let null
+                    val id = game.optString("id").take(250).takeIf(String::isNotBlank) ?: return@let null
+                    val title = game.optString("title").take(200).takeIf(String::isNotBlank) ?: return@let null
+                    GalOnlineGame(id, source, title, page, vndbId = normalizedGalVndbId(game.optString("vndb")),
+                        bangumiId = game.optInt("bangumi").takeIf { it > 0 })
+                }
                 valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file,
-                    installedGameId = row.optString("game").takeIf(String::isNotBlank))
+                    installedGameId = row.optString("game").takeIf(String::isNotBlank),
+                    label = row.optString("label").take(180).takeIf(String::isNotBlank), work = work,
+                    platform = GalDownloadPlatform.entries.firstOrNull { it.name == row.optString("platform") })
             }
         }
         states = valid + states
@@ -121,13 +138,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
     }
 
     fun start(item: GalDirectDownload, onFinished: suspend () -> Unit) =
-        enqueue(item, null, onFinished)
+        enqueue(item, null, null, onFinished)
 
-    fun startGame(item: GalDirectDownload, register: suspend (GalPreparedPackage) -> String) =
-        enqueue(item, register, {})
+    fun startGame(item: GalDirectDownload, work: GalOnlineGame, register: suspend (GalPreparedPackage) -> String) =
+        enqueue(item, work.copy(directFiles = emptyList()), register, {})
 
     private fun enqueue(
         item: GalDirectDownload,
+        work: GalOnlineGame?,
         register: (suspend (GalPreparedPackage) -> String)?,
         onFinished: suspend () -> Unit,
     ) {
@@ -140,7 +158,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
             }
             return
         }
-        set(key, GalDownloadState(GalDownloadPhase.WAITING))
+        set(key, GalDownloadState(GalDownloadPhase.WAITING, label = item.label, work = work, platform = item.platform))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 restore()
@@ -227,6 +245,12 @@ internal class GalDownloadCenter(context: PlatformContext) {
 
     fun cancel(key: String) { jobs[key]?.cancel() }
 
+    suspend fun noteAndroidGame(key: String, file: GalDownloadedFile, gameId: String) {
+        val state = states[key]?.takeIf { it.phase == GalDownloadPhase.READY && it.file == file } ?: return
+        set(key, state.copy(installedGameId = gameId))
+        storeReceipts()
+    }
+
     fun forget(key: String) {
         if (states[key]?.phase != GalDownloadPhase.READY) return
         states = states - key
@@ -234,7 +258,10 @@ internal class GalDownloadCenter(context: PlatformContext) {
     }
 
     private fun set(key: String, state: GalDownloadState) {
-        if (states[key] != state) states = states + (key to state)
+        val old = states[key]
+        val next = state.copy(label = state.label ?: old?.label, work = state.work ?: old?.work,
+            platform = state.platform ?: old?.platform)
+        if (old != next) states = states + (key to next)
     }
 
     private suspend fun storeReceipts() = disk.withLock {
@@ -243,8 +270,13 @@ internal class GalDownloadCenter(context: PlatformContext) {
             val rows = JSONArray()
             for ((key, state) in results) {
                 val file = checkNotNull(state.file)
+                val work = state.work?.let { game ->
+                    JSONObject().put("id", game.key).put("source", game.source.name).put("title", game.title)
+                        .put("page", game.pageUrl).put("vndb", game.vndbId).put("bangumi", game.bangumiId ?: 0)
+                }
                 rows.put(JSONObject().put("key", key).put("location", file.location)
-                    .put("name", file.fileName).put("nativeId", file.nativeId ?: 0L).put("game", state.installedGameId))
+                    .put("name", file.fileName).put("nativeId", file.nativeId ?: 0L).put("game", state.installedGameId)
+                    .put("label", state.label).put("work", work).put("platform", state.platform?.name))
             }
             check(prefs.edit().putString("files", rows.toString()).commit())
         }

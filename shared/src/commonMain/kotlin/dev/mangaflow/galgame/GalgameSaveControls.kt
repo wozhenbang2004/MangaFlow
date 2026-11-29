@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -14,6 +15,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.localDateAt
@@ -27,6 +30,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     if (!galSaveBackupsAvailable) return
     val scope = rememberCoroutineScope()
     val running = game.id in library.activeSessions
+    val automaticBackupRunning = running && library.activeSaveGame == game.id
     val allowed = enabled && !running && library.activeSaveGame == null
     var open by remember(game.id) { mutableStateOf(false) }
     var pending by remember(game.id) { mutableStateOf<GalSaveBackup?>(null) }
@@ -54,8 +58,8 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         }
     }
 
-    LaunchedEffect(game.id, open) {
-        if (open) try {
+    LaunchedEffect(game.id, open, running, automaticBackupRunning) {
+        if (open && !automaticBackupRunning) try {
             refresh()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -79,7 +83,8 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
     HorizontalDivider()
     val minutes = game.playtimeMillis / 60_000L
     if (minutes > 0) Text("游玩时长 ${minutes / 60} 小时 ${minutes % 60} 分钟", style = MaterialTheme.typography.bodySmall)
-    if (running) Text("游戏运行中", style = MaterialTheme.typography.bodySmall)
+    if (automaticBackupRunning) Text("正在自动备份存档", style = MaterialTheme.typography.bodySmall)
+    else if (running) Text("游戏运行中", style = MaterialTheme.typography.bodySmall)
     MotionTextButton(onClick = { open = !open }) { Text(if (open) "收起存档管理" else "管理存档") }
     if (!open) return
     val selectedFolder = game.saveFolderUri
@@ -92,6 +97,18 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
             enabled = allowed && selectedFolder != null) { Text("备份当前存档") }
         MotionTextButton(onClick = { import.launch() }, enabled = allowed) { Text("导入存档 ZIP") }
     }
+    if (platformKind == PlatformKind.DESKTOP) {
+        FilterChip(selected = game.autoSnapshotOnExit, enabled = allowed && selectedFolder != null, onClick = {
+            val enable = !game.autoSnapshotOnExit
+            perform(if (enable) "已开启退出后自动备份。" else "已关闭退出后自动备份。") {
+                library.setAutoSnapshotOnExit(game.id, enable)
+            }
+        }, label = { Text("本地进程退出时自动备份") })
+        library.autoSnapshotFailures[game.id]?.let { reason ->
+            Text("上次自动备份失败。$reason", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    GalCloudSaveControls(game, library, enabled = allowed, refreshLocal = ::refresh)
     if (feedback.isNotBlank()) Text(feedback,
         color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     for (backup in backups) {

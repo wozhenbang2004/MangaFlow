@@ -16,7 +16,14 @@
         <package android:name="dev.enginehost" />
         <package android:name="com.winlator" />
         <package android:name="app.gamenative" />
+        <package android:name="org.ppsspp.ppsspp" />
+        <package android:name="org.ppsspp.ppssppgold" />
+        <package android:name="org.ppsspp.ppsspplegacy" />
         <provider android:authorities="dev.enginehost.capabilities" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.TRANSLATE" />
         </intent>

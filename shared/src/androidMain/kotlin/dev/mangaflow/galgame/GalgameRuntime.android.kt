@@ -25,6 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.Dispatchers
@@ -103,18 +104,23 @@ internal actual fun GalRuntimeManagement(
         }
     }
     val showWebCore = runner == null || runner == GalRunner.KIRIKIRI_WEB
-    if (!showWebCore && runtimes.isEmpty()) return
+    val showPspRunner = runner == null
+    if (!showWebCore && !showPspRunner && runtimes.isEmpty()) return
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var snapshots by remember(context, runtimes) {
         mutableStateOf<Map<GalRunner, AndroidGalRuntimeSnapshot>>(emptyMap())
     }
     var webCoreInstalled by remember(context) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(context, lifecycle, runtimes, showWebCore) {
+    var pspRunnerInstalled by remember(context) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(context, lifecycle, runtimes, showWebCore, showPspRunner) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshots = emptyMap()
             if (showWebCore) {
                 webCoreInstalled = withContext(Dispatchers.IO) { isGalgameWebCoreInstalled(context) }
+            }
+            if (showPspRunner) {
+                pspRunnerInstalled = withContext(Dispatchers.IO) { galPspRunnerIntent(context) != null }
             }
             snapshots = withContext(Dispatchers.IO) {
                 runtimes.associate { runtime ->
@@ -150,6 +156,28 @@ internal actual fun GalRuntimeManagement(
         runtimes.forEachIndexed { index, runtime ->
             if (showWebCore || index > 0) HorizontalDivider()
             GalRuntimeRow(context, game, runtime, snapshots[runtime.runner], downloads, onNotice)
+        }
+        if (showPspRunner) {
+            HorizontalDivider()
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("PPSSPP", style = MaterialTheme.typography.titleMedium)
+                Text("使用你选择的 PSP 游戏文件。首次使用请完成 PPSSPP 的初始设置。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                MotionButton(enabled = pspRunnerInstalled != null, onClick = {
+                    val opened = if (pspRunnerInstalled == true) {
+                        galPspRunnerIntent(context)?.let { startRunner(context, it) } == true
+                    } else {
+                        GalRunner.PPSSPP.releasePage?.let { openPlatformUrl(context, it) } == true
+                    }
+                    if (!opened) onNotice("无法打开 PPSSPP。")
+                }) {
+                    Text(when (pspRunnerInstalled) {
+                        true -> "打开 PPSSPP"
+                        false -> "从官网下载"
+                        null -> "正在检查 PPSSPP…"
+                    })
+                }
+            }
         }
     }
 }

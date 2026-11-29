@@ -87,7 +87,7 @@ internal actual suspend fun launchGalGame(
         GalRunner.WINDOWS -> launchWindowsGame(game)
         GalRunner.WINDOWS_JAPANESE -> launchWindowsGame(game, japaneseLocale = true)
         GalRunner.STEAM -> launchSteamGame(game.steamId)
-        GalRunner.ENGINEHOST, GalRunner.WINLATOR, GalRunner.KIRIKIRI_WEB ->
+        GalRunner.ENGINEHOST, GalRunner.WINLATOR, GalRunner.KIRIKIRI_WEB, GalRunner.ANDROID_APP, GalRunner.PPSSPP ->
             GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请为此作品选择 Windows 本地、日语转区或 Steam 启动方式")
     }
 }

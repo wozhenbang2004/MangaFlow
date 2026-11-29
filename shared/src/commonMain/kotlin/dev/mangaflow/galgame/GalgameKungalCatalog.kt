@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import com.fleeksoft.ksoup.Ksoup
 import dev.mangaflow.anime.sources.AnimeHttp
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
@@ -63,11 +64,59 @@ private fun kungalOnlineGame(work: JSONObject): GalOnlineGame? {
         cover = kungalImage(work, "cover_sfw") ?: kungalImage(work, "cover"),
         artwork = kungalImage(work, "banner"),
         platformNote = "鲲 Galgame · 发行资源",
+        released = work.optString("release_date", "").takeIf(String::isNotBlank)?.let { date ->
+            when (work.optString("release_date_precision")) {
+                "year" -> date.take(4)
+                "month" -> date.take(7)
+                else -> date.take(10)
+            }
+        },
+        info = GalWorkInfo(developer = work.optJSONObject("maker")?.optString("display_name")?.takeIf(String::isNotBlank)),
     )
 }
 
 private fun kungalImage(work: JSONObject, key: String): String? =
     work.optJSONObject(key)?.optString("url")?.let(::publicKungalUrl)?.toString()
+
+internal suspend fun loadGalKungalDetail(context: PlatformContext, game: GalOnlineGame): GalOnlineGame {
+    val id = game.key.removePrefix(KUNGAL_WORK_KEY).toLongOrNull()?.takeIf { it > 0 }
+    require(game.source == GalSource.KUNGAL && id != null)
+    val url = kungalSite.newBuilder().addPathSegments("api/v1/works").addPathSegment(id.toString())
+        .addQueryParameter("include_nsfw", "false").build()
+    return readGalKungal(context, url, AnimeSourceStage.METADATA) { response ->
+        check(response.optLong("id") == id) { "鲲站返回了其他作品。" }
+        val item = checkNotNull(kungalOnlineGame(response)) { "鲲站没有返回可显示的资料。" }
+        val links = response.optJSONArray("links")?.objects().orEmpty().filter { it.optBoolean("is_identity") }
+        fun reference(site: String, source: GalSource) = links.asSequence().filter { it.optString("site") == site }
+            .mapNotNull { link ->
+                val page = galProviderPage(source, link.optString("url")) ?: return@mapNotNull null
+                val idOnPage = page.trimEnd('/').substringAfterLast('/')
+                idOnPage.takeIf { it == link.optString("page_id") }
+            }.distinct().toList().singleOrNull()
+        val aliases = response.optJSONArray("aliases")
+        val intros = response.optJSONArray("intros")?.objects().orEmpty().sortedBy { intro ->
+            when (intro.optString("locale")) { "zh-Hans", "zh-CN", "zh" -> 0; "ja" -> 1; else -> 2 }
+        }
+        val intro = intros.firstNotNullOfOrNull { it.optString("value").takeIf(String::isNotBlank) }
+        val screenshots = response.optJSONArray("screenshots")?.objects().orEmpty().mapNotNull { kungalImage(it, "image") }
+        val tags = response.optJSONArray("tags")?.objects().orEmpty().filterNot { it.optBoolean("is_sexual") }
+            .mapNotNull { it.optString("display_name").trim().take(40).takeIf(String::isNotEmpty) }
+        val score = response.optDouble("rating_score", -1.0)
+        val votes = response.optInt("rating_count")
+        val ratings = if (score in 0.0..10.0 && votes > 0) listOf(GalWorkRating("NextMoe", score, 10, votes)) else emptyList()
+        item.copy(
+            cover = game.cover ?: item.cover,
+            artwork = game.artwork ?: item.artwork,
+            synopsis = intro?.let { Ksoup.parse(it.take(12_000)).text().take(6000) }.orEmpty().ifBlank { game.synopsis },
+            vndbId = normalizedGalVndbId(reference("vndb", GalSource.VNDB)),
+            bangumiId = reference("bangumi", GalSource.BANGUMI)?.toIntOrNull()?.takeIf { it > 0 },
+            aliases = normalizedGalAliases(List(aliases?.length()?.coerceAtMost(24) ?: 0) { index ->
+                aliases?.optString(index).orEmpty()
+            }.filterNot { it == item.title }),
+            info = item.info.copy(tags = tags.distinct().take(16), screenshots = screenshots.distinct().take(8), ratings = ratings),
+        )
+    }
+}
 
 internal suspend fun loadGalKungalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> = coroutineScope {
     require(game.source == GalSource.KUNGAL && game.key.startsWith(KUNGAL_WORK_KEY))

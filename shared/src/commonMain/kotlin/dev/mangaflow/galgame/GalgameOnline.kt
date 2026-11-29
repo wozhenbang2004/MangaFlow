@@ -5,15 +5,39 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal enum class GalSource(val title: String, val home: String) {
-    KUNGAL("鲲 Galgame", "https://www.kungal.com/galgame"),
-    GALZY("GalZY", "https://www.galzy.moe/"),
-    AUTHOR("作者直发", "https://github.com/chucinigerenji/zanka/releases"),
-    ITCH("itch.io", "https://itch.io/games/genre-visual-novel/platform-web"),
-    CNGAL("CnGal", "https://www.cngal.org/")
+internal enum class GalSourceKind(val title: String) {
+    RESOURCE("资源站"), RELEASE("发行与试玩"), METADATA("作品资料"),
 }
+
+internal enum class GalSource(val title: String, val home: String, val kind: GalSourceKind) {
+    KUNGAL("鲲 Galgame", "https://www.kungal.com/galgame", GalSourceKind.RESOURCE),
+    GALZY("GalZY", "https://www.galzy.moe/", GalSourceKind.RESOURCE),
+    SHIONLIB("书音的图书馆", "https://shionlib.com/", GalSourceKind.RESOURCE),
+    SAKUGAL("樱之歌", "https://game.sakugal.one/", GalSourceKind.RESOURCE),
+    TOUCHGAL("TouchGal", "https://www.touchgal.ink/", GalSourceKind.RESOURCE),
+    AUTHOR("作者直发", "https://github.com/chucinigerenji/zanka/releases", GalSourceKind.RELEASE),
+    ITCH("itch.io", "https://itch.io/games/genre-visual-novel/platform-web", GalSourceKind.RELEASE),
+    CNGAL("CnGal", "https://www.cngal.org/", GalSourceKind.RELEASE),
+    NEXTMOE("未萌 NextMoe", "https://developer.nextmoe.dev/", GalSourceKind.METADATA),
+    VNDB("VNDB", "https://vndb.org/", GalSourceKind.METADATA),
+    BANGUMI("Bangumi", "https://bgm.tv/game", GalSourceKind.METADATA),
+    YMGAL("月幕 Galgame", "https://www.ymgal.games/", GalSourceKind.METADATA),
+    TWO_D_FAN("2DFan", "https://fan2d.top/", GalSourceKind.METADATA),
+}
+
+internal data class GalWorkInfo(
+    val developer: String? = null,
+    val tags: List<String> = emptyList(),
+    val credits: List<String> = emptyList(),
+    val screenshots: List<String> = emptyList(),
+    val ratings: List<GalWorkRating> = emptyList(),
+)
+
+internal data class GalWorkRating(val source: String, val value: Double, val scale: Int, val votes: Int)
 
 internal data class GalOnlineGame(
     val key: String,
@@ -26,11 +50,18 @@ internal data class GalOnlineGame(
     val browserPlayable: Boolean = false,
     val platformNote: String? = null,
     val directFiles: List<GalDirectDownload> = emptyList(),
+    val aliases: List<String> = emptyList(),
+    val vndbId: String? = null,
+    val bangumiId: Int? = null,
+    val released: String? = null,
+    val info: GalWorkInfo = GalWorkInfo(),
 ) {
     val stageId: String get() = "${source.name}:$key"
     fun asGame(): GalGame = GalGame(
         id = stageId, title = title, cover = cover, artwork = artwork, synopsis = synopsis,
         onlineSource = source, onlinePage = pageUrl, browserPlayable = browserPlayable,
+        vndbId = normalizedGalVndbId(vndbId), bangumiId = bangumiId?.takeIf { it > 0 },
+        aliases = normalizedGalAliases(aliases),
     )
 }
 
@@ -56,8 +87,11 @@ internal data class GalKungalResolved(
 )
 internal data class GalSourceResults(val games: List<GalOnlineGame>, val error: String? = null)
 
+private val galNumericId = Regex("[1-9][0-9]{0,17}")
+private val galYmgalId = Regex("GA[1-9][0-9]{0,17}")
+
 internal fun galProviderPage(source: GalSource, url: String): String? {
-    val parsed = url.toHttpUrlOrNull()?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() } ?: return null
+    val parsed = url.toHttpUrlOrNull()?.takeIf { it.isHttps && it.port == 443 && it.username.isEmpty() && it.password.isEmpty() } ?: return null
     val safe = when (source) {
         GalSource.ITCH -> parsed.host.endsWith(".itch.io") && parsed.pathSegments.firstOrNull()?.isNotBlank() == true
         GalSource.AUTHOR -> galDirectCatalog.any { it.pageUrl == parsed.toString() }
@@ -67,9 +101,26 @@ internal fun galProviderPage(source: GalSource, url: String): String? {
         GalSource.GALZY -> parsed.host in setOf("www.galzy.moe", "galzy.moe") &&
             parsed.pathSegments.firstOrNull()?.matches(Regex("v[1-9][0-9]{0,12}")) == true &&
             parsed.pathSegments.drop(1).all(String::isBlank)
+        GalSource.SHIONLIB -> galShionlibPageId(parsed.toString()) != null
+        GalSource.SAKUGAL -> galSakuGalPageId(parsed.toString()) != null
+        GalSource.TOUCHGAL -> galTouchGalPageId(parsed.toString()) != null
         GalSource.CNGAL -> parsed.host in setOf("www.cngal.org", "cngal.org") &&
             parsed.pathSegments.take(2) == listOf("entries", "index") &&
             parsed.pathSegments.getOrNull(2)?.toIntOrNull()?.let { it > 0 } == true
+        GalSource.NEXTMOE -> parsed.host == "developer.nextmoe.dev" &&
+            parsed.pathSegments.take(2) == listOf("explore", "work") &&
+            parsed.pathSegments.getOrNull(2)?.matches(galNumericId) == true &&
+            parsed.pathSegments.drop(3).all(String::isBlank)
+        GalSource.VNDB -> parsed.host == "vndb.org" &&
+            normalizedGalVndbId(parsed.pathSegments.firstOrNull()) != null &&
+            parsed.pathSegments.drop(1).all(String::isBlank)
+        GalSource.BANGUMI -> parsed.host == "bgm.tv" && parsed.pathSegments.firstOrNull() == "subject" &&
+            parsed.pathSegments.getOrNull(1)?.toIntOrNull()?.let { it > 0 } == true &&
+            parsed.pathSegments.drop(2).all(String::isBlank)
+        GalSource.YMGAL -> parsed.host == "www.ymgal.games" &&
+            parsed.pathSegments.firstOrNull()?.matches(galYmgalId) == true &&
+            parsed.pathSegments.drop(1).all(String::isBlank)
+        GalSource.TWO_D_FAN -> gal2DFanWorkPage(parsed.toString()) != null
     }
     return parsed.toString().takeIf { safe }
 }
@@ -80,29 +131,39 @@ internal suspend fun browseGalSources(
     query: String,
     onResult: (GalSource, GalSourceResults) -> Unit,
 ) = coroutineScope {
-    sources.forEach { source ->
+    val permits = Semaphore(4)
+    sources.distinct().forEach { source ->
         launch {
-            val result = try {
-                val rows = withTimeoutOrNull(18_000L) {
-                    when (source) {
-                        GalSource.AUTHOR -> browseGalAuthorReleases(query)
-                        GalSource.KUNGAL -> browseGalKungal(context, query)
-                        GalSource.GALZY -> browseGalGalzy(context, query)
-                        GalSource.ITCH -> browseGalItch(context, query)
-                        GalSource.CNGAL -> browseGalChinese(context, query)
-                    }
-                }
-                if (rows == null) GalSourceResults(emptyList(), "请求超时")
-                else GalSourceResults(rows.filter { it.source == source && galProviderPage(source, it.pageUrl) != null }
-                    .distinctBy { it.stageId }.take(40))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                GalSourceResults(emptyList(), "暂时连不上来源")
-            }
-            onResult(source, result)
+            onResult(source, permits.withPermit { browseGalSource(context, source, query) })
         }
     }
+}
+
+internal suspend fun browseGalSource(context: PlatformContext, source: GalSource, query: String): GalSourceResults = try {
+    val rows = withTimeoutOrNull(18_000L) {
+        when (source) {
+            GalSource.AUTHOR -> browseGalAuthorReleases(query)
+            GalSource.KUNGAL -> browseGalKungal(context, query)
+            GalSource.GALZY -> browseGalGalzy(context, query)
+            GalSource.SHIONLIB -> browseGalShionlib(context, query)
+            GalSource.SAKUGAL -> browseGalSakuGal(context, query)
+            GalSource.TOUCHGAL -> browseGalTouchGal(context, query)
+            GalSource.ITCH -> browseGalItch(context, query)
+            GalSource.CNGAL -> browseGalChinese(context, query)
+            GalSource.NEXTMOE -> browseGalNextMoe(context, query)
+            GalSource.VNDB -> browseGalVndb(context, query)
+            GalSource.BANGUMI -> browseGalBangumi(context, query)
+            GalSource.YMGAL -> browseGalYmgal(context, query)
+            GalSource.TWO_D_FAN -> browseGal2DFan(context, query)
+        }
+    }
+    if (rows == null) GalSourceResults(emptyList(), "请求超时")
+    else GalSourceResults(rows.filter { it.source == source && galProviderPage(source, it.pageUrl) != null }
+        .distinctBy(GalOnlineGame::stageId).take(40))
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    GalSourceResults(emptyList(), "暂时连不上来源")
 }
 
 // Editorial starting points from actual publisher/release pages. Shown before the live list is ready.

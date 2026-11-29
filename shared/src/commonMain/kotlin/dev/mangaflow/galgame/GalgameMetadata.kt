@@ -32,6 +32,16 @@ private const val GAME_SUBJECT_TYPE = 4
 private const val GAME_METADATA_SOURCE = "galgame-bangumi"
 private val bangumiReleaseDate = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
+internal suspend fun browseGalBangumi(context: PlatformContext, query: String): List<GalOnlineGame> =
+    searchGalMetadata(context, query).map { match ->
+        GalOnlineGame(
+            key = "bangumi:${match.id}", source = GalSource.BANGUMI, title = match.title,
+            pageUrl = match.sourceUrl, cover = match.coverUrl, synopsis = match.synopsis,
+            aliases = listOf(match.originalTitle).filter { it.isNotBlank() && it != match.title },
+            bangumiId = match.id, released = match.releaseDate,
+        )
+    }
+
 /** Public candidate lookup. Only the user's explicit selection can associate a local game. */
 internal suspend fun searchGalMetadata(context: PlatformContext, query: String): List<GalMetadata> {
     val keyword = query.trim()

@@ -1,5 +1,11 @@
 # MangaFlow · current work
 
+## Galgame 多源与开源管理器对照 · 2026-11-29
+
+用户要求「我们漫画软件的 galgame 功能得彻底和其他开源 galgame 项目功能对齐要求彻底对齐包括那些各种源以及各种各种样的功能直到我们漫画软件到顶级集大成者」。本批记录在 [功能与来源对照](../design/galgame-parity-20261129.md)，包含 SearchGal、GalGear、PotatoVN、LunaBox、YukiHub、RinneMobile 和 LunaTranslator 的已接入能力及实际剩余项。
+
+作品以确定的 VNDB／Bangumi 编号核对，各资源站版本与原链接独立。新增书音、樱之歌、可授权启用的 TouchGal 及多家资料库，补齐补丁、攻略、下载记录、资料关联、游戏库迁移、APK 与 PSP 入口、WebDAV 快照、Windows 退出后可选本地备份和明确的 Bangumi 状态读写。保留发布签名、各平台游戏系统确认和原有大画幅。真实站点、账号、安装及引擎兼容仍以各平台产物和装机验证为准。
+
 ## Galgame 安装与运行 · 本机 Wallpaper Engine · 2026-11-29
 
 用户要求「那就直接把安卓和电脑 Galgame 缺的功能都补齐啊，资源站下载完能自动解压入库、一键开玩，安卓把运行引擎也集成进去，可选下载不要直接打包进软件。Wallpaper Engine 也按你说的接本机壁纸库。做完记得推代码，本地构建替换原来的再启动，我自己测。」

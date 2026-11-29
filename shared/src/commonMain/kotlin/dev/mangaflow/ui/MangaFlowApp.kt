@@ -315,7 +315,7 @@ private fun kayoHomeRecords(
                     module = KayoHomeModule.NOVEL, targetId = id, artworkSource = point.book.sourceId,
                 ))
             }
-            gameItems.orEmpty().forEach { game ->
+            gameItems.orEmpty().filterNot { it.hidden }.forEach { game ->
                 if (game.id.isBlank() || game.lastOpenedAt <= 0L) return@forEach
                 add(KayoHomeItem(
                     key = "gal:${game.id}", title = game.title, artworkUrl = game.artwork ?: game.cover,

@@ -28,7 +28,8 @@ private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
 internal actual val galPlatformAvailable: Boolean = true
 
 internal actual fun galPlatformRunners(): List<GalRunner> =
-    listOf(GalRunner.KIRIKIRI_WEB, GalRunner.ENGINEHOST, GalRunner.WINLATOR, GalRunner.STEAM)
+    listOf(GalRunner.ANDROID_APP, GalRunner.KIRIKIRI_WEB, GalRunner.ENGINEHOST, GalRunner.WINLATOR,
+        GalRunner.PPSSPP, GalRunner.STEAM)
 
 private data class GameDocument(val id: String, val path: String)
 private data class GameDirectory(val id: String, val path: String, val depth: Int)
@@ -174,9 +175,12 @@ internal actual suspend fun launchGalGame(
     context: PlatformContext,
     game: GalGame,
     runner: GalRunner,
-): GalLaunchResult =
-    if (runner == GalRunner.KIRIKIRI_WEB) launchGalgameWeb(context, game)
-    else dispatchAndroidGalGame(context, game, runner)
+): GalLaunchResult = when (runner) {
+    GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game)
+    GalRunner.PPSSPP -> launchGalPspGame(context, game)
+    GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game)
+    else -> dispatchAndroidGalGame(context, game, runner)
+}
 
 internal suspend fun prepareAndroidGalEngineCore(context: PlatformContext, game: GalGame): GalLaunchResult =
     dispatchAndroidGalGame(context, game, GalRunner.ENGINEHOST, installCore = true)
@@ -242,6 +246,7 @@ private suspend fun dispatchAndroidGalGame(
 
 internal actual fun openGalRunnerSetup(context: PlatformContext, game: GalGame, runner: GalRunner): Boolean {
     if (runner == GalRunner.KIRIKIRI_WEB) return openGalgameWebSetup(context)
+    if (runner == GalRunner.PPSSPP) return galPspRunnerIntent(context)?.let { startRunner(context, it) } == true
     if (runner == GalRunner.ENGINEHOST) {
         val path = game.folderUri?.let(Uri::parse)?.let { sharedGamePath(context, it) }
         val configure = path?.let { enginehostIntent("CONFIGURE", it) }
@@ -290,14 +295,14 @@ internal fun androidGalInstalledRuntime(context: PlatformContext, runner: GalRun
 }
 
 @Suppress("DEPRECATION")
-private fun canDispatch(context: PlatformContext, intent: Intent): Boolean {
+internal fun canDispatch(context: PlatformContext, intent: Intent): Boolean {
     val info = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo ?: return false
     val expectedPackage = intent.component?.packageName ?: intent.`package`
     return info.packageName == expectedPackage && info.exported && info.enabled && info.applicationInfo.enabled &&
         (info.permission.isNullOrBlank() || context.checkSelfPermission(info.permission) == PackageManager.PERMISSION_GRANTED)
 }
 
-private fun startRunner(context: PlatformContext, intent: Intent): Boolean = try {
+internal fun startRunner(context: PlatformContext, intent: Intent): Boolean = try {
     context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     true
 } catch (_: ActivityNotFoundException) {

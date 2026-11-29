@@ -11,8 +11,6 @@ import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.RequestBody.Companion.toRequestBody
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -46,7 +44,10 @@ internal suspend fun browseGalGalzy(context: PlatformContext, query: String): Li
                 .ifBlank { images?.optString("url").orEmpty() }
                 .takeIf { it.length in 1..2048 }
                 ?.let { runCatching { animePublicUrl(it).toString() }.getOrNull() }
-            galzyOnlineGame(id, title, cover, hit.optString("description").trim().take(400))
+            galzyOnlineGame(id, title, cover, hit.optString("description").trim().take(400)).copy(
+                aliases = normalizedGalAliases(hit.optJSONArray("titles_obj")?.objects().orEmpty()
+                    .map { it.optString("title") }.filterNot { it == title }),
+            )
         }.distinctBy(GalOnlineGame::key).take(28)
     }
 }
@@ -74,6 +75,7 @@ private fun galzyOnlineGame(id: String, title: String, cover: String? = null, sy
         pageUrl = galzyPage(id),
         cover = cover,
         synopsis = synopsis,
+        vndbId = id,
     )
 
 private fun galzyPage(id: String) = galzySite.newBuilder().addPathSegment(id).build().toString()
@@ -83,9 +85,8 @@ internal fun galzyKey(file: GalzyFilePointer): String = "$GALZY_WORK_KEY${file.w
 internal suspend fun loadGalGalzyReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
     val id = game.key.removePrefix(GALZY_WORK_KEY)
     if (game.source != GalSource.GALZY || !galzyWorkId.matches(id)) return emptyList()
-    val currentPlatform = galzyDevicePlatform() ?: return emptyList()
     return withGalzyClient(context) { client ->
-        galzyFilePointers(client, id).filter { galzyFilePlatform(it.fileName) == currentPlatform }.map { file ->
+        galzyFilePointers(client, id).filter { galzyFilePlatform(it.fileName)?.canDownloadGalFile(it.fileName) == true }.map { file ->
             GalOnlineRelease(
                 label = file.fileName,
                 url = galzyPage(id),
@@ -98,7 +99,7 @@ internal suspend fun loadGalGalzyReleases(context: PlatformContext, game: GalOnl
 internal suspend fun resolveGalGalzyDownload(context: PlatformContext, file: GalzyFilePointer): GalDirectDownload? {
     if (!galzyWorkId.matches(file.workId) || !galzyPathMatchesName(file.path, file.fileName)) return null
     val targetPlatform = galzyFilePlatform(file.fileName) ?: return null
-    if (targetPlatform != galzyDevicePlatform()) return null
+    if (!targetPlatform.canDownloadGalFile(file.fileName)) return null
     return try {
         withGalzyClient(context) { client ->
             // Only sign the exact file still listed under this work. This is the
@@ -162,12 +163,6 @@ private fun galzyPathMatchesName(path: String, name: String): Boolean {
         name.any { it.isISOControl() || it in "\\/:*?\"<>|" } || galzyArchivePart.containsMatchIn(name)) return false
     if (path.length !in 1..2048 || path.any { it.isISOControl() || it == '\\' || it == ':' }) return false
     return path.substringAfterLast('/') == name && path.split('/').none { it.isEmpty() || it == "." || it == ".." }
-}
-
-private fun galzyDevicePlatform(): GalDownloadPlatform? = when (platformKind) {
-    PlatformKind.DESKTOP -> GalDownloadPlatform.WINDOWS
-    PlatformKind.ANDROID -> GalDownloadPlatform.ANDROID
-    else -> null
 }
 
 private fun galzyFilePlatform(name: String): GalDownloadPlatform? {

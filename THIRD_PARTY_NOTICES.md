@@ -2,6 +2,10 @@
 
 Kayo was previously distributed as MangaFlow.
 
+## Galgame 公开资料与接口
+
+作品资料来源包括 [月幕 Galgame](https://www.ymgal.games/)（[非商业使用条款](https://www.ymgal.games/developer)）、[VNDB](https://vndb.org/)（[Kana API](https://api.vndb.org/kana)）、[Bangumi](https://bgm.tv/)、[NextMoe](https://developer.nextmoe.dev/) 与 [2DFan](https://fan2d.top/)。评分、票数、封面、截图和版本信息来自界面所列来源。路线攻略保留原攻略页及上游可提供的作者。
+
 ## Local PDF import and LAN reading synchronization (2026-11-22)
 
 - Windows PDF import uses Apache PDFBox 3.0.8 and Apache JBIG2 ImageIO 3.0.5, licensed under Apache-2.0 with their bundled notices. The exact upstream license and notice texts are retained in `third_party/pdf-import/`. Sources: https://github.com/apache/pdfbox/tree/3.0.8 and https://github.com/apache/pdfbox-jbig2/tree/3.0.5. No JAI JPEG2000 codec is added; an unsupported image decoder fails the import explicitly. Android uses the system `android.graphics.pdf.PdfRenderer` API.

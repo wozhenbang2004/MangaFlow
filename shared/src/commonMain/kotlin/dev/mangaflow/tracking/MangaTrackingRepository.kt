@@ -38,8 +38,18 @@ internal class TrackingException(
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
 
+internal data class BangumiGameCollection(
+    val id: Int,
+    val title: String,
+    val ownerId: String,
+    val accountGeneration: Long,
+    val status: MangaTrackingStatus?,
+    val isPrivate: Boolean,
+    val revision: String,
+)
+
 /**
- * Collection API shared by comics and novels. Contracts: bangumi/api/open-api/v0.yaml and
+ * Collection API shared by comics, novels and the Bangumi game status panel. Contracts: bangumi/api/open-api/v0.yaml and
  * AniList/docs (auth, Media, SaveMediaListEntry), read 2026-11-22.
  * Neither service offers conditional writes. Fresh comparison and read-back narrow
  * the race, but cannot make a remote read/modify/write server-atomic.
@@ -137,6 +147,95 @@ internal class MangaTrackingRepository(context: PlatformContext) {
     ): MangaTrackingSnapshot {
         val id = numericId(remoteId).toString()
         return using(provider) { http, credential -> remoteState(http, credential, id, medium) }
+    }
+
+    suspend fun readBangumiGame(id: Int): BangumiGameCollection = using(MangaTrackingProvider.BANGUMI) { http, credential ->
+        val (username, title) = bangumiGameIdentity(http, credential, id)
+        readBangumiGameCollection(http, credential, id, username, title)
+    }
+
+    suspend fun writeBangumiGame(
+        expected: BangumiGameCollection,
+        desired: MangaTrackingStatus,
+        beforeMutation: () -> Unit,
+    ): BangumiGameCollection = writeLocks.getValue(MangaTrackingProvider.BANGUMI).withLock {
+        val type = bangumiStatus(desired)
+        using(MangaTrackingProvider.BANGUMI) { http, credential ->
+            if (credential.account.ownerId != expected.ownerId || credential.generation != expected.accountGeneration) throw accountChanged()
+            val (username, title) = bangumiGameIdentity(http, credential, expected.id)
+            val fresh = readBangumiGameCollection(http, credential, expected.id, username, title)
+            if (fresh.revision != expected.revision) throw TrackingException(TrackingFailure.CONFLICT,
+                "Bangumi 的收藏已变化，请重新读取后选择状态。")
+            if (fresh.status == desired) return@using fresh
+            var started = false
+            try {
+                val url = BANGUMI_API.newBuilder().addPathSegments("users/-/collections")
+                    .addPathSegment(expected.id.toString()).build()
+                val payload = JSONObject().put("type", type)
+                if (fresh.status == null) payload.put("private", true)
+                val response = http.request(url, if (fresh.status == null) "POST" else "PATCH", payload, credential.token,
+                    beforeSend = {
+                        beforeMutation()
+                        ensureCurrent(credential)
+                        started = true
+                    })
+                if (response.code != 204) throw TrackingException(TrackingFailure.UNCERTAIN, "Bangumi 未确认这次修改。")
+                val after = readBangumiGameCollection(http, credential, expected.id, username, title)
+                if (after.status != desired) throw TrackingException(TrackingFailure.UNCERTAIN, "Bangumi 的回读状态与所选状态不一致。")
+                after
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!started) throw failure
+                throw TrackingException(TrackingFailure.UNCERTAIN, "尚未确认 Bangumi 的更新结果，请先重新读取。", cause = failure)
+            }
+        }
+    }
+
+    private suspend fun bangumiGameIdentity(http: TrackingHttp, credential: Credential, id: Int): Pair<String, String> {
+        require(id > 0) { "请关联有效的 Bangumi 游戏条目。" }
+        ensureCurrent(credential)
+        val identity = identify(http, credential.token)
+        if (identity.account.ownerId != credential.account.ownerId) throw accountChanged()
+        if (identity.username in setOf("-", ".", "..") || identity.username.length > 100 ||
+            identity.username.any { it.isISOControl() || it in "/\\?#" })
+            throw TrackingException(TrackingFailure.ACCOUNT, "Bangumi 用户名无效，请重新连接账号。")
+        ensureCurrent(credential)
+        val subject = http.json(BANGUMI_API.newBuilder().addPathSegment("subjects").addPathSegment(id.toString()).build(),
+            token = credential.token)
+        if (subject.requiredPositive("id") != id || subject.optInt("type") != 4)
+            throw TrackingException(TrackingFailure.UNSUPPORTED, "这个 Bangumi 条目未被确认为游戏，请重新关联。")
+        val title = subject.optString("name_cn").trim().ifBlank { subject.optString("name").trim() }
+        if (title.isEmpty()) throw TrackingException(TrackingFailure.UNSUPPORTED, "Bangumi 未返回游戏名称，请重新关联。")
+        return identity.username to title.take(200)
+    }
+
+    private suspend fun readBangumiGameCollection(
+        http: TrackingHttp, credential: Credential, id: Int, username: String, title: String,
+    ): BangumiGameCollection {
+        ensureCurrent(credential)
+        val url = BANGUMI_API.newBuilder().addPathSegment("users").addPathSegment(username)
+            .addPathSegment("collections").addPathSegment(id.toString()).build()
+        val response = http.request(url, token = credential.token, allowNotFound = true)
+        val body = try { JSONObject(response.text) } catch (failure: Exception) {
+            throw TrackingException(TrackingFailure.NETWORK, "Bangumi 未返回有效的游戏收藏数据。", cause = failure)
+        }
+        val status = if (response.code == 404) {
+            if (body.opt("title") !is String || body.opt("description") !is String)
+                throw TrackingException(TrackingFailure.NETWORK, "Bangumi 未确认收藏是否存在，请重新读取。")
+            null
+        } else {
+            if (body.requiredPositive("subject_id") != id || body.optInt("subject_type") != 4)
+                throw TrackingException(TrackingFailure.UNSUPPORTED, "Bangumi 返回的收藏归属不匹配，请重新核对条目。")
+            bangumiProgressStatus(body.optInt("type"))
+        }
+        val revision = JSONObject().put("status", status?.name)
+        if (status != null) revision.put("updated", body.optString("updated_at")).put("rate", body.optInt("rate"))
+            .put("comment", body.optString("comment")).put("private", body.optBoolean("private"))
+            .put("tags", body.optJSONArray("tags"))
+        ensureCurrent(credential)
+        return BangumiGameCollection(id, title, credential.account.ownerId, credential.generation, status,
+            status != null && body.optBoolean("private"), trackingHash(revision.toString()))
     }
 
     suspend fun write(
@@ -455,6 +554,7 @@ private class TrackingHttp(val provider: MangaTrackingProvider) : AutoCloseable 
         payload: JSONObject? = null,
         token: String,
         allowNotFound: Boolean = false,
+        beforeSend: (() -> Unit)? = null,
     ): TrackingResponse {
         require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
             url.host == if (provider == MangaTrackingProvider.BANGUMI) "api.bgm.tv" else "graphql.anilist.co")
@@ -467,6 +567,7 @@ private class TrackingHttp(val provider: MangaTrackingProvider) : AutoCloseable 
             synchronized(paceLock) { nextRequest[provider] = wallTimeMillis() +
                 if (provider == MangaTrackingProvider.ANILIST) 2_200L else 1_000L }
         }
+        beforeSend?.invoke()
         val request = Request.Builder().url(url)
             .header("User-Agent", "wozhenbang2004/MangaFlow/1.0 (https://github.com/wozhenbang2004/MangaFlow)")
             .header("Accept", "application/json").header("Authorization", "Bearer " + token)

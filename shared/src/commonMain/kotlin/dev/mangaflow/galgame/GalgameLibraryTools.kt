@@ -1,0 +1,291 @@
+package dev.mangaflow.galgame
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.platform.PlatformNotices
+import dev.mangaflow.ui.platform.releasePickedDocuments
+import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
+import dev.mangaflow.ui.platform.rememberTextDocumentSaver
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+internal enum class GalLibraryVisibility(val title: String) {
+    VISIBLE("显示中的游戏"), HIDDEN("隐藏的游戏"), ALL("全部游戏"),
+}
+
+internal enum class GalLibrarySort(val title: String) {
+    DEFAULT("默认顺序"), TITLE("作品名"), RECENT("最近打开"), ADDED("最近入库"), TIME("游玩时长"), SCORE("我的评分"),
+}
+
+internal data class GalLibraryFilter(
+    val visibility: GalLibraryVisibility = GalLibraryVisibility.VISIBLE,
+    val status: GalPlayStatus? = null,
+    val tag: String? = null,
+    val engine: GalEngine? = null,
+    val sort: GalLibrarySort = GalLibrarySort.DEFAULT,
+)
+
+private val galLibrarySearchSpace = Regex("\\s+")
+private val galTagSeparators = Regex("[,，、;；\\n]")
+
+internal fun galLibraryResults(
+    items: List<GalGame>,
+    view: GalView,
+    query: String,
+    filter: GalLibraryFilter,
+): List<GalGame> {
+    if (view == GalView.DISCOVER) return emptyList()
+    val terms = query.trim().split(galLibrarySearchSpace).filter(String::isNotEmpty).take(12)
+    val matched = items.filter { game ->
+        val inView = when (view) {
+            GalView.FAVORITES -> game.favorite
+            GalView.RECENT -> game.lastOpenedAt > 0
+            else -> true
+        }
+        val visible = when (filter.visibility) {
+            GalLibraryVisibility.VISIBLE -> !game.hidden
+            GalLibraryVisibility.HIDDEN -> game.hidden
+            GalLibraryVisibility.ALL -> true
+        }
+        inView && visible && (filter.status == null || game.playStatus == filter.status) &&
+            (filter.engine == null || game.engine == filter.engine) &&
+            (filter.tag == null || game.customTags.any { it.equals(filter.tag, ignoreCase = true) }) &&
+            game.matchesLibraryTerms(terms)
+    }
+    val ordering = when (filter.sort) {
+        GalLibrarySort.TITLE -> compareBy<GalGame> { it.title.lowercase() }
+        GalLibrarySort.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
+        GalLibrarySort.ADDED -> compareByDescending<GalGame> { it.addedAt }
+        GalLibrarySort.TIME -> compareByDescending<GalGame> { it.playtimeMillis }
+        GalLibrarySort.SCORE -> compareByDescending<GalGame> { it.personalScore ?: 0 }
+        GalLibrarySort.DEFAULT -> when (view) {
+            GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
+            GalView.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
+            else -> compareBy<GalGame> { it.title.lowercase() }
+        }
+    }
+    return matched.sortedWith(ordering.thenBy { it.title.lowercase() }.thenBy { it.id })
+}
+
+private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
+    if (terms.isEmpty()) return true
+    val fields = listOfNotNull(title, engine.title, notes, vndbId, bangumiId?.let { "bgm:$it Bangumi:$it" },
+        onlineSource?.title) + aliases + customTags
+    return terms.all { term -> fields.any { it.contains(term, ignoreCase = true) } }
+}
+
+private fun galTrackedTime(millis: Long): String {
+    val minutes = millis / 60_000L
+    return when {
+        millis <= 0 -> "0 分钟"
+        minutes == 0L -> "不到 1 分钟"
+        minutes < 60L -> "$minutes 分钟"
+        else -> "${minutes / 60} 小时 ${minutes % 60} 分钟"
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GalLibraryTools(
+    library: GalGameLibrary,
+    filter: GalLibraryFilter,
+    onFilterChange: (GalLibraryFilter) -> Unit,
+    enabled: Boolean = true,
+) {
+    val games = library.items.orEmpty()
+    val tags = remember(games, filter.tag) { (games.flatMap(GalGame::customTags) + listOfNotNull(filter.tag))
+        .distinctBy { it.lowercase() }.sortedBy { it.lowercase() } }
+    val engines = remember(games, filter.engine) { (games.map(GalGame::engine) + listOfNotNull(filter.engine))
+        .distinct().sortedBy(GalEngine::ordinal) }
+    val visible = remember(games) { games.filterNot(GalGame::hidden) }
+    val totalTime = remember(visible) { visible.fold(0L) { total, game ->
+        total + game.playtimeMillis.coerceAtMost(Long.MAX_VALUE - total)
+    } }
+    Text("${visible.size} 部游戏 · ${visible.count { it.playStatus == GalPlayStatus.PLAYING }} 部游玩中 · " +
+        "${visible.count { it.playStatus == GalPlayStatus.COMPLETED }} 部通关", style = MaterialTheme.typography.bodyMedium)
+    Text("已记录游玩 ${galTrackedTime(totalTime)}" +
+        if (visible.size < games.size) " · ${games.size - visible.size} 部隐藏" else "", style = MaterialTheme.typography.bodySmall)
+
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        GalLibraryMenu(filter.visibility, GalLibraryVisibility.entries, { it.title }, enabled) {
+            onFilterChange(filter.copy(visibility = it))
+        }
+        GalLibraryMenu(filter.status, listOf<GalPlayStatus?>(null) + GalPlayStatus.entries, { it?.title ?: "所有游玩状态" }, enabled) {
+            onFilterChange(filter.copy(status = it))
+        }
+        GalLibraryMenu(filter.tag, listOf<String?>(null) + tags, { it ?: "所有标签" }, enabled) {
+            onFilterChange(filter.copy(tag = it))
+        }
+        GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + engines, { it?.title ?: "所有引擎" }, enabled) {
+            onFilterChange(filter.copy(engine = it))
+        }
+        GalLibraryMenu(filter.sort, GalLibrarySort.entries, { "排序 · ${it.title}" }, enabled) {
+            onFilterChange(filter.copy(sort = it))
+        }
+        if (filter != GalLibraryFilter()) MotionTextButton(onClick = { onFilterChange(GalLibraryFilter()) }, enabled = enabled) {
+            Text("重置筛选")
+        }
+    }
+    GalLibraryTransferTools(library, enabled && library.loaded && !library.unreadable)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GalLibraryTransferTools(library: GalGameLibrary, enabled: Boolean) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    val writer = rememberTextDocumentSaver { result ->
+        busy = false
+        if (result.saved) PlatformNotices.show("游戏库已导出。")
+        else result.error?.let(PlatformNotices::show)
+    }
+    val reader = rememberOpenDocumentPicker { uri ->
+        if (uri == null) return@rememberOpenDocumentPicker
+        if (busy) {
+            releasePickedDocuments(listOf(uri))
+            return@rememberOpenDocumentPicker
+        }
+        busy = true
+        scope.launch {
+            try {
+                val result = library.importLibrary(uri)
+                PlatformNotices.show("新增 ${result.added} 部游戏，保留 ${result.kept} 条已有记录。")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                PlatformNotices.show(failure.message?.take(160) ?: "无法导入游戏库备份。")
+            } finally {
+                releasePickedDocuments(listOf(uri))
+                busy = false
+            }
+        }
+    }
+    HorizontalDivider()
+    Text("游戏库备份", style = MaterialTheme.typography.titleSmall)
+    Text("迁移收藏、状态、标签、备注和游玩记录。游戏目录和存档可在新设备重新关联。",
+        style = MaterialTheme.typography.bodySmall)
+    var showFormats by remember { mutableStateOf(false) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MotionTextButton(onClick = { reader.launch(arrayOf("application/json", "text/csv", "application/octet-stream")) },
+            enabled = enabled && !busy) {
+            Text("导入游戏库")
+        }
+        MotionTextButton(onClick = {
+            busy = true
+            scope.launch {
+                try {
+                    writer.launch("Kayo-Galgame-Library.json", library.exportLibraryJson())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    busy = false
+                    PlatformNotices.show(failure.message?.take(160) ?: "无法导出游戏库备份。")
+                }
+            }
+        }, enabled = enabled && !busy) { Text("导出 JSON") }
+        MotionTextButton(onClick = { showFormats = !showFormats }) { Text(if (showFormats) "收起格式" else "支持格式") }
+    }
+    if (showFormats) {
+        Text("漫流备份 · JSON\nPotatoVN · 解压后选择 data.galgames.json\n" +
+            "Vnite · gameDocs.json\nPlaynite · 导出到 LunaBox 的 JSON\nLunaBox · 旧版备份中的 games.csv",
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, enabled: Boolean = true) {
+    val scope = rememberCoroutineScope()
+    var open by remember(game.id) { mutableStateOf(false) }
+    var status by remember(game.id, open) { mutableStateOf(game.playStatus) }
+    var tags by remember(game.id, open) { mutableStateOf(game.customTags.joinToString("，")) }
+    var notes by remember(game.id, open) { mutableStateOf(game.notes) }
+    var score by remember(game.id, open) { mutableStateOf(game.personalScore) }
+    var hidden by remember(game.id, open) { mutableStateOf(game.hidden) }
+    var locks by remember(game.id, open) { mutableStateOf(game.lockedMetadata) }
+    var busy by remember(game.id) { mutableStateOf(false) }
+    val allowed = enabled && !busy
+    HorizontalDivider()
+    MotionTextButton(onClick = { open = !open }, enabled = allowed) {
+        Text(if (open) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
+            (game.personalScore?.let { " · $it/10" } ?: "") + if (game.hidden) " · 已隐藏" else "")
+    }
+    if (!open) return
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        GalLibraryMenu(status, GalPlayStatus.entries, { "状态 · ${it.title}" }, allowed) { status = it }
+        GalLibraryMenu(score, listOf<Int?>(null) + (1..10).toList(), { it?.let { value -> "评分 · $value/10" } ?: "未评分" }, allowed) {
+            score = it
+        }
+        FilterChip(selected = hidden, onClick = { hidden = !hidden }, label = { Text("隐藏此游戏") }, enabled = allowed)
+    }
+    val normalizedTags = normalizedGalTags(tags.split(galTagSeparators))
+    OutlinedTextField(tags, { tags = it.take(1_300) }, label = { Text("标签，用逗号分隔") }, enabled = allowed,
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(notes, { notes = it.take(GAL_MAX_NOTES_LENGTH) }, label = { Text("游玩备注") }, enabled = allowed,
+        minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth())
+    Text("自动补资料时保留", style = MaterialTheme.typography.bodySmall)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        GalMetadataField.entries.forEach { field ->
+            FilterChip(selected = field in locks, onClick = {
+                locks = if (field in locks) locks - field else locks + field
+            }, label = { Text(field.title) }, enabled = allowed)
+        }
+    }
+    val changed = status != game.playStatus || normalizedTags != game.customTags || notes != game.notes ||
+        score != game.personalScore || hidden != game.hidden || locks != game.lockedMetadata
+    MotionButton(onClick = {
+        busy = true
+        scope.launch {
+            try {
+                library.updatePlayRecord(game.id, status, normalizedTags, notes, score, hidden, locks)
+                open = false
+                PlatformNotices.show("游玩记录已保存。")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                PlatformNotices.show(failure.message?.take(160) ?: "无法保存游玩记录。")
+            } finally {
+                busy = false
+            }
+        }
+    }, enabled = allowed && changed) { Text("保存游玩记录") }
+}
+
+@Composable
+private fun <T> GalLibraryMenu(selected: T, options: List<T>, label: (T) -> String, enabled: Boolean, onSelect: (T) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        MotionTextButton(onClick = { expanded = true }, enabled = enabled) {
+            Text(label(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }, modifier = Modifier.heightIn(max = 320.dp)) {
+            options.forEach { option ->
+                DropdownMenuItem(text = { Text(label(option), fontWeight = if (option == selected) FontWeight.SemiBold else FontWeight.Normal) },
+                    onClick = { expanded = false; onSelect(option) })
+            }
+        }
+    }
+}

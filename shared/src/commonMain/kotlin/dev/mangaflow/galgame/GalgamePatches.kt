@@ -1,0 +1,368 @@
+package dev.mangaflow.galgame
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.unit.dp
+import com.fleeksoft.ksoup.Ksoup
+import dev.mangaflow.anime.sources.AnimeHttp
+import dev.mangaflow.anime.sources.AnimeSourceException
+import dev.mangaflow.anime.sources.AnimeSourceStage
+import dev.mangaflow.anime.sources.animePublicUrl
+import dev.mangaflow.anime.sources.objects
+import dev.mangaflow.json.JSONObject
+import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.net.HttpUrl
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.normalizeNfkc
+import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.platform.PlatformNotices
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+private val moyuPatchSite = animePublicUrl("https://www.moyu.moe/")
+private val fanPatchSite = animePublicUrl("https://fan2d.top/")
+private val fanDownloadPath = Regex("/downloads/([1-9][0-9]{0,17})/?")
+private val patchDate = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+private enum class GalPatchProvider(val label: String, val route: String) {
+    MOYU("鲲 Galgame 补丁", "galgame-moyu"),
+    FAN("2DFan", "galgame-2dfan"),
+}
+
+private data class GalPatchQuery(
+    val terms: List<String>,
+    val vndbId: String?,
+    val bangumiId: Int?,
+    val fanPage: String?,
+)
+
+private data class GalPatchWork(
+    val id: Long,
+    val names: List<String>,
+    val vndbId: String? = null,
+    val bangumiId: Int? = null,
+    val date: String? = null,
+    val fanPage: String? = null,
+) {
+    val title: String get() = names.first()
+
+    fun conflictsWith(query: GalPatchQuery): Boolean =
+        (vndbId != null && query.vndbId != null && vndbId != query.vndbId) ||
+            (bangumiId != null && query.bangumiId != null && bangumiId != query.bangumiId)
+
+    fun hasSharedId(query: GalPatchQuery): Boolean = !conflictsWith(query) &&
+        (vndbId != null && vndbId == query.vndbId || bangumiId != null && bangumiId == query.bangumiId)
+}
+
+private data class GalPatchResource(val title: String, val url: String, val facts: List<String>)
+
+@Composable
+internal fun GalPatchControls(
+    title: String,
+    vndbId: String? = null,
+    aliases: List<String> = emptyList(),
+    bangumiId: Int? = null,
+    fanPage: String? = null,
+) {
+    val query = remember(title, vndbId, aliases, bangumiId, fanPage) {
+        GalPatchQuery(
+            (listOf(title) + aliases).map { it.trim().take(100) }.filter(String::isNotEmpty).distinct().take(3),
+            normalizedGalVndbId(vndbId),
+            bangumiId?.takeIf { it > 0 },
+            fanPage?.let(::gal2DFanWorkPage),
+        )
+    }
+    if (query.terms.isEmpty()) return
+    var expanded by remember(query) { mutableStateOf(false) }
+    MotionTextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "收起补丁" else "查找汉化与补丁")
+    }
+    if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        GalPatchProvider.entries.forEach { provider ->
+            key(provider) { GalPatchProviderPane(provider, query) }
+        }
+    }
+}
+
+@Composable
+private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuery) {
+    val context = LocalMangaContext.current
+    var search by remember(query) { mutableStateOf<Result<List<GalPatchWork>>?>(null) }
+    var selectedId by remember(query) { mutableStateOf<Long?>(null) }
+    var attempt by remember(query) { mutableStateOf(0) }
+    LaunchedEffect(context, provider, query, attempt) {
+        search = findPatchWorks(context, provider, query)
+    }
+    val current = search
+    val candidates = current?.getOrNull().orEmpty()
+    val linked = candidates.firstOrNull {
+        if (provider == GalPatchProvider.FAN) query.fanPage != null && it.fanPage == query.fanPage else it.hasSharedId(query)
+    }
+    val selected = linked ?: candidates.firstOrNull { it.id == selectedId }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(provider.label, style = MaterialTheme.typography.titleSmall)
+        when {
+            current == null -> Text("正在查找作品…", style = MaterialTheme.typography.bodySmall)
+            current.isFailure -> {
+                GalPatchFailure(current.exceptionOrNull()) { search = null; attempt++ }
+                GalPatchLink(patchSearchPage(provider, query.terms.first()), "在原站搜索")
+            }
+            selected != null -> {
+                Text(selected.title, style = MaterialTheme.typography.bodyMedium)
+                GalPatchWorkResources(provider, selected)
+                if (linked == null) MotionTextButton(onClick = { selectedId = null }) { Text("选择其他作品") }
+            }
+            candidates.isEmpty() -> {
+                Text("未找到对应作品。", style = MaterialTheme.typography.bodySmall)
+                GalPatchLink(patchSearchPage(provider, query.terms.first()), "在原站搜索")
+            }
+            else -> {
+                Text("选择要查找补丁的作品", style = MaterialTheme.typography.bodySmall)
+                candidates.take(8).forEach { work ->
+                    val details = listOfNotNull(work.date, work.vndbId).joinToString(" · ")
+                    MotionTextButton(onClick = { selectedId = work.id }) {
+                        Text(listOf(work.title, details).filter(String::isNotBlank).joinToString(" · "))
+                    }
+                }
+                GalPatchLink(patchSearchPage(provider, query.terms.first()), "在原站查看更多作品")
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalPatchWorkResources(provider: GalPatchProvider, work: GalPatchWork) {
+    val context = LocalMangaContext.current
+    var resources by remember(provider, work.id) { mutableStateOf<Result<List<GalPatchResource>>?>(null) }
+    var attempt by remember(provider, work.id) { mutableStateOf(0) }
+    var showAll by remember(provider, work.id) { mutableStateOf(false) }
+    LaunchedEffect(context, provider, work.id, attempt) {
+        resources = readGalPatches(context, provider, work)
+    }
+    val current = resources
+    val rows = current?.getOrNull().orEmpty()
+    when {
+        current == null -> Text("正在读取补丁版本…", style = MaterialTheme.typography.bodySmall)
+        current.isFailure -> GalPatchFailure(current.exceptionOrNull()) { resources = null; attempt++ }
+        rows.isEmpty() -> Text("原站暂无公开可用的补丁。", style = MaterialTheme.typography.bodySmall)
+        else -> {
+            val shown = if (showAll) rows else rows.take(6)
+            shown.forEach { resource ->
+                key(resource.url) {
+                    GalPatchLink(resource.url, resource.title)
+                    if (resource.facts.isNotEmpty()) Text(resource.facts.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (!showAll && rows.size > shown.size) MotionTextButton(onClick = { showAll = true }) {
+                Text("另有 ${rows.size - shown.size} 个补丁")
+            }
+        }
+    }
+    GalPatchLink(patchWorkPage(provider, work).toString(), "打开原站补丁列表")
+}
+
+@Composable
+private fun GalPatchFailure(error: Throwable?, onRetry: () -> Unit) {
+    val status = (error as? AnimeSourceException)?.httpStatus
+    val message = when (status) {
+        401, 403 -> "此来源要求登录或验证，可在原站继续。"
+        404 -> "原站已移除此页面。"
+        429, 503 -> "原站暂时繁忙，请稍后重试。"
+        else -> "暂时无法读取，请稍后重试。"
+    }
+    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    MotionTextButton(onClick = onRetry) { Text("重试") }
+}
+
+@Composable
+private fun GalPatchLink(url: String, label: String) {
+    val context = LocalMangaContext.current
+    MotionTextButton(onClick = {
+        if (!openPlatformUrl(context, url)) PlatformNotices.show("无法打开补丁原站。")
+    }) { Text(label) }
+}
+
+private fun patchSearchPage(provider: GalPatchProvider, title: String): String = when (provider) {
+    GalPatchProvider.MOYU -> moyuPatchSite.newBuilder().addPathSegment("search").addQueryParameter("q", title)
+    GalPatchProvider.FAN -> fanPatchSite.newBuilder().addPathSegment("search").addQueryParameter("keyword", title)
+}.build().toString()
+
+private fun patchWorkPage(provider: GalPatchProvider, work: GalPatchWork): HttpUrl = when (provider) {
+    GalPatchProvider.MOYU -> moyuPatchSite.newBuilder().addPathSegment("galgame").addPathSegment(work.id.toString())
+        .addQueryParameter("tab", "resource")
+    GalPatchProvider.FAN -> animePublicUrl(requireNotNull(work.fanPage)).newBuilder().addPathSegment("downloads")
+}.build()
+
+private suspend fun findPatchWorks(
+    context: PlatformContext,
+    provider: GalPatchProvider,
+    query: GalPatchQuery,
+): Result<List<GalPatchWork>> = runPatchLookup {
+    when (provider) {
+        GalPatchProvider.MOYU -> readMoyu(context) { http ->
+            searchPatchTitles(query, query.vndbId != null || query.bangumiId != null) { findMoyuPatchWorks(http, it) }
+        }
+        GalPatchProvider.FAN -> query.fanPage?.let { page -> listOf(fanPatchWork(page, listOf(query.terms.first()))) }
+            ?: searchPatchTitles(query, keepSearchingForId = false) { term ->
+                browseGal2DFan(context, term).mapNotNull { game ->
+                    gal2DFanWorkPage(game.pageUrl)?.let { page -> fanPatchWork(page, listOf(game.title) + game.aliases, game.released) }
+                }
+            }
+    }
+}
+
+private suspend fun searchPatchTitles(
+    query: GalPatchQuery,
+    keepSearchingForId: Boolean,
+    search: suspend (String) -> List<GalPatchWork>,
+): List<GalPatchWork> {
+    val matches = linkedMapOf<Long, GalPatchWork>()
+    val expectedNames = query.terms.map(::patchTitleKey).filter(String::isNotEmpty).toSet()
+    for (term in query.terms) {
+        val found = search(term).filterNot { it.conflictsWith(query) }
+        found.firstOrNull { it.hasSharedId(query) }?.let { return listOf(it) }
+        found.forEach { matches.getOrPut(it.id) { it } }
+        if (!keepSearchingForId && found.any { it.matchesName(expectedNames) }) break
+    }
+    return matches.values.sortedByDescending { it.matchesName(expectedNames) }
+}
+
+private fun GalPatchWork.matchesName(expectedNames: Set<String>): Boolean =
+    names.any { patchTitleKey(it) in expectedNames }
+
+private fun patchTitleKey(name: String): String = normalizeNfkc(name).lowercase().filter(Char::isLetterOrDigit)
+
+// Anonymous web routes are implemented by Moyu's own frontend/backend.
+// https://github.com/KunMoe/kun-galgame-patch/blob/c4d5183/apps/api/internal/app/router.go
+private suspend fun findMoyuPatchWorks(http: AnimeHttp, query: String): List<GalPatchWork> {
+    val url = moyuPatchSite.newBuilder().addPathSegments("api/v1/search")
+        .addQueryParameter("keywords", query).addQueryParameter("type", "galgame")
+        .addQueryParameter("page", "1").addQueryParameter("limit", "24").addQueryParameter("content_limit", "sfw").build()
+    val response = http.json(url, AnimeSourceStage.SEARCH, sameOriginRedirects = true)
+    check(response.optInt("code", -1) == 0)
+    val rows = checkNotNull(response.optJSONObject("data")?.optJSONArray("items"))
+    return rows.objects().mapNotNull { row ->
+        if (row.optString("content_limit") != "sfw" || !row.optBoolean("is_on_forum")) return@mapNotNull null
+        val id = row.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
+        val name = row.optJSONObject("name") ?: return@mapNotNull null
+        val titles = listOf("zh-cn", "zh-tw", "display_name", "ja-jp", "en-us", "latin").mapNotNull { language ->
+            name.optString(language).trim().take(240).takeIf(String::isNotEmpty)
+        }.distinct()
+        if (titles.isEmpty()) return@mapNotNull null
+        GalPatchWork(id, titles,
+            normalizedGalVndbId(row.optString("vndb_id")), row.optInt("bangumi_id").takeIf { it > 0 },
+            row.optString("release_date").take(10).takeIf(patchDate::matches))
+    }
+}
+
+private suspend fun readGalPatches(
+    context: PlatformContext,
+    provider: GalPatchProvider,
+    work: GalPatchWork,
+): Result<List<GalPatchResource>> = runPatchLookup {
+    when (provider) {
+        GalPatchProvider.MOYU -> readMoyu(context) { readMoyuPatches(it, work.id) }
+        GalPatchProvider.FAN -> readFanPatches(context, work)
+    }.distinctBy(GalPatchResource::url).take(48)
+}
+
+private suspend fun readMoyuPatches(http: AnimeHttp, workId: Long): List<GalPatchResource> {
+    val url = moyuPatchSite.newBuilder().addPathSegments("api/v1/patch").addPathSegment(workId.toString())
+        .addPathSegment("resource").addQueryParameter("content_limit", "sfw").build()
+    val response = http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)
+    check(response.optInt("code", -1) == 0)
+    val rows = response.optJSONArray("data") ?: if (response.has("data") && response.isNull("data")) {
+        return emptyList()
+    } else error("补丁来源未返回资源列表。")
+    return rows.objects().mapNotNull { row ->
+        if (row.optLong("galgame_id") != workId || row.optInt("status", -1) != 0) return@mapNotNull null
+        val id = row.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
+        val name = row.optString("name").trim().take(260).ifBlank { "补丁资源 $id" }
+        val link = moyuPatchSite.newBuilder().addPathSegment("resource").addPathSegment(id.toString()).build().toString()
+        GalPatchResource(name, link, row.patchLabels("type", moyuPatchTypes) +
+            row.patchLabels("language", moyuPatchLanguages) + row.patchLabels("platform", moyuPatchPlatforms) +
+            listOfNotNull(row.optString("localization_group_name").trim().take(60).takeIf(String::isNotEmpty),
+                row.optString("size").trim().take(32).takeIf(String::isNotEmpty),
+                row.optString("update_time").take(10).takeIf(patchDate::matches)))
+    }
+}
+
+private fun JSONObject.patchLabels(key: String, labels: Map<String, String>): List<String> {
+    val items = optJSONArray(key) ?: return emptyList()
+    return (0 until items.length()).mapNotNull { labels[items.optString(it)] }.distinct().take(4)
+}
+
+private val moyuPatchTypes = mapOf(
+    "manual" to "人工翻译", "ai" to "AI 翻译", "machine_polishing" to "机翻润色", "machine" to "机器翻译",
+    "save" to "存档", "fix" to "修正", "mod" to "修改", "image" to "图像", "other" to "其他",
+    "crack" to "破解", "r18" to "成人内容", "decensor" to "无码",
+)
+private val moyuPatchLanguages = mapOf(
+    "zh-Hans" to "简体中文", "zh-Hant" to "繁體中文", "ja" to "日本語", "en" to "English", "other" to "其他语言",
+)
+private val moyuPatchPlatforms = mapOf(
+    "windows" to "Windows", "android" to "Android", "macos" to "macOS", "ios" to "iOS", "linux" to "Linux", "other" to "其他平台",
+)
+
+private fun fanPatchWork(page: String, names: List<String>, date: String? = null): GalPatchWork =
+    GalPatchWork(page.substringAfterLast('/').toLong(), names, date = date, fanPage = page)
+
+// 2DFan's work and patch queries share the catalog's official mirror and routing handling.
+// GalGear documents the source's resource-card selectors and paths.
+// https://github.com/CbShuiMu/GalGear/blob/e2e7c3b/crates/core/src/providers.rs#L456
+private suspend fun readFanPatches(context: PlatformContext, work: GalPatchWork): List<GalPatchResource> {
+    val (url, body) = readGalFanPage(context, patchWorkPage(GalPatchProvider.FAN, work))
+    return withContext(Dispatchers.Default) {
+        val document = Ksoup.parse(body, url.toString())
+        if (document.selectFirst("#challenge-form, script[src*='challenge-platform']") != null ||
+            document.title().contains("Just a moment", true)) {
+            throw AnimeSourceException(GalPatchProvider.FAN.route, AnimeSourceStage.METADATA, "2DFan 要求在原站验证。", 403)
+        }
+        document.select(".download-card").mapNotNull { card ->
+            val anchor = card.selectFirst(".download-card-title a[href]") ?: return@mapNotNull null
+            val resource = url.resolve(anchor.attr("href"))?.takeIf(::isGalFanUrl) ?: return@mapNotNull null
+            val id = fanDownloadPath.matchEntire(resource.encodedPath)?.groupValues?.get(1) ?: return@mapNotNull null
+            val name = anchor.text().trim().take(260).takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val page = "https://${url.host}/downloads/$id"
+            val fields = listOf(".download-card-kind", ".uploader-name", ".download-card-size", ".download-card-date")
+            GalPatchResource(name, page, fields.mapNotNull { selector ->
+                card.selectFirst(selector)?.text()?.trim()?.take(60)?.takeIf(String::isNotEmpty)
+            })
+        }
+    }
+}
+
+private suspend fun <T> readMoyu(context: PlatformContext, read: suspend (AnimeHttp) -> T): T {
+    val source = GalPatchProvider.MOYU.route
+    val routes = DownloadRoutingStore.get(context)
+    val route = routes.sourceSnapshot(source)
+    val value = withContext(Dispatchers.Default) {
+        val http = AnimeHttp(source, route)
+        try { read(http) } finally { http.close() }
+    }
+    check(routes.sourceSnapshot(source) == route)
+    return value
+}
+
+private suspend fun <T> runPatchLookup(read: suspend () -> T): Result<T> = try {
+    val value = withTimeoutOrNull(15_000L) { read() } ?: error("补丁来源请求超时。")
+    Result.success(value)
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    Result.failure(failure)
+}

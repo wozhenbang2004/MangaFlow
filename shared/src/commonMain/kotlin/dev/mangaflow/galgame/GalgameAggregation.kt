@@ -1,0 +1,148 @@
+package dev.mangaflow.galgame
+
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.platform.PlatformContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineGame>) {
+    val main: GalOnlineGame get() = origins.first()
+    fun stageGame(): GalGame = main.asGame().copy(
+        id = id,
+        cover = origins.firstNotNullOfOrNull { it.cover },
+        artwork = origins.firstNotNullOfOrNull { it.artwork },
+    )
+}
+
+internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> {
+    val vndbByBangumi = games.mapNotNull { game ->
+        val bangumi = game.bangumiId ?: return@mapNotNull null
+        val vndb = normalizedGalVndbId(game.vndbId) ?: return@mapNotNull null
+        bangumi to vndb
+    }.groupBy({ it.first }, { it.second }).mapValues { (_, ids) -> ids.distinct().singleOrNull() }
+    val bangumiByVndb = games.mapNotNull { game ->
+        val vndb = normalizedGalVndbId(game.vndbId) ?: return@mapNotNull null
+        val bangumi = game.bangumiId ?: return@mapNotNull null
+        vndb to bangumi
+    }.groupBy({ it.first }, { it.second }).mapValues { (_, ids) -> ids.distinct().size > 1 }
+
+    return games.distinctBy(GalOnlineGame::stageId).groupBy { game ->
+        val vndb = normalizedGalVndbId(game.vndbId) ?: vndbByBangumi[game.bangumiId]
+        when {
+            vndb != null && bangumiByVndb[vndb] == true && game.bangumiId != null -> "work:$vndb:bgm:${game.bangumiId}"
+            vndb != null && bangumiByVndb[vndb] != true -> "work:$vndb"
+            game.bangumiId != null -> "work:bgm:${game.bangumiId}"
+            else -> game.stageId
+        }
+    }.map { (id, rows) -> GalCatalogGroup(id, rows.sortedBy { it.source.ordinal }) }
+}
+
+private fun GalOnlineGame.hasIdentityConflict(other: GalOnlineGame): Boolean {
+    val leftVndb = normalizedGalVndbId(vndbId)
+    val rightVndb = normalizedGalVndbId(other.vndbId)
+    return (leftVndb != null && rightVndb != null && leftVndb != rightVndb) ||
+        (bangumiId != null && other.bangumiId != null && bangumiId != other.bangumiId)
+}
+
+internal fun GalOnlineGame.sameGalWork(other: GalOnlineGame): Boolean {
+    if (stageId == other.stageId) return true
+    val vndb = normalizedGalVndbId(vndbId)
+    return !hasIdentityConflict(other) &&
+        ((vndb != null && vndb == normalizedGalVndbId(other.vndbId)) || (bangumiId != null && bangumiId == other.bangumiId))
+}
+
+private fun GalOnlineGame.titleKeys(): Set<String> = (listOf(title) + aliases).mapNotNullTo(mutableSetOf()) { name ->
+    name.lowercase().filter(Char::isLetterOrDigit).takeIf { it.length >= 2 }
+}
+
+internal data class GalRelatedResults(
+    val confirmed: List<GalOnlineGame> = emptyList(),
+    val candidates: List<GalOnlineGame> = emptyList(),
+    val error: String? = null,
+)
+
+internal suspend fun browseRelatedGalSources(
+    context: PlatformContext,
+    game: GalOnlineGame,
+    sources: List<GalSource>,
+    onResult: (GalSource, GalRelatedResults) -> Unit,
+) = coroutineScope {
+    val permits = Semaphore(4)
+    sources.distinct().filterNot { it == game.source }.forEach { source ->
+        launch {
+            onResult(source, permits.withPermit { readRelatedGalSource(context, game, source) })
+        }
+    }
+}
+
+private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnlineGame, source: GalSource): GalRelatedResults {
+    val vndb = normalizedGalVndbId(game.vndbId)
+    if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
+        val exact = try {
+            withTimeoutOrNull(10_000L) {
+                if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb) else readGalShionlibGame(context, vndb)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (exact != null && exact.source == source && galProviderPage(source, exact.pageUrl) != null && game.sameGalWork(exact)) {
+            return GalRelatedResults(confirmed = listOf(exact))
+        }
+    }
+    val titleKeys = game.titleKeys()
+    val terms = (listOf(game.title) + game.aliases).map(String::trim).filter(String::isNotEmpty).distinct().take(2)
+    val matches = linkedMapOf<String, GalOnlineGame>()
+    var error: String? = null
+    var successfulSearch = false
+    for (term in terms) {
+        val result = browseGalSource(context, source, term)
+        if (result.error == null) successfulSearch = true else error = result.error
+        val useful = result.games.filter { other ->
+            game.sameGalWork(other) || (!game.hasIdentityConflict(other) && other.titleKeys().any(titleKeys::contains))
+        }
+        useful.forEach { other -> matches.putIfAbsent(other.stageId, other) }
+        if (matches.values.any(game::sameGalWork)) break
+    }
+
+    // The forum's search lists omit foreign IDs. Read the native work before declaring a match.
+    val enriched = if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null)) {
+        matches.values.take(3).map { candidate ->
+            try {
+                withTimeoutOrNull(8_000L) { loadGalKungalDetail(context, candidate) } ?: candidate
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                candidate
+            }
+        }
+    } else matches.values.toList()
+    val (confirmed, candidates) = enriched.filterNot(game::hasIdentityConflict).partition(game::sameGalWork)
+    return GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeUnless { successfulSearch })
+}
+
+internal fun GalGame.storedGalOnlineGame(): GalOnlineGame? {
+    val provider = onlineSource ?: return null
+    val page = onlinePage?.let { galProviderPage(provider, it) } ?: return null
+    galDirectCatalog.firstOrNull { it.source == provider && it.pageUrl == page }?.let { native ->
+        return native.copy(title = title,
+            cover = if (GalMetadataField.COVER in lockedMetadata) cover else cover ?: native.cover,
+            artwork = if (GalMetadataField.ARTWORK in lockedMetadata) artwork else artwork ?: native.artwork,
+            synopsis = if (GalMetadataField.SYNOPSIS in lockedMetadata) synopsis else synopsis.ifBlank { native.synopsis },
+            bangumiId = bangumiId, vndbId = vndbId, aliases = aliases)
+    }
+    val pageId = page.toHttpUrlOrNull()?.pathSegments?.lastOrNull(String::isNotBlank) ?: return null
+    val key = when (provider) {
+        GalSource.KUNGAL -> "kungal:$pageId"
+        GalSource.GALZY -> "galzy:$pageId"
+        GalSource.CNGAL -> "cngal:$pageId"
+        else -> id.removePrefix("${provider.name}:")
+    }
+    return GalOnlineGame(key, provider, title, page, cover, artwork, synopsis, browserPlayable,
+        aliases = aliases, bangumiId = bangumiId, vndbId = vndbId)
+}

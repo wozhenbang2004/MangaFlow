@@ -32,10 +32,12 @@ internal suspend fun writeGalSaveArchive(
     backups: GalSaveSnapshots,
     backupId: String,
     gameTitle: String,
+    cloudPairing: String? = null,
 ) {
     val (backup, source) = backups.payload(backupId)
     val manifest = JSONObject().put("format", SaveFormat).put("title", backup.sourceTitle ?: gameTitle)
         .put("createdAt", backup.createdAt).put("fileCount", backup.fileCount).put("preRestore", backup.preRestore)
+    if (cloudPairing != null) manifest.put("cloudPairing", cloudPairing)
     val job = currentCoroutineContext()
     val limit = GalSaveCopyLimit()
     val names = hashSetOf<String>()
@@ -73,10 +75,15 @@ internal suspend fun writeGalSaveArchive(
     }
 }
 
-internal suspend fun readGalSaveArchive(source: InputStream, backups: GalSaveSnapshots): GalSaveBackup {
+internal suspend fun readGalSaveArchive(
+    source: InputStream, backups: GalSaveSnapshots, expectedCloudPairing: String? = null,
+): GalSaveBackup {
     val job = currentCoroutineContext()
     return ZipInputStream(source.buffered()).use { zip ->
         val manifest = readSaveManifest(zip, job)
+        check(expectedCloudPairing == null || manifest.optString("cloudPairing") == expectedCloudPairing) {
+            "这份云端存档属于另一组配对，已停止导入。"
+        }
         val title = manifest.optString("title").trim().takeIf { it.length in 1..200 }
             ?: throw IllegalArgumentException("备份缺少作品名称。")
         val createdAt = manifest.optLong("createdAt")

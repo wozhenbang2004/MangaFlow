@@ -1,0 +1,343 @@
+package dev.mangaflow.galgame
+
+import com.fleeksoft.ksoup.Ksoup
+import com.fleeksoft.ksoup.nodes.Element
+import com.fleeksoft.ksoup.parser.Parser
+import dev.mangaflow.net.DownloadCategory
+import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.net.HttpUrl
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.net.checkedActive
+import dev.mangaflow.net.identity
+import dev.mangaflow.net.platformHttpClient
+import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.randomUuid
+import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.storage.cacheDirectory
+import dev.mangaflow.platform.storage.dataDirectory
+import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.storage.WebDavBackupStore
+import dev.mangaflow.storage.WebDavTransferSnapshot
+import io.ktor.client.HttpClient
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.ContentType
+import io.ktor.http.HttpMethod
+import io.ktor.http.content.OutgoingContent
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.readAvailable
+import io.ktor.utils.io.writeFully
+import java.io.ByteArrayOutputStream
+import java.io.FilterOutputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+private const val GAL_CLOUD_COLLECTION = "galgame-saves-v1"
+private const val GAL_CLOUD_LIST_BYTES = 2L * 1024 * 1024
+// Match the local 2 GiB payload limit with room for the portable ZIP record overhead.
+private const val GAL_CLOUD_ARCHIVE_BYTES = 2L * 1024 * 1024 * 1024 + 64L * 1024 * 1024
+private val galCloudVersionPattern = Regex("([1-9][0-9]{9,14})-[a-f0-9]{32}-([a-f0-9]{64})\\.zip")
+private val webDavStatusSeparator = Regex("\\s+")
+
+internal actual suspend fun listGalCloudSaves(context: PlatformContext, pairing: String): GalCloudSaveListing =
+    withGalCloudDav(context, pairing) { dav ->
+        GalCloudSaveListing(dav.listVersions(), dav.connectionIdentity())
+    }
+
+internal actual suspend fun uploadGalCloudSave(
+    context: PlatformContext, game: GalGame, backupId: String, pairing: String,
+) = withGalCloudDav(context, pairing) { dav ->
+    withGalCloudTemp(context) { file ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        val backups = galCloudLocalSnapshots(context, game.id)
+        val output = BoundedGalCloudOutput(DigestOutputStream(Files.newOutputStream(file), digest))
+        output.use { writeGalSaveArchive(it, backups, backupId, game.title, cloudPairing = pairing) }
+        val version = "${wallTimeMillis()}-${randomUuid().replace("-", "").lowercase()}-${digest.digest().galCloudHex()}.zip"
+        check(galCloudVersionPattern.matches(version)) { "无法生成存档版本。" }
+        dav.uploadVersion(version, file)
+    }
+}
+
+internal actual suspend fun importGalCloudSave(
+    context: PlatformContext, game: GalGame, listing: GalCloudSaveListing, version: GalCloudSaveVersion, pairing: String,
+): GalSaveBackup = withGalCloudDav(context, pairing) { dav ->
+    check(dav.connectionIdentity() == listing.connection && version in listing.versions) {
+        "WebDAV 连接或配对码已更改，请重新读取云端版本。"
+    }
+    val match = checkNotNull(galCloudVersionPattern.matchEntire(version.name)) { "无法识别存档版本。" }
+    withGalCloudTemp(context) { file ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        DigestOutputStream(Files.newOutputStream(file), digest).use { output ->
+            dav.downloadVersion(version, output)
+        }
+        check(digest.digest().galCloudHex() == match.groupValues[2]) { "云端存档校验失败，请换一个版本。" }
+        dav.checkConnection()
+        val backups = galCloudLocalSnapshots(context, game.id)
+        Files.newInputStream(file).use { readGalSaveArchive(it, backups, expectedCloudPairing = pairing) }
+    }
+}
+
+private fun galCloudLocalSnapshots(context: PlatformContext, gameId: String) =
+    GalSaveSnapshots(Paths.get(dataDirectory(context).path).toRealPath(), gameId)
+
+private suspend fun <T> withGalCloudTemp(context: PlatformContext, operation: suspend (Path) -> T): T {
+    val file = Files.createTempFile(Paths.get(cacheDirectory(context).path), "kayo-cloud-save-", ".zip")
+    try {
+        return operation(file)
+    } finally {
+        runCatching { Files.deleteIfExists(file) }
+    }
+}
+
+private suspend fun <T> withGalCloudDav(
+    context: PlatformContext, pairing: String, operation: suspend (GalCloudDav) -> T,
+): T = withContext(Dispatchers.IO) {
+    require(normalizedGalCloudPairing(pairing) == pairing) { "存档配对码无效。" }
+    val routes = DownloadRoutingStore.get(context)
+    val store = WebDavBackupStore.get(context)
+    val snapshot = store.captureTransfer(routes.snapshot(DownloadCategory.WEBDAV))
+    val client = platformHttpClient(http1Only = false, route = snapshot.route.checkedActive(), observeRelayTraffic = true,
+        publicMediaOnly = false) {
+        expectSuccess = false
+        followRedirects = false
+        install(HttpTimeout) {
+            connectTimeoutMillis = 20_000
+            socketTimeoutMillis = 45_000
+            requestTimeoutMillis = 30L * 60_000
+        }
+    }
+    try {
+        operation(GalCloudDav(store, routes, snapshot, pairing, client))
+    } finally {
+        client.close()
+    }
+}
+
+private class GalCloudDav(
+    private val store: WebDavBackupStore,
+    private val routes: DownloadRoutingStore,
+    private val snapshot: WebDavTransferSnapshot,
+    private val pairing: String,
+    private val client: HttpClient,
+) {
+    private val base = checkNotNull(snapshot.config.endpoint.toHttpUrlOrNull()) { "WebDAV 地址无效。" }.also {
+        check(it.isHttps && it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null) {
+            "WebDAV 需要不含账号密码或参数的 HTTPS 地址。"
+        }
+    }
+    private val segments = snapshot.config.remotePath.split('/').filter(String::isNotBlank).dropLast(1) +
+        listOf(GAL_CLOUD_COLLECTION, pairing)
+    private val authorization = (snapshot.config.username + ":" + snapshot.password)
+        .takeIf { snapshot.config.username.isNotEmpty() || snapshot.password.isNotEmpty() }
+        ?.let { "Basic " + Base64.getEncoder().encodeToString(it.encodeToByteArray()) }
+
+    fun connectionIdentity(): String = sha256(listOf(snapshot.config.endpoint, snapshot.config.username,
+        snapshot.config.remotePath, snapshot.password, snapshot.route.identity(), pairing)
+        .joinToString("") { "${it.length}:$it" }.encodeToByteArray()).galCloudHex()
+
+    fun checkConnection() {
+        store.checkCompanionConnection(snapshot)
+        check(routes.snapshot(DownloadCategory.WEBDAV) == snapshot.route) { "WebDAV 线路已更改，请刷新后重试。" }
+        snapshot.route.checkedActive()
+    }
+
+    suspend fun listVersions(): List<GalCloudSaveVersion> =
+        request(target(segments, collection = true), HttpMethod("PROPFIND"), galCloudListBody, depth = 1) { response ->
+            if (response.status.value == 404) return@request emptyList()
+            requireStatus(response, setOf(207))
+            val output = ByteArrayOutputStream()
+            response.copyGalCloudBody(output, GAL_CLOUD_LIST_BYTES)
+            readGalCloudListing(output.toByteArray().decodeToString(throwOnInvalidSequence = true), pairing)
+        }
+
+    suspend fun uploadVersion(name: String, source: Path) {
+        for (depth in segments.indices) {
+            request(target(segments.take(depth + 1), collection = true), HttpMethod("MKCOL")) { response ->
+                requireStatus(response, setOf(201, 405))
+            }
+        }
+        val size = Files.size(source)
+        check(size in 1..GAL_CLOUD_ARCHIVE_BYTES) { "存档 ZIP 为空或超过同步上限。" }
+        request(target(segments + name), HttpMethod.Put, GalCloudArchiveBody(source, size), immutable = true) { response ->
+            requireStatus(response, setOf(200, 201, 204))
+        }
+    }
+
+    suspend fun downloadVersion(version: GalCloudSaveVersion, output: OutputStream) {
+        request(target(segments + version.name), HttpMethod.Get) { response ->
+            requireStatus(response, setOf(200))
+            val size = response.copyGalCloudBody(output, version.size ?: GAL_CLOUD_ARCHIVE_BYTES)
+            if (size <= 0 || version.size != null && version.size != size) {
+                throw GalCloudRequestFailure("云端存档大小发生变化，请刷新版本列表。")
+            }
+        }
+    }
+
+    private fun target(parts: List<String>, collection: Boolean = false): HttpUrl = base.newBuilder().apply {
+        parts.forEach { addPathSegment(it) }
+        if (collection) addPathSegment("")
+    }.build()
+
+    private suspend fun <T> request(
+        address: HttpUrl, verb: HttpMethod, body: OutgoingContent? = null, depth: Int? = null,
+        immutable: Boolean = false, consume: suspend (HttpResponse) -> T,
+    ): T {
+        checkConnection()
+        val result = try {
+            client.prepareRequest(address.toString()) {
+                method = verb
+                header("User-Agent", "MangaFlow-WebDAV")
+                header("Cache-Control", "no-store")
+                header("Accept-Encoding", "identity")
+                authorization?.let { header("Authorization", it) }
+                if (verb != HttpMethod.Put && verb != HttpMethod.Get) timeout { requestTimeoutMillis = 60_000 }
+                depth?.let {
+                    header("Depth", it.toString())
+                    header("Accept", "application/xml, text/xml")
+                }
+                if (immutable) header("If-None-Match", "*")
+                body?.let { setBody(it) }
+            }.execute { response -> consume(response) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: GalCloudRequestFailure) {
+            throw failure
+        } catch (failure: DownloadRouteException) {
+            throw failure
+        } catch (_: Exception) {
+            throw GalCloudRequestFailure("WebDAV 存档传输失败，请检查网络、服务器响应和本机存储空间。")
+        }
+        checkConnection()
+        return result
+    }
+}
+
+private class GalCloudRequestFailure(message: String) : IllegalStateException(message)
+
+private fun requireStatus(response: HttpResponse, accepted: Set<Int>) {
+    val code = response.status.value
+    if (code !in accepted) throw GalCloudRequestFailure(when (code) {
+        301, 302, 303, 307, 308 -> "WebDAV 地址发生跳转，请在设置里填写最终 HTTPS 地址。"
+        401, 403 -> "WebDAV 账号、密码或存档目录权限不正确。"
+        404 -> "WebDAV 目录或所选版本不存在，请检查路径或刷新列表。"
+        407 -> "WebDAV 所用代理要求身份验证，请检查网络线路。"
+        409 -> "WebDAV 拒绝建立存档目录，请检查远端路径。"
+        412 -> "云端版本名已存在，原版本已保留。请重试上传。"
+        413 -> "服务器拒绝接收此大小的存档。"
+        423, 429 -> "云端目录已锁定或请求过多，请稍后再试。"
+        507 -> "WebDAV 存档空间不足。"
+        else -> "WebDAV 存档请求失败（HTTP $code）。"
+    })
+}
+
+private val galCloudListBody = object : OutgoingContent.ByteArrayContent() {
+    private val request = """<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>""".encodeToByteArray()
+    override val contentType: ContentType = ContentType.parse("application/xml; charset=utf-8")
+    override val contentLength: Long = request.size.toLong()
+    override fun bytes(): ByteArray = request
+}
+
+private fun Element.davName() = tagName().substringAfter(':').lowercase()
+private fun Element.davChild(name: String): Element? = children().firstOrNull { it.davName() == name }
+
+private fun readGalCloudListing(xml: String, pairing: String): List<GalCloudSaveVersion> {
+    if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
+        throw GalCloudRequestFailure("WebDAV 返回了无法读取的存档目录。")
+    }
+    val root = Ksoup.parse(xml, parser = Parser.xmlParser()).davChild("multistatus")
+        ?: throw GalCloudRequestFailure("WebDAV 未返回存档目录列表。")
+    return root.children().asSequence().filter { it.davName() == "response" }.mapNotNull { response ->
+        // Only use a name from the selected collection. Never fetch the server's href verbatim.
+        val href = response.davChild("href")?.text()?.trim()?.takeIf { it.length in 1..8192 } ?: return@mapNotNull null
+        if ('?' in href || '#' in href) return@mapNotNull null
+        val name = href.substringAfterLast('/')
+        val match = galCloudVersionPattern.matchEntire(name) ?: return@mapNotNull null
+        val parent = href.substringBeforeLast('/', "").substringAfterLast('/')
+        if ('/' in href && parent != pairing) return@mapNotNull null
+        val properties = response.children().filter { it.davName() == "propstat" &&
+            it.davChild("status")?.text()?.trim()?.split(webDavStatusSeparator)?.getOrNull(1) == "200"
+        }.mapNotNull { it.davChild("prop") }
+        if (properties.isEmpty() || properties.any { it.davChild("resourcetype")?.davChild("collection") != null }) {
+            return@mapNotNull null
+        }
+        val size = properties.firstNotNullOfOrNull { it.davChild("getcontentlength")?.text()?.trim()?.toLongOrNull() }
+        if (size != null && size !in 1..GAL_CLOUD_ARCHIVE_BYTES) return@mapNotNull null
+        GalCloudSaveVersion(name, match.groupValues[1].toLong(), size)
+    }.distinctBy(GalCloudSaveVersion::name)
+        .sortedWith(compareByDescending(GalCloudSaveVersion::uploadedAt).thenBy(GalCloudSaveVersion::name))
+        .take(50).toList()
+}
+
+private suspend fun HttpResponse.copyGalCloudBody(output: OutputStream, maximum: Long): Long {
+    val announced = headers["Content-Length"]?.toLongOrNull()
+    if (announced != null && announced !in 0..maximum) throw GalCloudRequestFailure("云端内容超过同步上限。")
+    val input = bodyAsChannel()
+    val buffer = ByteArray(32 * 1024)
+    var total = 0L
+    while (!input.isClosedForRead) {
+        currentCoroutineContext().ensureActive()
+        val count = input.readAvailable(buffer, 0, buffer.size)
+        if (count < 0) break
+        total += count
+        if (total > maximum) throw GalCloudRequestFailure("云端内容超过同步上限。")
+        output.write(buffer, 0, count)
+    }
+    input.closedCause?.let { throw it }
+    if (announced != null && announced != total) throw GalCloudRequestFailure("云端内容传输不完整，请重试。")
+    return total
+}
+
+private class GalCloudArchiveBody(private val path: Path, override val contentLength: Long) : OutgoingContent.WriteChannelContent() {
+    override val contentType: ContentType = ContentType.parse("application/zip")
+
+    override suspend fun writeTo(channel: ByteWriteChannel) = withContext(Dispatchers.IO) {
+        Files.newInputStream(path).use { input ->
+            val buffer = ByteArray(32 * 1024)
+            var total = 0L
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                check(total <= contentLength) { "本机存档 ZIP 在传输时发生变化。" }
+                channel.writeFully(buffer, 0, count)
+            }
+            check(total == contentLength) { "本机存档 ZIP 在传输时发生变化。" }
+        }
+    }
+}
+
+private class BoundedGalCloudOutput(output: OutputStream) : FilterOutputStream(output) {
+    private var size = 0L
+
+    override fun write(value: Int) {
+        checkSize(1)
+        out.write(value)
+    }
+
+    override fun write(buffer: ByteArray, offset: Int, count: Int) {
+        checkSize(count)
+        out.write(buffer, offset, count)
+    }
+
+    private fun checkSize(count: Int) {
+        size += count
+        check(size <= GAL_CLOUD_ARCHIVE_BYTES) { "存档 ZIP 超过同步上限。" }
+    }
+}
