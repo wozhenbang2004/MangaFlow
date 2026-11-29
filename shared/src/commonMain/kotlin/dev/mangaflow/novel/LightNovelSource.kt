@@ -189,7 +189,7 @@ internal class LightNovelSource : NovelSource {
         return key
     }
 
-    private fun malformed(part: String): Nothing = throw SourceException("轻之国度返回的$part格式异常。", ORIGIN)
+    private fun malformed(part: String): Nothing = throw SourceException("轻之国度返回的${part}格式异常。", ORIGIN)
 
     private companion object {
         const val ORIGIN = "https://www.lightnovel.fun/"

@@ -191,3 +191,4 @@ internal class EsjNovelSource : NovelSource {
 
     private fun image(element: Element?, base: HttpUrl): String =
         element?.let { novelMediaUrl(it.attr("data-src").ifBlank { it.attr("src") }, base.toString()) }.orEmpty()
+}

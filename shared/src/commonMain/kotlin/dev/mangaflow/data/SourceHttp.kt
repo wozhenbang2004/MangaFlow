@@ -49,8 +49,8 @@ internal class SourceHttp(
     }
     suspend fun request(request: Request, operation: String, publicUrl: String = "", readAccountErrors: Boolean = false,
         pinnedRoute: DownloadRouteSnapshot? = null, maximumBytes: Long = MAX_TEXT_BYTES,
-        onTransfer: ((NetworkTransferObservation) -> Unit)? = null,
         decodeText: ((ByteArray) -> String)? = null,
+        onTransfer: ((NetworkTransferObservation) -> Unit)? = null,
     ): SourceResponse {
         val remaining = pauses[request.url.origin()]?.minus(wallTimeMillis()) ?: 0
         if (remaining > 0) {

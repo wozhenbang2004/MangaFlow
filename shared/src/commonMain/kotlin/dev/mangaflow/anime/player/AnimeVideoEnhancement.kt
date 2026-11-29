@@ -45,6 +45,8 @@ data class AnimeVideoEnhancementState(
     val filteredFps: Double? = null,
     /** The native-only recovery backend actually rendered its first frame. */
     val renderedOriginalFallback: Boolean = false,
+    /** Upscaling factor confirmed by the current desktop shader passes. */
+    val shaderScale: Int? = null,
 )
 
 /** Evidence from the current enhancement pass. A submission does not prove display presentation. */

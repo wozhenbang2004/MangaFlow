@@ -224,7 +224,7 @@ internal class CopyNovelSource(
         if (owner.isNotEmpty() && owner != expected) malformed("小说归属")
     }
 
-    private fun malformed(part: String): Nothing = throw SourceException("拷贝小说返回的$part格式异常。", webOrigin.toString())
+    private fun malformed(part: String): Nothing = throw SourceException("拷贝小说返回的${part}格式异常。", webOrigin.toString())
 
     private companion object {
         const val PAGE_SIZE = 20

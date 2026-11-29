@@ -313,7 +313,7 @@ internal fun NovelDetailPane(
                     if (commentsLoading || commentsError != null || comments.isEmpty()) {
                         item("discussion-status") {
                             when {
-                                commentsLoading -> QuietLoading("正在读取$sourceName评论")
+                                commentsLoading -> QuietLoading("正在读取${sourceName}评论")
                                 commentsError != null -> EmptyMessage("评论读取失败", commentsError, "重试") {
                                     onLoadComments?.invoke()
                                 }
@@ -328,7 +328,7 @@ internal fun NovelDetailPane(
                     if (chapterLoading || chapterError != null || visible.isEmpty()) {
                         item("catalogue-status") {
                             when {
-                                chapterLoading -> QuietLoading("正在读取$sourceName目录")
+                                chapterLoading -> QuietLoading("正在读取${sourceName}目录")
                                 chapterError != null -> {
                                     val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
                                     EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
@@ -336,7 +336,7 @@ internal fun NovelDetailPane(
                                 query.isNotBlank() -> EmptyMessage("未匹配到章节", "试试卷号、章号或其他标题关键词。")
                                 detail.volumes.isNotEmpty() && openVolume == null ->
                                     EmptyMessage("请选择分卷", "选择后查看对应章节。", "选择分卷") { sheet = NovelDetailSheet.VOLUMES }
-                                else -> EmptyMessage("暂无章节", "$sourceName暂未提供这一卷的章节。")
+                                else -> EmptyMessage("暂无章节", "${sourceName}暂未提供这一卷的章节。")
                             }
                         }
                     }

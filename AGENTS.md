@@ -1,5 +1,9 @@
 # MangaFlow
 
+## Windows 本机交付 · 2026-11-29
+
+用户最新要求「每次都必须本地构建更新替换原来的启动我看看」。每个交付批次都在本机构建 Windows 应用，核对产物后原位替换当前 Kayo 安装，从原路径正常启动并确认主窗口可响应，再交付给用户体验。优先复用本机渠道和已核对依赖。程序替换应能回退，用户数据独立保留。本节优先于下方旧批次中禁止本机构建或仅确认 CI 启动的交付条款。主线的并发保护和用户验收边界继续适用。
+
 - ANIME-RELATED-01–05 in `docs/design/anime-redesign-20261119.md#anime-related-browse-20261125` owns the dedicated related-anime detail page. Preserve raw Bangumi relations and distinguish series/versions from other links and source recommendations; direct relations do not prove a complete watch order. Reuse the existing Motion tabs, subject rows, poster grid and local status components. Keep independent retryable states and exact reference/route/cache/source/restore ownership, retain successful recommendation visit snapshots without granting stale click authority, and preserve the existing layered return stack. One guarded latest-main batch and ordinary CI activation only; no tests/local builds/compiles/probes/UI automation or unobserved installed acceptance claims.
 
 - ANIME-NATIVE-META-01–04 in `docs/design/anime-redesign-20261119.md#anime-native-metadata-20261125` owns automatic supplementary metadata for source-native anime. Confirm a unique complete work/part against Bangumi without requiring absent native format or equating total episodes with continuous numbering. Keep automatic references separate from manual choices, preserve native episodes/playback/progress, respect explicit unlink and request/source/route/restore/cache ownership. Reuse existing detail status and metadata cache; one guarded latest-main batch and ordinary CI activation only, no tests/local builds/compiles/probes/UI automation or unobserved installed acceptance claims.

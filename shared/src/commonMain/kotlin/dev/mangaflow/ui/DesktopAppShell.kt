@@ -318,7 +318,7 @@ internal fun DesktopNavigationWorkspace(
 internal fun DesktopNavigationPane(
     labels: State<Float>, profile: ContentProfile, destinations: List<DesktopDestination>, selectedIndex: Int,
     onSelectProfile: (ContentProfile) -> Unit, onNavigate: (Int) -> Unit,
-    onManageSources: () -> Unit, onSearch: (() -> Unit)?, onBack: (() -> Unit)?, onForward: (() -> Unit)?,
+    onManageSources: (() -> Unit)?, onSearch: (() -> Unit)?, onBack: (() -> Unit)?, onForward: (() -> Unit)?,
     showHistory: Boolean, toggleLabel: String?, onToggle: () -> Unit, floating: Boolean, enabled: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -341,7 +341,10 @@ internal fun DesktopNavigationPane(
             val sourceTitle = if (profile == ContentProfile.ANIME) "管理片源" else "管理来源"
             if (roomy) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    DesktopUtilityAction(sourceTitle, Icons.Outlined.Source, onManageSources, Modifier.weight(1f), labelled = true, keyboardFocus = keyboardFocus)
+                    if (onManageSources != null) {
+                        DesktopUtilityAction(sourceTitle, Icons.Outlined.Source, onManageSources, Modifier.weight(1f),
+                            labelled = true, keyboardFocus = keyboardFocus)
+                    }
                     utilities.forEach { route ->
                         val target = destinations[route]
                         DesktopUtilityAction(target.title, target.icon, { onNavigate(route) }, Modifier.weight(1f),
@@ -349,7 +352,9 @@ internal fun DesktopNavigationPane(
                     }
                 }
             } else {
-                DesktopUtilityAction(sourceTitle, Icons.Outlined.Source, onManageSources, keyboardFocus = keyboardFocus)
+                if (onManageSources != null) {
+                    DesktopUtilityAction(sourceTitle, Icons.Outlined.Source, onManageSources, keyboardFocus = keyboardFocus)
+                }
                 utilities.forEach { route ->
                     val target = destinations[route]
                     DesktopUtilityAction(target.title, target.icon, { onNavigate(route) }, current = route == selectedIndex, keyboardFocus = keyboardFocus)
