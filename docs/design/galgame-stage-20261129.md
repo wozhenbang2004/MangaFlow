@@ -24,3 +24,31 @@
 - Android 公共接入口按照 [Enginehost 固定协议](https://github.com/mytop-project/enginehost/blob/v0.1.5-dev.702/docs/contract.md)、[Winlator-CN 固定协议](https://github.com/hostei33/winlator-cn/blob/v0.4.11.2/docs/external-launch.md) 和 [GameNative v1.4.1 入口源码](https://github.com/utkarshdalal/GameNative/blob/v1.4.1/app/src/main/java/app/gamenative/utils/IntentLaunchManager.kt#L34-L97)。首次运行由用户通过各运行器自身流程安装、授权、安装相应核心或创建容器。外部运行器的存读档仍由其自身负责。
 - Android 通过系统文件夹选择授权，漫流保留自身文档读取权限。外部运行器能访问的共享存储真实路径作为另一项条件。文件移动或权限失效时从作品详情重新选择目录。
 - 装机检查走产品真实路径。导入一部吉里吉里或 Ren’Py 作品、一部只提供 Windows EXE 的作品及一个已有 Steam 购买记录的条目。查看选中图、缩放到竖屏、用方向键更换封面，确认真实启动、返回、收藏和再次打开。游戏是否正常进正文、声音／过场以及存读档需要逐游戏观察。按现行项目规则由用户体验，源码差异和 CI 触发只证明各自阶段。
+
+## 线上来源与大画幅重做 · 2026-11-29
+
+用户反馈「galgame源一个都没有？？？只支持本地导入？？？」并要求「这里面的大画幅重做」。上一版只有本地库导入和 Bangumi 资料补齐。首个用户动作应能直接发现线上作品、选择来源和进入实际游玩或取得游戏的发行入口。
+
+| 要求 | 新版合同 |
+| --- | --- |
+| GAL-07 线上发现 | 默认进入发现。Steam、itch.io 和 CnGal 有各自的真实目录与来源选择。Steam 查站内视觉小说，CnGal 查公开游戏索引，itch.io 在已加载的免费手机网页版目录中搜索。独立加载、失败后重试，精选真实作品先出现并由同作品的实时字段补齐。 |
+| GAL-08 游玩与发行 | Steam 打开具体商品页，详情可加入库并交接已安装作品给 Windows Steam／Android GameNative。itch.io 打开创作者页的网页游玩入口。CnGal 作品详情按原站发行记录打开明确的平台商店、试玩或作品页。提供浏览器或商店接力所需的确切作品链接。 |
+| GAL-09 大画幅构图 | 桌面和横屏用一张连续的发行商场景做主体，轻导航、局部对比、左下标题、浅色主按钮和底部封面带直接浮在画面上。竖屏让横版图在画面上方保持更宽的裁切并向下过渡。只有竖封面时以海报显示，横幅使用稳定作品身份和单次解码请求。 |
+| GAL-10 从发现到游戏库 | 发现页可打开详情或收藏，搜索和来源切换只影响发现列表。Steam 用明确 App ID，其他来源用稳定来源键和作品页识别已添加条目，已设置的本地启动与自定义原画保留。 |
+
+参考 Gal Launcher Cinema 的已读 MIT 布局源码，加入 Playnite Ubiquity 的轻导航与独立封面带、HoYoPlay 概念的主要按钮位置、Daria Shalnova 吉卜力概念的手机裁切，以及 Artem Litvin 的电影选择标题占比。新版移除覆盖全屏的暗色叠加，把可读性保护限制在页面边缘。《苍之彼方的四重奏》发现入口使用 Steam 发布方的公开横版原图 URL，原图已单独查看。 [Cinema 源码](https://github.com/KamiNeko-pre/gal-launcher/blob/21dfa5497d622b4d2aa5416a8952319c1e1bd73f/src/layouts/CinemaLayout.tsx) · [Ubiquity 原图](https://github.com/RedSchism/ubiquity/blob/e98f3583639b1c437f539c7b8919b268ae58a0a0/screenshot01.jpg) · [HoYoPlay 概念](https://www.behance.net/gallery/217183275/HoYoPlay-PC-Launcher-UXUI-Design/modules/1245272671) · [吉卜力手机画面](https://mir-s3-cdn-cf.behance.net/project_modules/1400/c20528185857541.657c541b4fb9e.gif) · [电影选择原动画](https://dribbble.com/shots/4913817/attachments/4913817-Movie-selection?mode=media) · [Steam 发行页](https://store.steampowered.com/app/1044620/)
+
+公共连接器与源验证参考。 [Steam 视觉小说目录](https://store.steampowered.com/search/?tags=3799) · [itch.io RSS 文档](https://itch.io/docs/api/overview) · [兰若惊梦作者网页](https://seren-lore.itch.io/dream-of-lanruo) · [CnGal 搜索源码](https://github.com/CnGal/CnGalWebSite/blob/0d22d4db9aa1ca2d1754f4263230d2934dfe2fba/CnGalWebSite/CnGalWebSite.APIServer/Controllers/HomeAPIController.cs#L289) · [CnGal 真实版本示例](https://www.cngal.org/entries/index/5140)
+
+用户负责装机体验。体验重点为发现页原画、三源打开正确发行页，已装 Steam 启动，网页版由创作者页进入，以及竖屏构图、切换图片和无网络回退。项目交付包括推送代码、本机构建 Windows、原位升级原安装和启动回执。
+
+## 作品详情与一键下载
+
+用户进一步明确「主页点进去看到详情如果没下载也提供下载按钮」。舞台封面单击、触摸或按确认进入该作品详情，方向键焦点与滑动仅预览大图。下载是有对应文件版本时的详情主动作，状态沿用同一个版本键，下载中显示实际字节和可获得的总大小，可取消，完毕显示已下载和打开动作。
+
+| 要求 | 下载合同 |
+| --- | --- |
+| GAL-11 来源实际下载 | 作者直发包含可匿名取得的 Windows ZIP／EXE 和 Android APK，包含《残夏》《晨昏线未眠》等发行。已提供 SHA-256 的包须做校验。鲲 Galgame 使用公开原站协议，在用户点下载时取得链接，托管 ZIP 进入应用内下载，网盘与不符合该文件合同的内容可继续打开原站。Steam 依既有官方客户端下载或进入商店，itch.io 网页版从作者页面启动。 |
+| GAL-12 从详情到库 | 下载写临时状态并在成功后公布文件，同时把作品加入游戏库。Windows 可打开文件位置，Android APK 点安装时交给系统确认。解压后的 Windows 游戏可关联目录并启动。下载完成收据在再次打开应用时以文件存在为准。 |
+
+可比开源实现。 [Sena Repo 的下载服务](https://github.com/404-GCross/Sena-Repo/blob/4a53d2f20e3d712f3b4ce24fa5aff34d21b29f7c/client/lib/services/download_service.dart) · [GameNative 自有商店队列](https://github.com/utkarshdalal/GameNative/tree/v1.4.1/app/src/main/cpp/gn-download/rust/src/store_dl) · [鲲点击后获取地址的实现](https://github.com/KunMoe/kun-galgame-forum/blob/5d2b0b70d625f768f782bdd33bd9c344cce468cd/apps/web/app/components/galgame/resource/letmoe/DownloadModal.vue#L29) · [残夏发布](https://github.com/chucinigerenji/zanka/releases/tag/v0.1.0) · [晨昏线未眠发布](https://github.com/MisakaMikoto114514hhh/MorningDuskLine/releases/tag/v1.0.0)

@@ -20,7 +20,7 @@ import kotlinx.coroutines.withContext
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 
 internal enum class GalView(val title: String) {
-    STAGE("主机模式"), LIBRARY("游戏库"), RECENT("最近启动"), FAVORITES("收藏")
+    DISCOVER("发现"), STAGE("舞台"), LIBRARY("游戏库"), RECENT("最近"), FAVORITES("收藏")
 }
 
 internal enum class GalEngine(val title: String) {
@@ -51,6 +51,9 @@ internal data class GalGame(
     val favorite: Boolean = false,
     val addedAt: Long = 0L,
     val lastOpenedAt: Long = 0L,
+    val onlineSource: GalSource? = null,
+    val onlinePage: String? = null,
+    val browserPlayable: Boolean = false,
 )
 
 internal data class GalFolder(
@@ -147,6 +150,7 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("cover", game.cover).put("artwork", game.artwork).put("synopsis", game.synopsis)
     .put("bangumi", game.bangumiId ?: 0).put("favorite", game.favorite)
     .put("added", game.addedAt).put("opened", game.lastOpenedAt)
+    .put("onlineSource", game.onlineSource?.name).put("onlinePage", game.onlinePage).put("browserPlayable", game.browserPlayable)
 
 internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     id = entry.optString("id").also { require(it.isNotBlank()) },
@@ -158,9 +162,12 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     artwork = entry.optString("artwork", null), synopsis = entry.optString("synopsis"),
     bangumiId = entry.optInt("bangumi").takeIf { it > 0 }, favorite = entry.optBoolean("favorite"),
     addedAt = entry.optLong("added"), lastOpenedAt = entry.optLong("opened"),
+    onlineSource = GalSource.entries.firstOrNull { it.name == entry.optString("onlineSource") },
+    onlinePage = entry.optString("onlinePage", null), browserPlayable = entry.optBoolean("browserPlayable"),
 )
 
 internal class GalGameLibrary(context: PlatformContext) {
+    val downloads = GalDownloadCenter(context)
     private val prefs by lazy { preferences(context, "galgame_library_v1") }
     private val writeLock = Mutex()
     var items by mutableStateOf<List<GalGame>?>(null)
@@ -187,6 +194,29 @@ internal class GalGameLibrary(context: PlatformContext) {
 
     suspend fun save(game: GalGame) = mutate { current ->
         if (current.any { it.id == game.id }) current.map { if (it.id == game.id) game else it } else current + game
+    }
+
+    fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
+
+    suspend fun addOnline(game: GalOnlineGame, favorite: Boolean = false) = mutate { current ->
+        val existing = current.findOnline(game)
+        if (existing == null) current + game.asGame().copy(addedAt = wallTimeMillis(), favorite = favorite)
+        else current.map { entry ->
+            if (entry.id != existing.id) entry else entry.copy(
+                cover = entry.cover ?: game.cover,
+                artwork = entry.artwork ?: game.artwork,
+                synopsis = entry.synopsis.ifBlank { game.synopsis },
+                onlineSource = entry.onlineSource ?: game.source,
+                onlinePage = entry.onlinePage ?: game.pageUrl,
+                browserPlayable = entry.browserPlayable || game.browserPlayable,
+                favorite = entry.favorite || favorite,
+            )
+        }
+    }
+
+    private fun List<GalGame>.findOnline(game: GalOnlineGame): GalGame? = firstOrNull { entry ->
+        entry.id == game.stageId || (entry.onlineSource == game.source && entry.onlinePage == game.pageUrl) ||
+            (game.steamId != null && entry.steamId == game.steamId)
     }
 
     suspend fun toggleFavorite(id: String) = mutate { current ->
