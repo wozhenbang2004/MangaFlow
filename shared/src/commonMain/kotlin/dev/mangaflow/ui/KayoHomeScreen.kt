@@ -3,14 +3,18 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +38,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -59,13 +64,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.layout.ContentScale
@@ -75,17 +85,21 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.Image as CoilImage
+import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.ui.glass.MangaHazeRuntime
+import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
@@ -93,10 +107,13 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
+import dev.mangaflow.ui.platform.softwareBitmap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val HomeNight = Color(0xFF151920)
 private val HomeTitle = Color(0xFFFDFBF8)
@@ -258,7 +275,7 @@ internal fun KayoHomeScreen(
         val landscape = maxWidth > maxHeight * 1.10f
         val shortWindow = maxHeight < 460.dp
         val coverHeight = when {
-            maxHeight < 280.dp -> 40.dp
+            maxHeight < 280.dp -> 48.dp
             shortWindow -> 54.dp
             landscape -> (maxHeight * .16f).coerceIn(72.dp, 132.dp)
             else -> (maxHeight * .12f).coerceIn(62.dp, 96.dp)
@@ -272,7 +289,9 @@ internal fun KayoHomeScreen(
         CompositionLocalProvider(LocalContentColor provides HomeTitle, LocalKayoHomeFocusMemory provides focusMemory) {
             val stage: @Composable (Modifier) -> Unit = { area ->
                 if (entries.isEmpty()) {
-                    KayoHomeEmpty(loading, showInstruction = true, modifier = area)
+                    val emptyArea = if (landscape) area.windowInsetsPadding(inset).padding(top = moduleHeight)
+                        else area
+                    KayoHomeEmpty(loading, showInstruction = true, modifier = emptyArea)
                 } else {
                     HorizontalPager(pager,
                         key = { index -> entries[index].key },
@@ -292,7 +311,8 @@ internal fun KayoHomeScreen(
             }
             val covers: @Composable () -> Unit = {
                 if (entries.size > 1) KayoHomeCoverRail(
-                    entries = entries, selectedKey = selectedKey, active = active, state = rail, cardHeight = coverHeight,
+                    entries = entries, selectedKey = selectedKey, pendingKey = pendingButtonKey,
+                    active = active, state = rail, cardHeight = coverHeight,
                     overArtwork = landscape, sidePadding = if (landscape) railInset else 16.dp,
                     repository = mangaRepository, artworkRequest = artworkRequest, onSelect = ::selectWork,
                 )
@@ -333,6 +353,7 @@ internal fun KayoHomeScreen(
 private fun KayoHomeCoverRail(
     entries: List<KayoHomeItem>,
     selectedKey: String?,
+    pendingKey: String?,
     active: Boolean,
     state: LazyListState,
     cardHeight: Dp,
@@ -343,33 +364,76 @@ private fun KayoHomeCoverRail(
     onSelect: (String) -> Unit,
 ) {
     val keys = remember(entries) { entries.map(KayoHomeItem::key) }
-    LaunchedEffect(keys, selectedKey) {
-        val selectedIndex = keys.indexOf(selectedKey)
-        if (selectedIndex >= 0 && state.layoutInfo.visibleItemsInfo.none { it.key == selectedKey }) {
-            state.scrollToItem(selectedIndex)
+    val motion = LocalMotionEnabled.current
+    val access = LocalPlatformAccessibilityPreferences.current
+    val input = LocalInputModeManager.current
+    var keyboardFocusKey by remember { mutableStateOf<String?>(null) }
+    val revealKey = pendingKey ?: keyboardFocusKey?.takeIf { it in keys } ?: selectedKey
+    LaunchedEffect(keys, revealKey, cardHeight, overArtwork, active, motion) {
+        val index = keys.indexOf(revealKey)
+        if (!active || index < 0) return@LaunchedEffect
+        snapshotFlow { state.layoutInfo.viewportSize.width }.collectLatest { width ->
+            if (width <= 0) return@collectLatest
+            // Let a changed catalogue or card size complete its first layout before measuring an offset.
+            withFrameNanos { }
+            val layout = state.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == revealKey }
+            if (item == null) {
+                if (motion) state.animateScrollToItem(index) else state.scrollToItem(index)
+                return@collectLatest
+            }
+            val start = layout.viewportStartOffset + layout.beforeContentPadding
+            val end = layout.viewportEndOffset - layout.afterContentPadding
+            val distance = when {
+                item.offset < start || item.size >= end - start -> item.offset - start
+                item.offset + item.size > end -> item.offset + item.size - end
+                else -> 0
+            }
+            if (distance != 0) {
+                if (motion) state.animateScrollBy(distance.toFloat(), tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+                else state.scrollBy(distance.toFloat())
+            }
         }
     }
     val shape = RoundedCornerShape(if (overArtwork) 8.dp else 5.dp)
     LazyRow(
-        modifier = if (overArtwork) Modifier.widthIn(max = 720.dp).fillMaxWidth()
-            else Modifier.fillMaxWidth().background(HomeNight),
+        modifier = (if (overArtwork) Modifier.widthIn(max = 720.dp).fillMaxWidth()
+            else Modifier.fillMaxWidth().background(HomeNight)).selectableGroup(),
         state = state,
         contentPadding = PaddingValues(horizontal = sidePadding, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         items(entries, key = KayoHomeItem::key) { item ->
             val selected = item.key == selectedKey
+            val pending = item.key == pendingKey && !selected
             val interaction = remember { MutableInteractionSource() }
+            val hovered by interaction.collectIsHoveredAsState()
+            val outline = when {
+                pending || keyboardFocusKey == item.key -> if (access.increaseContrast) 1f else .84f
+                selected -> if (pendingKey == null || item.key == pendingKey) .95f else .54f
+                hovered && active -> .53f
+                else -> if (access.increaseContrast) .48f else .22f
+            }
+            val outlineColor by animateColorAsState(HomeTitle.copy(alpha = outline),
+                if (motion && !pending) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+                label = "kayo-home-cover-outline")
             Box(
                 Modifier.size(width = maxOf(48.dp, cardHeight * (if (overArtwork) 1.20f else .72f)), height = cardHeight)
+                    .onFocusChanged { focus ->
+                        if (focus.isFocused && input.inputMode == InputMode.Keyboard) keyboardFocusKey = item.key
+                        else if (keyboardFocusKey == item.key) keyboardFocusKey = null
+                    }
                     .then(kayoHomeFocusTarget("cover:${item.key}"))
                     .selectable(selected = selected, enabled = active, role = Role.Tab,
                         interactionSource = interaction, indication = null, onClick = { onSelect(item.key) })
-                    .semantics { contentDescription = item.title }
+                    .semantics {
+                        contentDescription = item.title
+                        if (pending) stateDescription = "切换中"
+                    }
                     .motionPress(interaction, enabled = active, pressedScale = .96f)
                     .clip(shape).background(HomeTitle.copy(alpha = .08f))
-                    .border(if (selected) 2.dp else 1.dp, HomeTitle.copy(alpha = if (selected) .95f else .20f), shape)
-                    .padding(if (selected) 2.dp else 1.dp),
+                    .border(if (selected || pending) 2.dp else 1.dp, outlineColor, shape)
+                    .padding(2.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(item.module.icon, null, Modifier.size(18.dp), tint = HomeSecondary)
@@ -422,113 +486,177 @@ private fun KayoHomeWork(
     val motion = LocalMotionEnabled.current
     val access = LocalPlatformAccessibilityPreferences.current
     val sourceManga = item.manga?.takeIf { it.coverUrl.isNotBlank() }
-    val routeRequest = if (item.manga == null && item.artworkUrl != null) artworkRequest(item) else null
     val window = LocalMangaWindow.current
     val density = LocalDensity.current
     val decodeWidth = with(density) { coverDecodeSize(window.width, 1f).width }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 1088 else 1600)
     val decodeHeight = with(density) { coverDecodeSize(window.height, 1f).height }
         .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 896 else 1200)
-    // Keep the caller's source route/headers/cache policy; only bound the home decode.
-    val request = remember(routeRequest, decodeWidth, decodeHeight) {
-        routeRequest?.newBuilder()?.size(decodeWidth, decodeHeight)?.build()
+    val opaqueControls = access.increaseContrast || access.reduceTransparency
+    val paletteKey = sourceManga?.coverUrl ?: "kayo-home:${item.key}:${item.artworkSource}:${item.artworkUrl}"
+    var pigment by remember(paletteKey) { mutableStateOf(FeaturedCoverColors.get(paletteKey)) }
+    val artwork = when {
+        sourceManga != null -> {
+            val identity = mangaCoverIdentity(sourceManga, repository)
+            key(sourceManga.id, identity) {
+                rememberFeaturedArtwork(sourceManga, repository, decodeWidth, decodeHeight,
+                    onColor = { pigment = it }, onReady = {}, sourceIdentity = identity, animateDecode = false)
+            }
+        }
+        item.manga == null && !item.artworkUrl.isNullOrBlank() -> {
+            val routed = artworkRequest(item)
+            val request = remember(routed, decodeWidth, decodeHeight) {
+                routed?.newBuilder()?.size(decodeWidth, decodeHeight)?.softwareBitmap()?.crossfade(0)?.build()
+            }
+            request?.let {
+                key(item.key, it) {
+                    var decoded by remember { mutableStateOf<CoilImage?>(null) }
+                    val painter = rememberAsyncImagePainter(it, contentScale = ContentScale.Fit,
+                        onSuccess = { result -> decoded = result.result.image }, onError = { decoded = null })
+                    LaunchedEffect(paletteKey, decoded, opaqueControls) {
+                        val pixels = decoded ?: return@LaunchedEffect
+                        if (!opaqueControls) pigment = withContext(Dispatchers.Default) {
+                            FeaturedCoverColors.extract(paletteKey, pixels)
+                        }
+                    }
+                    FeaturedArtwork(painter, decoded != null)
+                }
+            }
+        }
+        else -> null
     }
-    var ratio by remember(item.key, item.artworkUrl, request) { mutableStateOf(0f) }
-    var failed by remember(item.key, item.artworkUrl, request) { mutableStateOf(false) }
-    val externalPainter = if (request != null) key(item.key, item.artworkUrl, request) {
-        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { success ->
-            val image = success.result.image
-            ratio = if (image.width > 0 && image.height > 0) image.width.toFloat() / image.height else 0f
-            failed = false
-        }, onError = {
-            ratio = 0f
-            failed = true
-        })
-    } else null
-    val showArtwork = sourceManga != null || externalPainter != null && !failed
-    val coverTint = sourceManga?.coverUrl?.let(FeaturedCoverColors::get)
-    val fieldColor = if (access.increaseContrast || access.reduceTransparency || coverTint == null) HomeNight
-        else lerp(HomeNight, coverTint, .23f)
-    val field by animateColorAsState(fieldColor,
+    val painter = artwork?.takeIf { it.ready }?.painter
+    val intrinsic = painter?.intrinsicSize
+    val ratio = if (intrinsic != null && intrinsic.isSpecified && intrinsic.width > 0f && intrinsic.height > 0f &&
+        intrinsic.width.isFinite() && intrinsic.height.isFinite()) intrinsic.width / intrinsic.height else 0f
+    val poster = painter?.takeIf { ratio > 0f }
+    val arrival by animateFloatAsState(
+        if (poster != null) 1f else 0f,
+        if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+        label = "kayo-home-artwork",
+    )
+    val tint by animateColorAsState(
+        if (opaqueControls) HomeNight else pigment?.let { lerp(HomeNight, it, .46f) } ?: HomeNight,
         if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(), label = "kayo-home-field")
+    val backdrop = rememberHazeState()
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(field)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(HomeNight)) {
         val scale = density.fontScale.coerceAtLeast(1f)
         val short = maxHeight < 418.dp
         val horizontal = if (maxWidth >= 880.dp) 42.dp else if (maxWidth >= 600.dp) 26.dp else 18.dp
+        val inset = screenFitContentInsets()
+        val top = with(density) { inset.getTop(this).toDp() }
+        val bottom = with(density) { inset.getBottom(this).toDp() }
+        val foot = if (short) 10.dp else 28.dp
+        val captionRoom = maxHeight - topChromeHeight - top - bottom - foot - 4.dp
+        val compact = landscape && captionRoom < 115.dp * scale
+        val fullScene = landscape && ratio >= 1.40f && ratio / (maxWidth / maxHeight.coerceAtLeast(1.dp)) in .72f..1.35f
         val titleSize = when {
+            compact -> 22.sp
             !landscape && short -> 23.sp
-            maxHeight < 280.dp -> 26.sp
             landscape && short -> 32.sp
             maxWidth >= 940.dp -> 48.sp
             maxWidth >= 600.dp -> 36.sp
             else -> 30.sp
         }
         val detail = item.detail?.takeIf(String::isNotBlank)
-        val progressAtEnd = landscape && detail != null && item.updatedAt > 0L &&
-            item.module != KayoHomeModule.GALGAME && maxWidth >= 550.dp * scale
+        val progressAtEnd = landscape && !compact && detail != null && item.updatedAt > 0L &&
+            item.module != KayoHomeModule.GALGAME && maxWidth >= 670.dp * scale
         val progressWidth = minOf(252.dp, maxWidth * .31f)
-        val titleLines = if (landscape && maxHeight < 310.dp) 1 else 2
-        val showInlineDetail = !progressAtEnd && (!landscape || maxHeight >= 300.dp)
-        val caption: @Composable (Modifier, Boolean) -> Unit = { area, centered ->
+        val copyMaxWidth = minOf(580.dp, maxWidth * (if (fullScene) .55f else .49f))
+        val compactActionWidth = maxWidth * .46f
+        val showInlineDetail = !progressAtEnd
+        val title: @Composable (Modifier, Boolean) -> Unit = { area, centered ->
             val textAlign = if (centered) TextAlign.Center else TextAlign.Start
             Column(area, horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(if (short) 7.dp else 11.dp)) {
-                Column(
-                    horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(item.title, Modifier.semantics { heading() }, style = browseTitleStyle(titleSize, (titleSize.value * 1.16f).sp),
-                        color = HomeTitle, maxLines = titleLines,
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(item.title, Modifier.semantics { heading() },
+                        style = browseTitleStyle(titleSize, (titleSize.value * 1.15f).sp),
+                        color = HomeTitle, maxLines = if (compact) 1 else 2,
                         overflow = TextOverflow.Ellipsis, textAlign = textAlign)
-                    if (detail != null && showInlineDetail) {
-                        Text(detail, color = HomeSecondary, style = MaterialTheme.typography.bodyMedium,
+                    if (detail != null && showInlineDetail && (!compact || captionRoom >= 58.dp * scale)) {
+                        Text(detail, color = HomeTitle.copy(alpha = .87f), style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = textAlign)
                     }
+            }
+        }
+        val action: @Composable (Modifier) -> Unit = { area ->
+            Box(area) {
+                val interaction = remember { MutableInteractionSource() }
+                if (landscape && active && !opaqueControls) {
+                    LiquidGlassSurface(backdrop, Modifier.matchParentSize(), cornerRadius = 24.dp,
+                        role = GlassSurfaceRole.ARTWORK, interactionSource = interaction, elevation = 0.dp,
+                        surfaceColor = HomeTitle, contentColor = HomeNight, preferSource = true) {}
                 }
                 KayoHomeFeedbackInk(HomeNight) {
                     MotionButton(onClick = onOpen, modifier = kayoHomeFocusTarget("work:${item.key}"), enabled = active,
-                        colors = ButtonDefaults.buttonColors(containerColor = HomeTitle, contentColor = HomeNight,
+                        shape = RoundedCornerShape(24.dp), interactionSource = interaction,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (landscape && !opaqueControls) Color.Transparent else HomeTitle,
+                            contentColor = HomeNight,
                             disabledContainerColor = HomeTitle.copy(alpha = .16f), disabledContentColor = HomeSecondary),
-                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp)) {
-                        Text(item.actionLabel, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        contentPadding = PaddingValues(horizontal = if (compact) 13.dp else 18.dp, vertical = 9.dp)) {
+                        if (!compact) Icon(item.module.icon, null, Modifier.padding(end = 7.dp).size(17.dp))
+                        Text(item.actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center)
                     }
                 }
             }
         }
+        val caption: @Composable (Modifier, Boolean) -> Unit = { area, centered ->
+            Column(area, horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(if (short) 7.dp else 11.dp)) {
+                title(Modifier, centered)
+                action(Modifier)
+            }
+        }
 
         if (landscape) {
-            when {
-                sourceManga != null -> MangaCover(sourceManga, repository, Modifier.fillMaxSize(),
-                    decodeSize = IntSize(decodeWidth, decodeHeight), scale = ContentScale.Crop)
-                externalPainter != null && !failed -> Image(externalPainter, null, Modifier.fillMaxSize(),
-                    alignment = Alignment.CenterEnd, contentScale = ContentScale.Crop)
-            }
-            if (showArtwork) {
-                // The rail and caption need separate fades; the middle stays at the art's original exposure.
-                val contrast = if (access.increaseContrast) .98f else .84f
-                Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.44f)
-                    .background(Brush.verticalGradient(0f to HomeNight.copy(alpha = contrast),
-                        .60f to HomeNight.copy(alpha = .48f), 1f to Color.Transparent)))
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(.55f)
-                    .background(Brush.verticalGradient(0f to Color.Transparent,
-                        .52f to HomeNight.copy(alpha = .44f), 1f to HomeNight.copy(alpha = contrast))))
+            val scene = Modifier.matchParentSize()
+                .then(if (active && !opaqueControls) Modifier.mangaHazeSource(backdrop) else Modifier)
+                .drawWithCache {
+                    val atmosphere = Brush.radialGradient(listOf(tint, HomeNight),
+                        center = Offset(size.width * .72f, size.height * .44f),
+                        radius = (size.width * .76f).coerceAtLeast(1f))
+                    onDrawBehind { drawRect(atmosphere) }
+                }
+            Box(scene) {
+                if (poster != null) {
+                    if (fullScene) Image(poster, null, Modifier.fillMaxSize().graphicsLayer { alpha = arrival },
+                        contentScale = ContentScale.Crop, alignment = Alignment.CenterEnd)
+                    else Image(poster, null, Modifier.align(Alignment.CenterEnd)
+                        .fillMaxWidth(.62f).fillMaxHeight(if (compact) .72f else .87f)
+                        .padding(end = horizontal).graphicsLayer { alpha = arrival },
+                        contentScale = ContentScale.Fit, alignment = BiasAlignment(.48f, 0f))
+                    val contrast = if (access.increaseContrast) .98f else if (fullScene) .81f else .56f
+                    // The veils follow the controls and let the artwork keep its original exposure in the middle.
+                    Box(Modifier.matchParentSize().drawWithCache {
+                        val height = size.height.coerceAtLeast(1f)
+                        val topEnd = (top + topChromeHeight + 28.dp).toPx().coerceAtLeast(1f)
+                        val bottomStart = (height - (bottom + foot + (if (compact) 82.dp else 156.dp)).toPx())
+                            .coerceIn(0f, height - 1f)
+                        val chromeShade = Brush.verticalGradient(0f to HomeNight.copy(alpha = contrast),
+                            .55f to HomeNight.copy(alpha = contrast * .64f), 1f to Color.Transparent, endY = topEnd)
+                        val captionShade = Brush.verticalGradient(0f to Color.Transparent,
+                            1f to HomeNight.copy(alpha = contrast), startY = bottomStart, endY = height)
+                        onDrawBehind { drawRect(chromeShade); drawRect(captionShade) }
+                    })
+                }
             }
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .windowInsetsPadding(screenFitContentInsets())
-                .padding(start = horizontal, end = horizontal, top = topChromeHeight + 6.dp,
-                    bottom = if (short) 12.dp else 28.dp),
-                verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(horizontal)) {
-                Box(Modifier.weight(1f)) { caption(Modifier.widthIn(max = 580.dp), false) }
-                if (progressAtEnd && detail != null) {
-                    Column(Modifier.widthIn(max = progressWidth)
-                        .background(HomeNight.copy(alpha = if (access.reduceTransparency) 1f else .58f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("上次进度", color = HomeSecondary, style = MaterialTheme.typography.labelSmall)
-                        Text(detail, color = HomeTitle, style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
+                .windowInsetsPadding(inset)
+                .padding(start = horizontal, end = horizontal, top = topChromeHeight + 4.dp, bottom = foot),
+                verticalAlignment = if (compact) Alignment.CenterVertically else Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(horizontal)) {
+                Box(Modifier.weight(1f)) {
+                    val copyWidth = Modifier.widthIn(max = copyMaxWidth)
+                    if (compact) title(copyWidth, false) else caption(copyWidth, false)
+                }
+                if (compact) action(Modifier.widthIn(max = compactActionWidth))
+                else if (progressAtEnd && detail != null) {
+                    Text(detail, Modifier.widthIn(max = progressWidth).padding(bottom = 10.dp), color = HomeTitle,
+                        style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End)
                 }
             }
         } else {
@@ -538,17 +666,13 @@ private fun KayoHomeWork(
                     .padding(horizontal = horizontal, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (short) 6.dp else 12.dp, Alignment.CenterVertically)) {
-                    if (showArtwork) {
-                        val aspect = if (sourceManga != null || ratio == 0f) 2f / 3f else ratio
+                    if (poster != null) {
                         BoxWithConstraints(Modifier.weight(1f, fill = false).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             val height = minOf(mediaHeight, maxHeight).coerceAtLeast(1.dp)
-                            val width = minOf(maxWidth, height * aspect)
-                            val frame = Modifier.size(width = width, height = minOf(height, width / aspect))
+                            val width = minOf(maxWidth, height * ratio)
+                            val frame = Modifier.size(width = width, height = minOf(height, width / ratio))
                                 .clip(RoundedCornerShape(5.dp))
-                            when {
-                                sourceManga != null -> MangaCover(sourceManga, repository, frame, scale = ContentScale.Fit)
-                                externalPainter != null && !failed -> Image(externalPainter, null, frame, contentScale = ContentScale.Fit)
-                            }
+                            Image(poster, null, frame.graphicsLayer { alpha = arrival }, contentScale = ContentScale.Fit)
                         }
                     }
                     caption(Modifier.fillMaxWidth(), true)

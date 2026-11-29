@@ -702,10 +702,10 @@ private fun DesktopFeaturedPreview(
     }
 }
 
-private data class FeaturedArtwork(val painter: Painter, val ready: Boolean)
+internal data class FeaturedArtwork(val painter: Painter, val ready: Boolean)
 
 @Composable
-private fun rememberFeaturedArtwork(
+internal fun rememberFeaturedArtwork(
     manga: Manga, repository: MangaRepository, imageWidthPx: Int, imageHeightPx: Int,
     onColor: (Color) -> Unit, onReady: () -> Unit,
     sourceIdentity: MangaCoverIdentity? = null,

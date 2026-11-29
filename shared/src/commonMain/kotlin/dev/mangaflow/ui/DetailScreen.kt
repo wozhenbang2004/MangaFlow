@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,6 +53,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +61,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -539,11 +543,21 @@ fun DetailScreen(
         // layout as the user types. A real split-screen resize has no IME inset to add back.
         val unobscuredHeight = if (directoryKeyboard) maxOf(maxHeight,
             minOf(window.height, maxHeight + with(density) { imeBottom.toDp() })) else maxHeight
-        val stageGutter = if (desktopWidth >= 1100.dp) 28.dp else 20.dp
-        val catalogueWidth = (desktopWidth * .38f).coerceIn(324.dp, 480.dp)
+        val stageBottomInset = if (directoryKeyboard) WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+            .exclude(screenFitViewportInsets()).asPaddingValues().calculateBottomPadding() else bottomInset
+        val stageHeight = unobscuredHeight - statusInset - stageBottomInset
+        val androidLandscape = platformKind == PlatformKind.ANDROID && maxWidth > unobscuredHeight * 1.12f
+        val compactArtworkStage = androidLandscape && desktopWidth >= 600.dp && fontScale <= 1.4f &&
+            stageHeight >= 252.dp && (stageHeight < 446.dp || desktopWidth < 840.dp)
+        val stageGutter = when {
+            compactArtworkStage -> 12.dp
+            desktopWidth >= 1100.dp -> 28.dp
+            else -> 20.dp
+        }
+        val catalogueWidth = if (compactArtworkStage) (desktopWidth * .47f).coerceIn(292.dp, 440.dp)
+            else (desktopWidth * .38f).coerceIn(324.dp, 480.dp)
         val artworkWidth = desktopWidth - catalogueWidth - stageGutter * 2 - columnGap
-        val artworkStage = artworkFirst && desktopWidth >= 840.dp &&
-            unobscuredHeight - statusInset - bottomInset >= 446.dp &&
+        val artworkStage = compactArtworkStage || artworkFirst && desktopWidth >= 840.dp && stageHeight >= 446.dp &&
             (platformKind == PlatformKind.DESKTOP || maxWidth > unobscuredHeight) &&
             artworkWidth >= 390.dp * fontScale && catalogueWidth >= 306.dp * fontScale
         // Retain the restricted edition's existing desktop fallback while the
@@ -554,14 +568,15 @@ fun DetailScreen(
         val desktopHeroHeight = if (desktopDetail && desktopWidth >= 920.dp * fontScale &&
             availableHeight >= 610.dp * fontScale) (availableHeight * .31f).coerceIn(195.dp, 246.dp) else null
         val compactHero = fixedDetail || availableHeight < 600.dp
+        val shortArtworkFloor = if (androidLandscape) 286.dp else 330.dp
         val shortArtwork = artworkFirst && !fixedDetail && !directoryKeyboard &&
-            availableHeight >= 330.dp && availableHeight < 420.dp &&
+            availableHeight >= shortArtworkFloor && availableHeight < 420.dp &&
             maxWidth >= 560.dp && fontScale <= 1.65f
         val collapsedHero = !fixedDetail && availableHeight < 420.dp && !shortArtwork
         // Preserve the full-rating entry when the short hero omits its metrics or the
         // desktop fallback can scroll them away. The information sheet covers narrower widths.
-        val ratingsInToolbar = !adultProfile && !artworkStage && maxWidth >= 560.dp &&
-            (shortArtwork || collapsedHero || platformKind == PlatformKind.DESKTOP)
+        val ratingsInToolbar = !adultProfile && (compactArtworkStage || !artworkStage && maxWidth >= 560.dp &&
+            (shortArtwork || collapsedHero || platformKind == PlatformKind.DESKTOP))
         val seamHeight = if (collapsedHero) 0.dp else 6.dp
         // Safety belongs to the artwork's content, not a clipped viewport below the toolbar.
         val toolbarClearance = statusInset + 56.dp
@@ -697,16 +712,17 @@ fun DetailScreen(
                 // The catalogue is its own reading plane. No oversized glass slab sits over the cover.
                 Row(Modifier.width(desktopWidth).fillMaxHeight().align(Alignment.TopCenter)
                     .padding(start = stageGutter, end = stageGutter,
-                        top = toolbarClearance + 8.dp, bottom = bottomInset + 12.dp),
+                        top = toolbarClearance + 8.dp, bottom = if (directoryKeyboard) 0.dp else bottomInset + 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(columnGap)) {
                     Column(Modifier.weight(1f).fillMaxHeight()) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             Column(Modifier.fillMaxSize().verticalScroll(summaryScroll)
                                 .padding(start = 4.dp, end = 12.dp, bottom = 10.dp)) {
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone,
-                                    compact = false, artworkHeadroom = 0.dp, desktopSummary = true,
-                                    interactive = active,
-                                    artworkStageHeight = (availableHeight * .43f).coerceIn(148.dp, 350.dp),
+                                    compact = compactArtworkStage, artworkHeadroom = 0.dp,
+                                    desktopSummary = !compactArtworkStage, shortArtwork = compactArtworkStage,
+                                    interactive = active, artworkStageHeight = if (compactArtworkStage) null
+                                        else (availableHeight * .43f).coerceIn(148.dp, 350.dp),
                                     adultProfile = adultProfile,
                                     onPosterHeight = { posterHeightPx.intValue = it },
                                     onIntroduction = { fullIntroduction = true },

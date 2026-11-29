@@ -1472,8 +1472,8 @@ private fun MangaFlowContent(
         }
     }
     val darkSystem = isSystemInDarkTheme()
-    SystemBarAppearance(lightStatus = !darkSystem && section != Section.GALGAME,
-        lightNavigation = !darkSystem && section != Section.GALGAME,
+    val lightRootBars = !darkSystem && section != Section.GALGAME && section != Section.HOME
+    SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
     val drawerWidth by remember(window) { derivedStateOf {
@@ -1658,15 +1658,20 @@ private fun MangaFlowContent(
             }
         },
     ) {
+    val landscapeBrowseOwnsSwipes = platformKind == PlatformKind.ANDROID &&
+        window.value.width > window.value.height * 1.10f &&
+        (section == Section.HOME || section == Section.DISCOVER)
+    val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
+        section != Section.ANIME && section != Section.GALGAME && !landscapeBrowseOwnsSwipes
     ModalNavigationDrawer(
         modifier = Modifier.fillMaxSize().then(if (desktopRoot) Modifier
             else Modifier.background(MaterialTheme.colorScheme.surfaceVariant))
             .drawerTapInput(drawerTargets, canSelectDrawer,
                 { drawer.isAnimationRunning && !drawerScroll.isScrollInProgress }, selectDrawer,
                 // Material couples its scrim dismissal to horizontal gestures and only
-                // installs the native tap target after Open. Keep Anime's swipe exclusion.
+                // installs the native tap target after Open.
                 catchScrimTap = { !desktopNavigationVisible && canSelectDrawer() &&
-                    (section == Section.ANIME || section == Section.GALGAME || !drawer.isOpen) },
+                    (!drawerAcceptsSwipes || !drawer.isOpen) },
                 outsideDrawer = { point ->
                     !desktopNavigationVisible && canSelectDrawer() &&
                         drawerSheet?.takeIf { it.isAttached }?.boundsInRoot()?.contains(point) == false
@@ -1678,7 +1683,7 @@ private fun MangaFlowContent(
                         drawerAction = DrawerAction(DrawerValue.Closed)
                 }),
         drawerState = drawer,
-        gesturesEnabled = frame is Frame.Root && !desktopNavigationVisible && section != Section.ANIME && section != Section.GALGAME,
+        gesturesEnabled = drawerAcceptsSwipes,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = when {
             LocalPlatformAccessibilityPreferences.current.increaseContrast -> .32f
             darkSystem -> .20f

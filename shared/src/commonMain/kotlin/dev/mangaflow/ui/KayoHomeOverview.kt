@@ -1,6 +1,10 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -20,21 +24,26 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
@@ -66,19 +75,32 @@ internal fun KayoHomeOverview(
     }
     BoxWithConstraints(modifier.fillMaxWidth().then(if (overArtwork) Modifier else Modifier.background(HomeDock)),
         contentAlignment = if (overArtwork) Alignment.CenterStart else Alignment.Center) {
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val density = LocalDensity.current
+        val fontScale = density.fontScale.coerceAtLeast(1f)
         val showActivity = !overArtwork && maxWidth >= 900.dp * fontScale && maxHeight >= 480.dp
-        val minWidth = (if (overArtwork) 74.dp else 62.dp) * fontScale
-        val needsScroll = maxWidth < minWidth * HomeModuleOrder.size
-        val maxCellWidth = when {
-            overArtwork -> 100.dp * fontScale
-            showActivity -> 230.dp
-            else -> 146.dp
+        val widths = if (overArtwork) {
+            val measure = rememberTextMeasurer()
+            val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+            HomeModuleOrder.map { module ->
+                val textWidth = measure.measure(module.title, style, maxLines = 1).size.width
+                maxOf(48.dp, with(density) { textWidth.toDp() } + 22.dp)
+            }
+        } else {
+            val minWidth = 62.dp * fontScale
+            val maxCellWidth = if (showActivity) 230.dp else 146.dp
+            val available = maxWidth / HomeModuleOrder.size
+            val width = if (available < minWidth) minWidth else available.coerceAtMost(maxCellWidth)
+            List(HomeModuleOrder.size) { width }
         }
-        val cellWidth = if (needsScroll) minWidth else (maxWidth / HomeModuleOrder.size).coerceAtMost(maxCellWidth)
-        val row = if (needsScroll) Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()) else Modifier
-        Row(row, horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            HomeModuleOrder.forEach { module ->
+        val totalWidth = widths.fold(0.dp) { total, width -> total + width }
+        val gapCount = HomeModuleOrder.lastIndex
+        val gap = if (overArtwork) ((maxWidth - totalWidth) / gapCount).coerceIn(4.dp, 8.dp) else 0.dp
+        val scrollState = rememberScrollState()
+        val row = if (totalWidth + gap * gapCount > maxWidth) Modifier.fillMaxWidth().horizontalScroll(scrollState)
+            else Modifier
+        Row(row, horizontalArrangement = Arrangement.spacedBy(gap, Alignment.Start),
+            verticalAlignment = Alignment.CenterVertically) {
+            HomeModuleOrder.forEachIndexed { index, module ->
                 key(module) {
                     val item = latest[module]
                     val time = item?.let { point -> remember(point.updatedAt) { kayoOverviewTime(point.updatedAt) } }
@@ -88,7 +110,7 @@ internal fun KayoHomeOverview(
                         loading -> "正在读取记录"
                         else -> "暂无活动"
                     }
-                    KayoHomeModuleCell(module, caption, cellWidth, showActivity, active, overArtwork,
+                    KayoHomeModuleCell(module, caption, widths[index], showActivity, active, overArtwork,
                         isCurrentWorkModule = module == selectedModule) { onOpenModule(module) }
                 }
             }
@@ -117,15 +139,21 @@ private fun KayoHomeModuleCell(
         .motionPress(interaction, enabled = active, pressedScale = .96f)
     if (overArtwork) {
         val accessibility = LocalPlatformAccessibilityPreferences.current
+        val selection by animateFloatAsState(
+            if (isCurrentWorkModule) 1f else 0f,
+            animationSpec = if (LocalMotionEnabled.current && !accessibility.increaseContrast && !accessibility.reduceTransparency)
+                tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+            label = "kayo-home-module-selection",
+        )
+        val solid = accessibility.reduceTransparency || accessibility.increaseContrast
+        val shape = RoundedCornerShape(16.dp)
+        val fill = if (solid) HomeDock.copy(alpha = selection) else HomeOverviewInk.copy(alpha = .15f * selection)
+        val outline = HomeOverviewInk.copy(alpha = (if (accessibility.increaseContrast) .78f else .27f) * selection)
+        val ink = if (accessibility.increaseContrast) HomeOverviewInk else lerp(HomeOverviewQuiet, HomeOverviewInk, selection)
         Box(hitArea, contentAlignment = Alignment.Center) {
-            val highlighted = if (isCurrentWorkModule) {
-                val tint = if (accessibility.reduceTransparency || accessibility.increaseContrast) HomeDock
-                    else HomeOverviewInk.copy(alpha = .18f)
-                Modifier.background(tint, RoundedCornerShape(18.dp))
-            } else Modifier
-            Text(module.title, highlighted.padding(horizontal = 9.dp, vertical = 7.dp),
-                color = HomeOverviewInk, style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (isCurrentWorkModule) FontWeight.SemiBold else FontWeight.Medium,
+            Text(module.title, Modifier.background(fill, shape).border(1.dp, outline, shape)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+                color = ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     } else {
