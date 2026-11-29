@@ -51,6 +51,8 @@ import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.enhancement.animeEnhancementSessionKey
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.enhancement.engine.EngineReadiness
+import dev.mangaflow.enhancement.realtimePlaybackFrameModel
+import dev.mangaflow.enhancement.supportsRealtimePlayback
 import dev.mangaflow.enhancement.ui.EnhancementReadout
 import dev.mangaflow.enhancement.ui.EnhancementReadouts
 import dev.mangaflow.enhancement.ui.enhancementResourceReadouts
@@ -146,7 +148,7 @@ internal fun AnimeInlineVideoQuality(playback: AnimePlayerState, modifier: Modif
     AnimeQuietVideoText(caption, description, modifier, alpha = .56f, maximumLines = 1)
 }
 
-/** Desktop samples decoder input and positively identified DirectML filter output, not renderer/window pixels. */
+/** Exposes the source and the observed enhancement stage for the current playback. */
 @Composable
 internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: Modifier = Modifier) {
     val sample = playback.nativeVideoStatistics ?: return
@@ -157,9 +159,13 @@ internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: M
             !effect.renderedOriginalFallback && effect.outputWidth == it.width && effect.outputHeight == it.height &&
             monotonicTimeMillis() - sample.sampledAtMillis in 0L until 1_800L
     }?.let { videoDimensions(it.width, it.height) }
+    val shaderScale = effect.shaderScale.takeIf { playback.isPlaying && !effect.renderedOriginalFallback }
     val source = if (playback.preEnhanced) "增强文件" else "片源"
     val pictureStatus = if (playback.preEnhanced) null else when {
         output != null -> "增强输出 $output"
+        shaderScale == 4 -> "4× 双阶段着色器"
+        shaderScale == 2 -> "2× 着色器"
+        shaderScale == 1 -> "1× 修复"
         effect.mode == AnimeVideoEnhancementMode.OFF -> null
         effect.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "增强已挂载 · 等待输出确认"
         effect.phase == AnimeVideoEnhancementPhase.ACTIVE && playback.isPlaying -> "增强运行中"
@@ -176,7 +182,7 @@ internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: M
             append(output.replace("×", " 乘 "))
             append("，不是屏幕分辨率或呈现回执")
         } else if (pictureStatus != null) {
-            append("；")
+            append("。")
             append(effect.detail ?: pictureStatus)
         }
     }
@@ -228,9 +234,12 @@ internal fun AnimePlaybackStatus(
     val policy = key?.let { sessions[it]?.takeIf { value -> value.content == EnhancementContent.ANIME }?.policy }
         ?: defaults.getValue(EnhancementContent.ANIME)
     val reason = key?.let { telemetry.sessions[it]?.takeIf { value -> value.content == EnhancementContent.ANIME }?.reason }
-    val liveMotionReadiness = if (platformKind == PlatformKind.DESKTOP) inventory.engines.firstOrNull {
-        it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE
-    }?.readiness else null
+    val liveMotionReadiness = if (platformKind == PlatformKind.DESKTOP && policy.frameQuality.supportsRealtimePlayback()) {
+        inventory.engines.firstOrNull { it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE }?.let { engine ->
+            if (engine.canInstall && inventory.realtimePlaybackFrameModel(policy.frameQuality) == null)
+                EngineReadiness.NOT_INSTALLED else engine.readiness
+        }
+    } else null
     val readouts = animeEnhancementReadouts(current, metrics, policy, reason, nextPreparation,
         nextPreparationEnabled, liveMotionReadiness) +
         enhancementResourceReadouts(metrics, center.resources, observing)
@@ -375,13 +384,13 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         val viewport = playback?.playbackViewportSize?.let { dimensions(it.width, it.height) }
         val source = if (playback?.preEnhanced == true) "增强文件" else "输入"
         val value = when {
-            desktop && playback != null -> "$source ${input ?: "—"} · 滤镜 ${filtered ?: "缺测"}"
+            desktop && playback != null -> "$source ${input ?: "—"} · 渲染前 ${filtered ?: "缺测"}"
             submitted != null && playback?.preEnhanced != true -> "$source ${input ?: "—"} · 提交 $submitted"
             else -> "$source ${input ?: "—"}"
         }
         val description = if (desktop)
             "$source ${input ?: "未报告"}。滤镜输出 ${filtered ?: "未报告"}是进入渲染前的实际帧尺寸。" +
-                "视口 ${viewport ?: "未报告"}是播放器绘制区域，包含黑边。着色器增强后的画面尺寸未单独报告。"
+                "视口 ${viewport ?: "未报告"}是播放器绘制区域，包含黑边。"
         else "视频输入尺寸 ${input ?: "无观测"}，已提交增强帧尺寸 ${submitted ?: "无观测"}。提交尺寸与屏幕呈现分开计量。"
         add(EnhancementReadout(EnhancementMetric.DIMENSIONS, value, description))
     }

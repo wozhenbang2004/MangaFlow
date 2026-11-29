@@ -252,12 +252,16 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
         it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
     val desktopRife = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE }
     val missingDesktopRuntime = desktopRife?.canInstall == true
+    val realtimeModel = inventory.realtimePlaybackFrameModel(policy.frameQuality)
     EnhancementQuiet(when {
         policy.frameMode == FrameMode.ORIGINAL -> "按文件原始帧率播放。"
-        missingDesktopRuntime -> "当前补帧目标已保留，实时补帧需要安装 RIFE 组件。"
+        missingDesktopRuntime && policy.frameQuality.supportsRealtimePlayback() && realtimeModel == null ->
+            "当前档位的实时补帧模型尚未就绪，目标已保留。"
         ready.isEmpty() -> "补帧组件尚未就绪，目标已保留。"
         ready.none { it.realtime && it.videoOutput == null } -> "当前支持离线补帧，可从离线任务打开处理后的版本。"
-        policy.frameQuality != FrameQuality.BALANCED -> "实时补帧仅在均衡档开启；当前所选质量用于离线处理。"
+        !policy.frameQuality.supportsRealtimePlayback() -> if (platformKind == PlatformKind.DESKTOP)
+            "轻量和均衡档可实时补帧，当前档位用于离线处理。"
+            else "实时补帧仅在均衡档开启；当前所选质量用于离线处理。"
         !policy.realtimeInterpolationEnabled -> "播放时补帧已关闭，目标帧率保留。"
         policy.frameMode == FrameMode.AUTO -> "按屏幕刷新率与片源帧率选择目标。"
         else -> "目标已保存，当前输出帧率可在观看时显示。"
@@ -275,7 +279,7 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     if (desktopRife != null && (desktopRife.canInstall || pending?.stage == EngineStage.COMPLETE)) {
         if (desktopRife.canInstall) {
             val size = desktopRife.downloadBytes?.takeIf { it > 0L }?.let { "待下载 ${enhancementBytes(it)}" }
-            EnhancementQuiet(listOfNotNull("自动准备 RIFE v4.22 与所需播放内核", size).joinToString(" · "))
+            EnhancementQuiet(listOfNotNull("自动准备 RIFE v4.22、Lite 与播放内核", size).joinToString(" · "))
         }
         EnhancementEngineInstall(desktopRife, pending, "安装实时补帧组件") { onInstallEngine(desktopRife.id) }
     }
@@ -289,7 +293,9 @@ internal fun EnhancementFrameOptions(policy: EnhancementPolicy, onChange: (Enhan
     Text("插帧质量", style = MaterialTheme.typography.titleSmall)
     EnhancementChoices(FrameQuality.entries, policy.frameQuality, label = { it.label },
         onSelect = { onChange(policy.copy(frameQuality = it)) }, description = "插帧质量", columns = 4)
-    EnhancementQuiet("只有均衡档可开启实时补帧；其他档位用于兼容的离线处理。")
+    EnhancementQuiet(if (platformKind == PlatformKind.DESKTOP)
+        "轻量档使用 RIFE v4.22 Lite，支持 720p 以内与最高 2× 帧率。均衡档使用完整模型。"
+        else "只有均衡档可开启实时补帧；其他档位用于兼容的离线处理。")
     Spacer(Modifier.height(12.dp))
     EnhancementValue("切镜保护", "始终启用")
     EnhancementQuiet("识别场景切换，避免在不同镜头之间生成过渡画面。")
@@ -349,10 +355,8 @@ internal fun EnhancementPreparation(content: EnhancementContent, policy: Enhance
             inventory.engines.any { it.id == model.engineId &&
                 it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
     }
-    val frameEngine = if (platformKind == PlatformKind.ANDROID) EnhancementEngineIds.ANDROID_RIFE_VULKAN
-        else EnhancementEngineIds.DESKTOP_REALTIME_RIFE
     val realtimeFrames = policy.realtimeInterpolationEnabled && policy.frameMode != FrameMode.ORIGINAL &&
-        policy.frameQuality == FrameQuality.BALANCED && inventory.readyRealtimeFrameModel(frameEngine) != null &&
+        inventory.realtimePlaybackFrameModel(policy.frameQuality) != null &&
         (policy.frameMode != FrameMode.CUSTOM || policy.customFps in 1..(if (platformKind == PlatformKind.ANDROID) 120 else 240))
     val androidRealtimeModel = platformKind == PlatformKind.ANDROID && compatible &&
         (policy.modelId != null || policy.tier in setOf(QualityTier.FINE, QualityTier.ULTRA))
@@ -363,11 +367,11 @@ internal fun EnhancementPreparation(content: EnhancementContent, policy: Enhance
             "animejanai-live:balanced" else "artcnn:C4F32"
         else -> null
     }
-    val desktopRealtimeModel = platformKind == PlatformKind.DESKTOP && policy.scale in 1..2 &&
-        inventory.models.any { model ->
-            model.engineId in setOf(EnhancementEngineIds.DESKTOP_ARTCNN, EnhancementEngineIds.DESKTOP_REALTIME) &&
-                model.nativeScale == policy.scale && model.id == desktopRealtimeModelId
-        }
+    val desktopRealtimeModel = platformKind == PlatformKind.DESKTOP && inventory.models.any { model ->
+        model.engineId in setOf(EnhancementEngineIds.DESKTOP_ARTCNN, EnhancementEngineIds.DESKTOP_REALTIME,
+            EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE) &&
+            model.nativeScale == policy.scale && model.id == desktopRealtimeModelId
+    }
     val realtimeModel = androidRealtimeModel || desktopRealtimeModel
     val lightRealtimeOnly = policy.tier == QualityTier.LIGHT && policy.modelId == null
     val canPrepare = compatible && policy.tier != QualityTier.ORIGINAL && !lightRealtimeOnly &&

@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.player
 
 import dev.mangaflow.enhancement.engine.EngineModel
+import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
@@ -44,6 +45,7 @@ internal class DesktopAnimeVideoEnhancement(
         val model: EngineModel?,
         val enhanceAtNativeSize: Boolean,
     ) {
+        val cascade = model?.engineId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE
         val anime4kSize = when {
             model != null && Anime4KOptionalModels.supports(model.engineId) ->
                 model.title.substringAfter(' ').substringBefore('/')
@@ -55,6 +57,7 @@ internal class DesktopAnimeVideoEnhancement(
         val label = listOfNotNull(modelName, "${scale}×").joinToString(" ")
 
         fun lowerCost(allowLightFallback: Boolean): ShaderProfile? = when {
+            cascade -> ShaderProfile(AnimeVideoEnhancementMode.QUALITY, 2, null, enhanceAtNativeSize = true)
             !enhanceAtNativeSize || scale != 2 || anime4kSize == null -> null
             allowLightFallback && mode == AnimeVideoEnhancementMode.QUALITY && model == null ->
                 copy(mode = AnimeVideoEnhancementMode.FAST)
@@ -183,6 +186,8 @@ internal class DesktopAnimeVideoEnhancement(
                         output.isNullOrBlank() -> AnimeVideoEnhancementPhase.WAITING to "等待视频渲染表面"
                         output != "libmpv" -> AnimeVideoEnhancementPhase.UNAVAILABLE to
                             "当前渲染内核不支持这组增强配置，保持原始画质"
+                        profile.cascade && !DesktopAnime4KShaderStore.cascadeSupportsSource(width, height) ->
+                            AnimeVideoEnhancementPhase.UNAVAILABLE to "双阶段 4× 支持 720p 及以下的 SDR 片源，当前播放原画"
                         else -> null
                     }
                     if (unavailable != null) {
@@ -214,18 +219,19 @@ internal class DesktopAnimeVideoEnhancement(
                         val frames = playback.frameMetrics
                         val sampledAt = playback.nativeVideoStatistics?.sampledAtMillis
                         val drops = frames?.recentOutputDroppedFrames
-                        val outputOverBudget = enhanceAtNativeSize && renderingActive.value &&
+                        val outputOverBudget = (profile.enhanceAtNativeSize || profile.cascade) && renderingActive.value &&
                             frames != null && sampledAt != null && drops != null &&
                             frames.windowDurationMs >= 3_000L && now - sampledAt in 0L..1_800L &&
                             sampledAt - settledAt >= frames.windowDurationMs &&
                             drops * 1_000L >= frames.windowDurationMs * 4L
                         val frameTime = observed.videoPts
                         val sourceFps = observed.sourceFps
-                        if (sample == null) budgetOverruns = 0
+                        val shaderNanos = sample?.nanos
+                        if (shaderNanos == null) budgetOverruns = 0
                         else if (now >= settledAt && frameTime != null && frameTime != lastSampleTime &&
                             sourceFps != null) {
                             lastSampleTime = frameTime
-                            budgetOverruns = if (sample.nanos > 1_000_000_000.0 / sourceFps * .85) budgetOverruns + 1 else 0
+                            budgetOverruns = if (shaderNanos > 1_000_000_000.0 / sourceFps * .85) budgetOverruns + 1 else 0
                         }
                         val overBudget = when {
                             outputOverBudget -> "播放持续丢帧"
@@ -262,16 +268,18 @@ internal class DesktopAnimeVideoEnhancement(
                                 detail, width, height)
                                 .copy(modelName = profile.modelName))
                         } else {
+                            val confirmedScale = minOf(profile.scale, sample.scale)
                             val effect = when {
-                                profile.anime4kSize == null -> "ArtCNN 2× 亮度超分"
+                                confirmedScale == 4 -> "${profile.modelName} 4× 放大 · M 与 S 均已执行"
+                                confirmedScale == 2 && profile.cascade -> "${profile.modelName} 2× 放大 · 已确认一段"
+                                confirmedScale == 2 -> "${profile.modelName} 2× 放大"
                                 profile.scale == 1 -> "${profile.modelName} 1× 修复"
-                                sample.upscaled -> "${profile.modelName} 2× 放大"
-                                else -> "${profile.modelName} 修复运行 · 当前画面尺寸未触发放大"
+                                else -> "${profile.modelName} 1× 修复 · 当前帧未观测到 2× 放大"
                             }
-                            val detail = "$effect · ${(sample.nanos / 10_000L) / 100.0} ms"
+                            val detail = shaderNanos?.let { "$effect · ${(it / 10_000L) / 100.0} ms" } ?: effect
                             update(generation, state(mode, AnimeVideoEnhancementPhase.ACTIVE,
                                 fallbackReason?.let { "$it，已降档 · $detail" } ?: detail, width, height)
-                                .copy(modelName = profile.modelName))
+                                .copy(modelName = profile.modelName, shaderScale = confirmedScale))
                         }
                     }
                     // Keep HDR / video-track changes gated without replacing the
@@ -314,7 +322,7 @@ internal class DesktopAnimeVideoEnhancement(
     private fun positiveDimension(handle: MPVHandle, property: String): Int? =
         handle.getPropertyLongOrNull(property)?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
 
-    private data class ShaderPasses(val nanos: Long, val upscaled: Boolean)
+    private data class ShaderPasses(val nanos: Long?, val scale: Int)
 
     private data class Observation(
         val width: Int?, val height: Int?, val gamma: String?, val output: String?,
@@ -331,15 +339,18 @@ internal class DesktopAnimeVideoEnhancement(
         val passes = if (width != null && height != null &&
             gamma in SDR_TRANSFERS && output == "libmpv" && !shaderList.isNullOrBlank()) {
             val fresh = readFreshPasses(handle)
-            if (anime4kSize != null) readAnime4KPasses(fresh, anime4kSize)
-            else model?.let { readArtCnnPasses(fresh, it.title)?.let { nanos -> ShaderPasses(nanos, upscaled = true) } }
+            when {
+                model?.engineId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE -> readCascadePasses(fresh)
+                anime4kSize != null -> readAnime4KPasses(fresh, anime4kSize)
+                else -> model?.let { readArtCnnPasses(fresh, it.title) }
+            }
         } else null
         return Observation(width, height, gamma, output, shaderList, passes,
             if (passes != null) handle.getPropertyDoubleOrNull("time-pos")?.takeIf(Double::isFinite) else null,
             if (passes != null) handle.getPropertyDoubleOrNull("container-fps")?.takeIf { it.isFinite() && it > 0 } else null)
     }
 
-    private data class RenderPass(val description: String, val nanos: Long)
+    private data class RenderPass(val description: String, val nanos: Long?)
 
     /** Mediamp reads raw string properties. mpv serializes this node as JSON and rejects scalar subkeys. */
     private fun readFreshPasses(handle: MPVHandle): List<RenderPass> {
@@ -350,33 +361,54 @@ internal class DesktopAnimeVideoEnhancement(
             val pass = element as? JsonObject ?: return@mapNotNull null
             val description = (pass["desc"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
             val nanos = (pass["last"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 1..1_000_000_000 }
-                ?: return@mapNotNull null
             RenderPass(description, nanos)
         }
     }
 
-    private fun readArtCnnPasses(passes: List<RenderPass>, name: String): Long? {
-        val timings = linkedMapOf<String, Long>()
+    private fun readArtCnnPasses(passes: List<RenderPass>, name: String): ShaderPasses? {
+        val timings = linkedMapOf<String, Long?>()
         for ((desc, nanos) in passes) {
             val start = desc.indexOf("$name (")
             if (start < 0) continue
             val pass = desc.substring(start + name.length + 2).substringBefore(')')
             timings[pass] = nanos
         }
-        return timings.values.sum().takeIf { timings.size == 8 && "Depth-To-Space" in timings }
+        if (timings.size != 8 || "Depth-To-Space" !in timings) return null
+        return ShaderPasses(timings.values.sumWhenTimed(), scale = 2)
+    }
+
+    private fun readCascadePasses(passes: List<RenderPass>): ShaderPasses? {
+        val medium = DesktopAnime4KShaderStore.CASCADE_MEDIUM_PASS
+        val small = DesktopAnime4KShaderStore.CASCADE_SMALL_PASS
+        val cascadePasses = passes.filter { medium in it.description || small in it.description }
+        val stages = cascadePasses.filter { it.description.contains("Depth-to-Space", ignoreCase = true) }
+        val mediumExecuted = stages.any { "$medium Anime4K-v3.2-Upscale-CNN-x2-(M)-Depth-to-Space" in it.description }
+        val smallExecuted = stages.any { "$small Anime4K-v3.2-Upscale-CNN-x2-(S)-Depth-to-Space" in it.description }
+        val scale = when {
+            mediumExecuted && smallExecuted -> 4
+            mediumExecuted || smallExecuted -> 2
+            else -> return null
+        }
+        return ShaderPasses(cascadePasses.map { it.nanos }.sumWhenTimed(), scale)
     }
 
     private fun readAnime4KPasses(passes: List<RenderPass>, size: String): ShaderPasses? {
-        var elapsed = 0L
-        var restores = false
-        var upscales = false
-        for ((description, time) in passes) {
-            if ("Anime4K" !in description || "($size)" !in description) continue
-            elapsed += time
-            restores = restores || "Restore-CNN" in description
-            upscales = upscales || "Upscale-CNN" in description
+        val modelPasses = passes.filter {
+            "Anime4K" in it.description && "($size)" in it.description &&
+                ("Restore-CNN" in it.description || "Upscale-CNN" in it.description)
         }
-        return ShaderPasses(elapsed, upscaled = upscales).takeIf { restores || upscales }
+        val restores = modelPasses.any { "Restore-CNN" in it.description }
+        val upscales = modelPasses.any {
+            "Upscale-CNN" in it.description && it.description.contains("Depth-to-Space", ignoreCase = true)
+        }
+        return if (restores || upscales) ShaderPasses(modelPasses.map { it.nanos }.sumWhenTimed(),
+            scale = if (upscales) 2 else 1) else null
+    }
+
+    private fun Collection<Long?>.sumWhenTimed(): Long? {
+        var total = 0L
+        for (nanos in this) total += nanos ?: return null
+        return total
     }
 
     private fun state(
@@ -386,8 +418,6 @@ internal class DesktopAnimeVideoEnhancement(
         width: Int? = null,
         height: Int? = null,
     ) = AnimeVideoEnhancementState(mode, phase, detail, width, height)
-    // video-out-params describes the decoded/filter size, not the render target.
-    // Leave output dimensions unknown rather than presenting the input as 4K.
 
     private companion object {
         const val SHADER_SETTLE_MS = 1_500L

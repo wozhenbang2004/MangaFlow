@@ -1,6 +1,7 @@
 package dev.mangaflow.enhancement.engine
 
 import dev.mangaflow.APP_DISPLAY_NAME
+import dev.mangaflow.anime.player.DesktopAnime4KShaderStore
 
 import dev.mangaflow.platform.PlatformContext
 import com.luciad.imageio.webp.WebPReadParam
@@ -32,8 +33,8 @@ private class DesktopEnhancementEngine(context: PlatformContext) : EnhancementEn
 
     override suspend fun inspect(): EngineInventory = withContext(Dispatchers.IO) {
         val liveModels = if (windows) animeJaNai.models(inventoryDigests::digest) else emptyList()
-        val models = installedModels() + DesktopArtCnn.models.takeIf { windows }.orEmpty() +
-            liveModels + anime4kVariants.installed()
+        val desktopShaders = if (windows) DesktopArtCnn.models + DesktopAnime4KShaderStore.cascadeModel else emptyList()
+        val models = installedModels() + desktopShaders + liveModels + anime4kVariants.installed()
         val frameModels = installedFrameModels(runtime.folder(DesktopEnginePackages.video), inventoryDigests::digest) +
             if (windows) animeJaNai.frames(inventoryDigests::digest) else emptyList()
         fun descriptor(pack: DesktopEnginePackage, title: String, video: Boolean): EngineDescriptor {
@@ -71,7 +72,8 @@ private class DesktopEnhancementEngine(context: PlatformContext) : EnhancementEn
                 setOf(2), setOf(EngineContent.VIDEO), realtime = true),
             animeJaNai.runtimeDescriptor(windows, liveModels),
             animeJaNai.frameDescriptor(windows, liveModels.isNotEmpty(), frameModels),
-        ) + anime4kEngineDescriptors() + anime4kVariants.descriptors(),
+        ) + anime4kEngineDescriptors() + anime4kVariants.descriptors() +
+            (if (windows) listOf(DesktopAnime4KShaderStore.cascadeDescriptor) else emptyList()),
             models, models.sumOf { it.bytes } + frameModels.sumOf { it.bytes }, directoryBytes(root), frameModels)
     }
 

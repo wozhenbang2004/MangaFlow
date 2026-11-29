@@ -266,9 +266,16 @@ private fun AnimeEnhancementStatus(
                 if (desktop) {
                     val filtered = native?.filterOutputSize?.let { dimensions(it.width, it.height) }
                     val viewport = playback?.playbackViewportSize?.takeIf { hasSession }?.let { dimensions(it.width, it.height) }
-                    AnimeMetricRow("滤镜输出尺寸", filtered ?: "未报告")
+                    AnimeMetricRow("渲染前尺寸", filtered ?: "未报告")
+                    if (playing && playback?.preEnhanced != true) effect?.shaderScale?.let { scale ->
+                        AnimeMetricRow("画质着色器", when (scale) {
+                            4 -> "4× 双阶段放大"
+                            2 -> "2× 放大"
+                            else -> "1× 修复"
+                        })
+                    }
                     AnimeMetricRow("播放视口尺寸", viewport ?: "未测得")
-                    if (hasSession) EnhancementQuiet("滤镜输出取自内核交给渲染器的帧。视口是含黑边的绘制区域。Anime4K／ArtCNN 的内部着色器尺寸未单独报告。")
+                    if (hasSession) EnhancementQuiet("渲染前尺寸来自内核交给渲染器的帧。超分在渲染器内处理，随后按视口缩放。视口包含黑边。")
                 }
                 if (playback?.preEnhanced != true && (!desktop || submittedSize != null))
                     AnimeMetricRow("已提交帧尺寸", submittedSize ?: "—")

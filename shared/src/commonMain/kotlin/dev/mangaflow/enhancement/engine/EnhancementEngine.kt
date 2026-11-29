@@ -46,6 +46,12 @@ data class EngineModel(
     val inputType: String = "NCHW_RGB_FLOAT",
 )
 
+/** The engine owns installation, while each verified file retains a distinct model identity. */
+internal object DesktopRealtimeRifeModels {
+    const val FULL_ID = "animejanai-live:rife-v4.22"
+    const val LITE_ID = "animejanai-live:rife-v4.22-lite"
+}
+
 data class EngineInventory(
     val engines: List<EngineDescriptor>,
     val models: List<EngineModel> = emptyList(),
@@ -53,10 +59,10 @@ data class EngineInventory(
     val runtimeBytes: Long = 0,
     val frameModels: List<EngineModel> = emptyList(),
 ) {
-    fun readyRealtimeFrameModel(engineId: String?): EngineModel? {
+    fun readyRealtimeFrameModel(engineId: String?, modelId: String? = null): EngineModel? {
         if (engines.none { it.id == engineId && it.realtime &&
                 (it.readiness == EngineReadiness.READY_FOR_TRIAL || it.readiness == EngineReadiness.BUILT_IN) }) return null
-        return frameModels.firstOrNull { it.engineId == engineId }
+        return frameModels.firstOrNull { it.engineId == engineId && (modelId == null || it.id == modelId) }
     }
 }
 
@@ -190,6 +196,7 @@ object EnhancementEngineIds {
     const val DESKTOP_REALTIME = "animejanai-realtime"
     const val DESKTOP_REALTIME_RIFE = "animejanai-realtime-rife"
     const val DESKTOP_ARTCNN = "artcnn-glsl"
+    const val DESKTOP_ANIME4K_CASCADE = "anime4k-desktop-cascade"
     const val ANIME4K_SMALL = "anime4k-small"
     const val ANIME4K_MEDIUM = "anime4k-medium"
 }

@@ -7130,9 +7130,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         videoEnhancement = if (realtimeEnabled) selected.mode else AnimeVideoEnhancementMode.OFF,
         enhancementScale = if (realtimeEnabled) selected.scale else 1,
         enhancementModel = selected.model.takeIf { realtimeEnabled },
-        // Auto chooses the model, while the saved 2× setting still requests upscaling.
+        // The saved scale can request a desktop shader even when the window is smaller.
         enhanceAtNativeSize = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
-            selected.mode != AnimeVideoEnhancementMode.OFF && selected.scale == 2,
+            selected.mode != AnimeVideoEnhancementMode.OFF &&
+            (selected.scale == 2 || selected.model?.engineId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE),
          allowLightAnime4kFallback = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
              selected.mode == AnimeVideoEnhancementMode.QUALITY && selected.scale == 2 && !(autoModelSelected && policy.locked),
         preparedVideoModel = prepared,
@@ -7147,6 +7148,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun preferredRealtimeModel(policy: EnhancementPolicy, snapshot: AnimePlayerState?): EngineModel? {
         val inventory = enhancementCenter.inventory.value.models
+        if (platformKind == PlatformKind.DESKTOP && policy.modelId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE) {
+            return inventory.firstOrNull {
+                it.id == policy.modelId && it.engineId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE &&
+                    it.nativeScale == policy.scale
+            }
+        }
         if (platformKind in setOf(PlatformKind.ANDROID, PlatformKind.DESKTOP) && policy.scale in 1..2) {
             inventory.firstOrNull {
                 it.id == policy.modelId && dev.mangaflow.anime.player.Anime4KOptionalModels.supports(it.engineId)
@@ -7180,14 +7187,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun preferredRealtimeFrames(policy: EnhancementPolicy): dev.mangaflow.anime.player.AnimeRealtimeFrameRequest? {
         if (!policy.realtimeInterpolationEnabled ||
-            policy.frameMode == dev.mangaflow.enhancement.FrameMode.ORIGINAL ||
-            policy.frameQuality != dev.mangaflow.enhancement.FrameQuality.BALANCED) return null
-        val engineId = when (platformKind) {
-            PlatformKind.DESKTOP -> EnhancementEngineIds.DESKTOP_REALTIME_RIFE
-            PlatformKind.ANDROID -> EnhancementEngineIds.ANDROID_RIFE_VULKAN
-            else -> return null
-        }
-        val model = enhancementCenter.inventory.value.readyRealtimeFrameModel(engineId) ?: return null
+            policy.frameMode == dev.mangaflow.enhancement.FrameMode.ORIGINAL) return null
+        val model = enhancementCenter.inventory.value.realtimePlaybackFrameModel(policy.frameQuality) ?: return null
         val target = when (policy.frameMode) {
             dev.mangaflow.enhancement.FrameMode.FPS60 -> 60.0
             dev.mangaflow.enhancement.FrameMode.FPS120 -> 120.0

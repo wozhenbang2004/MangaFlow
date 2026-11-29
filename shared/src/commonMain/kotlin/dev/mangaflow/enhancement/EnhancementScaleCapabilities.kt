@@ -1,14 +1,30 @@
 package dev.mangaflow.enhancement
 
 import dev.mangaflow.anime.player.Anime4KOptionalModels
+import dev.mangaflow.enhancement.engine.DesktopRealtimeRifeModels
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.enhancement.engine.EngineContent
 import dev.mangaflow.enhancement.engine.EngineDescriptor
 import dev.mangaflow.enhancement.engine.EngineInventory
+import dev.mangaflow.enhancement.engine.EngineModel
 import dev.mangaflow.enhancement.engine.EngineReadiness
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import kotlin.math.abs
+
+internal fun FrameQuality.supportsRealtimePlayback(): Boolean = when (platformKind) {
+    PlatformKind.DESKTOP -> this == FrameQuality.LIGHT || this == FrameQuality.BALANCED
+    PlatformKind.ANDROID -> this == FrameQuality.BALANCED
+    else -> false
+}
+
+internal fun EngineInventory.realtimePlaybackFrameModel(quality: FrameQuality): EngineModel? {
+    if (!quality.supportsRealtimePlayback()) return null
+    return if (platformKind == PlatformKind.DESKTOP) {
+        val modelId = if (quality == FrameQuality.LIGHT) DesktopRealtimeRifeModels.LITE_ID else DesktopRealtimeRifeModels.FULL_ID
+        readyRealtimeFrameModel(EnhancementEngineIds.DESKTOP_REALTIME_RIFE, modelId)
+    } else readyRealtimeFrameModel(EnhancementEngineIds.ANDROID_RIFE_VULKAN)
+}
 
 /** Installed picture capabilities, not desired settings or a claim of measured device performance. */
 internal fun enhancementOutputScales(content: EnhancementContent, policy: EnhancementPolicy,
@@ -98,15 +114,10 @@ internal fun enhancementOutputScales(content: EnhancementContent, policy: Enhanc
     // These are the existing automatic preparation routes. Interpolation-only descriptors and
     // frame weights never contribute a picture scale, even when their runtime reports ready.
     val offlineAutomatic = tier in setOf(QualityTier.AUTO, QualityTier.BALANCED)
-    val frameEngine = when (platformKind) {
-        PlatformKind.ANDROID -> EnhancementEngineIds.ANDROID_RIFE_VULKAN
-        PlatformKind.DESKTOP -> EnhancementEngineIds.DESKTOP_REALTIME_RIFE
-        else -> null
-    }
     val realtimeFramesSelected = policy.realtimeInterpolationEnabled &&
-        policy.frameMode != FrameMode.ORIGINAL && policy.frameQuality == FrameQuality.BALANCED &&
+        policy.frameMode != FrameMode.ORIGINAL &&
         (policy.frameMode != FrameMode.CUSTOM || policy.customFps in 1..(if (platformKind == PlatformKind.ANDROID) 120 else 240)) &&
-        inventory.readyRealtimeFrameModel(frameEngine) != null
+        inventory.realtimePlaybackFrameModel(policy.frameQuality) != null
     val onlineAutomatic = tier in setOf(QualityTier.AUTO, QualityTier.BALANCED, QualityTier.FINE, QualityTier.ULTRA) &&
         policy.realtimeEnhancementEnabled && PreparationMode.SMART in policy.preparation && !realtimeFramesSelected
     val onlineEngines = when (platformKind) {

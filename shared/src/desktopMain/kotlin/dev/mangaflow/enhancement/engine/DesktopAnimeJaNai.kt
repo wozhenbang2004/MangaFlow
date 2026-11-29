@@ -33,14 +33,14 @@ internal class DesktopAnimeJaNai(private val root: File) {
         }
     }
 
-    private fun installedRife(digest: (File) -> String = ::engineSha256) =
-        listOf(rife, previousRife).firstOrNull { available(it, rifeFiles, digest) }
+    private fun installedRife(weight: RifeWeight, digest: (File) -> String = ::engineSha256): File? =
+        listOf(rife, previousRife).firstOrNull { available(it, mapOf(weight.path to weight.sha256), digest) }
 
-    fun frames(digest: (File) -> String): List<EngineModel> {
-        val weight = installedRife(digest)?.resolve(rifeWeight.path) ?: return emptyList()
-        return listOf(EngineModel(RIFE_ID, EnhancementEngineIds.DESKTOP_REALTIME_RIFE, rifeWeight.title,
-            weight.absolutePath, rifeWeight.sha256, 1, setOf(EngineContent.VIDEO),
-            "上游 RIFE 权重许可", VERSION, weight.length()))
+    fun frames(digest: (File) -> String): List<EngineModel> = rifeWeights.mapNotNull { (id, weight) ->
+        val file = installedRife(weight, digest)?.resolve(weight.path) ?: return@mapNotNull null
+        EngineModel(id, EnhancementEngineIds.DESKTOP_REALTIME_RIFE, weight.title,
+            file.absolutePath, weight.sha256, 1, setOf(EngineContent.VIDEO),
+            "上游 RIFE 权重许可", VERSION, file.length())
     }
 
     fun runtimeDescriptor(supported: Boolean, models: List<EngineModel>): EngineDescriptor {
@@ -60,47 +60,52 @@ internal class DesktopAnimeJaNai(private val root: File) {
     }
 
     fun frameDescriptor(supported: Boolean, hostInstalled: Boolean, frameModels: List<EngineModel>): EngineDescriptor {
-        val weightInstalled = frameModels.any { it.id == RIFE_ID }
-        val reusable = frameModels.any {
-            it.engineId == EnhancementEngineIds.VIDEOJANAI && it.sha256 == rifeWeight.sha256 &&
-                File(it.path).name == File(rifeWeight.path).name
-        }
+        val missing = rifeWeights.filterKeys { id -> frameModels.none { it.id == id } }
+        val needsPack = missing.values.any { weight -> frameModels.none {
+            it.engineId == EnhancementEngineIds.VIDEOJANAI && it.sha256 == weight.sha256 &&
+                File(it.path).name == File(weight.path).name
+        } }
         return EngineDescriptor(
-            EnhancementEngineIds.DESKTOP_REALTIME_RIFE, "RIFE v4.22 实时补帧 · DirectML", VERSION,
-            "上游 RIFE 权重许可", SOURCE, readiness(supported, hostInstalled && weightInstalled),
+            EnhancementEngineIds.DESKTOP_REALTIME_RIFE, "RIFE v4.22 / Lite 实时补帧 · DirectML", VERSION,
+            "上游 RIFE 权重许可", SOURCE, readiness(supported, hostInstalled && missing.size < rifeWeights.size),
             when {
-                weightInstalled && !hostInstalled -> "已找到校验通过的 RIFE 权重，只需准备播放内核。"
-                !weightInstalled && reusable -> "可复用离线组件中校验通过的 RIFE 权重。首次启用后重新打开应用。"
-                else -> "实时均衡补帧使用 AnimeJaNai 播放内核。首次启用组件后重新打开应用。"
+                !hostInstalled -> "首次安装播放内核后需重新打开应用。"
+                missing.isNotEmpty() -> "可补齐剩余的补帧模型，已就绪的档位仍可使用。"
+                else -> "轻量档使用 RIFE v4.22 Lite，支持 720p 以内与最高 2× 帧率。均衡档使用完整模型。"
             },
-            setOf(1), setOf(EngineContent.VIDEO), canInstall = supported && (!hostInstalled || !weightInstalled),
+            setOf(1), setOf(EngineContent.VIDEO), canInstall = supported && (!hostInstalled || missing.isNotEmpty()),
             supportsInterpolation = true, realtime = true,
-            downloadBytes = (if (hostInstalled) 0L else portable.bytes) + (if (weightInstalled || reusable) 0L else rifePack.bytes),
+            downloadBytes = (if (hostInstalled) 0L else portable.bytes) + (if (needsPack) rifePack.bytes else 0L),
         )
     }
 
     suspend fun install(withRife: Boolean, progress: (EngineProgress) -> Unit): Unit = installLock.withLock {
         if (!withRife || installedHost() == null)
             installPack(portable, native, runtimeFiles, "mpv-upscale-2x_animejanai-v$VERSION/", progress)
-        if (withRife && installedRife() == null && !reuseOfflineRife(progress))
-            installPack(rifePack, rife, rifeFiles, "", progress)
+        if (withRife) {
+            val download = rifeWeights.values.filter { weight ->
+                installedRife(weight) == null && !reuseOfflineRife(weight, progress)
+            }
+            if (download.isNotEmpty())
+                installPack(rifePack, rife, download.associate { it.path to it.sha256 }, "", progress)
+        }
     }
 
-    private suspend fun reuseOfflineRife(progress: (EngineProgress) -> Unit): Boolean {
+    private suspend fun reuseOfflineRife(model: RifeWeight, progress: (EngineProgress) -> Unit): Boolean {
         val offline = DesktopEngineRuntime(root).folder(DesktopEnginePackages.video)
         if (!offline.isDirectory || !owned(offline)) return false
         val weight = offline.walkTopDown().maxDepth(9).onEnter(::owned).firstOrNull {
-            it.name == File(rifeWeight.path).name && it.isFile && owned(it) && engineSha256(it) == rifeWeight.sha256
+            it.name == File(model.path).name && it.isFile && owned(it) && engineSha256(it) == model.sha256
         } ?: return false
         val staging = Files.createTempDirectory(root.toPath(), "rife-weight-").toFile()
         try {
-            progress(EngineProgress(EngineStage.INSTALL, detail = "复用已校验的 RIFE v4.22 权重"))
-            val output = staging.resolve(rifeWeight.path)
+            progress(EngineProgress(EngineStage.INSTALL, detail = "复用已校验的 ${model.title} 权重"))
+            val output = staging.resolve(model.path)
             check(output.parentFile.mkdirs())
             Files.copy(weight.toPath(), output.toPath())
-            check(engineSha256(output) == rifeWeight.sha256) { "补帧权重校验失败" }
+            check(engineSha256(output) == model.sha256) { "补帧权重校验失败" }
             currentCoroutineContext().ensureActive()
-            publish(staging, rife, rifeFiles)
+            publish(staging, rife, mapOf(model.path to model.sha256))
             return true
         } finally { staging.deleteRecursively() }
     }
@@ -158,10 +163,10 @@ internal class DesktopAnimeJaNai(private val root: File) {
         val weight = model?.let { value -> videoWeights.entries.find { "animejanai-live:${it.key}" == value.id }?.value }
         if (model != null && (weight == null || weight.sha256 != model.sha256 ||
                 host == previousNative && weight.path !in previousRuntimeFiles)) return null
-        val frameHost = if (frame != null) {
-            if (frame.id != RIFE_ID || frame.sha256 != rifeWeight.sha256 || fraction == null) return null
-            installedRife() ?: return null
-        } else null
+        val motion = frame?.let { requested ->
+            rifeWeights[requested.id]?.takeIf { it.sha256 == requested.sha256 && fraction != null } ?: return null
+        }
+        val frameHost = motion?.let { installedRife(it) ?: return null }
         val temporary = Files.createTempDirectory("mangaflow-animejanai-").toFile()
         return try {
             val conf = File(temporary, "animejanai.conf")
@@ -182,11 +187,12 @@ internal class DesktopAnimeJaNai(private val root: File) {
                     appendLine("chain_1_temporal_fix_model=$modelName")
                     appendLine("chain_1_temporal_fix_scene_threshold=0.150")
                 }
-                if (frame != null && fraction != null) {
+                if (motion != null && fraction != null) {
                     appendLine("chain_1_rife=yes")
                     appendLine("chain_1_rife_factor_numerator=${fraction.first}")
                     appendLine("chain_1_rife_factor_denominator=${fraction.second}")
-                    appendLine("chain_1_rife_model=422")
+                    appendLine("chain_1_rife_model=${motion.code}")
+                    appendLine("chain_1_rife_ensemble=no")
                     appendLine("chain_1_rife_before_upscale=yes")
                     appendLine("chain_1_rife_scene_detect_threshold=0.150")
                 }
@@ -201,7 +207,7 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 ":conf=${path(conf)}:model-dir=${path(host.resolve("animejanai/onnx"))}" +
                 (frameHost?.let { ":rife-model-dir=${path(it.resolve("animejanai/rife"))}" } ?: "") + ":stats=${path(stats)}"
             FilterSession(temporary, filter, stats, weight?.let { File(it.path).nameWithoutExtension },
-                weight?.scale ?: 1, weight?.temporal == true, frame != null)
+                weight?.scale ?: 1, weight?.temporal == true, motion?.code)
         } catch (failure: Throwable) {
             temporary.deleteRecursively()
             throw failure
@@ -349,16 +355,18 @@ internal class DesktopAnimeJaNai(private val root: File) {
     }
 
     class FilterSession(val directory: File, val filter: String, val stats: File, val weightName: String?,
-        val scale: Int, val temporal: Boolean, val interpolate: Boolean) : AutoCloseable {
+        val scale: Int, val temporal: Boolean, val rifeCode: Int?) : AutoCloseable {
         override fun close() { directory.deleteRecursively() }
     }
 
     private data class Weight(val path: String, val title: String, val bytes: Long, val sha256: String,
         val scale: Int = 2, val temporal: Boolean = false)
+    private data class RifeWeight(val code: Int, val path: String, val title: String, val sha256: String)
+
     companion object {
         const val VERSION = "3.12.3"
+        const val RIFE_ID = DesktopRealtimeRifeModels.FULL_ID
         private const val HOST_VERSION = "$VERSION-2"
-        const val RIFE_ID = "animejanai-live:rife-v4.22"
         const val SOURCE = "https://github.com/the-database/mpv-AnimeJaNai/releases/tag/$VERSION"
         private const val downloads = "https://github.com/the-database/mpv-AnimeJaNai/releases/download/$VERSION"
         private val portable = DesktopEnginePackage(EnhancementEngineIds.DESKTOP_REALTIME, VERSION, "",
@@ -375,9 +383,12 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 "TemporalFix S1 v1.1 · 1×", 1_200_722, "90deed0d4b672c918e112a760107455a9a1689db22b5b45311b23953ab3dd35f",
                 scale = 1, temporal = true),
         )
-        private val rifeWeight = Weight("animejanai/rife/rife_v4.22.onnx", "RIFE v4.22", 0,
-            "77700a2395ac91d88bf1b886fb144e14cfbca9daf9312f2a460ddd2e7e0d0f8e")
-        private val rifeFiles = mapOf(rifeWeight.path to rifeWeight.sha256)
+        private val rifeWeights = linkedMapOf(
+            RIFE_ID to RifeWeight(422, "animejanai/rife/rife_v4.22.onnx", "RIFE v4.22",
+                "77700a2395ac91d88bf1b886fb144e14cfbca9daf9312f2a460ddd2e7e0d0f8e"),
+            DesktopRealtimeRifeModels.LITE_ID to RifeWeight(4221, "animejanai/rife/rife_v4.22_lite.onnx", "RIFE v4.22 Lite",
+                "a1e22fb7e6efdfdbdf1179c7f203428a1d808083479f0b23fb923ed6467b3995"),
+        )
         private val runtimeFiles = mapOf(
             "libmpv-2.dll" to "e4cecd94750a9eb23a8686fdd9e4a8dfcc8b63fbdcd6cfdcb03698193e9c9c58",
             "License.txt" to "af12b683565da402c7c5936c7c965229e5255002d5d5ffdd4ac5323b4d975558",

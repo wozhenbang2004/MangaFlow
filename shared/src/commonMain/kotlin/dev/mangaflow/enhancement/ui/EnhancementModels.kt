@@ -101,7 +101,7 @@ private fun modelChoices(inventory: EngineInventory, content: EnhancementContent
     val engines = compatibleEngines.map { it.id }.toSet()
     val profiles = compatibleEngines.filter {
         it.id in setOf(EnhancementEngineIds.ANIME4K_SMALL, EnhancementEngineIds.ANIME4K_MEDIUM,
-            EnhancementEngineIds.ANDROID_CUGAN) ||
+            EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE, EnhancementEngineIds.ANDROID_CUGAN) ||
             Anime4KOptionalModels.supports(it.id)
     }
     val profileIds = profiles.map { it.id }.toSet()
@@ -265,6 +265,9 @@ private fun animeModelGuidance(choice: ModelChoice): ModelGuidance? {
         "animejanai-live:temporalfix-s1" -> ModelGuidance("实时 1× 时序修复 · 原尺寸",
             "利用相邻帧减轻细线抖动或纹理闪烁，保持原分辨率和源帧率。适合想稳定画面细节时试用。", "https://github.com/pifroggi/vs_temporalfix")
         else -> when (choice.engineId) {
+            EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE -> ModelGuidance("两次实时放大 · SDR 720p 及以下",
+                "先用 Anime4K M 放大 2×，再由 S 放大 2×。两段执行后，540p 生成 2160p，720p 生成 2880p 的渲染纹理。播放器再按窗口尺寸显示，GPU 持续过载时恢复到 2×。",
+                anime4kSource)
             EnhancementEngineIds.ANIME4K_SMALL -> ModelGuidance("轻量预设 · 从流畅度优先选起",
                 "Anime4K S/S 使用小型恢复和上采样网络。1× 修复原尺寸，2× 可启用超分着色器，适合显卡余量少或高分辨率播放时先试。", anime4kSource)
             EnhancementEngineIds.ANIME4K_MEDIUM -> ModelGuidance("均衡预设 · 推荐先试",

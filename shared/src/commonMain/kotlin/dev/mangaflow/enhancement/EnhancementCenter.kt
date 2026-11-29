@@ -155,7 +155,7 @@ class EnhancementCenter private constructor(context: PlatformContext) {
                             EnhancementEngineIds.DESKTOP_REALTIME ->
                                 "模型与播放内核已安装。首次安装后重新打开应用。"
                             EnhancementEngineIds.DESKTOP_REALTIME_RIFE ->
-                                "RIFE v4.22 与播放内核已安装。首次安装后重新打开应用。"
+                                "RIFE v4.22、Lite 与播放内核已就绪。首次安装内核后重新打开应用。"
                             else -> "运行库已准备；仍须选择模型并通过设备试用。"
                         })
                         runtime?.downloading == true -> EngineProgress(EngineStage.DOWNLOAD,
