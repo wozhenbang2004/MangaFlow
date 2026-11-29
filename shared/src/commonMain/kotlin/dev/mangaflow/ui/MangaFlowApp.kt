@@ -113,6 +113,7 @@ import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Close
@@ -848,11 +849,13 @@ private fun MangaFlowContent(
     var drawerAction by remember { mutableStateOf<DrawerAction?>(null) }
     var homeRequest by remember { mutableStateOf<KayoHomeItem?>(null) }
     var hasGlobalHomeOrigin by rememberSaveable { mutableStateOf(false) }
+    var homeUtilityEntry by rememberSaveable { mutableStateOf<String?>(null) }
     var homeReturnRequest by rememberSaveable { mutableIntStateOf(0) }
     fun goHome() {
         if (section != Section.HOME) homeReturnRequest++
         homeRequest = null
         hasGlobalHomeOrigin = false
+        homeUtilityEntry = null
         if (animeMode) {
             model.services.anime.closePlayback()
             model.services.anime.closeDetail()
@@ -863,6 +866,7 @@ private fun MangaFlowContent(
     fun openHomeModule(module: KayoHomeModule, item: KayoHomeItem? = null) {
         if (item != null && item.module != module) return
         hasGlobalHomeOrigin = true
+        homeUtilityEntry = null
         val animeHistory = module == KayoHomeModule.ANIME && item?.canResume == false
         homeRequest = item.takeUnless { animeHistory }
         copyExploreOpen = false
@@ -892,6 +896,7 @@ private fun MangaFlowContent(
             else -> null
         } else null
         val target = if (animeTarget != null) Section.ANIME else destination
+        if (section == Section.HOME) homeUtilityEntry = target.name
         val targetProfile = when {
             target == Section.ANIME -> ContentProfile.ANIME
             target == Section.GALGAME && galPlatformAvailable -> ContentProfile.GALGAME
@@ -1189,7 +1194,8 @@ private fun MangaFlowContent(
     } }
     val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
-    val desktopNavigationVisible = desktop && reading == null && canDock &&
+    val useKayoNavigation = kayoHomeAvailable
+    val desktopNavigationVisible = !useKayoNavigation && desktop && reading == null && canDock &&
         section != Section.HOME && section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
@@ -1199,10 +1205,36 @@ private fun MangaFlowContent(
     val density = LocalDensity.current
     val desktopNavigationWidth = if (desktopNavigationWide) desktopNavigationLabelWidth(density.fontScale.coerceAtLeast(1f))
         else DesktopNavigationRailWidth
-    val profileSections = remember(contentProfile) {
-        val globalHome = if (kayoHomeAvailable && contentProfile != ContentProfile.ORDINARY)
-            listOf(SidebarDestination(Section.HOME)) else emptyList()
-        globalHome + if (contentProfile == ContentProfile.ANIME) {
+    val animeWorkspaceTabs = section == Section.ANIME &&
+        (animeDestinationName == AnimeWorkspaceDestination.HOME.name ||
+            animeDestinationName == AnimeWorkspaceDestination.CALENDAR.name)
+    val profileSections = remember(contentProfile, section, desktop, useKayoNavigation, animeWorkspaceTabs) {
+        if (useKayoNavigation) buildList {
+            if (section != Section.HOME) add(SidebarDestination(Section.HOME))
+            when {
+                section == Section.HOME -> {
+                    add(SidebarDestination(Section.LIBRARY))
+                    add(SidebarDestination(Section.DOWNLOADS))
+                    if (desktop) add(SidebarDestination(Section.ACCOUNT))
+                }
+                section == Section.NOVEL || contentProfile == ContentProfile.GALGAME -> Unit
+                contentProfile == ContentProfile.ANIME -> {
+                    animeSidebarGroups.flatMap(AnimeSidebarGroup::destinations).forEach { destination ->
+                        val inWorkspaceTabs = animeWorkspaceTabs && (destination.anime == AnimeWorkspaceDestination.HOME ||
+                            destination.anime == AnimeWorkspaceDestination.CALENDAR)
+                        if (!inWorkspaceTabs) add(destination)
+                    }
+                    add(SidebarDestination(Section.ANIME, AnimeWorkspaceDestination.SOURCES))
+                }
+                else -> Section.entries.filter { destination ->
+                    destination != Section.HOME && destination != Section.NOVEL && destination != Section.SETTINGS &&
+                        (destination != Section.DISCOVER || section != Section.DISCOVER) &&
+                        (destination != Section.ACCOUNT || desktop || restrictedMode) &&
+                        destination.availableIn(contentProfile)
+                }.forEach { add(SidebarDestination(it)) }
+            }
+            add(SidebarDestination(Section.SETTINGS))
+        } else if (contentProfile == ContentProfile.ANIME) {
             animeSidebarGroups.flatMap(AnimeSidebarGroup::destinations) +
                 listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
         } else {
@@ -1213,7 +1245,7 @@ private fun MangaFlowContent(
     }
     val highlightedSection = when {
         animeMode && section == Section.ANIME -> SidebarDestination(Section.ANIME, animeDestination)
-        !restrictedMode && section == Section.ACCOUNT -> SidebarDestination(Section.LIBRARY)
+        !useKayoNavigation && !restrictedMode && section == Section.ACCOUNT -> SidebarDestination(Section.LIBRARY)
         else -> SidebarDestination(section)
     }
     val pendingSidebarDestination = drawerAction?.takeIf {
@@ -1223,10 +1255,14 @@ private fun MangaFlowContent(
             action.animeDestination?.sidebarEntry() ?: animeDestination
             else null)
     }
-    val sidebarHeadings = if (animeMode) animeSidebarHeadings else mangaSidebarHeadings
-    val desktopSections = remember(desktop, profileSections, contentProfile) {
+    val sidebarHeadings = when {
+        useKayoNavigation -> emptyMap()
+        animeMode -> animeSidebarHeadings
+        else -> mangaSidebarHeadings
+    }
+    val desktopSections = remember(desktop, profileSections, contentProfile, useKayoNavigation) {
         when {
-            !desktop -> emptyList()
+            !desktop || useKayoNavigation -> emptyList()
             contentProfile == ContentProfile.ORDINARY -> profileSections + SidebarDestination(Section.ACCOUNT)
             else -> profileSections
         }
@@ -1517,10 +1553,15 @@ private fun MangaFlowContent(
     val canSelectDrawer: () -> Boolean = {
         frame is Frame.Root && drawer.currentOffset.let { it.isFinite() && it > -drawerWidthPx + .5f }
     }
-    val selectDrawer: (SidebarDestination) -> Unit = { destination ->
+    val selectDrawer: (SidebarDestination) -> Unit = selectDrawer@{ destination ->
         if (destination in profileSections && canSelectDrawer()) {
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
+            else if (useKayoNavigation) {
+                drawerAction = DrawerAction(DrawerValue.Closed)
+                return@selectDrawer
+            }
+            desktopTrail?.cancelReplay()
             if (destination.experience) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
             else if (destination.anime != null) navigateAnime(destination.anime)
             else changeSection(destination.section)
@@ -1673,7 +1714,7 @@ private fun MangaFlowContent(
     ) {
     val landscapeBrowseOwnsSwipes = landscapeWindow &&
         (section == Section.HOME || section == Section.DISCOVER)
-    val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
+    val drawerAcceptsSwipes = !useKayoNavigation && frame is Frame.Root && !desktopNavigationVisible &&
         section != Section.ANIME && section != Section.GALGAME && !landscapeBrowseOwnsSwipes
     ModalNavigationDrawer(
         modifier = Modifier.fillMaxSize().then(if (desktopRoot) Modifier
@@ -1702,16 +1743,18 @@ private fun MangaFlowContent(
             else -> .13f
         }),
         drawerContent = {
+            val useGlassTools = useKayoNavigation || !desktop
+            val closeLabel = if (useKayoNavigation) "关闭工具" else "关闭导航"
             ModalDrawerSheet(
                 modifier = Modifier.width(drawerWidth).onSizeChanged { measuredDrawerWidth = it.width.toFloat() }
-                    .then(if (desktop) Modifier else Modifier.padding(start = 8.dp, top = 10.dp, bottom = 10.dp)),
-                drawerShape = RoundedCornerShape(if (desktop) 0.dp else 26.dp),
+                    .then(if (useGlassTools) Modifier.padding(start = 8.dp, top = 10.dp, bottom = 10.dp) else Modifier),
+                drawerShape = RoundedCornerShape(if (useGlassTools) 26.dp else 0.dp),
                 drawerContainerColor = Color.Transparent,
                 drawerTonalElevation = 0.dp,
                 windowInsets = WindowInsets(0, 0, 0, 0),
             ) {
                 // The full-size shell keeps the native swipe anchors even while its contents are off-screen.
-                if (desktop && drawerVisible && frame is Frame.Root) {
+                if (!useGlassTools && drawerVisible && frame is Frame.Root) {
                     Box(Modifier.fillMaxSize().onGloballyPositioned { drawerSheet = it }) {
                         desktopNavigation(remember { mutableFloatStateOf(1f) }, true)
                     }
@@ -1720,20 +1763,23 @@ private fun MangaFlowContent(
                         .onGloballyPositioned { drawerSheet = it }, cornerRadius = 26.dp,
                         role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
                         val selection = pendingSidebarDestination ?: highlightedSection
-                        val (destinations, tools) = remember(profileSections) {
-                            profileSections.partition { it.section != Section.SETTINGS }
+                        val (destinations, tools) = remember(profileSections, useKayoNavigation) {
+                            if (useKayoNavigation) profileSections to emptyList()
+                            else profileSections.partition { it.section != Section.SETTINGS }
                         }
                         val rows = remember(destinations, sidebarHeadings) {
                             sidebarNavigationRows(destinations.map { sidebarHeadings[it] })
                         }
                         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-                            .semantics { paneTitle = "${contentProfile.title}导航" }
+                            .semantics { paneTitle = if (useKayoNavigation) "工具" else "${contentProfile.title}导航" }
                             .then(if (drawerCanSelect) Modifier else Modifier.clearAndSetSemantics { }
                                 .focusProperties { canFocus = false })
                             .padding(horizontal = 12.dp, vertical = 8.dp)) {
                             Row(Modifier.fillMaxWidth().padding(start = 14.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
+                                if (useKayoNavigation) Text("工具", Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleMedium)
+                                else Column(Modifier.weight(1f)) {
                                     Text(APP_DISPLAY_NAME, style = MaterialTheme.typography.titleLarge,
                                         fontSize = 24.sp, lineHeight = 29.sp, letterSpacing = (-.6f).sp,
                                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1741,11 +1787,11 @@ private fun MangaFlowContent(
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 MotionIconButton(modifier = Modifier.size(48.dp), enabled = drawerCanSelect,
-                                    onClick = { drawerAction = DrawerAction(DrawerValue.Closed) }, tooltip = "关闭导航") {
-                                    Icon(Icons.Outlined.Close, "关闭导航", Modifier.size(18.dp))
+                                    onClick = { drawerAction = DrawerAction(DrawerValue.Closed) }, tooltip = closeLabel) {
+                                    Icon(Icons.Outlined.Close, closeLabel, Modifier.size(18.dp))
                                 }
                             }
-                            ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
+                            if (!useKayoNavigation) ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
                                 modifier = Modifier.padding(bottom = 3.dp),
                                 enabled = drawerCanSelect && !rootHandoff)
                             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)) {
@@ -1764,7 +1810,7 @@ private fun MangaFlowContent(
                                     }
                                 }
                             }
-                            Row(Modifier.fillMaxWidth().padding(top = 6.dp)
+                            if (tools.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp)
                                 .background(MaterialTheme.colorScheme.primary.copy(alpha = .065f), RoundedCornerShape(16.dp))
                                 .padding(horizontal = 3.dp, vertical = 2.dp)) {
                                 tools.forEach { destination ->
@@ -1875,7 +1921,8 @@ private fun MangaFlowContent(
                         detail != null -> model.closeDetail()
                         copyExploreOpen -> backFromCopyExplore()
                         novelOwnsBack -> novelBackRequest++
-                        hasGlobalHomeOrigin && (section == contentProfile.homeSection() || section == Section.NOVEL) -> goHome()
+                        homeUtilityEntry == section.name ||
+                            hasGlobalHomeOrigin && (section == contentProfile.homeSection() || section == Section.NOVEL) -> goHome()
                         else -> changeSection(Section.DISCOVER)
                     }
                 }
@@ -2205,14 +2252,18 @@ private fun MangaFlowContent(
                             val hasUpdate = update.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)
                             val navigation: @Composable () -> Unit = {
                                 if (!desktopNavigationVisible) Box {
-                                    MotionIconButton(modifier = Modifier.size(44.dp), onClick = {
+                                    val showUpdate = hasUpdate && current.section == Section.DISCOVER
+                                    val label = if (useKayoNavigation) "工具" else "打开导航"
+                                    val description = if (showUpdate) "$label，有新版本" else label
+                                    MotionIconButton(modifier = Modifier.size(44.dp), tooltip = description, onClick = {
                                         if (!animeMode) closeSearch()
                                         model.cancelLibraryReading()
                                         drawerAction = DrawerAction(DrawerValue.Open)
                                     }) {
-                                        Icon(Icons.Outlined.Menu, if (hasUpdate) "打开导航，有新版本" else "打开导航", Modifier.size(22.dp))
+                                        Icon(if (useKayoNavigation) Icons.Outlined.MoreHoriz else Icons.Outlined.Menu,
+                                            description, Modifier.size(22.dp))
                                     }
-                                    if (hasUpdate && current.section == Section.DISCOVER) Box(
+                                    if (showUpdate) Box(
                                         Modifier.align(Alignment.TopEnd).padding(8.dp).size(5.dp)
                                             .background(MaterialTheme.colorScheme.onSurface, CircleShape))
                                 }
@@ -2521,7 +2572,7 @@ private fun MangaFlowContent(
                                         state = displayedAccount, repository = model.repository,
                                         active = rootActive && !searchVisible,
                                         backdrop = searchBackdrop, navigation = navigation,
-                                        onSearch = if (desktop && !desktopNavigationVisible) openDesktopSearch else null,
+                                        onSearch = if (desktop && !useKayoNavigation && !desktopNavigationVisible) openDesktopSearch else null,
                                         localFavorites = ordinaryFavorites, localHistory = ordinaryHistory,
                                         chapterHistoryRevision = accountChapterHistoryRevision,
                                         readChapterProgress = { mangaId, chapterId ->
@@ -2568,6 +2619,9 @@ private fun MangaFlowContent(
                                         contentTopPadding = chromePadding,
                                         sourceBackdrop = searchBackdrop, sourceRegistry = model.bodySources,
                                         sourcePlugins = model.sourcePlugins, sourceRepository = model.repository,
+                                        onOpenBodySources = if (useKayoNavigation) ({
+                                            if (restrictedMode) profileSourcesOpen = true else sourceSettingsOpen = true
+                                        }) else null,
                                         animeController = model.services.anime,
                                         onBrowseAnime = { provider ->
                                             model.services.anime.closePlayback()
@@ -2609,7 +2663,7 @@ private fun MangaFlowContent(
                                     navigation = navigation,
                                 ) {
                                     Spacer(Modifier.weight(1f))
-                                    if (!desktopNavigationVisible) MotionIconButton(
+                                    if (!useKayoNavigation && !desktopNavigationVisible) MotionIconButton(
                                         onClick = openDesktopSearch, modifier = Modifier.size(36.dp),
                                         tooltip = "搜索 · Ctrl+K",
                                     ) { Icon(Icons.Outlined.Search, "搜索", Modifier.size(20.dp)) }
@@ -2632,11 +2686,13 @@ private fun MangaFlowContent(
                                 }
                                 DesktopDiscoveryHeader(
                                     title = if (restrictedMode) "成人漫画" else "发现漫画",
-                                    searching = desktopSearchContent, editingSearch = searchVisible, tabLabels = discoveryLabels,
+                                    editingSearch = searchVisible, tabLabels = discoveryLabels, backdrop = searchBackdrop,
                                     selectedTab = discoveryModes.indexOf(displayedDiscovery.mode).coerceAtLeast(0),
                                     onSelectTab = { index ->
-                                        if (searchVisible) closeSearch()
-                                        browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
+                                        if (discoveryModes[index] != displayedDiscovery.mode) {
+                                            if (searchVisible) closeSearch()
+                                            browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
+                                        }
                                     }, onEnterSearch = { editSearch(); desktopSearchRequest++ },
                                     onLeaveSearch = closeSearch, navigation = navigation,
                                     input = { inputModifier ->

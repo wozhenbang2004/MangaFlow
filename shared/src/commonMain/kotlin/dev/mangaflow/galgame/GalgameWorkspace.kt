@@ -484,7 +484,7 @@ internal fun GalgameWorkspace(
                 else openDetail(online, GalDetailTab.EDITIONS)
             }
             launch && (game.hasGalLaunchTarget() || game.browserPlayable) -> play(game)
-            !game.hasGalLaunchTarget() && online != null -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW)
+            online != null && (launch || !game.hidden) -> openDetail(online, if (launch) GalDetailTab.EDITIONS else GalDetailTab.OVERVIEW)
             else -> editor = GalEditor(game, steamOnly = game.folderUri == null && game.steamId != null)
         }
     }

@@ -79,9 +79,9 @@ private const val WATCH_HISTORY_PREVIEW = 8
 internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, onOpenItem: (AnimeDiscoveryItem) -> Unit,
     onManage: (AnimeSubject) -> Unit, active: Boolean,
-    onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
+    onResume: (AnimeLibraryEntry) -> Unit,
     contentBottomPadding: Dp, contentTopPadding: Dp,
-    onOpenSchedule: (() -> Unit)? = null, onOpenRanking: (() -> Unit)? = null) {
+    onOpenRanking: (() -> Unit)? = null) {
     val ratings = LocalAnimeRatings.current
     val browseActive = active
     fun openScores(item: AnimeDiscoveryItem) {
@@ -94,8 +94,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
         when (tab) {
             AnimeDiscoveryTab.HOME -> AnimeDiscoveryHome(state, controller, backdrop, scrolls, contentBottomPadding, contentTopPadding,
                 onOpen = onOpenItem, onScores = ::openScores, onManage = onManage,
-                onResume = onResume, onOpenHistory = onOpenHistory,
-                onOpenSchedule = onOpenSchedule, onOpenRanking = onOpenRanking,
+                onResume = onResume, onOpenRanking = onOpenRanking,
                 active = browseActive && state.discoveryTab == tab)
             AnimeDiscoveryTab.SOURCES -> Unit
             else -> {
@@ -234,8 +233,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
 private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, contentBottomPadding: Dp, contentTopPadding: Dp, onOpen: (AnimeDiscoveryItem) -> Unit,
     onScores: (AnimeDiscoveryItem) -> Unit, onManage: (AnimeSubject) -> Unit,
-    onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
-    onOpenSchedule: (() -> Unit)?, onOpenRanking: (() -> Unit)?, active: Boolean) {
+    onResume: (AnimeLibraryEntry) -> Unit, onOpenRanking: (() -> Unit)?, active: Boolean) {
     val key = animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)
     val feed = state.discoveryFeeds[key]
     val query = feed?.query ?: AnimeDiscoveryQuery(provider = AnimeDiscoveryProvider.DOUBAN)
@@ -275,25 +273,19 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
         onClearTag = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.withTags(emptyList())) },
         featured = featured, contentTopPadding = contentTopPadding,
         watchShelf = if (recent.isEmpty()) null else {
-            { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive, onOpenHistory,
+            { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive,
                 continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
                 onResume = onResume) }
         },
-        homeShortcuts = if (onOpenSchedule == null && onOpenRanking == null) null else ({
-            AnimeHomeDiscoveryShortcuts(state.discoveryFeeds[animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR)],
-                animeCalendarToday(contentActive), contentActive, onOpenSchedule, onOpenRanking)
-        }),
         catalogueHeader = { gridWidth ->
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                AnimeHomeCatalogueHeader(query, backdrop, contentActive, refreshing = feed?.loading == true && feed.items.isNotEmpty(),
-                    onOrder = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.copy(order = it)) },
-                    onFilter = { showFilters = true },
-                    gridActions = {
-                        AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
-                            controller::setDiscoveryColumns, onRefresh = controller::refreshDiscovery,
-                            loading = feed?.loading == true || feed?.loadingMore == true)
-                    })
-            }
+            AnimeHomeCatalogueHeader(query, backdrop, contentActive, refreshing = feed?.loading == true && feed.items.isNotEmpty(),
+                onOrder = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.copy(order = it)) },
+                onFilter = { showFilters = true }, onOpenRanking = onOpenRanking,
+                gridActions = {
+                    AnimeCatalogueGridActions(gridWidth, state.discoveryColumns, backdrop, contentActive,
+                        controller::setDiscoveryColumns, onRefresh = controller::refreshDiscovery,
+                        loading = feed?.loading == true || feed?.loadingMore == true)
+                })
         })
     if (active && showFilters) AnimeDiscoveryFilterPanel(AnimeDiscoveryTab.HOME, query, controller, backdrop,
         rememberedOptions = { controller.rememberedDiscoveryOptions(AnimeDiscoveryTab.HOME, it) },
@@ -303,7 +295,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
 
 @Composable
 private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeState, active: Boolean,
-    refreshing: Boolean, onOrder: (AnimeDiscoveryOrder) -> Unit, onFilter: () -> Unit,
+    refreshing: Boolean, onOrder: (AnimeDiscoveryOrder) -> Unit, onFilter: () -> Unit, onOpenRanking: (() -> Unit)?,
     gridActions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val restrictions = animeHomeScope(query)
@@ -350,6 +342,10 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
             }
             if (refreshing) Icon(Icons.Outlined.Sync, "正在更新", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
             gridActions()
+            if (onOpenRanking != null) MotionIconButton(onClick = onOpenRanking, enabled = active,
+                modifier = Modifier.size(44.dp), tooltip = "番剧榜单") {
+                Icon(Icons.Outlined.Leaderboard, "番剧榜单", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+            }
             val filterLabel = if (restrictions.isBlank()) "筛选番剧" else "筛选 · $restrictions"
             MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
                 Icon(if (restrictions.isBlank()) Icons.Outlined.Tune else Icons.Outlined.FilterAlt,
@@ -511,7 +507,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
     onManage: (AnimeSubject) -> Unit, onRefresh: () -> Unit,
     onRetry: () -> Unit, onMore: () -> Unit, onPreparePage: () -> Unit, onClearTag: () -> Unit, onShowFullWeek: (() -> Unit)? = null,
     featured: List<AnimeFeaturedEntry> = emptyList(),
-    watchShelf: (@Composable () -> Unit)? = null, homeShortcuts: (@Composable () -> Unit)? = null,
+    watchShelf: (@Composable () -> Unit)? = null,
     catalogueHeader: (@Composable (Dp) -> Unit)? = null,
     contentTopPadding: Dp = 0.dp, calendarDate: LocalDate? = null) {
     val retainedScroll = scrolls.grid(key, feed?.query)
@@ -591,11 +587,8 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                         (if (wideFeature) 0.dp else contentTopPadding + 4.dp)).coerceAtLeast(1.dp))
             }
             if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) { watchShelf() }
-            if (catalogueHeader != null || homeShortcuts != null) item(key = "discovery-heading", span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    homeShortcuts?.invoke()
-                    catalogueHeader?.invoke(gridWidth)
-                }
+            if (catalogueHeader != null) item(key = "discovery-heading", span = { GridItemSpan(maxLineSpan) }) {
+                catalogueHeader(gridWidth)
             }
             if (feed?.error != null && !hasScopedErrors) item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
                 val listName = when (key) {

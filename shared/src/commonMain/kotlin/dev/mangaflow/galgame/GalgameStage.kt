@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Info
@@ -246,6 +247,7 @@ internal fun GalgameStage(
     BackHandler(enabled = active && showSearch, onBack = closeSearch)
 
     val discover = view == GalView.DISCOVER
+    val stagePrimary = if (discover) onDetails else onPlay
     val scenic = !showSearch && (discover || view == GalView.STAGE)
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val current = games.firstOrNull { it.id == selected?.id } ?: games.firstOrNull()
@@ -333,7 +335,7 @@ internal fun GalgameStage(
         ObserveGalController(enabled && !showSearch) { action ->
             when (action) {
                 GalControllerAction.BACK -> if (view != GalView.STAGE && view != GalView.DISCOVER) onView(GalView.STAGE) else onNavigate()
-                GalControllerAction.CONFIRM -> selectedAction { if (discover) onDetails(it) else onPlay(it) }
+                GalControllerAction.CONFIRM -> selectedAction(stagePrimary)
                 else -> if (!draggingShelf && current != null) {
                     val from = games.indexOfFirst { it.id == (pendingGameId ?: current.id) }.coerceAtLeast(0)
                     val stride = if (scenic) 1 else gridColumns
@@ -387,7 +389,7 @@ internal fun GalgameStage(
                     val currentShelf by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
                         GalCoverShelf(games, current.id, cardHeight, side, short, upperShelf, enabled,
                             tileInput, selectGame, recordFocus, { draggingShelf = it },
-                            if (discover) onDetails else onPlay, frame)
+                            stagePrimary, frame)
                     }
                     // Move the same pager and focus group instead of recreating them on resize.
                     val placeShelf = remember { movableContentOf<Modifier> { frame -> currentShelf(frame) } }
@@ -405,8 +407,9 @@ internal fun GalgameStage(
                             busy = !enabled || draggingShelf || pendingGameId?.let { it != current.id } == true,
                             discover = discover,
                             primaryLabel = primaryLabel(current),
-                            onPlay = { selectedAction(onPlay) },
-                            onDetails = { selectedAction(onDetails) },
+                            onPlay = { selectedAction(stagePrimary) },
+                            onDetails = if (!discover && (current.hasGalLaunchTarget() || current.browserPlayable ||
+                                current.hidden && current.storedGalOnlineGame() != null)) ({ selectedAction(onDetails) }) else null,
                             onToggleFavorite = { selectedAction(onToggleFavorite) },
                             modifier = Modifier.widthIn(max = footerWidth + side * 2).fillMaxWidth().padding(
                                 start = side, end = side,
@@ -671,7 +674,7 @@ private fun GalStageTitle(
     discover: Boolean,
     primaryLabel: String,
     onPlay: () -> Unit,
-    onDetails: () -> Unit,
+    onDetails: (() -> Unit)?,
     onToggleFavorite: () -> Unit,
     modifier: Modifier,
 ) {
@@ -705,15 +708,17 @@ private fun GalStageTitle(
                     disabledContainerColor = GalPanel, disabledContentColor = GalMuted),
                 contentPadding = PaddingValues(horizontal = if (short) 15.dp else 21.dp, vertical = 10.dp),
             ) {
-                if (!discover) {
+                if (primaryLabel == "开始游戏" || primaryLabel == "网页版游玩") {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(20.dp))
                     Spacer(Modifier.width(5.dp))
                 }
                 Text(primaryLabel, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (!discover) {
-                GalStageIcon("作品详情", onDetails, enabled = !busy) {
-                    Icon(Icons.Outlined.Info, "作品详情", tint = GalInk)
+            if (onDetails != null) {
+                val hasOnlineDetail = remember(game) { !game.hidden && game.storedGalOnlineGame() != null }
+                val label = if (hasOnlineDetail) "作品详情" else "编辑游戏记录"
+                GalStageIcon(label, onDetails, enabled = !busy) {
+                    Icon(if (hasOnlineDetail) Icons.Outlined.Info else Icons.Outlined.Edit, label, tint = GalInk)
                 }
             }
             val action = if (game.favorite) "取消收藏" else "收藏"
@@ -726,7 +731,7 @@ private fun GalStageTitle(
 
     if (inlineActions) {
         Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Bottom) {
-            Title(Modifier.weight(1f))
+            Title(Modifier.weight(1f, fill = false))
             Actions()
         }
     } else {

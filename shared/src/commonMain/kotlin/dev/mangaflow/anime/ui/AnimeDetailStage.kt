@@ -2,7 +2,6 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StarOutline
@@ -17,13 +16,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -72,18 +69,6 @@ internal class AnimeDetailDockTransfer {
     }
 }
 
-internal fun Modifier.animeDetailDockPresence(toolbar: Boolean, ownsAction: Boolean, motion: Boolean,
-    fraction: () -> Float): Modifier = graphicsLayer {
-    val presence = if (!motion) {
-        if (ownsAction) 1f else 0f
-    } else {
-        val position = fraction()
-        if (toolbar) position else 1f - position
-    }
-    alpha = presence
-    translationY = if (toolbar && motion) (1f - presence) * 6.dp.toPx() else 0f
-}.then(if (ownsAction) Modifier else Modifier.clearAndSetSemantics {})
-
 internal fun animeDetailFacts(subject: AnimeSubject, metadata: AnimeSubject?): String = listOfNotNull(
     (subject.year ?: metadata?.year)?.toString(),
     when (subject.format ?: metadata?.format) {
@@ -116,7 +101,7 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
-    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, onSummary: () -> Unit) {
+    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -203,8 +188,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                 follow()
             }
             if (!compact && summary.isNotBlank()) Text(summary,
-                Modifier.clickable(enabled = active && !collapsed, role = Role.Button,
-                    onClickLabel = "查看完整简介", onClick = onSummary).padding(vertical = 4.dp),
+                Modifier.padding(vertical = 4.dp),
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }

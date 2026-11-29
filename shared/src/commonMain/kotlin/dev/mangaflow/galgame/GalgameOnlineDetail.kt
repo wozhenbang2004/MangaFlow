@@ -1,11 +1,19 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -21,7 +29,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -34,6 +44,7 @@ import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -112,6 +123,9 @@ internal fun GalOnlinePanel(
         ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL }
     val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
+    val preferred = installed.firstOrNull()
+    val primary = if (preferred != null && key(preferred.id) { galGameReadyToOpen(preferred) }) preferred else null
+    val acceptsDetailInput = active && entity == null
 
     CompositionLocalProvider(
         LocalMotionKeyboardFocus provides true,
@@ -122,27 +136,38 @@ internal fun GalOnlinePanel(
             }
         },
     ) {
-        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, active && entity == null, detailLoading, state,
+        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, acceptsDetailInput, detailLoading, state,
             actions = {
-                val primary = installed.firstOrNull()
-                when {
-                    primary != null && galGameReadyToOpen(primary) -> MotionButton(onClick = { onPlayInstalled(primary) }) { Text("开始游戏") }
-                    game.browserPlayable -> MotionButton(onClick = { onOpen(game) }) { Text("网页版游玩") }
-                    game.source.kind != GalSourceKind.METADATA || game.source == GalSource.NEXTMOE ->
-                        MotionButton(onClick = { tabName = GalDetailTab.EDITIONS.name }) { Text("版本与下载") }
-                    else -> MotionButton(onClick = { tabName = GalDetailTab.SOURCES.name }) { Text("查找资源") }
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (primary != null || game.browserPlayable) {
+                        MotionButton(onClick = { if (primary != null) onPlayInstalled(primary) else onOpen(game) },
+                            enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25))) {
+                            Text(if (primary != null) "开始游戏" else "网页版游玩")
+                        }
+                    }
+                    if (!game.browserPlayable || primary != null) {
+                        val label = if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页"
+                        MotionIconButton(onClick = { onOpen(game) }, enabled = acceptsDetailInput, tooltip = label) {
+                            Icon(Icons.Outlined.OpenInNew, contentDescription = label)
+                        }
+                    }
+                    val libraryAction = if (stored == null) "加入游戏库" else "编辑库记录"
+                    MotionIconButton(onClick = { if (stored == null) onSave(game) else onEdit(stored) },
+                        enabled = acceptsDetailInput && canSave, tooltip = libraryAction) {
+                        Icon(if (stored == null) Icons.Outlined.BookmarkAdd else Icons.Outlined.Edit,
+                            contentDescription = libraryAction)
+                    }
                 }
             }) {
             when (tab) {
                 GalDetailTab.OVERVIEW -> {
-                    if (detailError) MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) { Text("作品资料暂不可用 · 重试") }
-                    if (game.profile.warnings.isNotEmpty()) MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) { Text("重试补充资料") }
-                    GalProfileOverview(game)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (stored == null) MotionTextButton(onClick = { onSave(game) }, enabled = canSave) { Text("加入游戏库") }
-                        else MotionTextButton(onClick = { onEdit(stored) }, enabled = canSave) { Text("编辑库记录") }
-                        MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
+                    if (detailError || game.profile.warnings.isNotEmpty()) {
+                        MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) {
+                            Text(if (detailError) "作品资料暂不可用 · 重试" else "重试补充资料")
+                        }
                     }
+                    GalProfileOverview(game)
                     if (stored != null) {
                         GalLibraryRecordControls(stored, library, canSave)
                         GalTrackingControls(stored, library, canSave)
@@ -151,10 +176,20 @@ internal fun GalOnlinePanel(
                 GalDetailTab.EDITIONS -> {
                     if (installed.isNotEmpty()) {
                         Text("已入库版本", style = MaterialTheme.typography.titleMedium)
-                        for (version in installed) if (galGameReadyToOpen(version)) {
+                        for (version in installed) key(version.id) {
+                            val ready = if (version.id == preferred?.id) primary != null else galGameReadyToOpen(version)
                             val folder = version.folderUri?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')
-                            MotionTextButton(onClick = { onPlayInstalled(version) }) {
-                                Text(listOfNotNull(version.title, folder?.takeIf { it.isNotBlank() && it != version.title }).joinToString(" · "))
+                            val label = listOfNotNull(version.title, folder?.takeIf { it.isNotBlank() && it != version.title }).joinToString(" · ")
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.weight(1f)) {
+                                    if (ready && version.id != primary?.id) {
+                                        MotionTextButton(onClick = { onPlayInstalled(version) }, enabled = acceptsDetailInput) { Text(label) }
+                                    } else Text(label, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                if (version.id != stored?.id) MotionIconButton(onClick = { onEdit(version) },
+                                    enabled = acceptsDetailInput && canSave, tooltip = "编辑版本 · $label") {
+                                    Icon(Icons.Outlined.Edit, contentDescription = "编辑版本 · $label")
+                                }
                             }
                         }
                         HorizontalDivider()
@@ -172,7 +207,7 @@ internal fun GalOnlinePanel(
                     }
                     GalPublisherEditions(game, editionCatalog)
                     if (!detailLoading && !hasDownloads && !editionCatalog.remote && editionCatalog.editions.isEmpty()) {
-                        MotionTextButton(onClick = { tabName = GalDetailTab.SOURCES.name }) { Text("跨站查找下载版本") }
+                        Text("可在「来源」中查找其他发行版本。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
                         game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
@@ -191,7 +226,6 @@ internal fun GalOnlinePanel(
                         visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
                         tabName = GalDetailTab.OVERVIEW.name
                     }
-                    MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
                 }
             }
         }
@@ -262,7 +296,9 @@ private fun GalSourceChoices(
         .sortedWith(compareBy<GalOnlineGame> { it.source.ordinal }.thenBy { it.title })
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (origin in available) {
-            if (origin.stageId == game.stageId) MotionButton(onClick = { onSelect(origin) }) { Text(origin.source.title) }
+            if (origin.stageId == game.stageId) Text(origin.source.title,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp), style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary)
             else MotionTextButton(onClick = { onSelect(origin) }) { Text(origin.source.title) }
         }
         if (targets.isNotEmpty()) MotionTextButton(onClick = { looking = !looking }) { Text(if (looking) "收起跨站搜索" else "跨站找资源") }

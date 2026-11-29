@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -53,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
+import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.NovelReaderPane
@@ -60,7 +62,9 @@ import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaLayout
+import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
+import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -117,6 +121,7 @@ internal fun NovelWorkspace(
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
+    val bookBackdrop = rememberHazeState()
     val library by services.library.state.collectAsState()
     val resumableBooks = remember(services, library) {
         services.homeResumeCheckpoints(library).associateBy { it.book.key }
@@ -136,6 +141,7 @@ internal fun NovelWorkspace(
     var trackingBook by remember { mutableStateOf<NovelBook?>(null) }
     var selectedSources by remember { mutableStateOf(emptySet<String>()) }
     var selection by remember { mutableStateOf<NovelSelection?>(null) }
+    var sourceSheetOwner by remember { mutableStateOf<NovelBookKey?>(null) }
     var volumeId by remember { mutableStateOf<String?>(null) }
     var reading by remember { mutableStateOf<NovelReadingTarget?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
@@ -255,6 +261,7 @@ internal fun NovelWorkspace(
         val known = catalogues.values.asSequence().flatMap { it.state.groups.asSequence() }
             .firstOrNull { group -> group.any { it.key == book.key } }.orEmpty()
         selection = NovelSelection(book, (matching + known).distinctBy(NovelBook::key))
+        sourceSheetOwner = null
         services.acknowledgeUpdate(book.key)
         reading = null
     }
@@ -274,6 +281,7 @@ internal fun NovelWorkspace(
 
     fun goBack() {
         when {
+            sourceSheetOwner != null -> sourceSheetOwner = null
             discussion != null -> discussion = null
             trackingBook != null -> trackingBook = null
             personalSheet != null -> personalSheet = null
@@ -293,7 +301,7 @@ internal fun NovelWorkspace(
     }
     SideEffect {
         if (active) {
-            onNestedBackChange(discussion != null || trackingBook != null || personalSheet != null ||
+            onNestedBackChange(discussion != null || trackingBook != null || personalSheet != null || sourceSheetOwner != null ||
                 reading != null || selection != null || query.isNotEmpty() || tab != NovelTab.DISCOVER)
             onFindAvailable(if (reading != null) documentResult?.isSuccess == true else detail != null)
         }
@@ -305,6 +313,7 @@ internal fun NovelWorkspace(
             personalSheet = null
             discussion = null
             trackingBook = null
+            sourceSheetOwner = null
             reading = null
             selection = null
             if (tab.feed == null) tabName = NovelTab.DISCOVER.name
@@ -330,6 +339,7 @@ internal fun NovelWorkspace(
             personalSheet = null
             discussion = null
             trackingBook = null
+            sourceSheetOwner = null
             problem = null
             read(point.book, point.volumeId, point.chapter, point.blockIndex, requireExactPosition = true)
         } else {
@@ -434,22 +444,26 @@ internal fun NovelWorkspace(
                 ) }
             }
         } else if (current != null) {
+            val openSources: (() -> Unit)? = if (current.alternatives.size > 1)
+                ({ sourceSheetOwner = current.book.key }) else null
             if (detail == null) {
                 NovelWorkStatus(current.book.title, detailResult?.exceptionOrNull()?.novelMessage("作品加载失败"),
-                    onBack = ::goBack, onRetry = { detailRetry++ })
+                    onBack = ::goBack, onRetry = { detailRetry++ }, backdrop = bookBackdrop,
+                    onOpenSources = openSources)
             } else saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
                 val resume = resumableBooks[detail.book.key]
                 val workTransfers = transfers.filterKeys { it.book == detail.book.key }
                 val offline = library.downloads.filter { it.book.key == detail.book.key }.mapTo(mutableSetOf()) { it.chapter.id }
                 val local = detail.book.sourceId == services.local.id
                 NovelDetailPane(
-                    detail = detail, alternatives = current.alternatives, openVolume = volumeId, chapters = chapters,
+                    detail = detail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,
                     chapterLoading = volume != null && chapterResult == null,
                     chapterError = chapterResult?.exceptionOrNull()?.novelMessage("目录加载失败"),
                     saved = library.saved.any { it.key == detail.book.key }, following = detail.book.key in library.following,
                     resume = resume, downloaded = if (local) chapters.mapTo(mutableSetOf(), NovelChapter::id) else offline,
                     downloading = workTransfers.filterValues { it.isActive }.keys.mapTo(mutableSetOf()) { it.chapterId },
-                    onBack = ::goBack, onSource = { open(it, current.alternatives) }, onVolume = {
+                    onBack = ::goBack, backdrop = bookBackdrop, onOpenSources = openSources,
+                    sourceSheetOpen = sourceSheetOwner == current.book.key, onVolume = {
                         if (volumeId == it) chapterRetry++ else volumeId = it
                     },
                     onRead = { chapter -> volumeId?.let { read(detail.book, it, chapter) } },
@@ -538,6 +552,17 @@ internal fun NovelWorkspace(
         }
     }
 
+    if (current != null && sourceSheetOwner == current.book.key && readingTarget == null) {
+        NovelBookSourceSheet(
+            book = detail?.book?.takeIf { it.key == current.book.key } ?: current.book,
+            sources = current.alternatives,
+            sourceLabel = services::label,
+            backdrop = bookBackdrop,
+            onSource = { open(it, current.alternatives) },
+            onDismiss = { sourceSheetOwner = null },
+        )
+    }
+
     when (personalSheet) {
         NovelPersonalSheet.TOOLS -> NovelLibraryTools(
             onSync = { personalSheet = null; onOpenLanSync() },
@@ -605,16 +630,28 @@ internal suspend fun <T> novelResult(task: suspend () -> T): Result<T> = try {
 }
 
 @Composable
-private fun NovelWorkStatus(title: String, error: String?, onBack: () -> Unit, onRetry: () -> Unit) {
-    Column(Modifier.fillMaxSize().windowInsetsPadding(
-        screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)).padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+private fun NovelWorkStatus(
+    title: String,
+    error: String?,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    backdrop: HazeState = rememberHazeState(),
+    onOpenSources: (() -> Unit)? = null,
+) {
+    val actions: (@Composable () -> Unit)? = if (onOpenSources != null) ({
+        MotionIconButton(onOpenSources, Modifier.size(44.dp), tooltip = "切换阅读来源") {
+            Icon(Icons.Outlined.Tune, "切换阅读来源")
+        }
+    }) else null
+    Column(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets()).padding(16.dp)) {
+        PageTitleHeader(title, backdrop, navigation = {
             MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.ArrowBack, "返回")
             }
+        }, summary = {
             Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        }, actions = actions)
+        Box(Modifier.fillMaxSize().mangaHazeSource(backdrop), contentAlignment = Alignment.Center) {
             if (error == null) QuietLoading("正在载入轻小说")
             else EmptyMessage("轻小说暂时无法打开", error, "重试", onRetry)
         }

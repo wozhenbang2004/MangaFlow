@@ -222,6 +222,7 @@ fun SettingsScreen(
     lanReadingConflictCount: Int = 0,
     desktopFindRequest: Int = 0,
     appearancePreview: Manga? = null,
+    onOpenBodySources: (() -> Unit)? = null,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     if (!libraryReady) {
@@ -290,6 +291,7 @@ fun SettingsScreen(
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
     var expandedSetting by rememberSaveable { mutableStateOf<String?>(null) }
     var showBodySources by remember { mutableStateOf(false) }
+    val openBodySources = onOpenBodySources ?: { showBodySources = true }
     var showAnimeSources by remember { mutableStateOf(false) }
     LaunchedEffect(screenActive) {
         if (!screenActive) showAnimeSources = false
@@ -592,9 +594,8 @@ fun SettingsScreen(
                             val added = sources.count { !it.removed }
                             val enabled = sources.count { !it.removed && it.enabled }
                             SettingsLinkRow("漫画源", "已启用 $enabled · 已添加 $added",
-                                Icons.AutoMirrored.Outlined.MenuBook, inlineDetail = true, compact = true) {
-                                showBodySources = true
-                            }
+                                Icons.AutoMirrored.Outlined.MenuBook, inlineDetail = true, compact = true,
+                                onClick = openBodySources)
                         }
                         if (animeController != null) {
                             SettingsLinkRow("动漫源", "内容来源与线路", Icons.Outlined.PlayCircleOutline,
@@ -820,7 +821,7 @@ fun SettingsScreen(
             add(DesktopSettingsLink(2, "存储管理", "缓存 清理 离线 下载 模型", Icons.Outlined.Storage) { showStorage = true })
             onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 配对 书签", open = it)) }
             onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
-            if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件") { showBodySources = true })
+            if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
             if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
             add(DesktopSettingsLink(3, "体验策略", "画质 补帧 缓冲 预读") { showExperience = true })
             add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
@@ -850,7 +851,7 @@ fun SettingsScreen(
         repository = sourceRepository, registry = sourceRegistry)
     ExperienceSettingsDialog(showExperience, sourceBackdrop, onDismiss = { showExperience = false },
         onOpenStorage = { showStorage = true }, onOpenNetwork = { showNetworkDownloads = true },
-        onOpenSourceChecks = if (sourceRegistry != null) ({ showBodySources = true }) else null)
+        onOpenSourceChecks = openBodySources.takeIf { sourceRegistry != null })
 
     StorageManagementDialog(showStorage, storageBackdrop, libraryStore, repository = sourceRepository, active = screenActive,
         onDismiss = { showStorage = false },

@@ -573,10 +573,10 @@ fun DetailScreen(
             availableHeight >= shortArtworkFloor && availableHeight < 420.dp &&
             maxWidth >= 560.dp && fontScale <= 1.65f
         val collapsedHero = !fixedDetail && availableHeight < 420.dp && !shortArtwork
-        // Preserve the full-rating entry when the short hero omits its metrics or the
-        // desktop fallback can scroll them away. The information sheet covers narrower widths.
+        // Compact artwork has no inline metrics. Wider summaries keep their rating entry
+        // with their metadata, while the work information sheet remains available when scrolled.
         val ratingsInToolbar = !adultProfile && (compactArtworkStage || !artworkStage && maxWidth >= 560.dp &&
-            (shortArtwork || collapsedHero || platformKind == PlatformKind.DESKTOP))
+            (shortArtwork || collapsedHero))
         val seamHeight = if (collapsedHero) 0.dp else 6.dp
         // Safety belongs to the artwork's content, not a clipped viewport below the toolbar.
         val toolbarClearance = statusInset + 56.dp
@@ -697,7 +697,8 @@ fun DetailScreen(
                 hidden = !permanent && (dockHidden || directoryKeyboard), collapseProgress = { dockCollapse }, active = active,
                 persistent = permanent, modifier = dockModifier,
                 onHeightChanged = { if (!permanent) measuredDockHeight = maxOf(measuredDockHeight, it) },
-                onContinue = onContinue, onRead = onRead, onRestart = onRestart, onContents = openContents,
+                onContinue = onContinue, onRead = onRead, onRestart = onRestart,
+                onContents = openContents.takeIf { !fixedDetail || activeSection != 0 },
                 preferredResumeChapter = preferredResumeChapter, onContinuePreferred = onContinuePreferred,
                 cloudProgress = copyProgress, onAdoptCloudProgress = onAdoptCloudProgress,
                 onRetryCloudProgress = onRetryCloudProgress)
@@ -721,11 +722,11 @@ fun DetailScreen(
                                 HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone,
                                     compact = compactArtworkStage, artworkHeadroom = 0.dp,
                                     desktopSummary = !compactArtworkStage, shortArtwork = compactArtworkStage,
+                                    shortArtworkHeight = (stageHeight - 156.dp).coerceIn(92.dp, 164.dp),
                                     interactive = active, artworkStageHeight = if (compactArtworkStage) null
                                         else (availableHeight * .43f).coerceIn(148.dp, 350.dp),
                                     adultProfile = adultProfile,
                                     onPosterHeight = { posterHeightPx.intValue = it },
-                                    onIntroduction = { fullIntroduction = true },
                                     onRatings = if (adultProfile) null else ({ fullRatings = true }),
                                     onAuthor = onAuthor?.let { action -> { name -> action(current, name) } },
                                     onTag = onTag?.let { action -> { tag -> action(current, tag) } }, collapse = { 0f })
@@ -738,7 +739,8 @@ fun DetailScreen(
                         }
                     }
                     placeSection(DetailSectionPlacement(
-                        Modifier.width(catalogueWidth).fillMaxHeight().background(informationTone), 12.dp,
+                        Modifier.width(catalogueWidth).fillMaxHeight().background(
+                            informationTone.copy(alpha = if (opaqueInformation) 1f else .82f)), 12.dp,
                     ))
                 }
             } else if (desktopDetail) {
@@ -748,7 +750,7 @@ fun DetailScreen(
                         interactive = active,
                         desktopHeroHeight = desktopHeroHeight, desktopReadAction = {
                             dock(Modifier.widthIn(max = 350.dp).fillMaxWidth(), true)
-                        }, onPosterHeight = { posterHeightPx.intValue = it }, onIntroduction = { fullIntroduction = true },
+                        }, onPosterHeight = { posterHeightPx.intValue = it },
                         onRatings = if (adultProfile) null else ({ fullRatings = true }),
                         onAuthor = onAuthor?.let { action -> { name -> action(current, name) } },
                         onTag = onTag?.let { action -> { tag -> action(current, tag) } }, collapse = { 0f })
@@ -828,7 +830,6 @@ fun DetailScreen(
                                     interactive = active,
                                     shortArtwork = shortArtwork,
                                     onPosterHeight = { posterHeightPx.intValue = it },
-                                    onIntroduction = { fullIntroduction = true },
                                     onRatings = if (adultProfile) null else ({ fullRatings = true }),
                                     onAuthor = onAuthor?.let { action -> { name -> action(current, name) } },
                                     onTag = onTag?.let { action -> { tag -> action(current, tag) } },
@@ -967,10 +968,8 @@ fun DetailScreen(
         // Both overlays sample the artwork, poster and moving content; neither is part of its own source.
         Box(toolbarWidth.align(Alignment.TopCenter)) {
             ArtworkToolbar(header, compact = fixedDetail || collapsedHero, fixedArtwork = fixedDetail,
-                showInfoAction = artworkStage || desktopHeroHeight != null,
                 manga = current, backdrop = readingBackdrop, favorite = isFavorite,
                 coverFailed = coverFailed, active = active, coverLight = lightDetail,
-                comments = activeSection == 1, commentCount = commentCount,
                 onBack = onBack, onIntroduction = { fullIntroduction = true },
                 onOpenRatings = if (ratingsInToolbar) ({ fullRatings = true }) else null,
                 onOpenTracking = onOpenTracking?.takeUnless { adultProfile },
@@ -1028,15 +1027,12 @@ private fun ArtworkToolbar(
     header: TopAppBarState,
     compact: Boolean,
     fixedArtwork: Boolean,
-    showInfoAction: Boolean,
     manga: Manga,
     backdrop: HazeState,
     favorite: Boolean,
     coverFailed: Boolean,
     active: Boolean,
     coverLight: Boolean,
-    comments: Boolean,
-    commentCount: String?,
     onBack: () -> Unit,
     onIntroduction: () -> Unit,
     onToggleFavorite: ((Boolean) -> Unit) -> Unit,
@@ -1045,7 +1041,6 @@ private fun ArtworkToolbar(
     onOpenTracking: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val titleInteraction = remember(manga.id) { MutableInteractionSource() }
     val progress = if (compact) 1f else ((header.collapsedFraction - .68f) / .32f).coerceIn(0f, 1f)
     val glassAlpha = if (fixedArtwork) 1f else 1f - progress
     val artworkTint = if (coverLight) Color(0xFF242426) else Color.White
@@ -1062,36 +1057,14 @@ private fun ArtworkToolbar(
         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .heightIn(min = 56.dp).motionInputGate(active).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         ArtworkAction(Icons.AutoMirrored.Outlined.ArrowBack, "返回", backdrop, glassAlpha, tint, glassTone, onBack, enabled = active)
-        if (showInfoAction && !comments) {
-            Spacer(Modifier.weight(1f))
-            ArtworkAction(Icons.Outlined.Info, "完整作品资料", backdrop, glassAlpha, tint, glassTone, onIntroduction, enabled = active)
-        } else Column(Modifier.weight(1f).heightIn(min = 48.dp).padding(horizontal = 8.dp).graphicsLayer { alpha = progress }
-            .then(if (active && progress > .7f) Modifier else Modifier.clearAndSetSemantics { })
-            .clickable(enabled = active && progress > .7f, role = Role.Button,
-                interactionSource = titleInteraction, indication = null,
-                onClickLabel = "查看作品信息", onClick = onIntroduction)
-            .motionPress(titleInteraction, enabled = active && progress > .7f, pressedScale = .985f),
-            verticalArrangement = Arrangement.Center) {
-            // The small toolbar title crosses into its Comments identity instead
-            // of swapping two different text baselines on the first tap frame.
-            MotionSwap(comments, Modifier.fillMaxWidth().heightIn(min = 38.dp), scaleContent = false) { showComments ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
-                    if (showComments) Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text("评论", color = DetailForeground, fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold)
-                        commentCount?.let { Text(it, color = DetailSecondary, fontSize = 11.sp) }
-                    }
-                    Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
-                        color = if (showComments) DetailSecondary else DetailForeground,
-                        fontSize = if (showComments) 11.sp else 15.sp,
-                        lineHeight = if (showComments) 15.sp else 20.sp,
-                        fontWeight = FontWeight.Medium, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
-                }
-            }
-        }
+        if (fixedArtwork) Spacer(Modifier.weight(1f))
+        else Text(manga.title, Modifier.weight(1f).padding(horizontal = 8.dp)
+            .graphicsLayer { alpha = progress }
+            .then(if (progress > .7f) Modifier else Modifier.clearAndSetSemantics { }),
+            fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = DetailForeground,
+            fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        ArtworkAction(Icons.Outlined.Info, "作品资料", backdrop, glassAlpha, tint, glassTone, onIntroduction, enabled = active)
         if (coverFailed) ArtworkAction(Icons.Outlined.Refresh, "重新加载封面", backdrop, glassAlpha, tint, glassTone,
             onRetryCover, enabled = active)
         onOpenRatings?.let { open ->
@@ -1205,7 +1178,6 @@ private fun HeroBookInformation(
     compact: Boolean,
     artworkHeadroom: Dp,
     onPosterHeight: (Int) -> Unit,
-    onIntroduction: () -> Unit,
     onRatings: (() -> Unit)?,
     onAuthor: ((String) -> Unit)?,
     onTag: ((String) -> Unit)?,
@@ -1214,6 +1186,7 @@ private fun HeroBookInformation(
     adultProfile: Boolean = false,
     interactive: Boolean = true,
     shortArtwork: Boolean = false,
+    shortArtworkHeight: Dp = 92.dp,
     desktopSummary: Boolean = false,
     desktopHeroHeight: Dp? = null,
     artworkStageHeight: Dp? = null,
@@ -1245,13 +1218,12 @@ private fun HeroBookInformation(
         if (LocalMotionEnabled.current) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
         label = "detail-poster-aspect")
     if (desktopSummary) {
-        DesktopBookSummary(manga, cover, posterAspect, informationTone, adultProfile, onPosterHeight,
-            onIntroduction, onRatings, onAuthor, onTag, desktopHeroHeight, artworkStageHeight, desktopReadAction,
+        DesktopBookSummary(manga, cover, posterAspect, adultProfile, onPosterHeight,
+            onRatings, onAuthor, onTag, desktopHeroHeight, artworkStageHeight, desktopReadAction,
             interactive = interactive, arrival = { copyArrival?.value ?: 1f })
         return
     }
     val ink = DetailForeground
-    val titleInteraction = remember(manga.id) { MutableInteractionSource() }
     val titleDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f
     val editorial = platformKind == PlatformKind.ANDROID && !adultProfile
     val titleStyle = if (compact) browseTitleStyle(23.sp, 30.sp) else browseTitleStyle(27.sp, 34.sp)
@@ -1266,7 +1238,7 @@ private fun HeroBookInformation(
             editorial -> .40f
             else -> .38f
         }
-        val posterWidth = if (shortArtwork) 76.dp else
+        val posterWidth = if (shortArtwork) minOf(shortArtworkHeight * (76f / 92f), contentWidth * .42f) else
             minOf(contentWidth * posterShare, if (editorial) 260.dp else 224.dp,
                 (contentWidth - 136.dp).coerceAtLeast(72.dp))
         val infoWidth = with(density) {
@@ -1291,7 +1263,7 @@ private fun HeroBookInformation(
                             Icon(Icons.AutoMirrored.Outlined.MenuBook, null,
                                 tint = ink.copy(alpha = .16f), modifier = Modifier.size(36.dp))
                             Box(Modifier.fillMaxWidth()
-                                .then(if (shortArtwork) Modifier.height(92.dp) else Modifier.aspectRatio(posterAspect))
+                                .then(if (shortArtwork) Modifier.height(shortArtworkHeight) else Modifier.aspectRatio(posterAspect))
                                 .clip(RoundedCornerShape(11.dp))) {
                                 if (manga.coverUrl.isNotBlank())
                                     Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
@@ -1312,10 +1284,7 @@ private fun HeroBookInformation(
                     Text(manga.title, color = ink, style = titleStyle,
                         maxLines = if (shortArtwork) 2 else Int.MAX_VALUE,
                         overflow = if (shortArtwork) TextOverflow.Ellipsis else TextOverflow.Clip,
-                        modifier = Modifier.fillMaxWidth().clickable(enabled = infoVisible,
-                            interactionSource = titleInteraction, indication = null,
-                            role = Role.Button, onClickLabel = "查看完整作品信息", onClick = onIntroduction)
-                            .motionPress(titleInteraction, enabled = infoVisible, pressedScale = .985f))
+                        modifier = Modifier.fillMaxWidth().semantics { heading() })
                     val state = listOf(manga.status, manga.latestChapter.takeIf(String::isNotBlank)
                         ?.let { "更新 · $it" }.orEmpty()).filter(String::isNotBlank).joinToString(" · ")
                     val showAuthors = !shortArtwork && manga.authors.any(String::isNotBlank)
@@ -1330,12 +1299,11 @@ private fun HeroBookInformation(
                 }
             }
             if (!shortArtwork) {
-                HeroSynopsis(manga, ink, infoVisible, onIntroduction)
+                HeroSynopsis(manga, ink)
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                     DetailTags(manga, includeState = false, enabled = infoVisible, onTag = onTag,
                         largeTouchTarget = adultProfile,
-                        maximumVisible = if (editorial) 4 else if (adultProfile) 6 else Int.MAX_VALUE,
-                        onMore = if (adultProfile || editorial) onIntroduction else null)
+                        maximumVisible = if (editorial) 4 else if (adultProfile) 6 else Int.MAX_VALUE)
                     if (onRatings != null) DetailRatingStrip(manga, ink.copy(alpha = .86f), enabled = infoVisible,
                         compact = true, onExpand = onRatings)
                     else if (!adultProfile) MangaBrowseSource(manga, Modifier.padding(top = 6.dp), foreground = ink.copy(alpha = .80f))
@@ -1347,15 +1315,14 @@ private fun HeroBookInformation(
 
 @Composable
 private fun DesktopBookSummary(
-    manga: Manga, cover: Painter, aspect: Float, paper: Color, adultProfile: Boolean, onPosterHeight: (Int) -> Unit,
-    onIntroduction: () -> Unit, onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
+    manga: Manga, cover: Painter, aspect: Float, adultProfile: Boolean, onPosterHeight: (Int) -> Unit,
+    onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
     heroHeight: Dp?, artworkStageHeight: Dp?, readAction: @Composable () -> Unit, arrival: () -> Float,
     interactive: Boolean,
 ) {
     val window = LocalMangaWindow.current
     val colors = MaterialTheme.colorScheme
     val ink = DetailForeground
-    val titleInteraction = remember(manga.id) { MutableInteractionSource() }
     val poster: @Composable (Modifier) -> Unit = { frame ->
         BoxWithConstraints(frame, contentAlignment = Alignment.Center) {
             val width = minOf(maxWidth, maxHeight * aspect)
@@ -1376,9 +1343,7 @@ private fun DesktopBookSummary(
                 val rest = 1f - arrival()
                 alpha = 1f - rest * .25f
                 translationY = 6.dp.toPx() * rest
-            }.semantics { heading() }.clickable(enabled = interactive, role = Role.Button,
-                interactionSource = titleInteraction, indication = null, onClickLabel = "完整作品资料", onClick = onIntroduction)
-                .motionPress(titleInteraction, enabled = interactive, pressedScale = .985f))
+            }.semantics { heading() })
         if (manga.authors.any(String::isNotBlank)) AuthorNames(manga.authors, ink, enabled = interactive, onAuthor = onAuthor)
         val publication = listOfNotNull(manga.status.takeIf(String::isNotBlank),
             manga.latestChapter.takeIf(String::isNotBlank)?.let { "更新 · $it" }).joinToString("　·　")
@@ -1386,9 +1351,9 @@ private fun DesktopBookSummary(
             color = DetailSecondary)
     }
     val details: @Composable () -> Unit = {
-        HeroSynopsis(manga, ink, interactive, onIntroduction, lines = if (heroHeight != null) 3 else 4)
+        HeroSynopsis(manga, ink, lines = if (heroHeight != null) 3 else 4)
         DetailTags(manga, includeState = false, enabled = interactive, onTag = onTag, maximumVisible = 5,
-            largeTouchTarget = adultProfile, onMore = onIntroduction)
+            largeTouchTarget = adultProfile)
         if (onRatings != null) DetailRatingStrip(manga, ink, enabled = interactive, compact = true, onExpand = onRatings)
         else if (!adultProfile) MangaBrowseSource(manga, foreground = DetailSecondary)
     }
@@ -1403,8 +1368,7 @@ private fun DesktopBookSummary(
             }
         }
     } else if (heroHeight != null) {
-        Row(Modifier.fillMaxWidth().height(heroHeight).background(Brush.horizontalGradient(listOf(
-            paper.copy(alpha = .26f), paper.copy(alpha = .94f), paper)), RoundedCornerShape(16.dp))
+        Row(Modifier.fillMaxWidth().height(heroHeight)
             .padding(horizontal = 18.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
             poster(Modifier.width(heroHeight * .71f).fillMaxHeight())
             Column(Modifier.weight(1.15f).fillMaxHeight()) {
@@ -1428,7 +1392,7 @@ private fun DesktopBookSummary(
         val height = if (window.shortHeight) 143.dp else (window.height * .25f).coerceIn(154.dp, 230.dp)
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             poster(Modifier.fillMaxWidth().height(height))
-            Column(Modifier.fillMaxWidth().background(paper, RoundedCornerShape(12.dp)).padding(10.dp),
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 identity()
                 details()
@@ -1438,25 +1402,18 @@ private fun DesktopBookSummary(
 }
 
 @Composable
-private fun HeroSynopsis(manga: Manga, ink: Color, enabled: Boolean, onIntroduction: () -> Unit, lines: Int = 2) {
-    val interaction = remember(manga.id) { MutableInteractionSource() }
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(enabled = enabled, role = Role.Button,
-        interactionSource = interaction, indication = null,
-        onClickLabel = "展开简介与作品信息", onClick = onIntroduction)
-        .motionPress(interaction, enabled = enabled, pressedScale = .985f).padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(manga.description.ifBlank { "作品信息" }, fontFamily = mangaFontFamily(MangaFontScene.READING), color = ink.copy(alpha = .82f),
-            fontSize = 14.sp, lineHeight = 22.sp, maxLines = lines, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f))
-        Icon(Icons.Outlined.ChevronRight, null, tint = ink.copy(alpha = .55f), modifier = Modifier.size(16.dp))
-    }
+private fun HeroSynopsis(manga: Manga, ink: Color, lines: Int = 2) {
+    if (manga.description.isBlank()) return
+    Text(manga.description, Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        fontFamily = mangaFontFamily(MangaFontScene.READING), color = ink.copy(alpha = .82f),
+        fontSize = 14.sp, lineHeight = 22.sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailTags(manga: Manga, modifier: Modifier = Modifier, onArtwork: Boolean = false,
     includeState: Boolean = true, enabled: Boolean = true, onTag: ((String) -> Unit)?,
-    largeTouchTarget: Boolean = false, maximumVisible: Int = Int.MAX_VALUE, onMore: (() -> Unit)? = null,
+    largeTouchTarget: Boolean = false, maximumVisible: Int = Int.MAX_VALUE,
     wrap: Boolean = false) {
     val tags = remember(manga.status, manga.tags, manga.latestChapter, includeState) {
         buildList<Pair<String, Boolean>> {
@@ -1474,8 +1431,6 @@ private fun DetailTags(manga: Manga, modifier: Modifier = Modifier, onArtwork: B
             DetailTag(tag, index, onArtwork, enabled, largeTouchTarget = largeTouchTarget,
                 onClick = if (topic) onTag?.let { action -> { action(tag) } } else null)
         }
-        if (tags.size > maximumVisible && onMore != null) DetailTag("+${tags.size - maximumVisible}",
-            maximumVisible, onArtwork, enabled, largeTouchTarget = largeTouchTarget, onClickLabel = "查看全部标签", onClick = onMore)
     }
     if (wrap) FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalArrangement = Arrangement.spacedBy(1.dp)) { labels() }
@@ -1737,7 +1692,13 @@ private fun DetailSections(
         val tabWidth = preferredTabsWidth.coerceAtMost(if (stack) availableWidth
             else (availableWidth - actionsWidth - 16.dp).coerceAtLeast(0.dp))
         val tabs: @Composable () -> Unit = {
-            MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
+            if (!commentsAvailable) Row(Modifier.width(tabWidth).height(touchSize),
+                horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                if (chapterCount > 0) Text(chapterCount.toString(), color = DetailSecondary,
+                    style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
                 modifier = Modifier.width(tabWidth),
                 foreground = DetailForeground, muted = DetailSecondary,
                 track = Color.Transparent, indicator = DetailForeground.copy(alpha = .85f),

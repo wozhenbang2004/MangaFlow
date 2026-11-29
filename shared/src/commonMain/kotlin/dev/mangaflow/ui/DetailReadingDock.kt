@@ -98,7 +98,7 @@ internal fun DetailReadingDock(
     onContinue: (ReadingProgress) -> Unit,
     onRead: (Chapter) -> Unit,
     onRestart: (Chapter) -> Unit,
-    onContents: () -> Unit,
+    onContents: (() -> Unit)?,
     preferredResumeChapter: Chapter? = null,
     onContinuePreferred: (() -> Unit)? = null,
     cloudProgress: CopyProgressHintState? = null,
@@ -126,7 +126,7 @@ internal fun DetailReadingDock(
     }
     val options = buildList {
         if (firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
-        add(DetailDockOption("章节列表", onClick = onContents))
+        if (onContents != null) add(DetailDockOption("章节列表", onClick = onContents))
     }
     DetailActionDock(mangaId, backdrop, DetailDockContent(
         title = if (canRead) actionTitle else subtitle,

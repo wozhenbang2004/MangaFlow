@@ -2,6 +2,7 @@ package dev.mangaflow.novel
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Lock
@@ -74,13 +76,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.chrisbanes.haze.rememberHazeState
+import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -95,6 +96,7 @@ import dev.mangaflow.ui.DetailForeground
 import dev.mangaflow.ui.DetailLine
 import dev.mangaflow.ui.DetailSecondary
 import dev.mangaflow.ui.EmptyMessage
+import dev.mangaflow.ui.HeaderGlassSurface
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
@@ -111,12 +113,12 @@ import dev.mangaflow.ui.rememberMatchingChapters
 import dev.mangaflow.ui.screenFitContentInsets
 import kotlinx.coroutines.launch
 
-private enum class NovelDetailSheet { SOURCES, VOLUMES, INTRODUCTION }
+private enum class NovelDetailSheet { VOLUMES, INTRODUCTION }
 
 @Composable
 internal fun NovelDetailPane(
     detail: NovelDetail,
-    alternatives: List<NovelBook>,
+    sourceCount: Int,
     openVolume: String?,
     chapters: List<NovelChapter>,
     chapterLoading: Boolean,
@@ -127,7 +129,9 @@ internal fun NovelDetailPane(
     downloaded: Set<String>,
     downloading: Set<String>,
     onBack: () -> Unit,
-    onSource: (NovelBook) -> Unit,
+    backdrop: HazeState,
+    onOpenSources: (() -> Unit)?,
+    sourceSheetOpen: Boolean,
     onVolume: (String) -> Unit,
     onRead: (NovelChapter) -> Unit,
     onResume: () -> Unit,
@@ -148,7 +152,6 @@ internal fun NovelDetailPane(
     val book = detail.book
     val sourceName = sourceLabel(book.sourceId)
     val owner = remember(book.sourceId, book.id) { "novel:${book.sourceId}:${book.id}" }
-    val bookSources = remember(book, alternatives) { (listOf(book) + alternatives).distinctBy { it.sourceId to it.id } }
     val activeVolume = detail.volumes.firstOrNull { it.id == openVolume }
     val checkpoint = resume?.takeIf { it.book.sourceId == book.sourceId && it.book.id == book.id }
     // The shared catalogue matcher uses only display titles and ordinals. The
@@ -168,7 +171,6 @@ internal fun NovelDetailPane(
     val chapterList = key(owner, "chapters") { rememberLazyListState() }
     val overviewScroll = key(owner, "overview") { rememberScrollState() }
     val scope = rememberCoroutineScope()
-    val backdrop = rememberHazeState()
     val first = chapters.firstOrNull { !it.locked || it.id in downloaded }
     val pendingVolume = if (onDownloadVolume == null) emptyList() else chapters.filter {
         !it.locked && it.id !in downloaded && it.id !in downloading
@@ -180,7 +182,7 @@ internal fun NovelDetailPane(
     val readTarget = checkpoint?.chapter ?: first
     val readerAction: () -> Unit = { if (checkpoint != null) onResume() else first?.let(onRead) }
     val desktop = platformKind == PlatformKind.DESKTOP
-    BackHandler(searchOpen && sheet == null) { chooseSearch() }
+    BackHandler(searchOpen && sheet == null && !sourceSheetOpen) { chooseSearch() }
 
     BoxWithConstraints(
         Modifier.fillMaxSize().background(DetailBackground).windowInsetsPadding(screenFitContentInsets()),
@@ -230,12 +232,35 @@ internal fun NovelDetailPane(
         }
         val overview: @Composable () -> Unit = {
             NovelDetailHero(
-                book, sourceName, bookSources.size, coverHeight, wideArtwork, short,
-                onSources = { sheet = NovelDetailSheet.SOURCES }.takeIf { bookSources.size > 1 },
+                book, sourceName, sourceCount, coverHeight, wideArtwork, short,
+                onSources = onOpenSources,
                 onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
-                remoteFavorite = remoteFavorite, remoteFavoriteLoading = remoteFavoriteLoading,
-                onRemoteFavorite = onRemoteFavorite,
-            )
+            ) {
+                HeaderGlassSurface(backdrop, Modifier.widthIn(max = if (split) overviewWidth else width - inset * 2)) {
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        DetailAction(if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                            if (saved) "移出本机书架" else "加入本机书架", selected = saved, onClick = onSave)
+                        DetailAction(Icons.Outlined.NotificationsNone,
+                            if (following) "取消追更" else "追更", selected = following, onClick = onFollow)
+                        onOpenComments?.let { action ->
+                            DetailAction(Icons.Outlined.ChatBubbleOutline, "作品评论", onClick = action)
+                        }
+                        onOpenTracking?.let { action ->
+                            DetailAction(Icons.Outlined.Sync, "阅读进度追踪", onClick = action)
+                        }
+                        onRemoteFavorite?.let { action ->
+                            if (remoteFavoriteLoading) MotionIconButton(action, Modifier.size(44.dp),
+                                enabled = false, tooltip = "正在读取拷贝收藏") {
+                                MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                            } else DetailAction(Icons.Outlined.CloudSync, when (remoteFavorite) {
+                                null -> "查询拷贝云收藏"
+                                true -> "移出拷贝云收藏"
+                                false -> "加入拷贝云收藏"
+                            }, selected = remoteFavorite == true, onClick = action)
+                        }
+                    }
+                }
+            }
         }
         Column(Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxSize().imePadding().onPreviewKeyEvent { event ->
             if (!desktop || !event.isCtrlPressed || event.key != Key.F) false
@@ -261,19 +286,6 @@ internal fun NovelDetailPane(
                     Text(book.title, color = DetailForeground, style = MaterialTheme.typography.titleSmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }) else null,
-                actions = {
-                    DetailAction(
-                        if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                        if (saved) "移出书架" else "加入书架", selected = saved, onClick = onSave,
-                    )
-                    DetailAction(
-                        Icons.Outlined.NotificationsNone,
-                        if (following) "取消追更" else "追更", selected = following, onClick = onFollow,
-                    )
-                    onOpenTracking?.let { action ->
-                        DetailAction(Icons.Outlined.Sync, "小说追踪", onClick = action)
-                    }
-                },
             )
             Row(
                 Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop)
@@ -303,10 +315,6 @@ internal fun NovelDetailPane(
                             if (chapters.isNotEmpty()) {
                                 Text(chapters.size.toString(), color = DetailSecondary,
                                     style = MaterialTheme.typography.labelSmall)
-                            }
-                            onOpenComments?.let { action ->
-                                if (compactTools) DetailAction(Icons.Outlined.ChatBubbleOutline, "评论", onClick = action)
-                                else MotionTextButton(onClick = action, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("评论") }
                             }
                             Spacer(Modifier.weight(1f))
                             if (detail.volumes.size > 1) {
@@ -347,7 +355,8 @@ internal fun NovelDetailPane(
                                 }
                                 query.isNotBlank() -> EmptyMessage("未匹配到章节", "试试卷号、章号或其他标题关键词。")
                                 detail.volumes.isNotEmpty() && openVolume == null ->
-                                    EmptyMessage("请选择分卷", "选择后查看对应章节。", "选择分卷") { sheet = NovelDetailSheet.VOLUMES }
+                                    EmptyMessage("请选择分卷", "选择后查看对应章节。",
+                                        "选择分卷".takeIf { detail.volumes.size == 1 }) { sheet = NovelDetailSheet.VOLUMES }
                                 else -> EmptyMessage("暂无章节", "${sourceName}暂未提供这一卷的章节。")
                             }
                         }
@@ -376,7 +385,7 @@ internal fun NovelDetailPane(
                     DetailActionDock(owner, backdrop,
                         DetailDockContent(actionTitle, if (checkpoint != null) "继续" else "阅读", readTarget.title,
                             "$actionTitle，${readTarget.title}"),
-                        canActivate = true, active = sheet == null, persistent = desktop,
+                        canActivate = true, active = sheet == null && !sourceSheetOpen, persistent = desktop,
                         optionsLabel = "阅读选项", options = options, onActivate = readerAction)
                 }
             }
@@ -385,7 +394,6 @@ internal fun NovelDetailPane(
         sheet?.let { current ->
             MotionBottomSheet(onDismissRequest = { sheet = null }, backdrop = backdrop, desktopCloseButton = true) { dismiss ->
                 val sheetTitle = when (current) {
-                    NovelDetailSheet.SOURCES -> "阅读来源"
                     NovelDetailSheet.VOLUMES -> "分卷目录"
                     NovelDetailSheet.INTRODUCTION -> "作品简介"
                 }
@@ -393,22 +401,6 @@ internal fun NovelDetailPane(
                     Text(sheetTitle, Modifier.padding(top = 4.dp, bottom = 10.dp).semantics { heading() },
                         style = MaterialTheme.typography.titleLarge, color = DetailForeground)
                     when (current) {
-                        NovelDetailSheet.SOURCES -> LazyColumn(Modifier.heightIn(max = 384.dp)) {
-                            items(bookSources, key = { "${it.sourceId}:${it.id}" }) { source ->
-                                val title = sourceLabel(source.sourceId)
-                                val selected = source.sourceId == book.sourceId && source.id == book.id
-                                val subtitle = if (source.title != book.title) source.title
-                                    else if (bookSources.count { it.sourceId == source.sourceId } > 1)
-                                        listOf(source.author, source.latest).filter(String::isNotBlank).joinToString(" · ").ifBlank { null }
-                                    else null
-                                NovelDetailChoice(title, subtitle, selected, source.sourceId,
-                                    onClick = {
-                                        dismiss()
-                                        if (!selected) onSource(source)
-                                    },
-                                )
-                            }
-                        }
                         NovelDetailSheet.VOLUMES -> LazyColumn(Modifier.heightIn(max = 416.dp)) {
                             items(detail.volumes.distinctBy(NovelVolume::id), key = NovelVolume::id) { volume ->
                                 val selected = volume.id == openVolume
@@ -442,9 +434,7 @@ private fun NovelDetailHero(
     short: Boolean,
     onSources: (() -> Unit)?,
     onIntroduction: () -> Unit,
-    remoteFavorite: Boolean?,
-    remoteFavoriteLoading: Boolean,
-    onRemoteFavorite: (() -> Unit)?,
+    actions: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val cover: @Composable () -> Unit = {
@@ -454,66 +444,85 @@ private fun NovelDetailHero(
     val tonalField = if (wideArtwork) Modifier.background(Brush.horizontalGradient(listOf(
         colors.background, lerp(colors.background, colors.surfaceVariant, .46f), colors.background,
     ))).padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
-    Row(Modifier.fillMaxWidth().then(tonalField),
-        horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
-        verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
-        if (!wideArtwork) cover()
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
-            Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
-                style = if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
-                maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
-            if (book.author.isNotBlank()) {
-                Text(book.author, color = DetailSecondary, style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            val sourceText = if (sourceCount > 1) "$sourceName · $sourceCount 个来源" else sourceName
-            val sourceBadge: @Composable RowScope.() -> Unit = {
-                ChapterSourceLogo(book.sourceId, sourceName, Modifier.size(15.dp))
-                Text(sourceText, Modifier.weight(1f, fill = false).padding(start = 5.dp), color = DetailSecondary,
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (onSources != null) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(15.dp), tint = DetailSecondary)
-            }
-            if (onSources == null) Row(verticalAlignment = Alignment.CenterVertically) { sourceBadge() }
-            else MotionTextButton(onSources, contentPadding = PaddingValues(horizontal = 0.dp)) { sourceBadge() }
-            if (book.latest.isNotBlank()) {
-                Text("更新 · ${book.latest}", color = DetailSecondary, style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            if (onRemoteFavorite != null) {
-                val favoriteStatus = when {
-                    remoteFavoriteLoading -> "正在同步"
-                    remoteFavorite == true -> "已收藏"
-                    remoteFavorite == false -> "未收藏"
-                    else -> "状态不可用"
+    Column(Modifier.fillMaxWidth().then(tonalField), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
+            verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
+            if (!wideArtwork) cover()
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
+                Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
+                    style = if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
+                    maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
+                if (book.author.isNotBlank()) {
+                    Text(book.author, color = DetailSecondary, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                MotionTextButton(
-                    onRemoteFavorite,
-                    enabled = !remoteFavoriteLoading,
-                    modifier = Modifier.semantics { stateDescription = favoriteStatus },
-                    contentPadding = PaddingValues(horizontal = 0.dp),
-                ) {
-                    if (remoteFavoriteLoading) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
-                    else Icon(if (remoteFavorite == true) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                        null, Modifier.size(15.dp))
-                    Text(if (remoteFavorite == null && !remoteFavoriteLoading) "查询拷贝收藏" else "拷贝收藏",
-                        Modifier.padding(start = 6.dp), maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                val sourceText = if (sourceCount > 1) "$sourceName · $sourceCount 个来源" else sourceName
+                val sourceBadge: @Composable RowScope.() -> Unit = {
+                    ChapterSourceLogo(book.sourceId, sourceName, Modifier.size(15.dp))
+                    Text(sourceText, Modifier.weight(1f, fill = false).padding(start = 5.dp), color = DetailSecondary,
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (onSources != null) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(15.dp), tint = DetailSecondary)
+                }
+                if (onSources == null) Row(verticalAlignment = Alignment.CenterVertically) { sourceBadge() }
+                else MotionTextButton(onSources, contentPadding = PaddingValues(horizontal = 0.dp)) { sourceBadge() }
+                if (book.latest.isNotBlank()) {
+                    Text("更新 · ${book.latest}", color = DetailSecondary, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (book.summary.isNotBlank()) {
-                val interaction = remember { MutableInteractionSource() }
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
-                    .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "展开简介", onClick = onIntroduction)
-                    .motionPress(interaction, pressedScale = .985f),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(book.summary, Modifier.weight(1f), color = DetailSecondary,
-                        style = MaterialTheme.typography.bodySmall, maxLines = if (short) 1 else if (wideArtwork) 3 else 2,
-                        overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = DetailSecondary)
-                }
+            if (wideArtwork) cover()
+        }
+        actions()
+        if (book.summary.isNotBlank()) {
+            val interaction = remember { MutableInteractionSource() }
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "展开简介", onClick = onIntroduction)
+                .motionPress(interaction, pressedScale = .985f),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(book.summary, Modifier.weight(1f), color = DetailSecondary,
+                    style = MaterialTheme.typography.bodySmall, maxLines = if (short) 1 else if (wideArtwork) 3 else 2,
+                    overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = DetailSecondary)
             }
         }
-        if (wideArtwork) cover()
+    }
+}
+
+/** The same source chooser serves a loaded book and a failed or pending edition. */
+@Composable
+internal fun NovelBookSourceSheet(
+    book: NovelBook,
+    sources: List<NovelBook>,
+    sourceLabel: (String) -> String,
+    backdrop: HazeState,
+    onSource: (NovelBook) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var pendingSource by remember(book.key) { mutableStateOf<NovelBook?>(null) }
+    MotionBottomSheet(onDismissRequest = {
+        val selected = pendingSource
+        onDismiss()
+        if (selected != null) onSource(selected)
+    }, backdrop = backdrop, desktopCloseButton = true) { dismiss ->
+        Text("阅读来源", Modifier.padding(start = 20.dp, end = 20.dp, bottom = 10.dp).semantics { heading() },
+            style = MaterialTheme.typography.titleLarge, color = DetailForeground)
+        LazyColumn(
+            Modifier.heightIn(max = 384.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 18.dp),
+        ) {
+            items(sources, key = { it.key.homeResumeKey() }) { source ->
+                val selected = source.key == book.key
+                val subtitle = if (source.title != book.title) source.title
+                    else if (sources.count { it.sourceId == source.sourceId } > 1)
+                        listOf(source.author, source.latest).filter(String::isNotBlank).joinToString(" · ").ifBlank { null }
+                    else null
+                NovelDetailChoice(sourceLabel(source.sourceId), subtitle, selected, source.sourceId, onClick = {
+                    pendingSource = source.takeUnless { selected }
+                    dismiss()
+                })
+            }
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
@@ -8,6 +9,7 @@ import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -37,9 +39,11 @@ import dev.mangaflow.anime.AnimeEpisodeAvailability
 import dev.mangaflow.anime.AnimeWatchProgress
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.downloads.AnimeDownloadsState
+import dev.mangaflow.ui.CompactGlassPopover
+import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.DetailActionDock
 import dev.mangaflow.ui.DetailDockContent
-import dev.mangaflow.ui.DetailDockOption
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
 import kotlin.math.roundToInt
 
@@ -213,17 +217,21 @@ internal fun AnimeDetailPlayAction(
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit,
     onActivate: () -> Unit,
-    onEpisodes: () -> Unit,
+    onWorkSources: (() -> Unit)?,
     onLines: (() -> Unit)?,
 ) {
     val percent = control.fraction?.let { (it * 100).roundToInt().coerceIn(0, if (it == 1f) 100 else 99) }
+    val sourceAction = onLines ?: onWorkSources
+    val offersSourceScope = onLines != null && onWorkSources != null
+    var sourcesOpen by remember(subjectId) { mutableStateOf(false) }
+    LaunchedEffect(active, offersSourceScope) { if (!active || !offersSourceScope) sourcesOpen = false }
     DetailActionDock(subjectId, backdrop, DetailDockContent(
         title = control.title,
         compactTitle = control.compactTitle,
         caption = control.caption,
         description = listOfNotNull(control.title, control.caption, percent?.let { "上次看到 $it%" }).joinToString("，"),
         fraction = control.fraction,
-        percent = percent,
+        percent = percent.takeIf { sourceAction == null },
         icon = when (control.mode) {
             AnimeDetailPlayMode.FIND -> Icons.Outlined.Search
             AnimeDetailPlayMode.SOURCES -> Icons.Outlined.Link
@@ -233,9 +241,21 @@ internal fun AnimeDetailPlayAction(
         busy = control.mode == AnimeDetailPlayMode.WAIT,
         clickLabel = if (control.mode == AnimeDetailPlayMode.UPCOMING) "查看放送与本集来源" else control.title,
     ), canActivate = control.mode != AnimeDetailPlayMode.WAIT, active = active, persistent = persistent,
-        collapseProgress = collapseProgress, modifier = modifier, onHeightChanged = onHeightChanged,
-        optionsLabel = "播放选项", options = listOfNotNull(
-            onLines?.let { DetailDockOption("本集来源", onClick = it) },
-            DetailDockOption("集数列表", onClick = onEpisodes),
-        ), onActivate = onActivate)
+        collapseProgress = { collapseProgress().coerceAtMost(if (sourceAction != null) .45f else 1f) },
+        modifier = modifier, onHeightChanged = onHeightChanged,
+        optionsLabel = "播放选项", options = emptyList(), onActivate = onActivate,
+        trailing = {
+            if (sourceAction != null) Box {
+                val label = if (offersSourceScope) "播放来源" else if (onLines != null) "本集来源" else "管理作品来源"
+                MotionIconButton(onClick = { if (offersSourceScope) sourcesOpen = true else sourceAction() },
+                    enabled = active, modifier = Modifier.size(44.dp), tooltip = label) {
+                    Icon(Icons.Outlined.SwapHoriz, label, Modifier.size(19.dp))
+                }
+                if (onLines != null && onWorkSources != null) CompactGlassPopover(sourcesOpen && active, backdrop,
+                    onDismiss = { sourcesOpen = false }) {
+                    CompactMenuAction("本集来源", onClick = { sourcesOpen = false; onLines() })
+                    CompactMenuAction("管理作品来源", onClick = { sourcesOpen = false; onWorkSources() })
+                }
+            }
+        })
 }

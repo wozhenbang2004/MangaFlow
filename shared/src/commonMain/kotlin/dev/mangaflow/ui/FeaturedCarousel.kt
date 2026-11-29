@@ -883,7 +883,8 @@ internal fun DiscoverArtworkStage(
         label = "discover-scene-pigment",
     )
     val paper = colors.surface
-    val field = lerp(paper, pigment, if (paper.luminance() > .5f) .32f else .43f)
+    val opaqueScene = access.increaseContrast || access.reduceTransparency
+    val field = if (opaqueScene) paper else lerp(paper, pigment, if (paper.luminance() > .5f) .18f else .26f)
     val intrinsic = decoded.painter.intrinsicSize
     val ratio = if (decoded.ready && intrinsic.isSpecified &&
         intrinsic.width.isFinite() && intrinsic.height.isFinite() && intrinsic.height > 0f)
@@ -891,8 +892,7 @@ internal fun DiscoverArtworkStage(
     // Manga supplies only a cover, not an invented banner asset or crop focus. A genuine
     // similarly shaped image can fill the scene; unfamiliar artwork keeps its full bounds.
     val compositionRatio = window.width / stageHeight
-    val fullScene = !stacked && ratio >= 1.45f && ratio / compositionRatio in .85f..1.18f &&
-        !access.increaseContrast && !access.reduceTransparency
+    val fullScene = !stacked && ratio >= 1.45f && ratio / compositionRatio in .85f..1.18f && !opaqueScene
     val sceneInk = Color(0xFFFDFBF7)
     // Composite a small, consistently dark surface only under ink. Even a white
     // patch of artwork behind it stays readable; the surrounding scene is untouched.
@@ -971,9 +971,25 @@ internal fun DiscoverArtworkStage(
             val bleed = gridInset.roundToPx()
             val child = measurable.measure(Constraints.fixed(bounds.maxWidth + bleed * 2, bounds.maxHeight))
             layout(bounds.maxWidth, bounds.maxHeight) { child.place(-bleed, 0) }
-        }.clipToBounds().background(Brush.verticalGradient(
-            0f to paper, .22f to field, .78f to field, 1f to paper,
-        ))) {
+        }.clipToBounds().drawWithCache {
+            val ground = Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
+            val posterCenter = when {
+                stacked -> .5f
+                layoutDirection == LayoutDirection.Rtl -> .28f
+                else -> .72f
+            }
+            // The fitted jacket remains the only picture. Its palette extends around it
+            // without stretching the cover or carving the recommendation into a card.
+            val atmosphere = Brush.radialGradient(
+                colors = listOf(pigment.copy(alpha = if (paper.luminance() > .5f) .28f else .38f), Color.Transparent),
+                center = Offset(size.width * posterCenter, size.height * .56f),
+                radius = maxOf(1f, size.width * .48f, size.height * .65f),
+            )
+            onDrawBehind {
+                drawRect(ground)
+                if (!opaqueScene && !fullScene) drawRect(atmosphere)
+            }
+        }) {
             if (fullScene) {
                 Image(decoded.painter, null, Modifier.fillMaxSize().mangaSharedCover(selected.id, placement)
                     .graphicsLayer { alpha = if (motion && !decoded.immediateArrival) artworkArrival.value else 1f },

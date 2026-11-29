@@ -1102,21 +1102,18 @@ private fun DiscoveryPane(
         else colors.onSurface.copy(alpha = if (colors.surface.luminance() > .5f) .047f else .085f)
         val title = when {
             state.mode == DiscoveryMode.LATEST -> "最近更新"
-            adultProfile && !aggregateAdult -> "作品"
-            adultProfile && showFeatured -> "继续发现"
-            else -> "为你发现"
+            showFeatured -> "全部作品"
+            else -> "作品"
         }
-        val provider = state.items.firstOrNull()?.takeIf { aggregateAdult && !mixedSources }
+        val provider = state.items.firstOrNull()?.takeIf { aggregateAdult && !mixedSources && !showFeatured }
         if (indexed) {
             Row(Modifier.fillMaxWidth().padding(top = if (showFeatured) 16.dp else 5.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(13.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, Modifier.alignByBaseline().semantics { heading() }, style = browseTitleStyle(24.sp, 31.sp),
+                    Text(title, Modifier.alignByBaseline().semantics { heading() }, style = browseTitleStyle(22.sp, 28.sp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
-                    else if (state.items.isNotEmpty()) Text("已载入 ${state.items.size} 部", Modifier.alignByBaseline(),
-                        style = MaterialTheme.typography.labelMedium, color = browseNoteColor(), maxLines = 1)
                 }
                 if (onExplore != null) TextButton(onClick = onExplore, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp)) {

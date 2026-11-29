@@ -3,13 +3,10 @@ package dev.mangaflow.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -772,98 +769,73 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
 
 @Composable
 internal fun DesktopDiscoveryHeader(
-    title: String, searching: Boolean, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
+    title: String, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
     onEnterSearch: () -> Unit, onLeaveSearch: () -> Unit, navigation: @Composable () -> Unit, input: @Composable (Modifier) -> Unit,
-    recent: @Composable () -> Unit, ranking: @Composable () -> Unit, modifier: Modifier = Modifier,
+    recent: @Composable () -> Unit, ranking: @Composable () -> Unit, backdrop: HazeState, modifier: Modifier = Modifier,
 ) {
-    val motion = LocalMotionEnabled.current
-    val inputContent = rememberUpdatedState(input)
-    // Move the existing text field (selection, composition and focus) across breakpoint rows.
-    val field = remember { movableContentOf<Modifier> { bounds -> inputContent.value(bounds) } }
-    val displayed = if (searching) "搜索结果" else title
+    val searchTrigger = remember { FocusRequester() }
+    var returnFocus by remember { mutableStateOf(false) }
+    var escapePressed by remember(editingSearch) { mutableStateOf(false) }
+    val leaveSearch = {
+        returnFocus = true
+        onLeaveSearch()
+    }
     val tabContentWidth = desktopTabContentWidth(tabLabels)
-    BoxWithConstraints(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).pointerInput(Unit) {}) {
-        val window = LocalMangaWindow.current
-        val scale = window.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(modifier.fillMaxWidth().semantics { paneTitle = if (editingSearch) "搜索漫画" else title }
+        .onKeyEvent { event ->
+            if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
+                event.isShiftPressed || event.isMetaPressed) return@onKeyEvent false
+            if (event.type == KeyEventType.KeyDown) escapePressed = true
+            else if (event.type == KeyEventType.KeyUp && escapePressed) {
+                escapePressed = false
+                leaveSearch()
+            } else return@onKeyEvent false
+            true
+        }) {
         val inset = MangaLayout.sidePadding(maxWidth)
-        val available = (maxWidth - inset * 2).coerceAtLeast(1.dp)
-        val tabWidth = (tabContentWidth + 8.dp).coerceAtMost(available)
-        val titleBudget = 132.dp * scale + 78.dp
-        val compact = available < titleBudget + 240.dp * scale
-        val compactEditor = compact && editingSearch
-        val hideBrowseTools = searching || compactEditor
-        val inlineTabs = available >= titleBudget + tabWidth + if (compact) 44.dp else 290.dp * scale
-        var returnToSearchButton by remember(compact) { mutableStateOf(false) }
-        val leaveSearch = {
-            returnToSearchButton = compact
-            onLeaveSearch()
-        }
-        var escapePressed by remember(editingSearch) { mutableStateOf(false) }
-        val tabs: @Composable () -> Unit = {
-            DesktopSectionTabs(selectedTab, tabLabels, { index ->
-                if (index != selectedTab || editingSearch) onSelectTab(index)
-            }, Modifier.width(tabWidth).motionInputGate(!hideBrowseTools), minimumWidth = tabContentWidth)
-        }
-        Column(Modifier.fillMaxWidth().semantics { paneTitle = if (compactEditor && !searching) "搜索漫画" else displayed }
-            .onKeyEvent { event ->
-                // An IME or scope popup gets the first chance to handle Escape.
-                if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
-                    event.isShiftPressed || event.isMetaPressed) return@onKeyEvent false
-                if (event.type == KeyEventType.KeyDown) escapePressed = true
-                else if (event.type == KeyEventType.KeyUp && escapePressed) {
-                    escapePressed = false
-                    leaveSearch()
-                } else return@onKeyEvent false
-                true
-            }.padding(horizontal = inset, vertical = if (window.shortHeight) 5.dp else 9.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (window.shortHeight) 40.dp else 46.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                if (hideBrowseTools) MotionIconButton(onClick = leaveSearch, modifier = Modifier.size(36.dp),
-                    tooltip = "返回发现，保留搜索") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
-                } else navigation()
-                if (compactEditor) field(Modifier.weight(1f)) else {
-                    DesktopPageHeading(displayed, Modifier.weight(1f))
-                    if (inlineTabs && !hideBrowseTools) tabs()
-                    if (compact) {
-                        val trigger = remember { FocusRequester() }
-                        MotionIconButton(onClick = onEnterSearch, modifier = Modifier.size(36.dp).focusRequester(trigger),
-                            tooltip = "搜索 · Ctrl+K") { Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp)) }
-                        LaunchedEffect(returnToSearchButton) {
-                            if (returnToSearchButton) { trigger.requestFocus(); returnToSearchButton = false }
+        val available = maxWidth - inset * 2
+        Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            if (editingSearch) {
+                Row(Modifier.widthIn(max = 660.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) {
+                        MotionIconButton(onClick = leaveSearch, modifier = Modifier.size(44.dp),
+                            tooltip = "返回发现，保留搜索") {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
                         }
-                    } else {
-                        val fieldBudget = (available - titleBudget - if (inlineTabs && !searching) tabWidth else 0.dp).coerceAtLeast(1.dp)
-                        val fieldWidth = animateDpAsState((if (searching) (available * .60f).coerceAtMost(620.dp)
-                            else (available * .43f).coerceIn(220.dp, 470.dp)).coerceAtMost(fieldBudget),
-                            animationSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
-                            label = "workspace-search-width")
-                        field(Modifier.layout { measurable, bounds ->
-                            val width = fieldWidth.value.coerceAtMost(fieldBudget).roundToPx().coerceIn(bounds.minWidth, bounds.maxWidth)
-                            val body = measurable.measure(bounds.copy(minWidth = width, maxWidth = width))
-                            layout(body.width, body.height) { body.placeRelative(0, 0) }
-                        })
                     }
-                    recent()
+                    input(Modifier.weight(1f))
                 }
+            } else {
+                val leadingWidth = if (available >= 360.dp) 88.dp else 44.dp
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.width(leadingWidth), contentAlignment = Alignment.CenterStart) {
+                        HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) { navigation() }
+                    }
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
+                            Modifier.width(tabContentWidth), minimumWidth = tabContentWidth)
+                    }
+                    HeaderGlassSurface(backdrop, Modifier, quietShadow = true) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            recent()
+                            MotionIconButton(onClick = onEnterSearch,
+                                modifier = Modifier.size(44.dp).focusRequester(searchTrigger), tooltip = "搜索 · Ctrl+K") {
+                                Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp))
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(returnFocus) {
+                    if (returnFocus) {
+                        searchTrigger.requestFocus()
+                        returnFocus = false
+                    }
+                }
+                ranking()
             }
-            if (!inlineTabs) AnimatedVisibility(!hideBrowseTools,
-                enter = expandVertically(if (motion) tween(MangaMotion.Content) else snap()) + fadeIn(if (motion) tween(MangaMotion.Quick) else snap()),
-                exit = shrinkVertically(if (motion) tween(MangaMotion.Quick) else snap()) + fadeOut(if (motion) tween(MangaMotion.Quick) else snap())) {
-                Column(Modifier.fillMaxWidth().padding(top = if (window.shortHeight) 3.dp else 7.dp)) {
-                    if (available >= tabWidth + 470.dp * scale) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            tabs()
-                            Box(Modifier.weight(1f).motionInputGate(!hideBrowseTools)) { ranking() }
-                        }
-                    } else {
-                        tabs()
-                        if (!hideBrowseTools) ranking()
-                    }
-                }
-            } else if (!hideBrowseTools) ranking()
         }
     }
 }

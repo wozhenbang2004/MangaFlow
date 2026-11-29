@@ -96,11 +96,6 @@ private enum class AnimeWorkspacePane { DISCOVERY, DIRECTORY, LIBRARY }
 private fun AnimeDiscoveryTab.isBroadcastTab(): Boolean =
     this == AnimeDiscoveryTab.CALENDAR || this == AnimeDiscoveryTab.SEASON
 
-private sealed interface AnimeRecentChoice {
-    data class Resume(val subjectId: String) : AnimeRecentChoice
-    data object FullHistory : AnimeRecentChoice
-}
-
 /** The root owns one controller/player. Pane identity never follows the player's ticking position. */
 @Composable
 internal fun AnimeWorkspace(
@@ -222,8 +217,6 @@ private fun AnimeWorkspaceContent(
     var sourceEpisode by remember { mutableStateOf<AnimeEpisode?>(null) }
     var trackingVisible by remember { mutableStateOf(false) }
     var reviewsVisible by remember { mutableStateOf(false) }
-    var recentWatchingOpen by remember { mutableStateOf(false) }
-    var pendingRecentChoice by remember { mutableStateOf<AnimeRecentChoice?>(null) }
     var actionSubject by remember { mutableStateOf<AnimeSubject?>(null) }
     var pendingWorkAction by remember { mutableStateOf<AnimeWorkAction?>(null) }
     val ratingUi = LocalAnimeRatings.current
@@ -264,7 +257,7 @@ private fun AnimeWorkspaceContent(
         detailSearchOrigin != null
     val searchRouteActive = route.depth == 0 || searchingDetail
     val overlayVisible = downloadsVisible || sourcesVisible || sourceManagerVisible || trackingVisible || reviewsVisible ||
-        storagePresent || storageModelsVisible || ratingUi.obscured || recentWatchingOpen || actionSubject != null ||
+        storagePresent || storageModelsVisible || ratingUi.obscured || actionSubject != null ||
         searchVersionChoice != null || searchProgressVisible
     val displayedDestination = when {
         sourceManagerVisible -> AnimeWorkspaceDestination.SOURCES
@@ -284,8 +277,6 @@ private fun AnimeWorkspaceContent(
     LaunchedEffect(active, route.key, page, directoryOpen) {
         searchVersionChoice = null
         searchProgressVisible = false
-        recentWatchingOpen = false
-        pendingRecentChoice = null
         actionSubject = null
         pendingWorkAction = null
         if (!active) { storageVisible = false; storageModelsVisible = false; storageDestination = null }
@@ -699,7 +690,6 @@ private fun AnimeWorkspaceContent(
             sourcesVisible -> dismissSources()
             trackingVisible -> trackingVisible = false
             reviewsVisible -> reviewsVisible = false
-            recentWatchingOpen -> { recentWatchingOpen = false; pendingRecentChoice = null }
             actionSubject != null -> { actionSubject = null; pendingWorkAction = null }
             searchVersionChoice != null -> searchVersionChoice = null
             searchProgressVisible -> searchProgressVisible = false
@@ -736,8 +726,6 @@ private fun AnimeWorkspaceContent(
         downloadsVisible = false
         trackingVisible = false
         reviewsVisible = false
-        recentWatchingOpen = false
-        pendingRecentChoice = null
         actionSubject = null
         pendingWorkAction = null
         when (requestedDestination) {
@@ -858,7 +846,7 @@ private fun AnimeWorkspaceContent(
                             val workspaceTabs = shown.depth == 0 &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                            val actionsWidth = 88.dp // Recent watching and the overlaid search trigger.
+                            val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
                             val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
                             val artPage = shownDetail != null || shown.depth == 0 &&
@@ -921,20 +909,7 @@ private fun AnimeWorkspaceContent(
                                         }
                                     },
                                     actions = if (shown.depth != 0 || directoryDetailOpen) null else ({
-                                        Row(Modifier.heightIn(min = 44.dp)
-                                            .motionInputGate(active && route.depth == 0 && !searchPresent && !overlayVisible),
-                                            verticalAlignment = Alignment.CenterVertically) {
-                                            MotionIconButton(modifier = Modifier.size(44.dp), enabled = rootActive,
-                                                tooltip = "最近观看", onClick = {
-                                                    pendingRecentChoice = null
-                                                    recentWatchingOpen = true
-                                                }) {
-                                                HistoryActionIcon(active = recentWatchingOpen, description = "最近观看",
-                                                    modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
-                                            }
-                                            // The rightmost slot matches ExpandingSearchBar's overlaid trigger.
-                                            Spacer(Modifier.size(44.dp))
-                                        }
+                                        Spacer(Modifier.size(actionsWidth))
                                     }))
                                 if (stackDesktopTabs && desktopBar) Box(Modifier.fillMaxWidth()
                                     .background(MaterialTheme.colorScheme.surface).padding(horizontal = 20.dp)
@@ -956,8 +931,7 @@ private fun AnimeWorkspaceContent(
                                     AnimeWorkspacePane.DISCOVERY -> AnimeDiscovery(state, controller, backdrop, discoveryScrolls,
                                         onOpenItem = ::openDiscoveryItem,
                                         onManage = ::showWorkActions, active = paneActive,
-                                        onResume = ::resume, onOpenHistory = { if (paneActive) selectLibrary(history = true) },
-                                        onOpenSchedule = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.CALENDAR) },
+                                        onResume = ::resume,
                                         onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding())
@@ -1180,21 +1154,6 @@ private fun AnimeWorkspaceContent(
         AnimeSearchProgressSheet(search, controller, backdrop, onDismiss = { searchProgressVisible = false })
     }
 
-    if (recentWatchingOpen) AnimeRecentWatchingSheet(state.library, state.libraryReadUnavailable, backdrop,
-        continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
-        onChoose = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.Resume(it.subject.id) },
-        onOpenHistory = { if (pendingRecentChoice == null) pendingRecentChoice = AnimeRecentChoice.FullHistory },
-        onDismiss = {
-            val choice = pendingRecentChoice
-            pendingRecentChoice = null
-            recentWatchingOpen = false
-            if (active && route.depth == 0) when (choice) {
-                is AnimeRecentChoice.Resume ->
-                    controller.state.value.library.firstOrNull { it.subject.id == choice.subjectId }?.let(::resume)
-                AnimeRecentChoice.FullHistory -> selectLibrary(history = true)
-                null -> Unit
-            }
-        })
     actionSubject?.let { subject ->
         AnimeWorkActionsSheet(subject, state.library.firstOrNull { it.subject.id == subject.id }?.followed == true,
             backdrop, onDismiss = ::completeWorkActions, onChoose = { pendingWorkAction = it })

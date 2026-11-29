@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -57,13 +56,12 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
-    onOpenHistory: () -> Unit, continuationLabel: (AnimeLibraryEntry) -> String,
+    continuationLabel: (AnimeLibraryEntry) -> String,
     onResume: (AnimeLibraryEntry) -> Unit) {
     if (entries.isEmpty()) return
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -92,7 +90,6 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
         }
         val paged = platformKind == PlatformKind.DESKTOP && entries.size > across
         val separateControls = paged && maxWidth < 200.dp * scale
-        val useHistoryIcon = maxWidth < 160.dp * scale || paged && maxWidth < 250.dp * scale
         val pageControls: @Composable () -> Unit = {
             MotionIconButton({ turn(-1) }, Modifier.size(40.dp), enabled = active && scroll.canScrollBackward,
                 tooltip = "较新的观看记录") {
@@ -108,13 +105,6 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 Text("继续观看", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (paged && !separateControls) pageControls()
-                if (useHistoryIcon) {
-                    MotionIconButton(onOpenHistory, Modifier.size(44.dp), enabled = active, tooltip = "全部观看历史") {
-                        Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(20.dp))
-                    }
-                } else MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text("全部历史", style = MaterialTheme.typography.labelLarge)
-                }
             }
             if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 pageControls()
