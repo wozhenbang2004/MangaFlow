@@ -100,7 +100,9 @@ private suspend fun receiveGamePackage(
     }
     try {
         var url = firstUrl
-        repeat(6) { attempt ->
+        var redirects = 0
+        var completed: GalDownloadedFile? = null
+        while (completed == null) {
             require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
                 url.toString().length <= 16_384
             ) { "游戏下载仅支持无内嵌凭据的 HTTPS 地址。" }
@@ -114,12 +116,13 @@ private suspend fun receiveGamePackage(
             inFlight.set(call)
             currentCoroutineContext().ensureActive()
 
-            val result = call.execute().use { response ->
+            val response = call.execute()
+            try {
                 if (response.code in JvmScriptNetwork.REDIRECTS) {
-                    require(attempt < 5) { "游戏下载跳转次数过多。" }
+                    require(redirects < 5) { "游戏下载跳转次数过多。" }
+                    redirects++
                     url = response.header("Location")?.let(url::resolve)
                         ?: error("游戏下载返回了无效的跳转地址。")
-                    null
                 } else {
                     check(response.code == 200) { "游戏下载失败，服务器状态为 ${response.code}。" }
                     val body = requireNotNull(response.body) { "服务器未返回游戏包。" }
@@ -131,12 +134,13 @@ private suspend fun receiveGamePackage(
                     check(contentType?.subtype !in nonPackageMimeTypes) {
                         "该地址返回的是网页或接口数据，请选择游戏包的直链。"
                     }
-                    receive(body)
+                    completed = receive(body)
                 }
+            } finally {
+                response.close()
             }
-            if (result != null) return@coroutineScope result
         }
-        error("游戏下载没有找到最终文件。")
+        checkNotNull(completed)
     } finally {
         cancellation.cancel()
     }
