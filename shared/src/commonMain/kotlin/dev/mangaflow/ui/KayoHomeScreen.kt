@@ -6,7 +6,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,17 +22,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -59,11 +62,14 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -71,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import dev.mangaflow.data.MangaRepository
@@ -80,7 +87,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
-import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
@@ -126,10 +133,8 @@ internal fun KayoHomeScreen(
     modifier: Modifier = Modifier,
     mangaRepository: MangaRepository,
     artworkRequest: @Composable (KayoHomeItem) -> ImageRequest? = { null },
-    moduleShortcuts: @Composable () -> Unit = {},
     loading: Boolean = false,
-    moduleOverview: (@Composable () -> Unit)? = null,
-    homeShelves: (@Composable () -> Unit)? = null,
+    moduleBar: @Composable () -> Unit,
     active: Boolean = true,
     returnRequest: Int = 0,
 ) {
@@ -163,11 +168,14 @@ internal fun KayoHomeScreen(
     val currentKeys by rememberUpdatedState(keys)
     val currentEntries by rememberUpdatedState(entries)
     val latestOpen by rememberUpdatedState(onOpen)
+    val homeActive by rememberUpdatedState(active)
     var manualSelectionRevision by remember { mutableIntStateOf(0) }
     var pendingButtonKey by remember { mutableStateOf<String?>(null) }
     var pendingButtonJob by remember { mutableStateOf<Job?>(null) }
     fun settledKey() = pager.layoutInfo.visiblePagesInfo
         .firstOrNull { it.index == pager.settledPage }?.key as? String
+    fun canOpenWork(key: String): Boolean =
+        homeActive && pendingButtonKey == null && !pager.isScrollInProgress && settledKey() == key
     LaunchedEffect(pager, keys) {
         manualSelectionRevision++
         pendingButtonJob?.cancel()
@@ -212,14 +220,10 @@ internal fun KayoHomeScreen(
             }
         }
     }
-    fun buttonAnchor(workKeys: List<String>): Int {
-        val target = pendingButtonKey?.let(workKeys::indexOf)?.takeIf { it >= 0 }
-        return target ?: pager.settledPage.coerceIn(0, workKeys.lastIndex.coerceAtLeast(0))
-    }
-    fun selectRelative(step: Int) {
-        if (!active) return
+    fun selectWork(id: String) {
+        if (!homeActive) return
         val before = currentKeys
-        val id = before.getOrNull(buttonAnchor(before) + step) ?: return
+        if (id !in before || id == pendingButtonKey) return
         val prior = settledKey() ?: before.getOrNull(pager.settledPage)
         if (id == prior && pendingButtonKey == null && !pager.isScrollInProgress) return
         val request = ++manualSelectionRevision
@@ -245,89 +249,102 @@ internal fun KayoHomeScreen(
             }
         }
     }
-    val paging: (@Composable () -> Unit)? = if (entries.size > 1) ({
-        val page = pager.settledPage.coerceIn(entries.indices)
-        val buttonPage = buttonAnchor(keys)
-        KayoHomeFeedbackInk(HomeTitle) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                MotionIconButton(onClick = { selectRelative(-1) }, modifier = kayoHomeFocusTarget("pager:previous"),
-                    enabled = active && buttonPage > 0, tooltip = "上一部作品") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一部作品", tint = HomeTitle)
-                }
-                Text("${page + 1} / ${entries.size}", color = HomeSecondary, style = MaterialTheme.typography.labelMedium)
-                MotionIconButton(onClick = { selectRelative(1) }, modifier = kayoHomeFocusTarget("pager:next"),
-                    enabled = active && buttonPage < entries.lastIndex, tooltip = "下一部作品") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一部作品", tint = HomeTitle)
-                }
-            }
-        }
-    }) else null
     BoxWithConstraints(modifier.fillMaxSize().background(HomeNight).windowInsetsPadding(screenFitContentInsets())) {
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val shortViewport = maxHeight < 420.dp
         val landscape = maxWidth > maxHeight * 1.10f
-        val split = moduleOverview != null && maxWidth >= (if (shortViewport) 676.dp else 820.dp) * fontScale &&
-            landscape
-        val compact = moduleOverview != null
-        val side = if (maxWidth >= 900.dp) 36.dp else if (maxWidth >= 600.dp) 24.dp else 16.dp
-        val stageHeight = when {
-            entries.isEmpty() && compact -> 112.dp * fontScale
-            entries.isEmpty() -> (maxHeight * .70f).coerceAtLeast(140.dp * fontScale)
-            // Pair short, wide windows without imposing a desktop stage height.
-            split && shortViewport -> (maxHeight * .78f).coerceIn(196.dp, 318.dp)
-            split -> (maxHeight * .58f).coerceIn(268.dp, 510.dp)
-            compact && shortViewport -> maxOf((maxHeight * .62f).coerceIn(194.dp, 250.dp), 225.dp * fontScale)
-            compact -> maxOf((maxHeight * .43f).coerceIn(254.dp, 370.dp), 228.dp * fontScale)
-            else -> maxOf(maxHeight - 98.dp, 240.dp * fontScale)
+        // A finite viewport: reserve the navigation and cover rails before giving
+        // the remaining height to the work. Nothing here scrolls vertically.
+        val shortWindow = maxHeight < 460.dp
+        val coverHeight = when {
+            maxHeight < 280.dp -> 40.dp
+            shortWindow -> 54.dp
+            landscape -> (maxHeight * .16f).coerceIn(72.dp, 132.dp)
+            else -> (maxHeight * .12f).coerceIn(62.dp, 96.dp)
         }
-        val stage: @Composable (Modifier) -> Unit = { area ->
-            Column(area, horizontalAlignment = Alignment.CenterHorizontally) {
-                if (entries.isEmpty()) {
-                    KayoHomeEmpty(loading, showInstruction = !compact, modifier = Modifier.fillMaxWidth().height(stageHeight))
-                } else {
-                    HorizontalPager(pager,
-                        key = { index -> entries[index].key },
-                        modifier = Modifier.fillMaxWidth().height(stageHeight),
-                        userScrollEnabled = entries.size > 1,
-                        flingBehavior = if (motion) PagerDefaults.flingBehavior(pager)
-                            else PagerDefaults.flingBehavior(pager, snapAnimationSpec = snap()),
-                    ) { index ->
-                        val item = entries[index]
-                        KayoHomeWork(item, mangaRepository, artworkRequest, compact, landscape,
-                            active = active && pendingButtonKey == null && pager.settledPage == index && !pager.isScrollInProgress,
-                            onOpen = { currentEntries.firstOrNull { it.key == item.key }?.let(latestOpen) })
+        val selectedKey = settledKey() ?: keys.getOrNull(pager.settledPage)
+        CompositionLocalProvider(LocalContentColor provides HomeTitle, LocalKayoHomeFocusMemory provides focusMemory) {
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    if (entries.isEmpty()) {
+                        KayoHomeEmpty(loading, showInstruction = true, modifier = Modifier.fillMaxSize())
+                    } else {
+                        HorizontalPager(pager,
+                            key = { index -> entries[index].key },
+                            modifier = Modifier.fillMaxSize(),
+                            userScrollEnabled = active && entries.size > 1,
+                            flingBehavior = if (motion) PagerDefaults.flingBehavior(pager)
+                                else PagerDefaults.flingBehavior(pager, snapAnimationSpec = snap()),
+                        ) { index ->
+                            val item = entries[index]
+                            KayoHomeWork(item, mangaRepository, artworkRequest, compact = !landscape, landscape = landscape,
+                                active = canOpenWork(item.key),
+                                onOpen = {
+                                    if (canOpenWork(item.key)) currentEntries.firstOrNull { it.key == item.key }?.let(latestOpen)
+                                })
+                        }
                     }
                 }
-                paging?.invoke()
+                KayoHomeFeedbackInk(HomeTitle) {
+                    if (entries.size > 1) KayoHomeCoverRail(
+                        entries = entries, selectedKey = selectedKey, active = active, cardHeight = coverHeight,
+                        repository = mangaRepository, artworkRequest = artworkRequest, onSelect = ::selectWork,
+                    )
+                    moduleBar()
+                }
             }
         }
+    }
+}
 
-        // Exactly one vertical scroll owner for stage, five modules and the two shelves.
-        // The horizontal pager always has an explicit finite height under this Column.
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            Column(Modifier.widthIn(max = 1340.dp).fillMaxWidth()) {
-                CompositionLocalProvider(LocalContentColor provides HomeTitle, LocalKayoHomeFocusMemory provides focusMemory) {
-                    if (split) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(if (shortViewport) 18.dp else 28.dp),
-                            verticalAlignment = Alignment.Top) {
-                            stage(Modifier.weight(1.55f))
-                            Box(Modifier.weight(1f).padding(top = 4.dp)) {
-                                KayoHomeFeedbackInk(HomeTitle) { moduleOverview?.invoke() }
-                            }
-                        }
-                    } else {
-                        stage(Modifier.fillMaxWidth())
-                        Box(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 8.dp)) {
-                            KayoHomeFeedbackInk(HomeTitle) {
-                                if (moduleOverview != null) moduleOverview() else moduleShortcuts()
-                            }
-                        }
-                    }
-                    if (homeShelves != null) Box(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 14.dp)) {
-                        KayoHomeFeedbackInk(HomeTitle, content = homeShelves)
-                    }
+@Composable
+private fun KayoHomeCoverRail(
+    entries: List<KayoHomeItem>,
+    selectedKey: String?,
+    active: Boolean,
+    cardHeight: Dp,
+    repository: MangaRepository,
+    artworkRequest: @Composable (KayoHomeItem) -> ImageRequest?,
+    onSelect: (String) -> Unit,
+) {
+    val rail = rememberLazyListState()
+    val keys = remember(entries) { entries.map(KayoHomeItem::key) }
+    LaunchedEffect(keys, selectedKey) {
+        val selectedIndex = keys.indexOf(selectedKey)
+        if (selectedIndex >= 0 && rail.layoutInfo.visibleItemsInfo.none { it.key == selectedKey }) {
+            rail.scrollToItem(selectedIndex)
+        }
+    }
+    val shape = RoundedCornerShape(5.dp)
+    LazyRow(
+        modifier = Modifier.fillMaxWidth().background(HomeNight),
+        state = rail,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        items(entries, key = KayoHomeItem::key) { item ->
+            val selected = item.key == selectedKey
+            val interaction = remember { MutableInteractionSource() }
+            Box(
+                Modifier.size(width = maxOf(48.dp, cardHeight * .72f), height = cardHeight)
+                    .then(kayoHomeFocusTarget("cover:${item.key}"))
+                    .selectable(selected = selected, enabled = active, role = Role.Tab,
+                        interactionSource = interaction, indication = null, onClick = { onSelect(item.key) })
+                    .semantics { contentDescription = item.title }
+                    .motionPress(interaction, enabled = active, pressedScale = .96f)
+                    .clip(shape).background(HomeTitle.copy(alpha = .08f))
+                    .border(if (selected) 2.dp else 1.dp, HomeTitle.copy(alpha = if (selected) .95f else .20f), shape)
+                    .padding(3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(item.module.icon, null, Modifier.size(18.dp), tint = HomeSecondary)
+                val manga = item.manga?.takeIf { it.coverUrl.isNotBlank() }
+                if (manga != null) {
+                    MangaCover(manga, repository, Modifier.fillMaxSize().clip(shape), scale = ContentScale.Crop)
+                } else if (item.manga == null) {
+                    val sourceRequest = artworkRequest(item)
+                    val size = with(LocalDensity.current) { cardHeight.roundToPx().coerceIn(48, 320) }
+                    val request = remember(sourceRequest, size) { sourceRequest?.newBuilder()?.size(size, size)?.build() }
+                    if (request != null) AsyncImage(request, null, Modifier.fillMaxSize().clip(shape),
+                        contentScale = ContentScale.Crop)
                 }
             }
         }
@@ -404,7 +421,7 @@ private fun KayoHomeWork(
         val horizontal = if (maxWidth >= 880.dp) 42.dp else if (maxWidth >= 600.dp) 26.dp else 18.dp
         val mediaHeight = (maxHeight * (if (wide) .85f else .52f)).coerceIn(1.dp, if (wide) 540.dp else 460.dp)
         val fillRatio = maxWidth / maxHeight.coerceAtLeast(1.dp)
-        val fullScene = wide && maxHeight >= 242.dp * scale && ratio >= 1.45f && ratio / fillRatio in .88f..1.14f &&
+        val fullScene = wide && maxHeight >= 210.dp * scale && ratio >= 1.35f && ratio / fillRatio in .70f..1.28f &&
             !access.increaseContrast && !access.reduceTransparency
         val titleSize = when {
             compact && short -> 23.sp
@@ -454,11 +471,15 @@ private fun KayoHomeWork(
         }
 
         if (fullScene && externalPainter != null) {
-            // No sheet or broad scrim: the real image paints the entire stage.
-            Image(externalPainter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            Image(externalPainter, null, Modifier.fillMaxSize(), alignment = Alignment.CenterEnd,
+                contentScale = ContentScale.Crop)
+            // Let the frame dissolve into the rail without dimming the entire scene.
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(28.dp)
+                .background(Brush.verticalGradient(listOf(Color.Transparent, HomeNight))))
+            val captionWidth = ((maxWidth - horizontal * 2) * .44f).coerceIn(1.dp, 450.dp)
             Box(Modifier.fillMaxSize()
                 .padding(horizontal = horizontal, vertical = 16.dp), contentAlignment = Alignment.BottomStart) {
-                caption(Modifier.fillMaxWidth(.44f).widthIn(max = 450.dp), false)
+                caption(Modifier.width(captionWidth), false)
             }
         } else {
             // Let the media yield height to the actual title/CTA on compact windows.

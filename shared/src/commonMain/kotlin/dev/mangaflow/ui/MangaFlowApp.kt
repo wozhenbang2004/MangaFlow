@@ -2214,7 +2214,12 @@ private fun MangaFlowContent(
                                         val scopedHomeState by scopedBrowse.state.collectAsStateWithLifecycle()
                                         val homeRecords = kayoHomeRecords(galContext, galLibrary.value, model, history,
                                             historyReady, privateSourceIds, discoveryBackground, scopedBrowse.browseBackground(scopedHomeState))
-                                        KayoHomeScreen(items = homeRecords.items, loading = homeRecords.loading, mangaRepository = model.repository,
+                                        val homeWorks = remember(homeRecords) {
+                                            (homeRecords.items.take(4) + homeRecords.recent.take(6) +
+                                                homeRecords.recommendations.take(4) + homeRecords.items)
+                                                .distinctBy { it.module to it.targetId }
+                                        }
+                                        KayoHomeScreen(items = homeWorks, loading = homeRecords.loading, mangaRepository = model.repository,
                                             active = rootActive, returnRequest = homeReturnRequest,
                                             onOpen = { item -> if (rootActive) openHomeModule(item.module, item) },
                                             modifier = Modifier.fillMaxSize().motionInputGate(rootActive),
@@ -2234,15 +2239,10 @@ private fun MangaFlowContent(
                                                     }
                                                 }
                                             },
-                                            moduleOverview = {
-                                                KayoHomeOverview(homeRecords.recent, homeRecords.loading, unavailable = homeRecords.unavailable,
+                                            moduleBar = {
+                                                KayoHomeOverview(homeRecords.recent, active = rootActive, loading = homeRecords.loading,
+                                                    unavailable = homeRecords.unavailable,
                                                     onOpenModule = { module -> if (rootActive) openHomeModule(module) })
-                                            },
-                                            homeShelves = if (homeRecords.loading) null else {
-                                                {
-                                                    KayoHomeShelves(homeRecords.recent, homeRecords.recommendations,
-                                                        onOpen = { item -> if (rootActive) openHomeModule(item.module, item) })
-                                                }
                                             })
                                         if (!desktopNavigationVisible) {
                                             Box(Modifier.align(Alignment.TopStart)
