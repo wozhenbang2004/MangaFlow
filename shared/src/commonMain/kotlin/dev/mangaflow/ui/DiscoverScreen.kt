@@ -1335,16 +1335,17 @@ private fun DiscoveryPane(
             viewportStill = !grid.isScrollInProgress)
     }
     if (showLandscapeStage) {
-        val gutter = discoverySceneGutter(maxWidth)
+        val sceneWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
+        val gutter = discoverySceneGutter(sceneWindow.width)
         val sourceClearance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
             sourceHeaderHeight.toDp().takeIf { it > 0.dp } ?: sourceAllowance
         }
         Box(Modifier.fillMaxSize()) {
             DiscoverArtworkStage(featured, selectedFeature, repository,
-                MangaWindowSize(maxWidth, maxHeight, fontScale), 0.dp, topPadding + sourceClearance,
+                sceneWindow, 0.dp, topPadding + sourceClearance,
                 active = active, visible = true, onSelect = onSelectFeatured, onOpen = onOpen,
                 onRatings = null, desktopActions = desktopActions,
-                showSource = aggregateAdult, landscapeSceneHeight = maxHeight, sceneBottomInset = safeBottom,
+                showSource = aggregateAdult, landscapeSceneHeight = sceneWindow.height, sceneBottomInset = safeBottom,
                 catalogueButton = Modifier.focusRequester(catalogueEntry),
                 onBrowseCatalogue = { switchCatalogue(true) },
             )
