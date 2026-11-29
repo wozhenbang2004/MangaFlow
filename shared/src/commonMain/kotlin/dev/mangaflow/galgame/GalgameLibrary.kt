@@ -377,6 +377,24 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
 
+    fun onlineEditions(game: GalOnlineGame): List<GalGame> = items.orEmpty().filter { entry ->
+        entry.isSameProviderWork(game) || entry.isSameVndbWork(game)
+    }
+
+    suspend fun setOnlineArtwork(online: GalOnlineGame, chosen: GalWorkImage) {
+        val url = checkNotNull(galPublicWorkUrl(chosen.url)) { "无法使用这张图片。" }
+        mutate { current ->
+            val existing = current.findOnline(online)
+            val base = existing?.withOnlineDetails(online) ?: online.newOnlineEntry(current)
+            val updated = if (chosen.kind == GalWorkImageKind.COVER) {
+                base.copy(cover = url, lockedMetadata = base.lockedMetadata + GalMetadataField.COVER)
+            } else {
+                base.copy(artwork = url, lockedMetadata = base.lockedMetadata + GalMetadataField.ARTWORK)
+            }
+            if (existing == null) current + updated else current.map { if (it.id == existing.id) updated else it }
+        }
+    }
+
     suspend fun addOnline(game: GalOnlineGame, favorite: Boolean = false) = mutate { current ->
         val existing = current.findOnline(game)
         if (existing == null) current + game.newOnlineEntry(current).copy(favorite = favorite)

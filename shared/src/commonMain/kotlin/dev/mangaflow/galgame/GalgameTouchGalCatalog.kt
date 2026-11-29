@@ -70,41 +70,80 @@ internal suspend fun readGalTouchGalDetail(context: PlatformContext, game: GalOn
         val updated = touchGalGame(data) ?: return@withContext null
         val image = data.text("bannerUrl").takeIf { it.length in 1..2048 }
             ?.let { runCatching { animePublicUrl(it).takeIf { art -> art.port == 443 }?.toString() }.getOrNull() }
-        val intro = data.text("introduction").take(16_384)
+        val intro = touchGalText(data.text("introduction"), 2_000).ifBlank { game.synopsis }
         val aliases = data.optJSONArray("aliases").touchGalStrings(200, 18).filter { it != updated.title }
-        val platforms = data.optJSONArray("platform").touchGalStrings(48, 3)
-        val languages = data.optJSONArray("language").touchGalStrings(36, 3)
+        val platforms = data.optJSONArray("platform").touchGalStrings(48, 8)
+        val languages = data.optJSONArray("language").touchGalStrings(36, 12)
+        val types = data.optJSONArray("type").touchGalStrings(48, 8)
+        val tags = data.optJSONArray("tags").touchGalStrings(64, 24)
+        val rating = data.optJSONObject("rating")
+        val score = touchGalRating(rating)
         val companyNames = data.optJSONArray("companies")?.objects().orEmpty()
-            .map { it.text("name").take(100) }.filter(String::isNotEmpty).distinct().take(3)
+            .map { it.text("name").take(100) }.filter(String::isNotEmpty).distinct().take(12)
 
         updated.copy(
             cover = image ?: game.cover,
             artwork = game.artwork,
-            synopsis = if (intro.isEmpty()) game.synopsis else Ksoup.parse(intro).text().take(2_000),
-            platformNote = (platforms + languages).joinToString(" · ").ifBlank { updated.platformNote.orEmpty() },
+            synopsis = intro,
+            platformNote = (platforms.take(3) + languages.take(3)).joinToString(" · ").ifBlank { updated.platformNote.orEmpty() },
             aliases = aliases,
             released = data.text("releaseDate").takeIf(touchGalDate::matches),
             info = GalWorkInfo(
-                developer = companyNames.joinToString("、").takeIf(String::isNotEmpty),
-                tags = data.optJSONArray("tags").touchGalStrings(64, 18),
-                ratings = listOfNotNull(touchGalRating(data.optJSONObject("rating"))),
+                developer = companyNames.take(3).joinToString("、").takeIf(String::isNotEmpty),
+                tags = tags,
+                ratings = listOfNotNull(score),
+            ),
+            profile = GalWorkProfile(
+                titles = listOf(GalWorkTitle(updated.title)) + aliases.map { GalWorkTitle(it, role = "别名") },
+                descriptions = listOfNotNull(intro.takeIf(String::isNotEmpty)?.let { GalWorkDescription(it, source = "TouchGal") }),
+                companies = companyNames.map { GalWorkCompany(it, emptyList()) },
+                images = listOfNotNull(image?.let { GalWorkImage(it, GalWorkImageKind.COVER, source = "TouchGal") }),
+                tags = tags.map { GalWorkTag(it) },
+                facts = listOfNotNull(
+                    touchGalFact("作品类型", types), touchGalFact("平台", platforms), touchGalFact("语言", languages),
+                    touchGalFact("推荐度", touchGalRecommendations(rating)),
+                ),
+                scores = listOfNotNull(score?.let { GalWorkScore(it.source, it.value, it.scale, it.votes) }),
             ),
         )
     }
 }
 
-internal suspend fun loadGalTouchGalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
+internal suspend fun loadGalTouchGalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> =
+    loadTouchGalReleases(context, game, TouchGalReleaseKind.GAME)
+
+internal suspend fun loadGalTouchGalPatchReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> =
+    loadTouchGalReleases(context, game, TouchGalReleaseKind.PATCH)
+
+private enum class TouchGalReleaseKind(val endpoint: String, val section: String, val label: String) {
+    GAME("resources", "galgame", "发行资源"),
+    PATCH("patches", "patch", "补丁"),
+}
+
+private suspend fun loadTouchGalReleases(
+    context: PlatformContext,
+    game: GalOnlineGame,
+    kind: TouchGalReleaseKind,
+): List<GalOnlineRelease> {
     val id = touchGalWorkId(game) ?: return emptyList()
-    val url = touchGalApi.newBuilder().addPathSegment(id).addPathSegment("resources")
+    val url = touchGalApi.newBuilder().addPathSegment(id).addPathSegment(kind.endpoint)
         .addQueryParameter("allowNsfw", "false").build()
     val data = readTouchGal(context, url, AnimeSourceStage.METADATA)
-    val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回资源列表。")
+    val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回${kind.label}列表。")
     return withContext(Dispatchers.Default) {
         rows.objects().mapNotNull { row ->
-            val page = touchGalResourcePage(row.text("deepLink"), id) ?: return@mapNotNull null
-            val title = row.text("name").take(120).ifBlank { "TouchGal 发行资源" }
+            val page = touchGalResourcePage(row.text("deepLink"), id, kind.section) ?: return@mapNotNull null
+            val resourceId = page.queryParameter("resourceId") ?: return@mapNotNull null
+            val title = row.text("name").take(120).ifBlank { "TouchGal ${kind.label}" }
             val sizes = row.optJSONArray("sizes").touchGalStrings(30, 3)
-            GalOnlineRelease((listOf(title) + sizes).joinToString(" · "), page)
+            val categories = row.optJSONArray("categories").touchGalStrings(45, 8)
+            val introduction = touchGalText(row.text("description"), 600)
+            GalOnlineRelease((listOf(title) + sizes).joinToString(" · "), page.toString(), edition = GalWorkEdition(
+                id = "touchgal-${kind.section}:$id:$resourceId", title = title,
+                released = row.text("publishTime").substringBefore('T').takeIf(touchGalDate::matches),
+                kind = categories.joinToString("、").ifBlank { kind.label },
+                notes = sizes + listOfNotNull(introduction.takeIf(String::isNotEmpty)),
+            ))
         }.distinctBy(GalOnlineRelease::url).take(24)
     }
 }
@@ -123,13 +162,13 @@ private fun touchGalPageId(page: HttpUrl): String? {
     return page.pathSegments.dropLastWhile(String::isEmpty).singleOrNull()?.takeIf(touchGalId::matches)
 }
 
-private fun touchGalResourcePage(raw: String, workId: String): String? {
+private fun touchGalResourcePage(raw: String, workId: String, section: String): HttpUrl? {
     val page = raw.toHttpUrlOrNull()?.takeIf { touchGalPageId(it) == workId } ?: return null
     if (page.querySize != 3 || page.queryParameterNames != setOf("tab", "resourceId", "resourceSection") ||
-        page.queryParameter("tab") != "resources" || page.queryParameter("resourceSection") != "galgame") return null
+        page.queryParameter("tab") != "resources" || page.queryParameter("resourceSection") != section) return null
     val resourceId = page.queryParameter("resourceId")?.takeIf(touchGalResourceId::matches) ?: return null
     return touchGalSite.newBuilder().addPathSegment(workId).addQueryParameter("tab", "resources")
-        .addQueryParameter("resourceId", resourceId).addQueryParameter("resourceSection", "galgame").build().toString()
+        .addQueryParameter("resourceId", resourceId).addQueryParameter("resourceSection", section).build()
 }
 
 private fun touchGalGame(row: JSONObject): GalOnlineGame? {
@@ -146,6 +185,20 @@ private fun touchGalRating(value: JSONObject?): GalWorkRating? {
     val count = rating.optLong("count").takeIf { it > 0 } ?: return null
     return GalWorkRating("TouchGal", average, 10, count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
 }
+
+private fun touchGalRecommendations(value: JSONObject?): List<String> {
+    val recommendation = value?.optJSONObject("recommend") ?: return emptyList()
+    val labels = listOf("strongYes" to "强烈推荐", "yes" to "推荐", "neutral" to "一般", "no" to "不推荐", "strongNo" to "强烈不推荐")
+    return labels.mapNotNull { (key, label) ->
+        recommendation.optLong(key, -1L).takeIf { it >= 0L }?.let { "$label $it" }
+    }
+}
+
+private fun touchGalFact(label: String, values: List<String>): GalWorkFact? =
+    values.takeIf { it.isNotEmpty() }?.let { GalWorkFact(label, it.joinToString(" · ")) }
+
+private fun touchGalText(raw: String, limit: Int): String = raw.take(16_384).takeIf(String::isNotEmpty)
+    ?.let { Ksoup.parse(it).text().take(limit) }.orEmpty()
 
 private suspend fun readTouchGal(context: PlatformContext, url: HttpUrl, stage: AnimeSourceStage): JSONObject {
     val token = readGalTouchGalToken(context) ?: error("请先在来源设置中保存 TouchGal API Token。")

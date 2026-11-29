@@ -1,5 +1,11 @@
 # MangaFlow · current work
 
+## Galgame 完整作品详情与发现工具 · 2026-11-29
+
+用户以鲲站作品详情为具体示例，要求持续补齐站点接口及各项资料。[详情、发行目录与原生发现](../design/galgame-parity-20261129.md#作品详情发行目录和原生发现)记录八页详情、各来源字段及真实剩余项。保留各站实际发行版本和来源归属，公开评分、评论／回复与个人操作独立，角色、标签、攻略和评价中的剧透按需揭示。鲲站高级筛选、发售日历、人物等实体与 NextMoe 排行能打开同一作品路线。
+
+基线承接发布链的横屏、键盘焦点、Kotlin/Native 通用集合操作和 Windows ProGuard 专项修复。实际运行以对应构建和装机验证为准。
+
 ## Galgame 多源与开源管理器对照 · 2026-11-29
 
 用户要求「我们漫画软件的 galgame 功能得彻底和其他开源 galgame 项目功能对齐要求彻底对齐包括那些各种源以及各种各种样的功能直到我们漫画软件到顶级集大成者」。本批记录在 [功能与来源对照](../design/galgame-parity-20261129.md)，包含 SearchGal、GalGear、PotatoVN、LunaBox、YukiHub、RinneMobile 和 LunaTranslator 的已接入能力及实际剩余项。

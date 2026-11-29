@@ -1,6 +1,5 @@
 package dev.mangaflow.galgame
 
-import com.fleeksoft.ksoup.Ksoup
 import dev.mangaflow.anime.sources.AnimeHttp
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.animePublicUrl
@@ -8,6 +7,7 @@ import dev.mangaflow.anime.sources.objects
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -22,6 +22,16 @@ private const val KUNGAL_NETWORK_SOURCE = "galgame-kungal"
 private const val KUNGAL_WORK_KEY = "kungal:"
 private val kungalSite = animePublicUrl("https://www.kungal.com/")
 private val letmoeSite = animePublicUrl("https://www.letmoe.com/")
+
+internal fun galKungalWorkPageId(pageUrl: String): String? {
+    val url = pageUrl.toHttpUrlOrNull()?.takeIf {
+        it.isHttps && it.port == 443 && it.username.isEmpty() && it.password.isEmpty() &&
+            it.host in setOf("www.kungal.com", "kungal.com") && it.query == null && it.fragment == null
+    } ?: return null
+    val parts = url.pathSegments.dropLastWhile(String::isEmpty)
+    if (parts.size != 2 || parts[0] != "galgame") return null
+    return parts[1].takeIf { raw -> raw.toLongOrNull()?.let { it > 0 && it.toString() == raw } == true }
+}
 
 // The forum work ID is also the catalog ID and the web's /galgame/{id} identity.
 // https://github.com/KunMoe/kun-galgame-forum/blob/5d2b0b70d625f768f782bdd33bd9c344cce468cd/apps/api/internal/galgame/apiv1/register.go
@@ -47,44 +57,32 @@ internal suspend fun browseGalKungal(context: PlatformContext, query: String): L
     }
 }
 
-private fun kungalOnlineGame(work: JSONObject): GalOnlineGame? {
-    val id = work.optLong("id").takeIf { it > 0 } ?: return null
+internal fun kungalOnlineGame(work: JSONObject): GalOnlineGame? {
+    val wireId = work.optString("id")
+    val id = wireId.toLongOrNull()?.takeIf { it > 0 && it.toString() == wireId } ?: return null
     if (work.optBoolean("is_nsfw")) return null
-    val localized = work.optJSONObject("localized")
-    val title = sequenceOf("zh-Hans", "zh-CN", "zh").mapNotNull { locale ->
-        localized?.optJSONObject(locale)?.optString("value")?.trim()?.takeIf(String::isNotEmpty)
-    }.firstOrNull() ?: work.optString("display_name").trim().ifEmpty { work.optString("latin").trim() }
-    if (title.isEmpty()) return null
+    val title = kungalLocalizedName(work).takeIf(String::isNotEmpty) ?: return null
 
     return GalOnlineGame(
         key = "$KUNGAL_WORK_KEY$id",
         source = GalSource.KUNGAL,
-        title = title.take(200),
+        title = title,
         pageUrl = kungalSite.newBuilder().addPathSegment("galgame").addPathSegment(id.toString()).build().toString(),
-        cover = kungalImage(work, "cover_sfw") ?: kungalImage(work, "cover"),
-        artwork = kungalImage(work, "banner"),
+        cover = kungalSafeCover(work),
+        artwork = kungalSafeBanner(work),
         platformNote = "鲲 Galgame · 发行资源",
-        released = work.optString("release_date", "").takeIf(String::isNotBlank)?.let { date ->
-            when (work.optString("release_date_precision")) {
-                "year" -> date.take(4)
-                "month" -> date.take(7)
-                else -> date.take(10)
-            }
-        },
-        info = GalWorkInfo(developer = work.optJSONObject("maker")?.optString("display_name")?.takeIf(String::isNotBlank)),
+        released = kungalReleaseDate(work),
+        info = GalWorkInfo(developer = work.optJSONObject("maker")?.let { kungalLocalizedName(it) }?.takeIf(String::isNotEmpty)),
     )
 }
 
-private fun kungalImage(work: JSONObject, key: String): String? =
-    work.optJSONObject(key)?.optString("url")?.let(::publicKungalUrl)?.toString()
-
 internal suspend fun loadGalKungalDetail(context: PlatformContext, game: GalOnlineGame): GalOnlineGame {
-    val id = game.key.removePrefix(KUNGAL_WORK_KEY).toLongOrNull()?.takeIf { it > 0 }
-    require(game.source == GalSource.KUNGAL && id != null)
-    val url = kungalSite.newBuilder().addPathSegments("api/v1/works").addPathSegment(id.toString())
+    val id = galKungalWorkPageId(game.pageUrl)
+    require(game.source == GalSource.KUNGAL && id != null && game.key == "$KUNGAL_WORK_KEY$id")
+    val url = kungalSite.newBuilder().addPathSegments("api/v1/works").addPathSegment(id)
         .addQueryParameter("include_nsfw", "false").build()
     return readGalKungal(context, url, AnimeSourceStage.METADATA) { response ->
-        check(response.optLong("id") == id) { "鲲站返回了其他作品。" }
+        check(response.optString("object") == "work" && response.optString("id") == id) { "鲲站返回了其他作品。" }
         val item = checkNotNull(kungalOnlineGame(response)) { "鲲站没有返回可显示的资料。" }
         val links = response.optJSONArray("links")?.objects().orEmpty().filter { it.optBoolean("is_identity") }
         fun reference(site: String, source: GalSource) = links.asSequence().filter { it.optString("site") == site }
@@ -93,27 +91,23 @@ internal suspend fun loadGalKungalDetail(context: PlatformContext, game: GalOnli
                 val idOnPage = page.trimEnd('/').substringAfterLast('/')
                 idOnPage.takeIf { it == link.optString("page_id") }
             }.distinct().toList().singleOrNull()
-        val aliases = response.optJSONArray("aliases")
-        val intros = response.optJSONArray("intros")?.objects().orEmpty().sortedBy { intro ->
-            when (intro.optString("locale")) { "zh-Hans", "zh-CN", "zh" -> 0; "ja" -> 1; else -> 2 }
+        val profile = kungalWorkProfile(response)
+        val ratings = profile.scores.mapNotNull { score ->
+            val scale = score.scale ?: return@mapNotNull null
+            val votes = score.votes ?: return@mapNotNull null
+            GalWorkRating(score.source, score.value, scale, votes)
         }
-        val intro = intros.firstNotNullOfOrNull { it.optString("value").takeIf(String::isNotBlank) }
-        val screenshots = response.optJSONArray("screenshots")?.objects().orEmpty().mapNotNull { kungalImage(it, "image") }
-        val tags = response.optJSONArray("tags")?.objects().orEmpty().filterNot { it.optBoolean("is_sexual") }
-            .mapNotNull { it.optString("display_name").trim().take(40).takeIf(String::isNotEmpty) }
-        val score = response.optDouble("rating_score", -1.0)
-        val votes = response.optInt("rating_count")
-        val ratings = if (score in 0.0..10.0 && votes > 0) listOf(GalWorkRating("NextMoe", score, 10, votes)) else emptyList()
+        val screenshots = profile.images.filter { it.kind == GalWorkImageKind.SCREENSHOT }.map { it.url }.distinct().take(8)
         item.copy(
             cover = game.cover ?: item.cover,
             artwork = game.artwork ?: item.artwork,
-            synopsis = intro?.let { Ksoup.parse(it.take(12_000)).text().take(6000) }.orEmpty().ifBlank { game.synopsis },
+            synopsis = profile.descriptions.firstOrNull()?.text.orEmpty().ifBlank { game.synopsis },
             vndbId = normalizedGalVndbId(reference("vndb", GalSource.VNDB)),
             bangumiId = reference("bangumi", GalSource.BANGUMI)?.toIntOrNull()?.takeIf { it > 0 },
-            aliases = normalizedGalAliases(List(aliases?.length()?.coerceAtMost(24) ?: 0) { index ->
-                aliases?.optString(index).orEmpty()
-            }.filterNot { it == item.title }),
-            info = item.info.copy(tags = tags.distinct().take(16), screenshots = screenshots.distinct().take(8), ratings = ratings),
+            aliases = normalizedGalAliases(profile.titles.map { it.name }.filterNot { it == item.title }),
+            info = item.info.copy(tags = profile.tags.filterNot { it.spoiler }.map { it.name }.distinct().take(16),
+                screenshots = screenshots, ratings = ratings),
+            profile = profile,
         )
     }
 }
@@ -351,13 +345,14 @@ private fun publicKungalUrl(raw: String): HttpUrl? = raw.takeIf { it.length in 1
     runCatching { animePublicUrl(it) }.getOrNull()?.takeIf { url -> url.port == 443 }
 }
 
-private suspend fun <T> readGalKungal(
+internal suspend fun <T> readGalKungal(
     context: PlatformContext,
     url: HttpUrl,
     stage: AnimeSourceStage,
     method: String = "GET",
     parse: (JSONObject) -> T,
 ): T {
+    require(url.isHttps && url.port == 443 && url.host == kungalSite.host)
     val routing = DownloadRoutingStore.get(context)
     val route = routing.sourceSnapshot(KUNGAL_NETWORK_SOURCE)
     return withTimeoutOrNull(12_000L) {

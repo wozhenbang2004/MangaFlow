@@ -39,6 +39,8 @@ Android 保留 8.0 及以上支持和原有签名升级、记录与备份。Wind
 
 Android 和 Windows 支持大画幅发现、跨站搜索、逐版本下载、游戏库和存档。默认发现使用鲲 Galgame，书音的图书馆、GalZY、樱之歌和可配置的 TouchGal 提供更多资源站入口。作品详情可找补丁和路线攻略。游戏库支持本地目录、Windows EXE、Android 应用和 PSP 文件，并可迁移现有管理器的资料。WebDAV 存档从作品详情按需上传、选择版本和恢复。[功能与来源对照](docs/design/galgame-parity-20261129.md)
 
+横屏详情将原画与资料放在同一个页面。版本、图集、角色与配音、制作人员、关联作品、评分分布、讨论和攻略可分别打开。鲲站提供原生筛选、发售日历和角色／会社等关联资料，NextMoe 提供发行目录与原量表排行榜。
+
 作品资料来源包括 [月幕 Galgame](https://www.ymgal.games/)、[VNDB](https://vndb.org/)、[Bangumi](https://bgm.tv/)、[NextMoe](https://developer.nextmoe.dev/) 和 [2DFan](https://fan2d.top/)。月幕数据按其[非商业使用条款](https://www.ymgal.games/developer)提供。
 
 ## 推荐、热榜与讨论

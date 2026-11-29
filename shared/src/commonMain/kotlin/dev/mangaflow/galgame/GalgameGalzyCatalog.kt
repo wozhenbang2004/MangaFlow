@@ -1,11 +1,14 @@
 package dev.mangaflow.galgame
 
+import com.fleeksoft.ksoup.Ksoup
 import dev.mangaflow.anime.sources.animePublicUrl
 import dev.mangaflow.anime.sources.objects
+import dev.mangaflow.anime.sources.text
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.MediaType.Companion.toMediaType
 import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.Request
@@ -21,6 +24,7 @@ private const val GALZY_WORK_KEY = "galzy:"
 private val galzySite = animePublicUrl("https://www.galzy.moe/")
 private val galzyWorkId = Regex("v[1-9][0-9]{0,9}")
 private val galzyArchivePart = Regex("\\.part[0-9]+\\.(?:rar|7z|zip)$", RegexOption.IGNORE_CASE)
+private val galzyDate = Regex("[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?")
 
 // Published GalZY web API: apps/web/src/api/search.ts and src/markdown/openapi.md.
 internal suspend fun browseGalGalzy(context: PlatformContext, query: String): List<GalOnlineGame> {
@@ -44,9 +48,40 @@ internal suspend fun browseGalGalzy(context: PlatformContext, query: String): Li
                 .ifBlank { images?.optString("url").orEmpty() }
                 .takeIf { it.length in 1..2048 }
                 ?.let { runCatching { animePublicUrl(it).toString() }.getOrNull() }
-            galzyOnlineGame(id, title, cover, hit.optString("description").trim().take(400)).copy(
-                aliases = normalizedGalAliases(hit.optJSONArray("titles_obj")?.objects().orEmpty()
-                    .map { it.optString("title") }.filterNot { it == title }),
+            val titles = hit.optJSONArray("titles_obj")?.objects().orEmpty().mapNotNull { name ->
+                name.text("title").take(200).takeIf(String::isNotEmpty)?.let {
+                    GalWorkTitle(it, name.text("lang").take(20).takeIf(String::isNotEmpty))
+                }
+            }.distinct().take(18)
+            val tags = hit.optJSONArray("tag_names")?.let { rows ->
+                (0 until rows.length()).mapNotNull { index ->
+                    rows.optString(index).trim().take(60).takeIf(String::isNotEmpty)
+                }.distinct().take(20)
+            }.orEmpty()
+            val rating = hit.optDouble("rating").takeIf { it in 1.0..100.0 }
+            val votes = hit.optInt("votecount").takeIf { it > 0 }
+            val score = if (rating != null && votes != null) GalWorkScore("GalZY", rating, 100, votes, note = "索引聚合评分") else null
+            val language = hit.text("olang").take(20).takeIf(String::isNotEmpty)
+            val synopsis = galzySynopsis(hit.text("description"))
+            val art = cover?.let {
+                val height = images?.optInt("height") ?: 0
+                val landscape = height > 0 && (images?.optInt("width") ?: 0) > height
+                val kind = if (landscape) GalWorkImageKind.ARTWORK else GalWorkImageKind.COVER
+                GalWorkImage(it, kind, source = "GalZY")
+            }
+            galzyOnlineGame(id, title, cover, synopsis).copy(
+                artwork = art?.takeIf { it.kind == GalWorkImageKind.ARTWORK }?.url,
+                aliases = normalizedGalAliases(titles.map(GalWorkTitle::name).filterNot { it == title }),
+                released = hit.text("released_first").takeIf(galzyDate::matches),
+                info = GalWorkInfo(tags = tags),
+                profile = GalWorkProfile(
+                    titles = titles,
+                    descriptions = listOfNotNull(synopsis.takeIf(String::isNotEmpty)?.let { GalWorkDescription(it, source = "GalZY") }),
+                    facts = listOfNotNull(language?.let { GalWorkFact("原始语言", it) }),
+                    images = listOfNotNull(art),
+                    tags = tags.map { GalWorkTag(it) },
+                    scores = listOfNotNull(score),
+                ),
             )
         }.distinctBy(GalOnlineGame::key).take(28)
     }
@@ -80,17 +115,61 @@ private fun galzyOnlineGame(id: String, title: String, cover: String? = null, sy
 
 private fun galzyPage(id: String) = galzySite.newBuilder().addPathSegment(id).build().toString()
 
+private fun galzyEntryId(game: GalOnlineGame): String? {
+    if (game.source != GalSource.GALZY) return null
+    val page = galProviderPage(GalSource.GALZY, game.pageUrl)?.toHttpUrlOrNull() ?: return null
+    if (page.query != null || page.fragment != null) return null
+    val id = page.pathSegments.firstOrNull()?.takeIf(galzyWorkId::matches) ?: return null
+    return id.takeIf { game.key == "$GALZY_WORK_KEY$id" && (game.vndbId == null || game.vndbId == id) }
+}
+
+internal suspend fun readGalGalzyDetail(context: PlatformContext, game: GalOnlineGame): GalOnlineGame? {
+    val id = galzyEntryId(game) ?: return null
+    return withGalzyClient(context) { client ->
+        val data = galzyGameData(client, id)
+        withContext(Dispatchers.Default) {
+            val original = data.text("title").takeIf { it != "null" && it.isNotEmpty() }?.take(200)
+            val aliases = normalizedGalAliases(game.aliases + data.text("alias").split(", ") + listOfNotNull(original))
+                .filterNot { it == game.title }
+            val synopsis = galzySynopsis(data.text("description")).ifBlank { game.synopsis }
+            val descriptions = listOfNotNull(synopsis.takeIf(String::isNotEmpty)?.let { GalWorkDescription(it, source = "GalZY") })
+            val titles = buildList {
+                addAll(game.profile.titles)
+                if (original != null && none { it.name == original }) add(GalWorkTitle(original, role = "原标题"))
+                aliases.filter { alias -> none { title -> title.name == alias } }.forEach { add(GalWorkTitle(it, role = "别名")) }
+            }.take(24)
+            game.copy(
+                synopsis = synopsis,
+                aliases = aliases,
+                vndbId = id,
+                profile = game.profile.copy(
+                    titles = titles,
+                    descriptions = descriptions.ifEmpty { game.profile.descriptions },
+                    links = (game.profile.links + GalWorkLink("VNDB", "https://vndb.org/$id")).distinctBy { it.url },
+                ),
+            )
+        }
+    }
+}
+
+private fun galzySynopsis(raw: String): String = raw.take(16_384).takeIf(String::isNotEmpty)
+    ?.let { Ksoup.parse(it).text().take(2_000) }.orEmpty()
+
 internal fun galzyKey(file: GalzyFilePointer): String = "$GALZY_WORK_KEY${file.workId}:${file.path}"
 
 internal suspend fun loadGalGalzyReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
-    val id = game.key.removePrefix(GALZY_WORK_KEY)
-    if (game.source != GalSource.GALZY || !galzyWorkId.matches(id)) return emptyList()
+    val id = galzyEntryId(game) ?: return emptyList()
     return withGalzyClient(context) { client ->
-        galzyFilePointers(client, id).filter { galzyFilePlatform(it.fileName)?.canDownloadGalFile(it.fileName) == true }.map { file ->
-            GalOnlineRelease(
-                label = file.fileName,
-                url = galzyPage(id),
-                galzyFile = file,
+        galzyPublishedFiles(client, id).mapNotNull { row ->
+            val file = row.pointer
+            val platform = galzyFilePlatform(file.fileName)?.takeIf { it.canDownloadGalFile(file.fileName) }
+                ?: return@mapNotNull null
+            val platformName = if (platform == GalDownloadPlatform.ANDROID) "Android" else "Windows"
+            GalOnlineRelease(label = file.fileName, url = galzyPage(id), galzyFile = file,
+                edition = GalWorkEdition(
+                    id = galzyKey(file), title = file.fileName, platforms = listOf(platformName), kind = row.format,
+                    notes = listOfNotNull(row.size?.let { "$it 字节" }),
+                ),
             )
         }
     }
@@ -104,7 +183,7 @@ internal suspend fun resolveGalGalzyDownload(context: PlatformContext, file: Gal
         withGalzyClient(context) { client ->
             // Only sign the exact file still listed under this work. This is the
             // request envelope used by the publisher's own download button.
-            check(galzyFilePointers(client, file.workId).any { it == file }) { "GalZY 的文件列表已经更新。" }
+            check(galzyPublishedFiles(client, file.workId).any { it.pointer == file }) { "GalZY 的文件列表已经更新。" }
             val url = galzySite.newBuilder().addPathSegments("api/_bff")
                 .addPathSegment("game.dwAcConst").build()
             val body = JSONObject().put("data", JSONObject().put("path", file.path).put("game_id", file.workId))
@@ -129,12 +208,21 @@ internal suspend fun resolveGalGalzyDownload(context: PlatformContext, file: Gal
     }
 }
 
-private suspend fun galzyFilePointers(client: NetworkClient, id: String): List<GalzyFilePointer> {
+private suspend fun galzyGameData(client: NetworkClient, id: String): JSONObject {
     val url = galzySite.newBuilder().addPathSegments("api/game").addQueryParameter("vid", id).build()
-    val data = galzyJson(client, url).optJSONObject("data") ?: error("GalZY 没有提供这个作品的文件列表。")
-    check(data.optString("vid") == id) { "GalZY 返回了其他作品的文件列表。" }
+    val response = galzyJson(client, url)
+    check(response.optInt("code") == 200) { "GalZY 没有提供这个作品的详情。" }
+    val data = response.optJSONObject("data") ?: error("GalZY 没有提供这个作品的详情。")
+    check(data.optString("vid") == id) { "GalZY 返回了其他作品的资料。" }
+    return data
+}
+
+private data class GalzyPublishedFile(val pointer: GalzyFilePointer, val size: Long?, val format: String?)
+
+private suspend fun galzyPublishedFiles(client: NetworkClient, id: String): List<GalzyPublishedFile> {
+    val data = galzyGameData(client, id)
     val tree = data.optJSONArray("filelist") ?: error("GalZY 的文件列表暂不可用。")
-    val files = mutableListOf<GalzyFilePointer>()
+    val files = mutableListOf<GalzyPublishedFile>()
     var remainingNodes = 600
     fun collect(nodes: JSONArray, depth: Int) {
         if (depth > 8) return
@@ -148,14 +236,18 @@ private suspend fun galzyFilePointers(client: NetworkClient, id: String): List<G
                     val path = entry.optString("id")
                     val name = entry.optString("name")
                     if (galzyPathMatchesName(path, name) && galzyFilePlatform(name) != null) {
-                        files += GalzyFilePointer(id, path, name)
+                        files += GalzyPublishedFile(
+                            GalzyFilePointer(id, path, name),
+                            entry.optLong("size").takeIf { it > 0L },
+                            entry.text("format").take(24).takeIf(String::isNotEmpty),
+                        )
                     }
                 }
             }
         }
     }
     collect(tree, 0)
-    return files.distinctBy(::galzyKey)
+    return files.distinctBy { galzyKey(it.pointer) }
 }
 
 private fun galzyPathMatchesName(path: String, name: String): Boolean {

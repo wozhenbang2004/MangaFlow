@@ -41,7 +41,7 @@ internal fun groupGalCatalog(games: List<GalOnlineGame>): List<GalCatalogGroup> 
     }.map { (id, rows) -> GalCatalogGroup(id, rows.sortedBy { it.source.ordinal }) }
 }
 
-private fun GalOnlineGame.hasIdentityConflict(other: GalOnlineGame): Boolean {
+internal fun GalOnlineGame.galCatalogIdentityConflict(other: GalOnlineGame): Boolean {
     val leftVndb = normalizedGalVndbId(vndbId)
     val rightVndb = normalizedGalVndbId(other.vndbId)
     return (leftVndb != null && rightVndb != null && leftVndb != rightVndb) ||
@@ -51,7 +51,7 @@ private fun GalOnlineGame.hasIdentityConflict(other: GalOnlineGame): Boolean {
 internal fun GalOnlineGame.sameGalWork(other: GalOnlineGame): Boolean {
     if (stageId == other.stageId) return true
     val vndb = normalizedGalVndbId(vndbId)
-    return !hasIdentityConflict(other) &&
+    return !galCatalogIdentityConflict(other) &&
         ((vndb != null && vndb == normalizedGalVndbId(other.vndbId)) || (bangumiId != null && bangumiId == other.bangumiId))
 }
 
@@ -104,7 +104,7 @@ private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnli
         val result = browseGalSource(context, source, term)
         if (result.error == null) successfulSearch = true else error = result.error
         val useful = result.games.filter { other ->
-            game.sameGalWork(other) || (!game.hasIdentityConflict(other) && other.titleKeys().any(titleKeys::contains))
+            game.sameGalWork(other) || (!game.galCatalogIdentityConflict(other) && other.titleKeys().any(titleKeys::contains))
         }
         useful.forEach { other -> matches.getOrPut(other.stageId) { other } }
         if (matches.values.any(game::sameGalWork)) break
@@ -122,7 +122,7 @@ private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnli
             }
         }
     } else matches.values.toList()
-    val (confirmed, candidates) = enriched.filterNot(game::hasIdentityConflict).partition(game::sameGalWork)
+    val (confirmed, candidates) = enriched.filterNot(game::galCatalogIdentityConflict).partition(game::sameGalWork)
     return GalRelatedResults(confirmed.take(4), candidates.take(5), error.takeUnless { successfulSearch })
 }
 
@@ -141,7 +141,16 @@ internal fun GalGame.storedGalOnlineGame(): GalOnlineGame? {
         GalSource.KUNGAL -> "kungal:$pageId"
         GalSource.GALZY -> "galzy:$pageId"
         GalSource.CNGAL -> "cngal:$pageId"
-        else -> id.removePrefix("${provider.name}:")
+        GalSource.NEXTMOE -> "nextmoe:$pageId"
+        GalSource.SHIONLIB -> "shionlib:$pageId"
+        GalSource.TOUCHGAL -> "touchgal:$pageId"
+        GalSource.SAKUGAL -> "sakugal:${galSakuGalPageId(page) ?: return null}"
+        GalSource.BANGUMI -> "bangumi:$pageId"
+        GalSource.VNDB -> "vndb:$pageId"
+        GalSource.YMGAL -> "ymgal:${pageId.removePrefix("GA")}"
+        GalSource.TWO_D_FAN -> "2dfan:$pageId"
+        GalSource.ITCH -> "itch:$page"
+        GalSource.AUTHOR -> id.removePrefix("${provider.name}:")
     }
     return GalOnlineGame(key, provider, title, page, cover, artwork, synopsis, browserPlayable,
         aliases = aliases, bangumiId = bangumiId, vndbId = vndbId)

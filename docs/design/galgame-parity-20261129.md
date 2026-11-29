@@ -38,3 +38,24 @@ WebDAV 复用现有账号与网络线路，按作品身份或手工配对码保�
 - [NextMoe 目录文档](https://developer.nextmoe.dev/docs/v2/listCatalogWorks)、[VNDB Kana](https://api.vndb.org/kana)、[Bangumi OpenAPI](https://github.com/bangumi/api/blob/master/open-api/v0.yaml)、[月幕 Galgame 开发者文档](https://www.ymgal.games/developer)、[2DFan 官方域名](https://github.com/2dfan/domains)
 - [鲲 Galgame 作品与资源路由](https://github.com/KunMoe/kun-galgame-forum/tree/27bb9dc834ba21b03b0cc330fb0d6b0dfe5af38b/apps/api/internal/galgame)、[鲲补丁站](https://github.com/KunMoe/kun-galgame-patch)、[书音资源处理器](https://github.com/Ringyuki/shionlib/blob/6a2163384424e23321ffb33ec98b889be7eb2902/apps/api/internal/transport/http/downloadhttp/handler.go)、[TouchGal 开发者文档](https://developer.touchgal.com/)
 - [Hikarinagi 授权文档](https://www.hikarinagi.org/developers/guide/auth)。其接入需要取得应用授权。SearchGal 的其他连接器需分别确认站点和版本合同。
+
+## 作品详情、发行目录和原生发现
+
+用户以鲲站真实作品页为对照，要求补齐每部作品的完整信息和站点功能。发现、库内资源入口、榜单、发售日历及原生筛选进入同一个作品详情。横屏使用左侧原画及操作、右侧资料导航，较窄窗口使用上下布局。打开关联作品后，返回可恢复上一部作品的来源、标签页和阅读位置。
+
+| 入口 | 源站数据与交互 |
+| --- | --- |
+| 概览 | 多语言简介、译文来源、原名与别名、发行时间精度、年龄分级、引擎、内容与技术标签、外部资料页。分来源保留数据，剧透标签在用户选择后展示。 |
+| 版本 | 区分资源站下载、发行目录、已入库版本和补丁。NextMoe 按已确认的目录编号分页列出版本，支持平台与语言筛选。鲲及一起萌沿用原站取址。书音、TouchGal、GalZY 版本保留原有语言、平台、版式、文件大小或类型信息。TouchGal 本体和补丁各用其对应资源入口。 |
+| 人物 | 会社、开发发行职责、分职能制作名单、角色、配音和立绘。鲲站角色、制作人员、会社、系列、标签、引擎可在应用内继续查看资料及分页的关联作品。 |
+| 图集 | 横版原画、封面和游戏截图分别浏览，可查看大图与原始出处。符合本机图片读取条件的图片可设为游戏库封面或横版图。 |
+| 关联 | 保留站点提供的续作、前传、衍生、同系列等关系。身份可靠的 Galgame 可在应用内打开。 |
+| 评价 | 分来源显示原量表、人数、排名、分布与时长。鲲站玩家评价和作品讨论分别读取，保留排序、分页、作者、剧透及可公开读取的回复。 |
+| 攻略与来源 | 已确认鲲站作品展示对应攻略。原站补丁列表用明确作品编号，其他来源保留手工选候选。跨网站来源切换独立，搜索候选保留身份区分。 |
+| 发现工具 | 鲲站原生资源筛选和排序、按日期精度显示的发售日历，以及 NextMoe 按来源或共识维度的排行。点选结果打开同一作品详情。 |
+
+完整结构以鲲站和 NextMoe 为基线。VNDB、Bangumi、月幕、2DFan、CnGal、书音、TouchGal 和 GalZY 提供各自公开或用户授权能读取的字段。可分页的列表保留原始排序、结果总数或游标。NextMoe 共识榜保留官方估计口径与原始分来源。Hikarinagi 的目录需要 Kayo 注册 OAuth 应用并配置回调。其他账户写入、社区互动和站点运营接口需要各站正式授权及独立设计。
+
+可复核样本为《苍之彼方的四重奏》和《饿殍：明末千里行》。比对原站标题、发行目录、人物／声优、主图、系列、评分分布和讨论，再分别查看某个资源及补丁是否准确回到所属版本。使用涉及剧透的作品核对揭示动作，调整窗口宽度核对位置保持，装机后核对评分、版本、原站交接及账号授权。源码覆盖与构建和实机效果分别记录。
+
+[鲲站样本](https://www.kungal.com/galgame/24) · [鲲站公开实现](https://github.com/KunMoe/kun-galgame-forum/tree/27bb9dc834ba21b03b0cc330fb0d6b0dfe5af38b/apps/api/internal/galgame) · [NextMoe 作品合同](https://developer.nextmoe.dev/docs/v2/getCatalogWork) · [TouchGal 补丁接口](https://developer.touchgal.com/docs/api/game-patches) · [Hikarinagi OAuth](https://www.hikarinagi.org/developers/guide/user-flow)

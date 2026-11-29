@@ -1,50 +1,41 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
-import coil3.compose.AsyncImage
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.copyText
@@ -54,18 +45,23 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private val galReleaseListSources = setOf(GalSource.CNGAL, GalSource.KUNGAL, GalSource.GALZY, GalSource.SHIONLIB, GalSource.TOUCHGAL)
 private val galDetailSources = setOf(GalSource.KUNGAL, GalSource.VNDB, GalSource.YMGAL, GalSource.TWO_D_FAN,
-    GalSource.NEXTMOE, GalSource.SHIONLIB, GalSource.TOUCHGAL)
+    GalSource.NEXTMOE, GalSource.SHIONLIB, GalSource.TOUCHGAL, GalSource.GALZY, GalSource.BANGUMI, GalSource.CNGAL)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalOnlinePanel(
     initial: GalOnlineGame,
+    initialTab: GalDetailTab,
     catalogOrigins: List<GalOnlineGame>,
     enabledSources: List<GalSource>,
     library: GalGameLibrary,
     canSave: Boolean,
+    active: Boolean,
+    state: SaveableStateHolder,
+    visitState: GalWorkVisitState,
     onDismiss: () -> Unit,
     onOpen: (GalOnlineGame) -> Unit,
+    onRelatedWork: (GalOnlineGame) -> Unit,
     onDownload: (GalOnlineGame, GalDirectDownload) -> Unit,
     onPrepare: (GalOnlineGame, String, String?) -> Unit,
     onApk: suspend (GalOnlineGame, String, GalDownloadedFile) -> Unit,
@@ -73,126 +69,170 @@ internal fun GalOnlinePanel(
     onBind: (GalOnlineGame) -> Unit,
     onEdit: (GalGame) -> Unit,
     onSave: (GalOnlineGame) -> Unit,
+    onArtwork: (GalOnlineGame, GalWorkImage) -> Unit,
 ) {
     val context = LocalMangaContext.current
-    var choice by remember(initial.stageId) { mutableStateOf<GalOnlineGame?>(null) }
-    var details by remember(initial.stageId) { mutableStateOf<Map<String, GalOnlineGame>>(emptyMap()) }
-    var detailError by remember(initial.stageId, choice?.stageId) { mutableStateOf(false) }
-    var detailAttempt by remember(initial.stageId, choice?.stageId) { mutableStateOf(0) }
-    val chosen = choice ?: initial
+    var tabName by rememberSaveable(initial.stageId) { mutableStateOf(initialTab.name) }
+    val tab = GalDetailTab.entries.firstOrNull { it.name == tabName } ?: GalDetailTab.OVERVIEW
+    val chosen = visitState.choice ?: initial
+    var detailError by remember(chosen.stageId) { mutableStateOf(false) }
+    var detailAttempt by remember(chosen.stageId) { mutableStateOf(0) }
+    var detailLoading by remember(chosen.stageId) { mutableStateOf(chosen.source in galDetailSources && chosen.stageId !in visitState.completed) }
     LaunchedEffect(chosen.stageId, detailAttempt) {
-        if (chosen.stageId in details || chosen.source !in galDetailSources) return@LaunchedEffect
+        if (chosen.source !in galDetailSources || (chosen.stageId in visitState.completed && detailAttempt == 0)) return@LaunchedEffect
+        detailLoading = true
         detailError = false
         try {
-            val detail = withTimeoutOrNull(12_000L) { loadGalOnlineDetail(context, chosen) }
-            if (detail != null) details = details + (chosen.stageId to detail) else detailError = true
+            val detail = withTimeoutOrNull(24_000L) {
+                loadGalOnlineDetail(context, chosen) { partial ->
+                    if (partial.stageId == chosen.stageId) visitState.details = visitState.details + (chosen.stageId to partial)
+                }
+            }
+            if (detail != null && detail.stageId == chosen.stageId) {
+                visitState.details = visitState.details + (chosen.stageId to detail)
+                visitState.completed = visitState.completed + chosen.stageId
+            } else detailError = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             detailError = true
+        } finally {
+            detailLoading = false
         }
     }
-    val anchor = details[initial.stageId] ?: initial
-    val game = details[chosen.stageId] ?: chosen
+    val anchor = visitState.details[initial.stageId] ?: initial
+    val game = visitState.details[chosen.stageId] ?: chosen
     val stored = library.onlineEntry(game)
-    val prelinked = (listOf(anchor) + catalogOrigins).distinctBy(GalOnlineGame::stageId)
+    val prelinked = (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict)).distinctBy(GalOnlineGame::stageId)
     val relatedEditions = prelinked.filter { origin -> game.sameGalWork(origin) ||
-        (chosen.stageId == initial.stageId && origin.stageId != initial.stageId) }
+        (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
+    val installed = (listOf(game) + relatedEditions).flatMap(library::onlineEditions).distinctBy(GalGame::id)
+        .filter { !it.hidden && it.hasGalLaunchTarget() }.sortedByDescending(GalGame::lastOpenedAt)
+    val guide = game.takeIf { it.source == GalSource.KUNGAL }
+        ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL }
+    val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
+    var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
 
-    val sources by rememberUpdatedState<@Composable () -> Unit> {
-        GalSourceChoices(anchor, game, prelinked, enabledSources) { choice = it.takeUnless { row -> row.stageId == anchor.stageId } }
-        if (game.title != initial.title) Text(game.title, style = MaterialTheme.typography.titleMedium)
-    }
-    val summary by rememberUpdatedState<@Composable () -> Unit> {
-        if (detailError) MotionTextButton(onClick = { detailAttempt++ }) { Text("作品资料暂不可用 · 重试") }
-        GalWorkInformation(game)
-    }
-    val sourceActions by rememberUpdatedState<@Composable () -> Unit> {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!game.browserPlayable) MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
-            if (stored == null) MotionTextButton(onClick = { onSave(game) }, enabled = canSave) { Text("加入游戏库") }
-            else MotionTextButton(onClick = { onEdit(stored) }, enabled = canSave) { Text("编辑库记录") }
-        }
-    }
-    val playAndDownloads by rememberUpdatedState<@Composable () -> Unit> {
-        val installed = (listOfNotNull(stored) + relatedEditions.mapNotNull(library::onlineEntry))
-            .distinctBy(GalGame::id).filter { !it.hidden && it.hasGalLaunchTarget() }
-        for (version in installed) {
-            if (galGameReadyToOpen(version)) MotionButton(onClick = { onPlayInstalled(version) }) { Text("启动 · ${version.title}") }
-        }
-        if (game.browserPlayable) MotionButton(onClick = { onOpen(game) }) { Text("网页版游玩") }
-        key(game.stageId) {
-            GalVersionList(game, library, canSave, onDownload = { onDownload(game, it) },
-                onPrepare = { downloadKey, password -> onPrepare(game, downloadKey, password) },
-                onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
-                onPlay = onPlayInstalled, onBind = { onBind(game) })
-        }
-    }
-    val utilities by rememberUpdatedState<@Composable () -> Unit> {
-        GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
-            game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN })
-        val guide = game.takeIf { it.source == GalSource.KUNGAL }
-            ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL } ?: game
-        GalWalkthroughControls(guide.source, guide.pageUrl)
-        if (stored != null) {
-            GalLibraryRecordControls(stored, library, canSave)
-            GalTrackingControls(stored, library, canSave)
-        }
-    }
-    // Keep provider search, release content, and disclosed information attached when the panel reflows.
-    val placeSources = remember(initial.stageId) { movableContentOf { sources() } }
-    val placeSummary = remember(initial.stageId) { movableContentOf { summary() } }
-    val placeSourceActions = remember(initial.stageId) { movableContentOf { sourceActions() } }
-    val placePlayAndDownloads = remember(initial.stageId) { movableContentOf { playAndDownloads() } }
-    val placeUtilities = remember(initial.stageId) { movableContentOf { utilities() } }
-    val overviewScroll = key(initial.stageId) { rememberScrollState() }
-    val versionsScroll = key(game.stageId) { rememberScrollState() }
-    val compactScroll = key(initial.stageId) { rememberScrollState() }
-
-    GalPanel(initial.title, onDismiss, maximumWidth = 900.dp, scrollContent = false) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val split = maxWidth >= 540.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val artHeight = (maxHeight * .47f).coerceIn(76.dp, 208.dp)
-            if (split) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                    Column(Modifier.weight(.42f).verticalScroll(overviewScroll),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        placeSources()
-                        placeSourceActions()
-                        val art = game.cover?.takeUnless(String::isBlank) ?: game.artwork?.takeUnless(String::isBlank)
-                        if (art != null) AsyncImage(model = art, contentDescription = null, contentScale = ContentScale.Fit,
-                            alignment = Alignment.CenterStart, modifier = Modifier.fillMaxWidth().height(artHeight))
-                        placeSummary()
+    CompositionLocalProvider(
+        LocalMotionKeyboardFocus provides true,
+        LocalGalProfileLinkHandler provides { url ->
+            if (!isGalKungalEntityPage(url)) false else {
+                entity = url
+                true
+            }
+        },
+    ) {
+        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, active && entity == null, detailLoading, state,
+            actions = {
+                val primary = installed.firstOrNull()
+                when {
+                    primary != null && galGameReadyToOpen(primary) -> MotionButton(onClick = { onPlayInstalled(primary) }) { Text("开始游戏") }
+                    game.browserPlayable -> MotionButton(onClick = { onOpen(game) }) { Text("网页版游玩") }
+                    game.source.kind != GalSourceKind.METADATA || game.source == GalSource.NEXTMOE ->
+                        MotionButton(onClick = { tabName = GalDetailTab.EDITIONS.name }) { Text("版本与下载") }
+                    else -> MotionButton(onClick = { tabName = GalDetailTab.SOURCES.name }) { Text("查找资源") }
+                }
+            }) {
+            when (tab) {
+                GalDetailTab.OVERVIEW -> {
+                    if (detailError) MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) { Text("作品资料暂不可用 · 重试") }
+                    if (game.profile.warnings.isNotEmpty()) MotionTextButton(onClick = { detailAttempt++ }, enabled = !detailLoading) { Text("重试补充资料") }
+                    GalProfileOverview(game)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (stored == null) MotionTextButton(onClick = { onSave(game) }, enabled = canSave) { Text("加入游戏库") }
+                        else MotionTextButton(onClick = { onEdit(stored) }, enabled = canSave) { Text("编辑库记录") }
+                        MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
                     }
-                    Column(Modifier.weight(.58f).verticalScroll(versionsScroll),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        placePlayAndDownloads()
-                        placeUtilities()
+                    if (stored != null) {
+                        GalLibraryRecordControls(stored, library, canSave)
+                        GalTrackingControls(stored, library, canSave)
                     }
                 }
-            } else {
-                Column(Modifier.fillMaxWidth().verticalScroll(compactScroll),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    placeSources()
-                    placePlayAndDownloads()
-                    placeSourceActions()
-                    placeSummary()
-                    placeUtilities()
+                GalDetailTab.EDITIONS -> {
+                    if (installed.isNotEmpty()) {
+                        Text("已入库版本", style = MaterialTheme.typography.titleMedium)
+                        for (version in installed) if (galGameReadyToOpen(version)) {
+                            val folder = version.folderUri?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')
+                            MotionTextButton(onClick = { onPlayInstalled(version) }) {
+                                Text(listOfNotNull(version.title, folder?.takeIf { it.isNotBlank() && it != version.title }).joinToString(" · "))
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                    val cnGalEditionsLoaded = game.source == GalSource.CNGAL && (detailLoading || game.profile.editions.isNotEmpty())
+                    val hasDownloads = !cnGalEditionsLoaded && (game.source in galReleaseListSources || game.directFiles.isNotEmpty())
+                    if (hasDownloads) {
+                        Text("${game.source.title} 下载资源", style = MaterialTheme.typography.titleLarge)
+                        key(game.stageId) {
+                            GalVersionList(game, library, canSave, onDownload = { onDownload(game, it) },
+                                onPrepare = { downloadKey, password -> onPrepare(game, downloadKey, password) },
+                                onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
+                                onPlay = onPlayInstalled, onBind = { onBind(game) })
+                        }
+                    }
+                    GalPublisherEditions(game, editionCatalog)
+                    if (!detailLoading && !hasDownloads && !editionCatalog.remote && editionCatalog.editions.isEmpty()) {
+                        MotionTextButton(onClick = { tabName = GalDetailTab.SOURCES.name }) { Text("跨站查找下载版本") }
+                    }
+                    GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
+                        game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN }, guide?.pageUrl)
+                    if (game.source == GalSource.TOUCHGAL) GalTouchGalPatchVersions(game)
+                }
+                GalDetailTab.PEOPLE -> GalProfilePeople(game)
+                GalDetailTab.GALLERY -> GalProfileGallery(game, canSave) { image -> onArtwork(game, image) }
+                GalDetailTab.RELATED -> GalProfileRelations(game, onRelatedWork)
+                GalDetailTab.REVIEWS -> GalWorkReviewSection(game, guide)
+                GalDetailTab.GUIDES -> {
+                    if (guide == null) Text("当前来源暂无可用的路线攻略。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    else GalWalkthroughControls(guide.source, guide.pageUrl)
+                }
+                GalDetailTab.SOURCES -> {
+                    GalSourceChoices(anchor, game, prelinked, enabledSources) { selected ->
+                        visitState.choice = selected.takeUnless { it.stageId == anchor.stageId }
+                        tabName = GalDetailTab.OVERVIEW.name
+                    }
+                    MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
                 }
             }
         }
     }
+    entity?.let { destination ->
+        GalKungalEntityPage(destination, onWork = { work -> entity = null; onRelatedWork(work) }, onDismiss = { entity = null })
+    }
 }
 
-private suspend fun loadGalOnlineDetail(context: PlatformContext, game: GalOnlineGame): GalOnlineGame? = when (game.source) {
+private suspend fun loadGalOnlineDetail(
+    context: PlatformContext,
+    game: GalOnlineGame,
+    onPartial: (GalOnlineGame) -> Unit,
+): GalOnlineGame? = when (game.source) {
     GalSource.KUNGAL -> loadGalKungalDetail(context, game)
-    GalSource.VNDB -> loadGalVndbDetail(context, game)
-    GalSource.YMGAL -> loadGalYmgalDetail(context, game)
+    GalSource.VNDB -> loadGalVndbDetail(context, game, onPartial)
+    GalSource.BANGUMI -> loadGalBangumiDetail(context, game, onPartial)
+    GalSource.YMGAL -> loadGalYmgalDetail(context, game, onPartial)
     GalSource.TWO_D_FAN -> loadGal2DFanDetail(context, game)
     GalSource.NEXTMOE -> readGalNextMoeDetail(context, game)
     GalSource.SHIONLIB -> readGalShionlibDetail(context, game)
     GalSource.TOUCHGAL -> readGalTouchGalDetail(context, game)
+    GalSource.GALZY -> readGalGalzyDetail(context, game)
+    GalSource.CNGAL -> loadGalChineseDetail(context, game)
     else -> game
+}
+
+@Composable
+private fun GalWorkReviewSection(game: GalOnlineGame, forum: GalOnlineGame?) {
+    if (forum == null) {
+        GalProfileScores(game)
+        return
+    }
+    var tab by rememberSaveable(game.stageId, forum.stageId) { mutableStateOf(0) }
+    MotionTabs(tab, listOf("评分与时长", "玩家评价", "讨论"), { tab = it }, compact = true,
+        treatment = MotionTabTreatment.Underline)
+    when (tab) {
+        1 -> GalKungalReviews(forum)
+        2 -> GalKungalDiscussion(forum)
+        else -> GalProfileScores(game)
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -241,29 +281,6 @@ private fun GalSourceChoices(
     }
     if (targets.all { related[it]?.error == null && it in related } && available.size <= 1 && possible.isEmpty()) {
         Text("其他来源暂未找到匹配条目。", style = MaterialTheme.typography.bodySmall)
-    }
-}
-
-@Composable
-private fun GalWorkInformation(game: GalOnlineGame) {
-    val info = game.info
-    val facts = listOfNotNull(game.released, info.developer, game.aliases.firstOrNull { it != game.title })
-    if (facts.isNotEmpty()) Text(facts.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-    if (info.ratings.isNotEmpty()) Text(info.ratings.joinToString(" · ") { rating ->
-        "${rating.source} ${rating.value}/${rating.scale}（${rating.votes} 人）"
-    }, style = MaterialTheme.typography.bodySmall)
-    if (info.tags.isNotEmpty()) Text(info.tags.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-    if (game.synopsis.isNotBlank()) Text(game.synopsis.take(1800))
-    if (info.credits.isEmpty() && info.screenshots.isEmpty()) return
-    var expanded by remember(game.stageId) { mutableStateOf(false) }
-    MotionTextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起作品资料" else "制作人员与截图") }
-    if (!expanded) return
-    for (credit in info.credits.take(20)) Text(credit, style = MaterialTheme.typography.bodySmall)
-    if (info.screenshots.isNotEmpty()) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(info.screenshots.take(8).distinct(), key = { it }) { screenshot ->
-            AsyncImage(model = screenshot, contentDescription = "游戏截图", modifier = Modifier.width(220.dp).height(124.dp),
-                contentScale = ContentScale.Fit)
-        }
     }
 }
 
@@ -360,6 +377,7 @@ private fun GalVersionList(
     if (game.directFiles.isNotEmpty() && direct.isEmpty()) Text("当前平台可在作品页查看发行版本。")
     if (hasList && releases == null && !releaseFailed) Text("正在读取发行版本…")
     if (releaseFailed) MotionTextButton(onClick = { releaseAttempt++ }) { Text("发行版本暂时无法读取 · 重试") }
+    if (hasList && releases?.isEmpty() == true) Text("该来源暂无可显示的下载资源。", style = MaterialTheme.typography.bodySmall)
     for (release in releases.orEmpty()) {
         val resourceId = release.kungalResourceId
         val galzyFile = release.galzyFile
@@ -399,6 +417,48 @@ private fun GalVersionList(
             }
             if (address != null) GalResourceLinks(address, release.url)
         }
+        release.edition?.let { GalResourceEditionFacts(it) }
+    }
+}
+
+@Composable
+private fun GalResourceEditionFacts(edition: GalWorkEdition) {
+    val details = listOfNotNull(edition.released, edition.kind) + edition.platforms + edition.languages + edition.companies + edition.notes
+    if (details.isNotEmpty()) Text(details.distinct().joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun GalTouchGalPatchVersions(game: GalOnlineGame) {
+    val context = LocalMangaContext.current
+    var showing by rememberSaveable(game.stageId) { mutableStateOf(false) }
+    var attempt by remember(game.stageId) { mutableStateOf(0) }
+    var patches by remember(game.stageId) { mutableStateOf<List<GalOnlineRelease>?>(null) }
+    var failed by remember(game.stageId) { mutableStateOf(false) }
+    LaunchedEffect(game.stageId, showing, attempt) {
+        if (!showing || patches != null) return@LaunchedEffect
+        failed = false
+        try {
+            patches = withTimeoutOrNull(13_000L) { loadGalTouchGalPatchReleases(context, game) }
+            failed = patches == null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    MotionTextButton(onClick = { showing = !showing }) { Text(if (showing) "收起 TouchGal 补丁" else "查看 TouchGal 补丁") }
+    if (!showing) return
+    when {
+        failed -> MotionTextButton(onClick = { attempt++ }) { Text("TouchGal 补丁暂不可用 · 重试") }
+        patches == null -> Text("正在读取 TouchGal 补丁…")
+        patches.orEmpty().isEmpty() -> Text("TouchGal 暂无此作品的补丁记录。")
+    }
+    for (patch in patches.orEmpty()) {
+        MotionTextButton(onClick = {
+            if (!openPlatformUrl(context, patch.url)) PlatformNotices.show("无法打开补丁资源页。")
+        }) { Text(patch.label) }
+        patch.edition?.let { GalResourceEditionFacts(it) }
     }
 }
 

@@ -55,6 +55,7 @@ internal data class GalOnlineGame(
     val bangumiId: Int? = null,
     val released: String? = null,
     val info: GalWorkInfo = GalWorkInfo(),
+    val profile: GalWorkProfile = GalWorkProfile(),
 ) {
     val stageId: String get() = "${source.name}:$key"
     fun asGame(): GalGame = GalGame(
@@ -73,6 +74,7 @@ internal data class GalOnlineRelease(
     val kungalResourceId: Long? = null,
     val kungalKind: GalKungalKind = GalKungalKind.HOSTED,
     val galzyFile: GalzyFilePointer? = null,
+    val edition: GalWorkEdition? = null,
 )
 
 internal data class GalzyFilePointer(val workId: String, val path: String, val fileName: String)
