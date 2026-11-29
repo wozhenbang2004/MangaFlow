@@ -97,6 +97,7 @@ internal fun GalProfileGallery(
             Surface(Modifier.fillMaxWidth().padding(10.dp), shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(10.dp)) {
+                    val previewHeight = (maxHeight * .68f).coerceIn(112.dp, 660.dp)
                     Column(Modifier.fillMaxWidth()) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(image.label ?: image.kind.title, style = MaterialTheme.typography.titleMedium,
@@ -105,9 +106,9 @@ internal fun GalProfileGallery(
                                 Icon(Icons.Outlined.Close, contentDescription = "关闭原图")
                             }
                         }
-                        Box(Modifier.fillMaxWidth().height((maxHeight * .68f).coerceIn(112.dp, 660.dp)), contentAlignment = Alignment.Center) {
+                        Box(Modifier.fillMaxWidth().height(previewHeight), contentAlignment = Alignment.Center) {
                             AsyncImage(model = galGalleryImageRequest(image), contentDescription = image.label ?: image.kind.title,
-                                modifier = Modifier.fillMaxWidth().height((maxHeight * .68f).coerceIn(112.dp, 660.dp)),
+                                modifier = Modifier.fillMaxWidth().height(previewHeight),
                                 contentScale = ContentScale.Fit)
                         }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
