@@ -198,6 +198,7 @@ internal fun rememberAnimePosterTint(url: String, source: String?, image: Image?
 internal fun AnimePoster(
     url: String, modifier: Modifier = Modifier, sourceId: String? = null,
     fallbackUrl: String? = null, title: String? = null,
+    contentScale: ContentScale = ContentScale.Crop,
 ) {
     val alternate = fallbackUrl?.takeIf { it.isNotBlank() && it != url }
     var imageUrl by remember(url, alternate, sourceId) { mutableStateOf(url.ifBlank { alternate.orEmpty() }) }
@@ -223,7 +224,7 @@ internal fun AnimePoster(
                     else unavailable = true
                 },
                 onSuccess = { unavailable = false },
-                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                contentScale = contentScale, modifier = Modifier.fillMaxSize())
         }
     }
 }

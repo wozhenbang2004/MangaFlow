@@ -158,7 +158,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class LibraryToolDestination { COLLECTIONS, STATS, COPY_SYNC, ACCOUNT }
+private enum class LibraryToolDestination { HISTORY, COLLECTIONS, STATS, COPY_SYNC, ACCOUNT }
 private enum class UnifiedShelfScope { LOCAL, COPY, SITE }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -768,10 +768,12 @@ fun LibraryScreen(
                                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                             .semantics(mergeDescendants = true) { contentDescription = manga.title }
                                             .combinedClickable(interactionSource = interaction, indication = null,
+                                                enabled = active,
                                                 onClickLabel = if (hasContinuation) "继续阅读" else "开始阅读",
                                                 onLongClickLabel = "详情与目录",
                                                 onLongClick = { onCancelOpen(); managedId = manga.id },
                                                 onClick = { onOpen(manga) })
+                                            .motionPress(interaction, pressedScale = .99f, enabled = active)
                                             .padding(start = 1.dp, end = 1.dp, top = 8.dp, bottom = 9.dp)) {
                                             Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                                                 style = MaterialTheme.typography.titleSmall.copy(lineBreak = LineBreak.Heading),
@@ -948,6 +950,7 @@ fun LibraryScreen(
                                         val destination = pendingLibraryTool
                                         pendingLibraryTool = null
                                         if (active) when (destination) {
+                                            LibraryToolDestination.HISTORY -> { onCancelOpen(); showHistory = true }
                                             LibraryToolDestination.COLLECTIONS -> showCollections = true
                                             LibraryToolDestination.STATS -> showStats = true
                                             LibraryToolDestination.COPY_SYNC -> onCopySync?.invoke()
@@ -956,6 +959,10 @@ fun LibraryScreen(
                                         }
                                     }
                                 }) {
+                                if (!showHistory) LibraryToolAction(Icons.Outlined.History, "阅读记录") {
+                                    pendingLibraryTool = LibraryToolDestination.HISTORY
+                                    libraryActionsOpen = false
+                                }
                                 LibraryToolAction(Icons.Outlined.Collections, "画面收藏", collections.size.toString()) {
                                     pendingLibraryTool = LibraryToolDestination.COLLECTIONS
                                     libraryActionsOpen = false

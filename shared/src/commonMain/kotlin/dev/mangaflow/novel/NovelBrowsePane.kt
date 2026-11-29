@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.height
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,6 +67,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -71,13 +76,16 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -105,6 +113,8 @@ import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
@@ -250,6 +260,8 @@ internal fun NovelBrowsePane(
                             onOpen = openGroup, onLoadMore = onLoadMore, onSources = { sourcesOpen = true },
                             onRefresh = onRefresh, selectedUnavailable = selectedUnavailable,
                             onResetSources = onResetSources,
+                            discoveryStage = tab == NovelTab.DISCOVER && !editing && !searchActive &&
+                                resultQuery.isBlank() && (desktop || platformKind == PlatformKind.ANDROID),
                             focusRequest = resultFocusRequest.takeIf { it != handledResultFocus } ?: 0,
                             onFocusHandled = { handledResultFocus = it })
                     }
@@ -344,6 +356,7 @@ private fun NovelBrowseResults(
     onFocusHandled: (Int) -> Unit = {},
     selectedUnavailable: Boolean = false,
     onResetSources: () -> Unit = onSources,
+    discoveryStage: Boolean = false,
 ) {
     val groups = state.groups
     val initialLoad = groups.isEmpty() && state.pending.isNotEmpty()
@@ -449,12 +462,22 @@ private fun NovelBrowseResults(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val padding = MangaLayout.sidePadding(maxWidth)
         val gap = 10.dp
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val stageGroups = remember(discoveryStage, groups) {
+            if (!discoveryStage) emptyList() else groups.asSequence()
+                .filter { group -> group.firstOrNull()?.let { it.title.isNotBlank() && novelCoverUrl(it) != null } == true }
+                .take(8).toList()
+        }
+        val showStage = stageGroups.size >= 2 && maxWidth >= 720.dp * scale && maxHeight >= 420.dp * scale
+        val stageArtHeight = (maxHeight * .48f).coerceIn(220.dp, 340.dp)
+        val liveGroups by rememberUpdatedState(groups)
         val columns = if (layout == 0) MangaLayout.automaticDesktopColumns(
             maxWidth, LocalMangaWindow.current.fontScale, gap, padding,
         ) else layout.coerceAtMost(MangaLayout.columns(maxWidth, layout, 72.dp, gap, padding))
         val grid = rememberLazyGridState()
         NovelLoadNearEnd(groups.size, state.hasMore, onLoadMore, { grid.isScrollInProgress }) {
-            grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            (index - (if (showStage) 1 else 0)).coerceAtLeast(-1)
         }
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns), state = grid,
@@ -462,6 +485,11 @@ private fun NovelBrowseResults(
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (showStage) item(key = "novel-discover-artwork", span = { GridItemSpan(maxLineSpan) }) {
+                NovelDiscoverArtwork(stageGroups, stageArtHeight, names, onOpen = { selected ->
+                    liveGroups.firstOrNull { novelResultKey(it.first()) == selected }?.let(onOpen)
+                })
+            }
             if (initialLoad) items(columns * 3) {
                 DiscoveryCoverPlaceholder(columns > 3, showMetrics = false, showSource = true, showChapter = true,
                     desktopCatalogue = desktop)
@@ -491,6 +519,74 @@ private fun NovelBrowseResults(
             }
         }
         if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
+    }
+}
+
+/** A preview of the loaded discovery feed. The original grouped directory keeps owning discovery and paging. */
+@Composable
+private fun NovelDiscoverArtwork(
+    groups: List<List<NovelBook>>,
+    artworkHeight: Dp,
+    names: Map<String, String>,
+    onOpen: (String) -> Unit,
+) {
+    val books = remember(groups) { groups.map { it.first() } }
+    val order = remember(books) { books.map(::novelResultKey) }
+    var manualKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedIndex = order.indexOf(manualKey).coerceAtLeast(0)
+    val book = books[selectedIndex]
+    val selectedKey = order[selectedIndex]
+    val colors = MaterialTheme.colorScheme
+    val rail = rememberLazyListState()
+    val motion = LocalMotionEnabled.current
+    LaunchedEffect(selectedKey, order, motion) {
+        if (rail.layoutInfo.visibleItemsInfo.none { it.key == selectedKey }) {
+            if (motion && rail.layoutInfo.visibleItemsInfo.isNotEmpty()) rail.animateScrollToItem(selectedIndex)
+            else rail.scrollToItem(selectedIndex)
+        }
+    }
+    Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(
+        listOf(colors.surface, colors.surfaceVariant.copy(alpha = .69f), colors.surface),
+    )).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth().height(artworkHeight),
+            horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(.48f).padding(start = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("发现选读", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                Text(book.title, Modifier.semantics { heading() }, style = browseTitleStyle(32.sp, 39.sp),
+                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val byline = listOf(book.author, names[book.sourceId] ?: book.sourceId)
+                    .filter(String::isNotBlank).joinToString(" · ")
+                if (byline.isNotBlank()) Text(byline, color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                MotionButton(onClick = { onOpen(selectedKey) }, modifier = Modifier.heightIn(min = 48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.onSurface, contentColor = colors.surface)) {
+                    Text("查看详情")
+                }
+            }
+            NovelCover(book, Modifier.weight(.52f).fillMaxHeight().clip(RoundedCornerShape(8.dp)),
+                contentScale = ContentScale.Fit, containerColor = Color.Transparent)
+        }
+        LazyRow(state = rail, modifier = Modifier.fillMaxWidth().focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+            items(books, key = ::novelResultKey) { candidate ->
+                val candidateKey = novelResultKey(candidate)
+                val chosen = candidateKey == selectedKey
+                val interaction = remember { MutableInteractionSource() }
+                Column(Modifier.width(54.dp).clip(RoundedCornerShape(6.dp))
+                    .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                        onClickLabel = "预览", onClick = { manualKey = candidateKey })
+                    .motionPress(interaction)
+                    .semantics { selected = chosen; contentDescription = candidate.title },
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    NovelCover(candidate, Modifier.fillMaxWidth().height(74.dp).clip(RoundedCornerShape(5.dp)),
+                        contentScale = ContentScale.Fit)
+                    Spacer(Modifier.padding(top = 4.dp).width(20.dp).height(2.dp)
+                        .background(if (chosen) colors.onSurface else Color.Transparent, RoundedCornerShape(1.dp)))
+                }
+            }
+        }
     }
 }
 
@@ -551,17 +647,22 @@ private fun NovelPageAction(hasMore: Boolean, loading: Boolean, onLoadMore: () -
 }
 
 @Composable
-internal fun NovelCover(book: NovelBook, modifier: Modifier = Modifier) {
+internal fun NovelCover(
+    book: NovelBook,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
     val image = remember(context, book.sourceId, url) {
         url?.let { ImageRequest.Builder(imagePlatformContext(context)).data(it).sourceNetwork(novelRouteId(book.sourceId)).build() }
     }
-    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+    Box(modifier.background(containerColor), contentAlignment = Alignment.Center) {
         Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(22.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .4f))
         if (image != null) AsyncImage(image, contentDescription = null, modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Crop)
+            contentScale = contentScale)
     }
 }
 

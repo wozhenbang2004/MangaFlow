@@ -81,6 +81,7 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeEpisode
@@ -341,15 +342,27 @@ internal fun AnimeDetailPane(
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop, zIndex = -.5f)
             .background(colors.surface.copy(alpha = .94f)))
         val fontScale = density.fontScale.coerceAtLeast(1f)
-        val compactHero = maxHeight - contentTopPadding < 450.dp
+        val roomHeight = (maxHeight - contentTopPadding).coerceAtLeast(0.dp)
+        val compactHero = roomHeight < 450.dp
         val toolbarPixels = with(density) { contentTopPadding.roundToPx() }
         val desktop = platformKind == PlatformKind.DESKTOP
-        val wide = if (desktop) maxWidth >= 780.dp * fontScale && maxHeight - contentTopPadding >= 325.dp * fontScale
-            else maxWidth >= (if (compactHero) 650.dp else 840.dp) * fontScale.coerceAtMost(1.5f)
+        val wide = if (compactHero) {
+            roomHeight >= 220.dp * fontScale && maxWidth >= (if (desktop) 740.dp else 650.dp) * fontScale &&
+                maxWidth >= roomHeight * 1.30f
+        } else maxWidth >= (if (desktop) 780.dp else 840.dp) * fontScale
         val width = minOf(maxWidth, if (wide) 1400.dp else 1080.dp)
-        val roomHeight = maxHeight - contentTopPadding
         val landscapeStage = wide && roomHeight >= 460.dp * fontScale
         val compactStage = roomHeight < 620.dp * fontScale
+        val stageHeight = if (compactStage || (subject.coverUrl.isBlank() && canonicalInfo?.coverUrl.isNullOrBlank())) 0.dp
+        else (roomHeight * .54f + contentTopPadding)
+            .coerceAtMost(480.dp).coerceAtMost(width * .44f)
+        val roomForPortraitCover = !wide && !compactHero && roomHeight >= 510.dp * fontScale
+        // Preserve the full tab targets on phones instead of letting the comments actions shrink them.
+        val workWidth = if (desktop) (width * .32f).coerceIn(244.dp * fontScale, 382.dp * fontScale)
+            else if (compactHero) (width * .34f).coerceIn(224.dp * fontScale, 320.dp * fontScale)
+            else (width * .36f).coerceIn(280.dp, 420.dp)
+        val sectionWidth = if (wide && !landscapeStage) width - workWidth - 68.dp else width
+        val separateCommentTools = sectionWidth < (if (landscapeStage) 690.dp else 568.dp) * fontScale
         val collapsingHero = !wide || landscapeStage
         val stageCollapsed by remember(header, landscapeStage) { derivedStateOf {
             landscapeStage && header.heightOffsetLimit < 0f && header.heightOffset <= header.heightOffsetLimit + 1f
@@ -504,9 +517,30 @@ internal fun AnimeDetailPane(
                         .animeDetailDockPresence(false, !toolbarOwnsPlay, movePlay, dockTransferFraction), !toolbarOwnsPlay)
                 }) else null
                 AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
-                    compactStage, active, stageCollapsed, primary, follow, onSummary = { selectDetailTab(1) })
+                    stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
+                    stageCollapsed, primary, follow, onSummary = { selectDetailTab(1) })
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
-                contentTopPadding = contentTopPadding + if (wide) 8.dp else 0.dp, followAction = follow)
+                contentTopPadding = contentTopPadding + if (wide) 8.dp else 0.dp,
+                roomForCover = roomForPortraitCover, followAction = follow)
+        }
+        val commentControls: @Composable () -> Unit = {
+            if (detailTab == 2 && observedWork != null) {
+                AnimeDiscussionSourcesStrip(subject.id, currentDiscussion.checks, backdrop,
+                    enabled = active && !statusPresent, canRetry = true,
+                    onRetry = { controller.discussion.retry(observedWork, it) },
+                    onPresence = { discussionChecksPresent = it }, compact = true)
+                DetailAction(Icons.Outlined.Refresh, "刷新评论",
+                    enabled = active && !statusPresent && !discussionChecksPresent &&
+                        !currentDiscussion.matching && currentDiscussion.sources.none { it.loadingMore },
+                    onClick = {
+                        currentDiscussion.sources.forEach { controller.discussion.retry(observedWork, it.id) }
+                        controller.discussion.retryMatch(observedWork)
+                    })
+                DetailAction(Icons.Outlined.FilterList, "筛选评论",
+                    selected = discussionFilter || discussionFilterChanged,
+                    enabled = active && !statusPresent && !discussionChecksPresent,
+                    onClick = { discussionFilter = !discussionFilter })
+            }
         }
         val sectionPane: @Composable (Modifier) -> Unit = { paneModifier ->
             Column(paneModifier) {
@@ -524,28 +558,20 @@ internal fun AnimeDetailPane(
                     }
                     if (landscapeStage && showDock) playDock(Modifier.padding(start = 8.dp).width(206.dp * fontScale)
                         .animeDetailDockPresence(true, toolbarOwnsPlay, movePlay, dockTransferFraction), toolbarOwnsPlay)
-                    if (detailTab == 2 && observedWork != null) {
-                        AnimeDiscussionSourcesStrip(subject.id, currentDiscussion.checks, backdrop,
-                            enabled = active, canRetry = true,
-                            onRetry = { controller.discussion.retry(observedWork, it) },
-                            onPresence = { discussionChecksPresent = it }, compact = true)
-                        DetailAction(Icons.Outlined.Refresh, "刷新评论",
-                            enabled = active && !discussionChecksPresent &&
-                                !currentDiscussion.matching && currentDiscussion.sources.none { it.loadingMore },
-                            onClick = {
-                                currentDiscussion.sources.forEach { controller.discussion.retry(observedWork, it.id) }
-                                controller.discussion.retryMatch(observedWork)
-                            })
-                        DetailAction(Icons.Outlined.FilterList, "筛选评论",
-                            selected = discussionFilter || discussionFilterChanged,
-                            enabled = active && !discussionChecksPresent,
-                            onClick = { discussionFilter = !discussionFilter })
+                    if (!separateCommentTools) commentControls()
+                }
+                if (separateCommentTools && detailTab == 2 && observedWork != null) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = horizontal).heightIn(min = 44.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("作品评论", Modifier.weight(1f).semantics { heading() },
+                            style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        commentControls()
                     }
                 }
                 MotionTabContent(detailTab, Modifier.weight(1f).fillMaxWidth(), soft = true) { target ->
                     sections.SaveableStateProvider(target) {
-                        val paneActive = active && target == detailTab && !statusPresent &&
-                            !discussionChecksPresent && episodeMenuOwner == null
+                        val paneOwnsContent = active && target == detailTab && !statusPresent && episodeMenuOwner == null
+                        val paneActive = paneOwnsContent && !discussionChecksPresent
                         when (target) {
                             2 -> if (workReferenceId == null) {
                                 if (supportsMetadataLink && !state.libraryReadUnavailable) {
@@ -583,7 +609,8 @@ internal fun AnimeDetailPane(
                                 onRetry = { controller.discussion.retry(observedWork, it) },
                                 onMatch = { _, _ -> }, onRelink = {}, loadReplies = { _, _, _ -> ReviewPage(emptyList()) },
                                 modifier = Modifier.fillMaxSize().motionInputGate(paneActive),
-                                backdrop = backdrop, active = paneActive, bottomPadding = listEnd,
+                                backdrop = backdrop, active = paneOwnsContent, inputBlocked = discussionChecksPresent,
+                                bottomPadding = listEnd,
                                 openRevision = discussionOpenRevision,
                                 filterOpen = discussionFilter, onFilterDismiss = { discussionFilter = false },
                                 onFilterChanged = { discussionFilterChanged = it })
@@ -765,7 +792,7 @@ internal fun AnimeDetailPane(
                             else -> Column(Modifier.fillMaxSize()) {
                                 AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
-                                    compact = landscapeStage,
+                                    compact = landscapeStage || compactHero,
                                     onOpen = { onSources(first) }, onManage = { onSources(null) })
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
                                     .motionInputGate(paneActive),
@@ -852,7 +879,7 @@ internal fun AnimeDetailPane(
                                             }
                                             Box(Modifier.weight(1f).fillMaxWidth()) {
                                                 LazyColumn(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive),
-                                                    state = position,
+                                                    state = position, userScrollEnabled = paneActive,
                                                     contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp, bottom = listEnd),
                                                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                     if (state.libraryReadUnavailable) item(key = "library-read-warning") {
@@ -923,8 +950,6 @@ internal fun AnimeDetailPane(
         }
         if (wide && !landscapeStage) Row(Modifier.width(width).fillMaxHeight().padding(start = 24.dp, end = 24.dp, bottom = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            val workWidth = if (desktop) (width * .32f).coerceIn(244.dp * fontScale, 382.dp * fontScale)
-                else (width * .36f).coerceIn(280.dp, 420.dp)
             Column(Modifier.width(workWidth).fillMaxHeight()) {
                 val summaryPosition = rememberScrollState()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -1138,6 +1163,7 @@ private fun AnimeDetailHero(
     active: Boolean,
     backdrop: HazeState,
     contentTopPadding: Dp,
+    roomForCover: Boolean,
     followAction: @Composable () -> Unit,
 ) {
     val surface = MaterialTheme.colorScheme.surface
@@ -1148,6 +1174,8 @@ private fun AnimeDetailHero(
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val context = LocalMangaContext.current
     val motion = LocalMotionEnabled.current
+    val accessibility = LocalGlassAccessibilitySettings.current
+    val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
     val density = LocalDensity.current
     val desktop = platformKind == PlatformKind.DESKTOP
     val posterPanel = desktop && wide && !compact
@@ -1159,32 +1187,36 @@ private fun AnimeDetailHero(
         val posterWidth = when {
             posterPanel -> minOf(innerWidth * .64f, 184.dp)
             stacked -> minOf(innerWidth * .58f, if (wide) 200.dp else 120.dp)
-            compact -> minOf(innerWidth * .23f, 66.dp)
+            compact -> minOf(innerWidth * .28f, 82.dp)
+            roomForCover -> minOf(innerWidth * .39f, 164.dp)
             else -> minOf(innerWidth * .34f, 128.dp)
         }
         val imageWidth = with(density) { (posterWidth.roundToPx() * 3).coerceIn(1, 1200) }
         val source = animePosterSourceId(artwork)
         var decoded by remember(source, artwork.coverUrl) { mutableStateOf<CoilImage?>(null) }
         val request = remember(context, artwork.coverUrl, source, imageWidth, motion) {
-            ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(artwork.coverUrl, source)
+            artwork.coverUrl.takeIf(String::isNotBlank)?.let { url -> ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(url, source)
                 .softwareBitmap().size(imageWidth, imageWidth * 3 / 2).crossfade(if (motion) MangaMotion.Quick else 0).build()
+            }
         }
-        val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
-            onSuccess = { decoded = it.result.image })
+        val painter = key(source, artwork.coverUrl) {
+            rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { decoded = it.result.image })
+        }
         val hue = rememberAnimePosterTint(artwork.coverUrl, source, decoded)
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(surface).drawWithCache {
             val x = gutter.toPx() + posterWidth.toPx() * .48f
             val origin = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - x else x, size.height * .36f)
             val radius = maxOf(size.width * .54f, size.height * .68f, 1f)
-            val wash = hue?.takeUnless { posterPanel }?.let { Brush.radialGradient(
-                0f to lerp(surface, it, .48f), .58f to lerp(surface, it, .20f),
+            val wash = hue?.takeUnless { posterPanel || opaque }?.let { Brush.radialGradient(
+                0f to lerp(surface, it, .27f), .56f to lerp(surface, it, .13f),
                 1f to surface.copy(alpha = 0f), center = origin, radius = radius) }
             onDrawBehind { if (wash != null) drawCircle(wash, radius, origin) }
         })
         val poster: @Composable () -> Unit = {
             Box(Modifier.width(posterWidth).aspectRatio(2f / 3f).mangaCoverCard(
                 if (posterPanel) 7.dp else 12.dp, shadowRadius = if (posterPanel) 5.dp else 8.dp)
-                .background(hue?.let { lerp(surface, it, .22f) } ?: colors.surfaceContainerLow), contentAlignment = Alignment.Center) {
+                .background(hue?.takeUnless { opaque }?.let { lerp(surface, it, .18f) } ?: colors.surfaceContainerLow),
+                contentAlignment = Alignment.Center) {
                 if (decoded == null) Icon(Icons.Outlined.Tv, null, Modifier.size(26.dp), tint = colors.onSurfaceVariant)
                 if (artwork.coverUrl.isNotBlank()) Image(painter, contentDescription = null,
                     contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop))
@@ -1210,9 +1242,8 @@ private fun AnimeDetailHero(
             top = contentTopPadding + if (compact) 6.dp else 18.dp, bottom = bottomGutter),
             verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 14.dp)) {
             if (stacked) {
-                if (posterPanel) Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                    .background(hue?.let { lerp(colors.surfaceContainerLow, it, .10f) } ?: colors.surfaceContainerLow)
-                    .padding(vertical = 16.dp), contentAlignment = Alignment.Center) { poster() }
+                if (posterPanel) Box(Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center) { poster() }
                 else Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { poster() }
                 information(Modifier.fillMaxWidth())
             } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1584,17 +1615,20 @@ private fun AnimeEpisodeCell(
             onPlay()
         }
     }
+    val selectSources = { if (active && !menuMounted) onSources() }
     LaunchedEffect(active) { if (!active) { menuVisible = false; sourcesAfterMenu = false } }
     Box(modifier) {
-        val openMenu = { menuMounted = true; menuVisible = true }
+        val openMenu = { if (active && !menuMounted) { menuMounted = true; menuVisible = true } }
         if (listRow) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
-                active, selectEpisode, onSources, modifier = Modifier.weight(1f), listRow = true, onMore = openMenu, titleFirst = true)
-            MotionIconButton(onClick = openMenu, enabled = active, modifier = Modifier.size(38.dp), tooltip = "本集操作") {
+                active && !menuMounted, selectEpisode, selectSources, modifier = Modifier.weight(1f), listRow = true,
+                onMore = openMenu, titleFirst = true)
+            MotionIconButton(onClick = openMenu, enabled = active && !menuMounted,
+                modifier = Modifier.size(44.dp), tooltip = "本集操作") {
                 Icon(Icons.Outlined.MoreHoriz, "本集操作", Modifier.size(18.dp))
             }
         } else AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
-            active, selectEpisode, onSources, onMore = openMenu)
+            active && !menuMounted, selectEpisode, selectSources, onMore = openMenu)
         if (menuMounted) CompactGlassPopover(menuVisible, backdrop,
             onDismiss = { menuVisible = false; sourcesAfterMenu = false },
             onPresenceChange = { present ->

@@ -233,6 +233,9 @@ fun DiscoverScreen(
     val browse = if (!state.isSearch) state else backgroundState
     val browseKey = browseContentKey(browse)
     val featuredIds = rememberFeaturedIds(browse, adultProfile)
+    var stageSelection by rememberSaveable { mutableStateOf<String?>(null) }
+    var adultStageScope by rememberSaveable { mutableStateOf<String?>(null) }
+    var adultStageSelection by rememberSaveable { mutableStateOf<String?>(null) }
     val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
     var actionsManga by remember { mutableStateOf<Manga?>(null) }
     var ratingsManga by remember { mutableStateOf<Manga?>(null) }
@@ -285,6 +288,15 @@ fun DiscoverScreen(
             // the outgoing ranking's last offset constrain the scroll viewport.
             DiscoveryPane(pane, positions, repository,
                 featuredIds = featuredIds,
+                stageSelection = if (adultProfile) adultStageSelection.takeIf { adultStageScope == paneKey } else stageSelection,
+                onSelectFeatured = { id ->
+                    if (selectedPane) {
+                        if (adultProfile) {
+                            adultStageScope = paneKey
+                            adultStageSelection = id
+                        } else stageSelection = id
+                    }
+                },
                 columns = (if (pane.mode == DiscoveryMode.LATEST) updateColumns else discoverColumns).let {
                     if (platformKind == PlatformKind.DESKTOP) it.coerceIn(0, 8) else it.coerceIn(1, 4)
                 },
@@ -911,6 +923,8 @@ private fun DiscoveryPane(
     positions: LinkedHashMap<String, LazyGridState>,
     repository: MangaRepository,
     featuredIds: List<String>,
+    stageSelection: String?,
+    onSelectFeatured: (String) -> Unit,
     columns: Int,
     onColumnsChange: (Int) -> Unit,
     backdrop: HazeState,
@@ -1033,6 +1047,14 @@ private fun DiscoveryPane(
         else -> maxWidth
     }
     val inset = sidePadding + ((maxWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
+    val supportsArtworkStage = platformKind == PlatformKind.ANDROID || desktop
+    val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
+    // Only the combined adult feed already has an editorial selection. Reuse it
+    // in its current section; a single-source feed or loading snapshot is not a gallery.
+    val embeddedArtworkStage = supportsArtworkStage && adultProfile && aggregateAdult &&
+        showFeatured && featured.isNotEmpty()
+    val stageWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
+    val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
     if (!desktop && !adultProfile && prepareNextPage != null)
         PrepareDiscoveryPage(state, grid, active && !layoutPresent, prepareNextPage)
     val bookTail = if (desktop && !adultProfile) remember(state.items) { browsePageTail(state.items, Manga::id) }
@@ -1155,7 +1177,14 @@ private fun DiscoveryPane(
         }
     }
     val gallery: @Composable () -> Unit = {
-        if (showFeatured) FeaturedCarousel(featured, repository,
+        if (embeddedArtworkStage) {
+            DiscoverArtworkStage(
+                featured, selectedFeature, repository, stageWindow, inset, 0.dp,
+                active = active && !layoutPresent, visible = heroVisible,
+                onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null,
+                desktopActions = desktopActions, embedded = true, showSource = true,
+            )
+        } else if (showFeatured) FeaturedCarousel(featured, repository,
             active && heroVisible && canAutoAdvance && !layoutPresent,
             onOpen = onOpen, onRatings = onRatings.takeUnless { adultProfile }, loading = state.loading,
             showSource = adultProfile, desktopActions = desktopActions,
@@ -1164,7 +1193,7 @@ private fun DiscoveryPane(
     val loadingLabel = if (ranking) "正在加载${state.period.label}" else "正在加载漫画"
     LazyVerticalGrid(
         columns = GridCells.Fixed(visibleColumns), state = grid,
-        contentPadding = PaddingValues(start = inset, end = inset, top = topPadding,
+        contentPadding = PaddingValues(start = inset, end = inset, top = if (artworkStage) 0.dp else topPadding,
             bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
         horizontalArrangement = Arrangement.spacedBy(gap),
         verticalArrangement = Arrangement.spacedBy(if (indexed && (ranking || columns == 1)) 0.dp
@@ -1180,7 +1209,14 @@ private fun DiscoveryPane(
             contentType = "source-controls") { sourceHeader() }
         if (showFeatured && !adultProfile) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "hero", contentType = "featured") {
-                gallery()
+                if (artworkStage) {
+                    DiscoverArtworkStage(
+                        featured, selectedFeature, repository, stageWindow, inset, topPadding,
+                        active = active && !layoutPresent, visible = heroVisible,
+                        onSelect = onSelectFeatured,
+                        onOpen = onOpen, onRatings = onRatings, desktopActions = desktopActions,
+                    )
+                } else gallery()
             }
         }
         if (!ranking)

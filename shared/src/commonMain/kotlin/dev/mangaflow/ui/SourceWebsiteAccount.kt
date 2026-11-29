@@ -58,8 +58,23 @@ internal fun SourceWebsiteAccount(
     enabled: Boolean,
     active: Boolean = true,
     onAccountChanged: (SourceAccountState) -> Unit,
-) = key(source.id, source.revision, account) {
-    val website = account.reviewedWebsite() ?: return@key
+) {
+    val website = account.reviewedWebsite() ?: return
+    key(source.id, source.revision, account) {
+        SourceWebsiteAccountContent(source, account, website, repository, enabled, active, onAccountChanged)
+    }
+}
+
+@Composable
+private fun SourceWebsiteAccountContent(
+    source: BodySourceInfo,
+    account: SourceBrowserAccount,
+    website: ReviewedSourceWebsite,
+    repository: UnifiedMangaRepository,
+    enabled: Boolean,
+    active: Boolean,
+    onAccountChanged: (SourceAccountState) -> Unit,
+) {
     val context = LocalMangaContext.current
     val routes by DownloadRoutingStore.get(context).state.collectAsState()
     val routeRevision = remember(routes, source.id) { DownloadRoutingStore.sourceRevision(source.id) }
@@ -110,7 +125,7 @@ internal fun SourceWebsiteAccount(
             color = if (feedback.kind == PreferenceNoticeKind.ERROR) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    val current = attempt ?: return@key
+    val current = attempt ?: return
     key(current) {
         var connectRequest by remember { mutableIntStateOf(0) }
         var retry by remember { mutableIntStateOf(0) }

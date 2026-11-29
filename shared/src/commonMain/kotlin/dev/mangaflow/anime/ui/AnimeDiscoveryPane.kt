@@ -586,7 +586,8 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                     onOpenScores = { entry -> if (active) onScores(entry.discoveryItem) },
                     onOpen = { entry -> if (active) onOpen(entry.discoveryItem) },
                     wide = wideFeature, navigationInset = if (wideFeature) contentTopPadding else 0.dp,
-                    viewportHeight = viewportHeight)
+                    viewportHeight = (viewportHeight - contentBottomPadding -
+                        (if (wideFeature) 0.dp else contentTopPadding + 4.dp)).coerceAtLeast(1.dp))
             }
             if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) { watchShelf() }
             if (catalogueHeader != null || homeShortcuts != null) item(key = "discovery-heading", span = { GridItemSpan(maxLineSpan) }) {

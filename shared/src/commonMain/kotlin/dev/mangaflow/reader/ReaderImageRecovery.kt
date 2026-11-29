@@ -61,7 +61,10 @@ import dev.mangaflow.experience.ExperienceAdmissionDeferred
 import dev.mangaflow.experience.PrefetchWorkSnapshot
 import dev.mangaflow.experience.PrefetchStage
 import dev.mangaflow.experience.PrefetchImageInactivityException
+import coil3.network.HttpException
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.data.plugins.ScriptImageRefreshRequired
 import dev.mangaflow.data.sources.JmImageRefreshRequired
 import dev.mangaflow.data.sources.JmPageLimit
@@ -75,6 +78,8 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.storage.DownloadProgress
+import dev.mangaflow.storage.downloadHttpStatus
+import dev.mangaflow.storage.downloadRetryDelayMillis
 import kotlinx.atomicfu.locks.synchronized
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -111,6 +116,28 @@ internal fun isReaderPrefetchFailure(failure: Throwable): Boolean {
             current is ScriptImageRefreshRequired || current is JmImageRefreshRequired || current is DownloadStorageException) return false
         if (current is PrefetchImageInactivityException && !current.sourceFailure) return false
         if (Regex("(?i)ENOSPC|no space left|disk full|磁盘空间不足|存储空间不足").containsMatchIn(current.message.orEmpty())) return false
+        cause = current.cause
+    }
+    return true
+}
+
+private val readerImageHttpStatus = Regex("""(?i)\bHTTP\s+(\d{3})\b""")
+private val readerImageUserAction = Regex("(?i)登录|验证码|人机验证|限流|拒绝|forbidden|captcha|unauthorized")
+
+/** Page retries stay on the chosen source and stop when access or local resources need attention. */
+internal fun canRetryReaderImage(failure: Throwable): Boolean {
+    if (!isReaderPrefetchFailure(failure) || networkFailureKind(failure) == NetworkFailureKind.TLS) return false
+    var cause: Throwable? = failure
+    repeat(8) {
+        val current = cause ?: return true
+        val status = if (current is HttpException) {
+            if (current.response.headers["Retry-After"] != null) return false
+            current.response.code
+        } else (current as? Exception)?.downloadHttpStatus()
+            ?: readerImageHttpStatus.find(current.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+        if ((current as? Exception)?.downloadRetryDelayMillis()?.let { it > 0L } == true) return false
+        if (status != null && status != 408 && status !in 500..599) return false
+        if (readerImageUserAction.containsMatchIn(current.message.orEmpty())) return false
         cause = current.cause
     }
     return true

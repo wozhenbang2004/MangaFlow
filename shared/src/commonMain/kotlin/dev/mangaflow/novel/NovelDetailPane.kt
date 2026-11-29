@@ -11,12 +11,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -27,9 +31,9 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Download
@@ -57,6 +61,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -64,22 +70,19 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.Chapter
-import dev.mangaflow.experience.sourceNetwork
-import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.ChapterSourceLogo
@@ -105,6 +108,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.rememberMatchingChapters
+import dev.mangaflow.ui.screenFitContentInsets
 import kotlinx.coroutines.launch
 
 private enum class NovelDetailSheet { SOURCES, VOLUMES, INTRODUCTION }
@@ -199,7 +203,9 @@ internal fun NovelDetailPane(
     BackHandler(searchOpen && sheet == null) { chooseSearch() }
 
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(DetailBackground).onPreviewKeyEvent { event ->
+        Modifier.fillMaxSize().background(DetailBackground)
+            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom))
+            .imePadding().onPreviewKeyEvent { event ->
             if (!desktop || !event.isCtrlPressed || event.key != Key.F) false
             else {
                 if (event.type == KeyEventType.KeyDown) {
@@ -213,6 +219,16 @@ internal fun NovelDetailPane(
         contentAlignment = Alignment.TopCenter,
     ) {
         val inset = MangaLayout.sidePadding(maxWidth)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val short = maxHeight < 416.dp
+        val wideArtwork = !short && maxWidth >= 740.dp * scale
+        val compactTools = maxWidth < 435.dp * scale
+        val coverHeight = when {
+            short -> 100.dp
+            wideArtwork && maxHeight >= 630.dp -> 226.dp
+            wideArtwork -> 176.dp
+            else -> 142.dp
+        }
         Column(Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxSize()) {
             PageTitleHeader(
                 title = book.title,
@@ -248,7 +264,7 @@ internal fun NovelDetailPane(
             ) {
                 item("summary") {
                     NovelDetailHero(
-                        book, sourceName, bookSources.size, desktop,
+                        book, sourceName, bookSources.size, coverHeight, wideArtwork, short,
                         onSources = { sheet = NovelDetailSheet.SOURCES }.takeIf { bookSources.size > 1 },
                         onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
                         remoteFavorite = remoteFavorite, remoteFavoriteLoading = remoteFavoriteLoading,
@@ -269,14 +285,13 @@ internal fun NovelDetailPane(
                                 style = MaterialTheme.typography.labelSmall)
                         }
                         onOpenComments?.let { action ->
-                            MotionTextButton(onClick = action, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                                Text("评论")
-                            }
+                            if (compactTools) DetailAction(Icons.Outlined.ChatBubbleOutline, "评论", onClick = action)
+                            else MotionTextButton(onClick = action, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("评论") }
                         }
                         Spacer(Modifier.weight(1f))
                         if (detail.volumes.size > 1) {
                             MotionTextButton(onClick = { sheet = NovelDetailSheet.VOLUMES },
-                                modifier = Modifier.widthIn(max = 176.dp),
+                                modifier = Modifier.widthIn(max = if (compactTools) 108.dp else 176.dp),
                                 contentPadding = PaddingValues(horizontal = 6.dp)) {
                                 Text(activeVolume?.title?.ifBlank { "分卷" } ?: "选择分卷",
                                     Modifier.weight(1f, fill = false), color = DetailSecondary,
@@ -400,7 +415,9 @@ private fun NovelDetailHero(
     book: NovelBook,
     sourceName: String,
     sourceCount: Int,
-    desktop: Boolean,
+    coverHeight: Dp,
+    wideArtwork: Boolean,
+    short: Boolean,
     onSources: (() -> Unit)?,
     onIntroduction: () -> Unit,
     remoteFavorite: Boolean?,
@@ -408,25 +425,21 @@ private fun NovelDetailHero(
     onRemoteFavorite: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
-        val cover = novelCoverUrl(book)
-        val context = LocalMangaContext.current
-        val request = remember(context, book.sourceId, cover) {
-            cover?.let { ImageRequest.Builder(imagePlatformContext(context)).data(it).sourceNetwork(novelRouteId(book.sourceId)).build() }
-        }
-        Box(
-            Modifier.size(width = if (desktop) 116.dp else 84.dp, height = if (desktop) 166.dp else 120.dp)
-                .mangaCoverCard(8.dp, shadowRadius = 6.dp).background(colors.surfaceVariant),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp), tint = DetailSecondary)
-            if (request != null) AsyncImage(model = request, contentDescription = null,
-                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    val cover: @Composable () -> Unit = {
+        NovelCover(book, Modifier.size(width = coverHeight * (2f / 3f), height = coverHeight)
+            .mangaCoverCard(8.dp, shadowRadius = 6.dp), contentScale = ContentScale.Fit)
+    }
+    val tonalField = if (wideArtwork) Modifier.background(Brush.horizontalGradient(listOf(
+        colors.background, lerp(colors.background, colors.surfaceVariant, .46f), colors.background,
+    ))).padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
+    Row(Modifier.fillMaxWidth().then(tonalField),
+        horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
+        verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
+        if (!wideArtwork) cover()
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
             Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
-                style = if (desktop) browseTitleStyle(28.sp, 35.sp) else browseTitleStyle(22.sp, 28.sp),
-                maxLines = 3, overflow = TextOverflow.Ellipsis)
+                style = if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
+                maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
             if (book.author.isNotBlank()) {
                 Text(book.author, color = DetailSecondary, style = MaterialTheme.typography.bodySmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -472,12 +485,13 @@ private fun NovelDetailHero(
                     .motionPress(interaction, pressedScale = .985f),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(book.summary, Modifier.weight(1f), color = DetailSecondary,
-                        style = MaterialTheme.typography.bodySmall, maxLines = if (desktop) 3 else 2,
+                        style = MaterialTheme.typography.bodySmall, maxLines = if (short) 1 else if (wideArtwork) 3 else 2,
                         overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = DetailSecondary)
                 }
             }
         }
+        if (wideArtwork) cover()
     }
 }
 

@@ -78,6 +78,7 @@ import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.*
+import dev.mangaflow.enhancement.ui.AnimeEnhancementDock
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
@@ -103,7 +104,7 @@ private data class AnimePlaybackChrome(
     val playbackSuppressed: Boolean, val firstFrameRendered: Boolean?, val hasVideoTracks: Boolean?,
     val inPictureInPicture: Boolean, val error: String?, val notice: String?, val recoveryAttempt: Int,
     val hasTimeline: Boolean, val hourTimeline: Boolean,
-    val canSourceVideoGlass: Boolean, val supportsVolume: Boolean,
+    val canSourceVideoGlass: Boolean, val supportsVolume: Boolean, val supportsEnhancement: Boolean,
 ) {
     constructor(playback: AnimePlayerState) : this(
         playback.sessionGeneration, playback.timelineGeneration, playback.assetKey, playback.episodeId,
@@ -111,6 +112,7 @@ private data class AnimePlaybackChrome(
         playback.firstFrameRendered, playback.hasVideoTracks, playback.inPictureInPicture, playback.error,
         playback.notice, playback.recoveryAttempt, playback.durationMs > 0L, playback.durationMs >= 3_600_000L,
         playback.canSourceVideoGlass, AnimePlayerCapability.VOLUME in playback.capabilities,
+        AnimePlayerCapability.VIDEO_ENHANCEMENT in playback.capabilities,
     )
 
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
@@ -261,22 +263,19 @@ internal fun AnimePlayerPane(
     var videoWorkspaceFocused by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
     var desktopChromeHidden by remember { mutableStateOf(false) }
-    var keyboardChrome by remember { mutableStateOf(false) }
     var interactionEpoch by remember { mutableIntStateOf(0) }
     var chromeContacts by remember { mutableIntStateOf(0) }
     val onChromeContact: (Boolean) -> Unit = remember {
         { pressed ->
             chromeContacts += if (pressed) 1 else -1
             if (pressed) {
-                if (desktop) {
-                    keyboardChrome = false
-                    interactionEpoch++
-                }
+                if (desktop) interactionEpoch++
                 controlsVisible = true
             }
         }
     }
     var readingsHeld by remember { mutableStateOf(false) }
+    var effectsHeld by remember { mutableStateOf(false) }
     var headerFocused by remember { mutableStateOf(false) }
     var transportFocused by remember { mutableStateOf(false) }
     var centerFocused by remember { mutableStateOf(false) }
@@ -298,13 +297,11 @@ internal fun AnimePlayerPane(
     val panelPresent = settingsPresent || watchPanelPresent
     val essentialControls = blockingResolution || failure != null || awaitingVideo ||
         playback.phase != AnimePlayerPhase.READY || obscured || panelPresent || touchExploration
-    val requiredControls = essentialControls || !playback.playWhenReady || !desktop && state.notice != null
+    val requiredControls = essentialControls || !desktop && (!playback.playWhenReady || state.notice != null)
     val chromeHasFocus = headerFocused || transportFocused || centerFocused || readingsFocused
     val latestChromeFocus by rememberUpdatedState(chromeHasFocus)
-    // Mouse clicks can leave a focused slider or button behind. Only deliberate
-    // keyboard navigation keeps a focused control open on desktop.
-    val focusKeepsControls = chromeHasFocus && (!desktop || keyboardChrome && windowInfo.isWindowFocused)
-    val forceControls = requiredControls || chromeContacts > 0 || focusKeepsControls || readingsHeld
+    val focusKeepsControls = !desktop && chromeHasFocus
+    val forceControls = requiredControls || chromeContacts > 0 || focusKeepsControls || readingsHeld || effectsHeld
     val latestForceControls by rememberUpdatedState(forceControls)
     val showChrome = !playback.inPictureInPicture && !panelPresent && !(obscured && headerOverVideo) && (!locked || touchExploration) &&
         (if (desktopChromeHidden) essentialControls else controlsVisible || forceControls)
@@ -394,15 +391,8 @@ internal fun AnimePlayerPane(
         controlsVisible = true
         interactionEpoch++
     }
-    fun onMouseActivity() {
-        keyboardChrome = false
-        interact()
-    }
     fun hideControls() {
-        if (desktop) {
-            keyboardChrome = false
-            if (latestChromeFocus && windowInfo.isWindowFocused) focus.requestFocus()
-        }
+        if (desktop && latestChromeFocus && windowInfo.isWindowFocused) focus.requestFocus()
         controlsVisible = false
     }
     fun toggleDesktopControls() {
@@ -416,10 +406,6 @@ internal fun AnimePlayerPane(
     val desktopNotice = state.notice.takeIf { desktop }
     LaunchedEffect(resumeOffer, desktopNotice, hoverEnabled) {
         if ((resumeOffer != null || desktopNotice != null) && hoverEnabled) interact()
-    }
-    fun keepTransportVisibility() {
-        // A keyboard or bare-video command can acknowledge itself while the movie stays clear.
-        if (!desktop || showChrome) interact()
     }
     fun browseBack(): Boolean {
         val visit = browseVisit?.takeIf { active && it.subjectId == subject?.id } ?: return false
@@ -462,7 +448,7 @@ internal fun AnimePlayerPane(
             if (desktop) lastDesktopSeek = cue
             feedbackNotice.value = cue.takeIf { forward != null }
         }
-        keepTransportVisibility()
+        interact()
     }
     fun jump(current: AnimePlayerState, delta: Long, point: Offset?, keyRepeat: Boolean = false) {
         val previous = feedbackNotice.value as? AnimePlayerCue.Seek
@@ -519,7 +505,7 @@ internal fun AnimePlayerPane(
     fun toggle(showCue: Boolean = false): Boolean {
         val current = player.state.value
         if (!canControl || !ownsPlaybackInput(playback, current) || current.phase != AnimePlayerPhase.READY && !current.ended) return false
-        keepTransportVisibility()
+        interact()
         val resume = current.ended || !current.playWhenReady
         if (resume) player.play() else player.pause()
         val after = player.state.value
@@ -529,7 +515,26 @@ internal fun AnimePlayerPane(
         } else if (!showCue) feedbackNotice.value = null
         return true
     }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    fun stepDesktopArrow(event: KeyEvent, seekArrow: Boolean): Boolean {
+        if (event.type == KeyEventType.KeyDown) {
+            val now = monotonicTimeMillis()
+            val repeated = heldArrow == event.key
+            if (!repeated || now - lastArrowStep >= (if (seekArrow) 240L else 95L)) {
+                heldArrow = event.key
+                lastArrowStep = now
+                if (seekArrow) seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L, keyRepeat = repeated)
+                else {
+                    val level = player.state.value.volume + if (event.key == Key.DirectionUp) .05f else -.05f
+                    if (changeVolume(level, showReceipt = true)) interact()
+                }
+            }
+        } else if (event.type == KeyEventType.KeyUp && heldArrow == event.key) heldArrow = null
+        return true
+    }
+    LaunchedEffect(Unit) { if (!desktop) focus.requestFocus() }
+    LaunchedEffect(desktopMouseActivity, browseVisit) {
+        if (desktopMouseActivity && browseVisit == null) focus.requestFocus()
+    }
     LaunchedEffect(fullscreen) {
         desktopChromeHidden = false
         controlsVisible = true
@@ -587,17 +592,25 @@ internal fun AnimePlayerPane(
                 if (!it.isFocused) heldArrow = null
             }
             .onPreviewKeyEvent { event ->
-                val ownsDesktopKeys = desktopMouseActivity && (videoWorkspaceFocused || chromeHasFocus)
+                val ownsDesktopKeys = desktopMouseActivity && (browseVisit == null || videoWorkspaceFocused || chromeHasFocus)
+                val transportKey = ownsDesktopKeys && canControl && !event.isCtrlPressed && !event.isAltPressed &&
+                    !event.isMetaPressed && !event.isShiftPressed
+                if (transportKey) when (event.key) {
+                    Key.Spacebar -> {
+                        if (event.type == KeyEventType.KeyUp) toggle(showCue = true)
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.DirectionLeft, Key.DirectionRight -> {
+                        if (playback.hasTimeline) return@onPreviewKeyEvent stepDesktopArrow(event, seekArrow = true)
+                    }
+                }
                 if (ownsDesktopKeys && !touchExploration && !event.isCtrlPressed &&
                     !event.isAltPressed && !event.isMetaPressed && event.key == Key.H) {
                     if (event.type == KeyEventType.KeyUp) toggleDesktopControls()
                     true
                 } else if (hoverEnabled && (!desktop || ownsDesktopKeys) &&
                     event.key == Key.Tab && event.type == KeyEventType.KeyDown) {
-                    if (desktop) {
-                        keyboardChrome = true
-                        if (showChrome) interactionEpoch++
-                    }
+                    if (desktop && showChrome) interactionEpoch++
                     if (showChrome) false else {
                         focusChromeOnReveal = chromeFocus
                         interact()
@@ -608,38 +621,21 @@ internal fun AnimePlayerPane(
             .onKeyEvent { event ->
                 // Desktop editors and controls own both halves of a keystroke, even if
                 // they only consume KeyDown and leave KeyUp unhandled.
-                val seekArrow = event.key == Key.DirectionLeft || event.key == Key.DirectionRight
                 val volumeArrow = event.key == Key.DirectionUp || event.key == Key.DirectionDown
                 if (!active || desktop && (!videoWorkspaceFocused || !windowInfo.isWindowFocused) ||
                     event.isCtrlPressed || event.isAltPressed || event.isMetaPressed ||
                     obscured || settingsPresent || watchPanelPresent || playback.inPictureInPicture) false
-                else if (desktop && !locked && canControl &&
-                    (seekArrow && playback.hasTimeline || volumeArrow && playback.supportsVolume)) {
-                    // A tap responds on DOWN. Holding an arrow uses OS repeats, with a
-                    // bounded native seek rate; releasing it never seeks a second time.
-                    if (event.type == KeyEventType.KeyDown) {
-                        val now = monotonicTimeMillis()
-                        val repeated = heldArrow == event.key
-                        if (!repeated || now - lastArrowStep >= (if (seekArrow) 240L else 95L)) {
-                            heldArrow = event.key
-                            lastArrowStep = now
-                            if (seekArrow) seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L, keyRepeat = repeated)
-                            else {
-                                val level = player.state.value.volume + if (event.key == Key.DirectionUp) .05f else -.05f
-                                if (changeVolume(level, showReceipt = true)) keepTransportVisibility()
-                            }
-                        }
-                    } else if (event.type == KeyEventType.KeyUp && heldArrow == event.key) heldArrow = null
-                    true
-                } else if (event.type != KeyEventType.KeyUp) false
+                else if (desktop && !locked && canControl && volumeArrow && playback.supportsVolume)
+                    stepDesktopArrow(event, seekArrow = false)
+                else if (event.type != KeyEventType.KeyUp) false
                 else if (locked) { if (event.key == Key.Escape) { locked = false; true } else false }
                 else when (event.key) {
-                    Key.Spacebar -> toggle(showCue = true)
+                    Key.Spacebar -> if (desktop) false else toggle(showCue = true)
                     Key.DirectionLeft, Key.DirectionRight -> if (!desktop) {
                         seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L); true
                     } else false
                     Key.M -> {
-                        if (desktop && changeVolume(null, showReceipt = true)) { keepTransportVisibility(); true } else false
+                        if (desktop && changeVolume(null, showReceipt = true)) { interact(); true } else false
                     }
                     Key.N, Key.P -> {
                         val neighbor = if (event.key == Key.N) next else previous
@@ -654,7 +650,7 @@ internal fun AnimePlayerPane(
                     Key.Escape -> if (fullscreen) { onFullscreenChange(false); true } else browseBack()
                     else -> false
                 }
-            }.revealOnMouseMove(!desktop && fullscreen && hoverEnabled, ::interact).focusable()) {
+            }.revealOnMouseActivity(hoverEnabled && (desktop || fullscreen), ::interact).focusable()) {
             val videoTop = if (headerOverVideo) 0.dp else headerHeight
             val room = (maxHeight - videoTop - bottomInset).coerceAtLeast(1.dp)
             val desktopScale = density.fontScale.coerceAtLeast(1f)
@@ -726,22 +722,9 @@ internal fun AnimePlayerPane(
             val latestChrome by rememberUpdatedState(playback)
             val latestRequiredControls by rememberUpdatedState(requiredControls)
             val latestChromeVisible by rememberUpdatedState(showChrome)
-            val seekBareVideo by rememberUpdatedState<(Long, Offset) -> Unit> { delta, point ->
-                val live = controller.state.value
-                val current = player.state.value
-                if (active && !locked && !obscured && !settingsPresent && !watchPanelPresent &&
-                    windowInfo.isWindowFocused && !current.inPictureInPicture &&
-                    live.selectedEpisodeId == current.episodeId && live.playbackTarget == null &&
-                    !live.resolving && live.pendingPlayback == null && ownsPlaybackInput(playback, current) &&
-                    canControl && current.durationMs > 0L && (current.phase == AnimePlayerPhase.READY || current.ended)) {
-                    focus.requestFocus()
-                    jump(current, delta, point)
-                }
-            }
-
             // One native surface keeps its composition identity through fullscreen and size changes.
             Box(Modifier.padding(top = videoTop).width(videoWidth).height(videoHeight)
-                .background(Color.Black).clipToBounds().revealOnMouseMove(desktopMouseActivity, ::onMouseActivity)
+                .background(Color.Black).clipToBounds()
                 .pointerInput(pointerMedia.sessionGeneration, pointerMedia.assetKey, active, locked, fullscreen, canControl,
                     state.settings.longPressSpeed, obscured, settingsPresent, watchPanelPresent, playback.inPictureInPicture) {
                     if (!active || locked || obscured || settingsPresent || watchPanelPresent || playback.inPictureInPicture) return@pointerInput
@@ -752,22 +735,21 @@ internal fun AnimePlayerPane(
                         onTap = {
                             if (!accelerated) {
                                 if (desktop) {
-                                    desktopChromeHidden = false
-                                    keyboardChrome = false
-                                }
-                                if (latestRequiredControls) {
-                                    if (desktop) focus.requestFocus()
-                                    controlsVisible = true
-                                } else {
-                                    val revealControls = !latestChromeVisible
-                                    focusManager.clearFocus()
                                     focus.requestFocus()
-                                    controlsVisible = revealControls
+                                    interact()
+                                } else {
+                                    if (latestRequiredControls) controlsVisible = true
+                                    else {
+                                        val revealControls = !latestChromeVisible
+                                        focusManager.clearFocus()
+                                        focus.requestFocus()
+                                        controlsVisible = revealControls
+                                    }
+                                    interactionEpoch++
                                 }
-                                interactionEpoch++
                             }
                         },
-                        onDoubleTap = { point ->
+                        onDoubleTap = if (desktop) null else { point ->
                             val current = player.state.value
                             if (canControl && pointerMedia.sameMedia(current) && latestChrome.owns(current) &&
                                 (current.phase == AnimePlayerPhase.READY || current.ended)) {
@@ -806,14 +788,6 @@ internal fun AnimePlayerPane(
                 }, contentAlignment = Alignment.Center) {
                 CompositionLocalProvider(LocalAnimeVideoGlassSource provides videoDockSource) {
                     AnimePlayerSurface(player, Modifier.fillMaxSize())
-                }
-                if (desktop && hoverEnabled && canControl && playback.hasTimeline && !showStage &&
-                    target == null && !state.resolving && state.pendingPlayback == null) {
-                    // A backmost hit target, not a parent of the buttons, timeline or panels.
-                    // The stock touch detector still handles non-mouse pointers.
-                    Box(Modifier.matchParentSize().desktopVideoSeek(player, pointerMedia, windowInfo.isWindowFocused) { delta, point ->
-                        seekBareVideo(delta, point)
-                    })
                 }
                 AnimePlaybackObservation(observations) { current ->
                     AnimeDanmakuOverlay(controller, current, visible = playback.owns(current) &&
@@ -999,8 +973,7 @@ internal fun AnimePlayerPane(
                     .padding(horizontal = 8.dp, vertical = 5.dp)
                 Row(headerShell, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     AnimePlaybackSurface(headerBackdrop, Modifier.weight(1f, fill = false).widthIn(max = 440.dp)
-                        .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact)
-                        .revealOnMouseMove(desktopMouseActivity && headerInteractive, ::onMouseActivity),
+                        .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
                         overVideo = headerOverVideo) {
                         Row(Modifier.heightIn(min = 46.dp).padding(start = 2.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -1032,8 +1005,7 @@ internal fun AnimePlayerPane(
                         !fillVideo && widePlayer && detail != null
                     if (hasHeaderActions) {
                         AnimePlaybackSurface(headerBackdrop,
-                            Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact)
-                                .revealOnMouseMove(desktopMouseActivity && headerInteractive, ::onMouseActivity),
+                            Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
                             overVideo = headerOverVideo) {
                             Row(Modifier.padding(horizontal = 2.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (fullscreen && canControl && !touchExploration) MotionIconButton(onClick = { locked = true },
@@ -1107,8 +1079,7 @@ internal fun AnimePlayerPane(
                         else -> 18.dp + 44.dp * (1 + (if (canOpenSources) 1 else 0) + (if (canOpenWatching) 1 else 0))
                     }
                     AnimePlaybackSurface(controlBackdrop,
-                        Modifier.widthIn(max = dockWidth).fillMaxWidth().playerChromeContact(chromeInputActive && showChrome, onChromeContact)
-                            .revealOnMouseMove(desktopMouseActivity && showChrome, ::onMouseActivity),
+                        Modifier.widthIn(max = dockWidth).fillMaxWidth().playerChromeContact(chromeInputActive && showChrome, onChromeContact),
                         cornerRadius = if (desktop) 16.dp else 23.dp) {
                         AnimePlayerControls(player, playback, observations,
                             previous, next, onEpisode, onToggle = { toggle() },
@@ -1129,6 +1100,9 @@ internal fun AnimePlayerPane(
                             onWatching = if (canOpenWatching) ::openWatching else null,
                             watchingFocus = watchingFocus, settingsFocus = settingsFocus,
                             onSettings = ::showSettings, onVolume = { changeVolume(it, showReceipt = it == null) },
+                            effectsBackdrop = controlBackdrop ?: backdrop,
+                            effectsInteractive = active && showChrome && !locked && !obscured && !panelPresent,
+                            onHoldEffects = { effectsHeld = it },
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 9.dp))
                     }
                 }
@@ -1210,77 +1184,31 @@ internal fun AnimePlayerPane(
 }
 
 @Composable
-private fun Modifier.revealOnMouseMove(enabled: Boolean, onMove: () -> Unit): Modifier {
-    val currentOnMove by rememberUpdatedState(onMove)
+private fun Modifier.revealOnMouseActivity(enabled: Boolean, onActivity: () -> Unit): Modifier {
+    val currentOnActivity by rememberUpdatedState(onActivity)
     return if (!enabled) this else pointerInput(Unit) {
         awaitPointerEventScope {
+            var lastPosition: Offset? = null
             var lastRevealMs = -1L
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
-                if (event.type != PointerEventType.Move && event.type != PointerEventType.Enter) continue
-                if (event.buttons.areAnyPressed || event.changes.any { it.pressed || it.previousPressed }) continue
-                val mouse = event.changes.firstOrNull {
-                    it.type == PointerType.Mouse && it.position != it.previousPosition
-                } ?: continue
-                if (lastRevealMs < 0 || mouse.uptimeMillis - lastRevealMs >= 240L) {
-                    lastRevealMs = mouse.uptimeMillis
-                    currentOnMove()
+                val mouse = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+                val now = monotonicTimeMillis()
+                when (event.type) {
+                    PointerEventType.Enter, PointerEventType.Press, PointerEventType.Release, PointerEventType.Scroll -> {
+                        lastRevealMs = now
+                        currentOnActivity()
+                    }
+                    PointerEventType.Move -> if (mouse.position != lastPosition && now - lastRevealMs >= 120L) {
+                        lastRevealMs = now
+                        currentOnActivity()
+                    }
                 }
+                lastPosition = mouse.position
             }
         }
     }
 }
-
-// Match an ordinary click rather than treating a drag, wheel or mouse chord as a seek.
-// Read raw Press/Release because Foundation's tap detector is primary-button oriented.
-private fun Modifier.desktopVideoSeek(player: AnimePlayer, owner: AnimePlaybackChrome, focused: Boolean,
-    onSeek: (Long, Offset) -> Unit): Modifier =
-    pointerInput(player, owner.sessionGeneration, owner.assetKey, owner.episodeId, focused) {
-        if (!focused) return@pointerInput
-        awaitPointerEventScope {
-            var down: PointerInputChange? = null
-            var downTimeline = 0L
-            var delta = 0L
-            fun inside(change: PointerInputChange) = change.position.x >= 0f && change.position.x < size.width &&
-                change.position.y >= 0f && change.position.y < size.height
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Main)
-                val mouse = event.changes.singleOrNull()?.takeIf { it.type == PointerType.Mouse }
-                if (mouse == null) { down = null; continue }
-                val held = down
-                if (held == null) {
-                    if (event.type != PointerEventType.Press || mouse.isConsumed || !inside(mouse) ||
-                        event.buttons.indexOfFirstPressed() != event.buttons.indexOfLastPressed()) continue
-                    delta = when {
-                        event.buttons.isPrimaryPressed -> -10_000L
-                        event.buttons.isSecondaryPressed -> 10_000L
-                        else -> continue
-                    }
-                    val live = player.state.value
-                    if (!owner.sameMedia(live)) continue
-                    downTimeline = live.timelineGeneration
-                    down = mouse
-                    mouse.consume() // The ancestor's touch tap/hold must not also claim this stroke.
-                } else if (mouse.id != held.id || mouse.isConsumed || !inside(mouse) ||
-                    (mouse.position - held.position).getDistance() > viewConfiguration.touchSlop ||
-                    event.type == PointerEventType.Press || event.type == PointerEventType.Exit ||
-                    event.type == PointerEventType.Scroll) {
-                    down = null
-                } else if (event.type == PointerEventType.Release) {
-                    down = null
-                    if (!event.buttons.areAnyPressed) {
-                        mouse.consume()
-                        val live = player.state.value
-                        // A redraw acknowledging the previous click may occur mid-stroke.
-                        // Only a real media/timeline change since this press invalidates it.
-                        if (owner.sameMedia(live) && live.timelineGeneration == downTimeline)
-                            onSeek(delta, Offset(mouse.position.x / size.width.coerceAtLeast(1),
-                                mouse.position.y / size.height.coerceAtLeast(1)))
-                    }
-                }
-            }
-        }
-    }
 
 // The whole visible control owns its hit area, including labels and padding. Observe contact
 // before children handle it so holding a stationary thumb also suspends auto-hide.
@@ -1553,6 +1481,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     sourceName: String?, onSources: (() -> Unit)?,
     fullscreen: Boolean, onFullscreen: () -> Unit, onWatching: (() -> Unit)?, watchingFocus: FocusRequester,
     settingsFocus: FocusRequester, onSettings: () -> Unit, onVolume: (Float?) -> Unit,
+    effectsBackdrop: HazeState, effectsInteractive: Boolean, onHoldEffects: (Boolean) -> Unit,
     modifier: Modifier = Modifier) {
     val canSeek = canControl && state.hasTimeline
     val window = LocalWindowInfo.current
@@ -1571,12 +1500,25 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
         val timelineWidth = (if (state.hourTimeline) 228.dp else 184.dp) * fontScale
         val showVolume = desktop && canControl && state.supportsVolume
         val desktopActions = actionWidth + 42.dp + if (showVolume) 42.dp else 0.dp
-        val singleRowWidth = desktopActions + maxOf(timelineWidth, 236.dp * fontScale) + 20.dp
+        val effectsKey = state.assetKey?.takeIf {
+            desktop && canControl && state.supportsEnhancement && state.hasVideoTracks != false
+        }?.let { "anime:$it:${state.sessionGeneration}" }
+        val effectsWidth = (160.dp + 54.dp * fontScale).takeIf { effectsKey != null } ?: 0.dp
+        val effectsInline = effectsKey != null &&
+            maxWidth >= desktopActions + effectsWidth + maxOf(timelineWidth, 236.dp * fontScale) + 20.dp
+        val effects: @Composable () -> Unit = {
+            effectsKey?.let {
+                AnimeEnhancementDock(observations, it, effectsBackdrop, effectsInteractive, onInteraction, onHoldEffects)
+            }
+        }
+        val singleRowWidth = desktopActions + (if (effectsInline) effectsWidth else 0.dp) + maxOf(timelineWidth, 236.dp * fontScale) + 20.dp
         val timelineMinimumWidth = if (desktop) singleRowWidth else actionWidth + timelineWidth + 6.dp
         val inlineTimeline = canSeek && maxWidth >= timelineMinimumWidth
         val scrollTools = desktop && maxWidth < desktopActions
         val volumeSliderMinimumWidth = if (inlineTimeline) singleRowWidth + 96.dp else desktopActions + 120.dp * fontScale
         val showVolumeSlider = showVolume && maxWidth >= volumeSliderMinimumWidth
+        // Null means Material is adjusting through keyboard/accessibility, not a pointer tap.
+        val pointerDrag = remember(seekPreview, inlineTimeline) { mutableStateOf<Boolean?>(null) }
         var editOpen by remember(seekPreview, inlineTimeline, canSeek) { mutableStateOf(timelineInteractive && canSeek) }
         DisposableEffect(seekPreview, inlineTimeline, canSeek) {
             // A moved slider can leave before Material calls onValueChangeFinished.
@@ -1614,11 +1556,13 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                     if (editOpen && window.isWindowFocused) timelineFocus.requestFocus()
                                 }
                             }
-                            AnimeTimelineSlot(desktop && timelineInteractive, duration, seekPreview, Modifier.weight(1f)) { track ->
+                            AnimeTimelineSlot(desktop && timelineInteractive, duration, seekPreview, pointerDrag,
+                                Modifier.weight(1f)) { track ->
                                 MotionSlider(value = position.toFloat(), enabled = timelineInteractive,
                                     onValueChange = { requested ->
                                         val live = player.state.value
-                                        if (editOpen && window.isWindowFocused && state.owns(live) &&
+                                        if (editOpen && pointerDrag.value != false &&
+                                            window.isWindowFocused && state.owns(live) &&
                                             !live.inPictureInPicture && live.durationMs > 0L) {
                                             val origin = seekPreview.value?.originMs ?: live.positionMs
                                             seekPreview.value = AnimeSeekPreview(origin, requested.toLong().coerceIn(0L, live.durationMs))
@@ -1631,7 +1575,8 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                         if (editOpen) {
                                             val requested = seekPreview.value
                                             val live = player.state.value
-                                            if (requested != null && window.isWindowFocused && state.owns(live) &&
+                                            if (requested != null && pointerDrag.value != false &&
+                                                window.isWindowFocused && state.owns(live) &&
                                                 !live.inPictureInPicture && live.durationMs > 0L &&
                                                 (live.phase == AnimePlayerPhase.READY || live.ended)) {
                                                 onSeekTo(live, requested.positionMs.coerceIn(0L, live.durationMs))
@@ -1721,6 +1666,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                     modifier = Modifier.size(44.dp).focusRequester(watchingFocus), tooltip = "选集与评论") {
                     AnimeGlassIcon(Icons.Outlined.List, "选集与评论", Modifier.size(22.dp))
                 }
+                if (effectsInline) effects()
                 if (desktop) MotionIconButton(onClick = onSettings,
                     modifier = Modifier.size(42.dp).focusRequester(settingsFocus), tooltip = "播放设置") {
                     AnimeGlassIcon(Icons.Outlined.Settings, "播放设置", Modifier.size(19.dp))
@@ -1730,6 +1676,10 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                     AnimeGlassIcon(if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
                         fullscreenLabel, Modifier.size(24.dp))
                 }
+            }
+            if (effectsKey != null && !effectsInline) {
+                Row(Modifier.fillMaxWidth().padding(end = 5.dp).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.End) { effects() }
             }
             if (canSeek && !inlineTimeline) timeline(Modifier.fillMaxWidth().then(if (desktop) Modifier.padding(horizontal = 7.dp) else Modifier))
             Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {

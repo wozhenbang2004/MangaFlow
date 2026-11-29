@@ -663,27 +663,42 @@ class DownloadStore private constructor(context: Context) {
             }
         }
 
-    suspend fun remove(id: String) = withContext(Dispatchers.IO) {
-        awaitReady()
-        changeChapter(id) {
-            val change = synchronized(lock) {
-                records[id]?.let { detachWriter(it) }
-            } ?: return@changeChapter
-            stopWriter(change)
-            synchronized(lock) {
-                if (records[id] !== change.detached) return@changeChapter
-                val target = directory(id)
-                if (!target.deleteRecursively() && target.exists()) throw IOException("本地章节未完全删除，请重试")
-                records.remove(id)
-                availablePages.remove(id)
-                readerPositions.remove(id)
-                validatedGenerations.remove(id)
-                pageWriteVersions.remove(id)
-                verifiedPageFiles.keys.removeAll { it.id == id }
-                publish()
+    suspend fun remove(id: String) {
+        removeOwned(id) { _, _ -> true }
+    }
+
+    /** Delayed UI removals must not delete a replacement task or a task that moved out of its filter. */
+    internal suspend fun removeIfSameTask(expected: DownloadEntry, completed: Boolean?): Boolean =
+        removeOwned(expected.id) { current, generation ->
+            current.createdAt == expected.createdAt && current.manga.id == expected.manga.id &&
+                current.manga.sourceId == expected.manga.sourceId && current.chapter.id == expected.chapter.id &&
+                generation == expected.progress.generation &&
+                (completed == null || (current.status == DownloadStatus.COMPLETED) == completed)
+        }
+
+    private suspend fun removeOwned(id: String, matches: (DownloadEntry, String) -> Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            awaitReady()
+            changeChapter(id) {
+                val change = synchronized(lock) {
+                    records[id]?.takeIf { matches(it.entry, it.generation) }?.let { detachWriter(it) }
+                } ?: return@changeChapter false
+                stopWriter(change)
+                synchronized(lock) {
+                    if (records[id] !== change.detached) return@changeChapter false
+                    val target = directory(id)
+                    if (!target.deleteRecursively() && target.exists()) throw IOException("本地章节未完全删除，请重试")
+                    records.remove(id)
+                    availablePages.remove(id)
+                    readerPositions.remove(id)
+                    validatedGenerations.remove(id)
+                    pageWriteVersions.remove(id)
+                    verifiedPageFiles.keys.removeAll { it.id == id }
+                    publish()
+                    true
+                }
             }
         }
-    }
 
     /** Once invalidated, finish the affected file transaction even if its UI request is replaced. */
     private suspend fun <T> changeChapter(id: String, action: suspend () -> T): T {
@@ -1504,7 +1519,15 @@ class DownloadStore private constructor(context: Context) {
         if (reorder || entryOrder.size != records.size) {
             entryOrder = records.values.sortedByDescending { it.entry.createdAt }.map { it.entry.id }
         }
-        _entries.value = entryOrder.mapNotNull { records[it]?.entry }
+        _entries.value = entryOrder.mapNotNull { id ->
+            records[id]?.let { record ->
+                val entry = record.entry
+                // Local imports and legacy persisted entries may not have live progress.
+                // A UI action still needs their real task generation.
+                if (entry.progress.generation == record.generation) entry
+                else entry.copy(progress = entry.progress.copy(generation = record.generation))
+            }
+        }
     }
 
     private fun memoryFailure(id: String, error: Exception, generation: String? = null) = synchronized(lock) {

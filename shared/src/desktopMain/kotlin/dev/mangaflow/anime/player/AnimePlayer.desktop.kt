@@ -22,9 +22,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.openani.mediamp.InternalMediampApi
 import org.openani.mediamp.MediampPlayer
 import org.openani.mediamp.mpv.MPVHandle
 import org.openani.mediamp.mpv.MpvMediampPlayerFactory
+import org.openani.mediamp.mpv.nGetFrameStateD3D11
+import org.openani.mediamp.mpv.nGetFrameStateMacos
+import org.openani.mediamp.mpv.nGetFrameStateOpenGL
 import kotlin.math.abs
 
 actual fun createAnimePlayer(context: PlatformContext, scope: CoroutineScope): AnimePlayer =
@@ -57,6 +61,11 @@ private class DesktopAnimePlayer(
         val durationMs: Int, val refillMs: Int, val pauseWaitMs: Int)
     private var appliedBufferTarget: Pair<MPVHandle, BufferTarget>? = null
     private val frameWindow = AnimePlaybackFrameWindow()
+    private data class RenderFrame(val generation: Long, val serial: Int, val size: IntSize)
+    private data class TrackSelection(val session: Long, val audio: String?, val subtitle: String?)
+    private var rendererTracks: TrackSelection? = null
+    private var publishedFrame: RenderFrame? = null
+    private var publishedFrameCount = 0L
     private val videoRenderingActive = MutableStateFlow(false)
     private var windowOwnsVideo = false
     private var viewportSize: IntSize? = null
@@ -165,19 +174,42 @@ private class DesktopAnimePlayer(
         else -> "auto"
     }
 
+    private fun pictureRequested(configuration: AnimePlayerOptions) =
+        configuration.videoEnhancement != AnimeVideoEnhancementMode.OFF || configuration.enhancementProtection?.picture == true
+
+    private fun wantsCudaRife(configuration: AnimePlayerOptions) =
+        configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID && !pictureRequested(configuration)
+
     private suspend fun createMpv(startupByteLimit: Long? = null): MediampPlayer {
+        val cudaAvailable = withContext(Dispatchers.IO) {
+            // Runtime verification and shader/inference library loading stay off Swing.
+            animeJaNai.configureProcess()
+            animeJaNai.canUseCudaRife()
+        }
+        val preroll = startupByteLimit != null
+        while (true) {
+            val configuration = options
+            val cudaRife = cudaAvailable && wantsCudaRife(configuration)
+            val tracks = rendererTracks?.takeIf { !preroll && it.session == state.value.sessionGeneration }
+            val backend = createMpvBackend(startupByteLimit, configuration, cudaRife, tracks)
+            // A user can change an effect while the first renderer is being constructed.
+            val explicitChange = configuration.realtimeMotionIntent != options.realtimeMotionIntent ||
+                pictureRequested(configuration) != pictureRequested(options)
+            if (preroll || !explicitChange || cudaRife == (cudaAvailable && wantsCudaRife(options))) return backend
+            backend.close()
+        }
+    }
+
+    private suspend fun createMpvBackend(startupByteLimit: Long?, configuration: AnimePlayerOptions,
+        cudaRife: Boolean, tracks: TrackSelection?): MediampPlayer {
         var pending: MediampPlayer? = null
-        val configuration = options
         val preroll = startupByteLimit != null
         return try {
             withContext(Dispatchers.IO) {
-                // The shipped platform runtime loads off the Swing UI thread.
-                animeJaNai.configureProcess()
-                val cudaRife = configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID &&
-                    configuration.enhancementModel?.engineId != EnhancementEngineIds.DESKTOP_REALTIME &&
-                    animeJaNai.canUseCudaRife()
                 MpvMediampPlayerFactory().create(context, playerScope.coroutineContext) { handle ->
                     handle.option("hwdec", if (cudaRife) "nvdec" else hardwareDecoder(configuration))
+                    tracks?.audio?.let { handle.option("aid", it) }
+                    tracks?.subtitle?.let { handle.option("sid", it) }
                     if (windows) {
                         // Mediamp opens with config=no. Give mpv a stable path for the
                         // compiled D3D11 bytecode so changing models can reuse it.
@@ -275,11 +307,41 @@ private class DesktopAnimePlayer(
         }
     }
 
+    @OptIn(InternalMediampApi::class)
+    @Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+    private fun readRenderedFrame(handle: MPVHandle): RenderFrame? {
+        // MediaMP 0.5.1 dispatches each of these queries to the attached native renderer.
+        // It only advances the ring serial after a frame is successfully published.
+        val packed = when {
+            windows -> nGetFrameStateD3D11(handle.ptr)
+            System.getProperty("os.name", "").startsWith("Mac", ignoreCase = true) -> nGetFrameStateMacos(handle.ptr)
+            else -> nGetFrameStateOpenGL(handle.ptr)
+        }
+        if ((packed ushr 44 and 0xF) == 0xFL) return null
+        val width = (packed ushr 30 and 0x3FFF).toInt()
+        val height = (packed ushr 16 and 0x3FFF).toInt()
+        if (width == 0 || height == 0) return null
+        return RenderFrame(packed ushr 48, (packed and 0xFFFF).toInt(), IntSize(width, height))
+    }
+
+    private fun renderedVideoSize(handle: MPVHandle, frame: RenderFrame): IntSize {
+        val size = frame.size
+        fun dim(name: String) = handle.getPropertyLongOrNull("osd-dimensions/$name")?.toInt()
+        if (dim("w") != size.width || dim("h") != size.height) return size
+        val left = dim("ml") ?: return size
+        val right = dim("mr") ?: return size
+        val top = dim("mt") ?: return size
+        val bottom = dim("mb") ?: return size
+        return IntSize(size.width - left - right, size.height - top - bottom)
+            .takeIf { it.width in 1..size.width && it.height in 1..size.height } ?: size
+    }
+
     private fun updateStatisticsObservation(handle: MPVHandle?) {
         val rendering = handle != null && state.value.isPlaying && !state.value.playbackSuppressed &&
             state.value.hasVideoTracks != false && (foreground || state.value.inPictureInPicture)
         videoRenderingActive.value = rendering
         if (!rendering) {
+            publishedFrame = null
             frameWindow.reset()
             if (state.value.frameMetrics != null) mutableState.value = state.value.copy(frameMetrics = null)
         }
@@ -314,6 +376,7 @@ private class DesktopAnimePlayer(
                             return if (width != null && height != null) IntSize(width.toInt(), height.toInt()) else null
                         }
                         val fps = handle.getPropertyDoubleOrNull("container-fps")?.takeIf { it.isFinite() && it > 0 }
+                        val frame = try { readRenderedFrame(handle) } catch (_: LinkageError) { null }
                         val statistics = AnimeNativeVideoStatistics(
                             sampledAtMillis = monotonicTimeMillis(),
                             hardwareDecoder = handle.getPropertyString("hwdec-current")?.takeIf { it.isNotBlank() },
@@ -325,6 +388,7 @@ private class DesktopAnimePlayer(
                             filterOutputSize = size("video-out-params"),
                             // Unlike video-params, video-dec-params does not fall back to container dimensions.
                             decoderInputSize = size("video-dec-params"),
+                            renderedVideoSize = frame?.let { renderedVideoSize(handle, it) },
                         )
                         if (alternateRuntime && handle.getPropertyBooleanOrNull("video-frame-info/interlaced") != null)
                             animeJaNai.confirmFirstFrame()
@@ -341,7 +405,7 @@ private class DesktopAnimePlayer(
                                 ?.takeIf { it.isFinite() && it >= 0.0 }?.let { (it * 1_000).toLong() },
                             isLoading = handle.getPropertyBooleanOrNull("demuxer-cache-idle")?.not(),
                         )
-                        Triple(fps, statistics, buffers)
+                        Triple(fps, statistics, buffers) to frame
                     }.getOrNull()
                 }
                 if (!isCurrent(generation) || engine.value?.impl !== handle) break
@@ -353,21 +417,29 @@ private class DesktopAnimePlayer(
                 // The display provider reads AWT state and remains on Main, unlike native properties.
                 val refreshHz = context.playbackDisplayRefreshHz?.invoke()
                 if (sample != null) {
-                    val drops = sample.second
-                    val frames = frameWindow.sample(monotonicTimeMillis(),
-                        epoch = listOf(generation, timeline, revision, state.value.speed),
-                        flowing = videoRenderingActive.value && state.value.isPlaying && !state.value.playbackSuppressed,
+                    val (fps, drops, buffers) = sample.first
+                    val frame = sample.second
+                    val flowing = videoRenderingActive.value && state.value.isPlaying && !state.value.playbackSuppressed
+                    val previous = publishedFrame
+                    if (flowing && frame != null && previous != null && previous.generation == frame.generation && previous.size == frame.size)
+                        publishedFrameCount += (frame.serial - previous.serial) and 0xFFFF
+                    publishedFrame = frame.takeIf { flowing }
+                    val frames = frameWindow.sample(drops.sampledAtMillis,
+                        epoch = listOf(generation, timeline, revision, state.value.speed, frame?.generation, frame?.size),
+                        flowing = flowing,
+                        outputFrames = publishedFrameCount.takeIf { frame != null },
                         droppedFrames = if (drops.decoderDroppedFrames != null && drops.outputDroppedFrames != null)
                             drops.decoderDroppedFrames + drops.outputDroppedFrames else null,
                         decoderDroppedFrames = drops.decoderDroppedFrames, outputDroppedFrames = drops.outputDroppedFrames,
                     )
                     val resolution = if (videoRenderingActive.value && !windowOwnsVideo) nativeEnhancement.confirmedSpatialOutput(
                         handle, generation, drops.decoderInputSize, drops.filterOutputSize) else null
-                    publish(generation) { it.copy(sourceFps = sample.first, droppedFrames = drops.outputDroppedFrames,
+                    publish(generation) { it.copy(sourceFps = fps, droppedFrames = drops.outputDroppedFrames,
                         nativeVideoStatistics = drops.copy(confirmedSpatialOutputSize = resolution),
-                        displayRefreshHz = refreshHz, bufferMetrics = sample.third,
+                        displayRefreshHz = refreshHz, bufferMetrics = buffers,
                         frameMetrics = frames) }
                 } else {
+                    publishedFrame = null
                     frameWindow.reset()
                     publish(generation) { it.copy(sourceFps = null, droppedFrames = null,
                         nativeVideoStatistics = null, displayRefreshHz = refreshHz, bufferMetrics = null, frameMetrics = null) }
@@ -390,6 +462,24 @@ private class DesktopAnimePlayer(
         if (previous.preparedVideoModel != next.preparedVideoModel || previous.enhancementModel != next.enhancementModel ||
             previous.videoEnhancement != next.videoEnhancement || previous.realtimeFrames != next.realtimeFrames)
             onlinePreparation.clear(retainReusable = true)
+        val current = state.value
+        val rendererIntentChanged = previous.realtimeMotionIntent != next.realtimeMotionIntent ||
+            pictureRequested(previous) != pictureRequested(next)
+        if (windows && rendererIntentChanged && (next.enhancementSessionGeneration ?: current.sessionGeneration) ==
+            current.sessionGeneration && current.phase in setOf(AnimePlayerPhase.OPENING, AnimePlayerPhase.READY)) {
+            val handle = engine.value?.impl as? MPVHandle
+            if (handle != null && wantsCudaRife(previous) != wantsCudaRife(next)) {
+                val cuda = handle.getPropertyString("hwdec") == "nvdec"
+                if (cuda != (wantsCudaRife(next) && animeJaNai.canUseCudaRife())) {
+                    val previousTracks = rendererTracks?.takeIf { it.session == current.sessionGeneration }
+                    rendererTracks = TrackSelection(current.sessionGeneration,
+                        handle.getPropertyString("aid") ?: previousTracks?.audio,
+                        handle.getPropertyString("sid") ?: previousTracks?.subtitle)
+                    reopenForRendererChange()
+                    return
+                }
+            }
+        }
         if (hardwareDecoder(previous) != hardwareDecoder(next)) applyHardwareDecoder()
         if (previous.preparedVideoModel != next.preparedVideoModel && next.preparedVideoModel != null) {
             val issue = animeJaNai.onlineWindowUnavailableReason()
@@ -495,6 +585,8 @@ private class DesktopAnimePlayer(
 
     override fun releaseNative() {
         statisticsRevision++
+        publishedFrame = null
+        publishedFrameCount = 0L
         frameWindow.reset()
         appliedBufferTarget = null
         enhancementMediaReady = false

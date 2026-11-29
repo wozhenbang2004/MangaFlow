@@ -1,9 +1,7 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -19,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -105,7 +104,8 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
                 else if (shownSource.videoSource && "related" !in shownSource.capabilities) onChooseTitle(candidate, true)
                 else owner.openTitle(candidate)
             }
-            if (title != null) AnimeSourcePreview(title, shownSource.name, shownSource.videoSource, snapshot,
+            if (title != null) AnimeSourcePreview(title, shownSource.name, shownSource.videoSource,
+                "related" in shownSource.capabilities, snapshot,
                 columns, scrolls, contentBottomPadding, onChooseTitle, onOpen = openTitle, onRetry = owner::retryRelated)
             else AnimeSourceCatalogue(snapshot, columns, scrolls, contentBottomPadding, onOpen = openTitle,
                 onRetry = owner::retryPage, onMore = owner::loadMore)
@@ -178,15 +178,19 @@ private fun AnimeSourceCatalogue(state: AnimeSourceBrowseState, preferred: Int?,
 }
 
 @Composable
-private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, videoSource: Boolean,
+private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, videoSource: Boolean, supportsRelated: Boolean,
     state: AnimeSourceBrowseState, preferred: Int?, scrolls: AnimeDiscoveryScrolls,
     contentBottomPadding: Dp, onChooseTitle: (AnimeSourceTitle, Boolean) -> Unit,
     onOpen: (AnimeSourceTitle) -> Unit, onRetry: () -> Unit) {
-    val related = state.related.isNotEmpty() || state.relatedLoading || state.relatedError != null
+    // Use the current catalogue capability, not the arrival of the first result, to reserve the related pane.
+    val related = supportsRelated || state.related.isNotEmpty() || state.relatedLoading || state.relatedError != null
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val wide = platformKind == PlatformKind.DESKTOP && related && maxWidth >= 858.dp * scale && maxHeight >= 318.dp * scale
-        val sideWidth = (maxWidth * .29f).coerceIn(224.dp, 332.dp)
+        val desktop = platformKind == PlatformKind.DESKTOP
+        val compact = maxHeight < 410.dp * scale
+        val wide = related && maxWidth >= (if (desktop) 802.dp else 824.dp) * scale &&
+            maxHeight >= 240.dp * scale && maxWidth >= maxHeight * 1.20f
+        val sideWidth = (maxWidth * .30f).coerceIn(230.dp, 350.dp)
         val catalogueWidth = if (wide) maxWidth - sideWidth - 28.dp else maxWidth
         val columns = animeDiscoveryColumns(catalogueWidth, preferred)
         val scrollKey = "preview:${title.sourceId}:${title.sourceRevision}:${title.id}"
@@ -195,10 +199,10 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
         Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(if (wide) 12.dp else 0.dp)) {
             if (wide) {
                 val sideScroll = rememberScrollState()
-                Box(Modifier.width(sideWidth).fillMaxHeight().padding(start = 12.dp, top = 8.dp, bottom = 12.dp)
-                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .032f), RoundedCornerShape(18.dp))) {
-                    Column(Modifier.fillMaxWidth().verticalScroll(sideScroll).padding(16.dp)) {
-                        AnimeSourcePreviewHeading(title, sourceName, videoSource, true, choose)
+                Box(Modifier.width(sideWidth).fillMaxHeight().padding(start = 12.dp, top = 8.dp, bottom = 12.dp)) {
+                    Column(Modifier.fillMaxWidth().verticalScroll(sideScroll)
+                        .padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 16.dp)) {
+                        AnimeSourcePreviewHeading(title, sourceName, videoSource, true, compact, choose)
                     }
                     DesktopVerticalScrollbar(sideScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                 }
@@ -209,7 +213,7 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
                         top = 8.dp, bottom = contentBottomPadding),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (!wide) item(key = "subject", span = { GridItemSpan(maxLineSpan) }) {
-                        AnimeSourcePreviewHeading(title, sourceName, videoSource, false, choose)
+                        AnimeSourcePreviewHeading(title, sourceName, videoSource, false, compact, choose)
                     }
                     if (related) {
                         item(key = "related-heading", span = { GridItemSpan(maxLineSpan) }) {
@@ -217,6 +221,9 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
                         }
                         if (state.relatedError != null) item(key = "related-error", span = { GridItemSpan(maxLineSpan) }) {
                             AnimeDiscoveryInlineStatus("暂时无法读取相关番剧", onRetry, detail = state.relatedError)
+                        } else if (!state.relatedLoading && state.related.isEmpty()) item(key = "related-empty",
+                            span = { GridItemSpan(maxLineSpan) }) {
+                            AnimeQuietLabel("此来源暂无相关番剧")
                         }
                         items(state.related, key = { "related:${it.sourceId}:${it.id}" }) { item ->
                             AnimeSourceDiscoveryCard(item, list = columns == 1, onOpen = { onOpen(item) })
@@ -231,25 +238,26 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
 
 @Composable
 private fun AnimeSourcePreviewHeading(title: AnimeSourceTitle, sourceName: String, video: Boolean,
-    side: Boolean, onChoose: () -> Unit) {
+    side: Boolean, compact: Boolean, onChoose: () -> Unit) {
     val identity: @Composable () -> Unit = {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AnimeSourceMark(title.sourceId, sourceName, size = 18.dp)
             AnimeQuietLabel(sourceName)
         }
         Text(title.title, Modifier.semantics { heading() }, style = animeWorkTitleStyle(large = true),
-            maxLines = if (side) 5 else 3, overflow = TextOverflow.Ellipsis)
+            maxLines = if (side && !compact) 4 else 3, overflow = TextOverflow.Ellipsis)
         listOfNotNull(title.year?.toString(), title.updateText.takeIf(String::isNotBlank),
             title.ratingText.takeIf(String::isNotBlank)).joinToString(" · ").takeIf(String::isNotBlank)
             ?.let { AnimeQuietLabel(it) }
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        if (side) {
-            AnimePoster(title.coverUrl, Modifier.size(112.dp, 160.dp), title.sourceId)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
+        if (side && !compact) {
+            AnimePoster(title.coverUrl, Modifier.size(144.dp, 216.dp), title.sourceId, contentScale = ContentScale.Fit)
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) { identity() }
         } else Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            AnimePoster(title.coverUrl, Modifier.size(88.dp, 132.dp), title.sourceId)
+            AnimePoster(title.coverUrl, if (compact) Modifier.size(72.dp, 108.dp) else Modifier.size(104.dp, 156.dp),
+                title.sourceId, contentScale = ContentScale.Fit)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) { identity() }
         }
         MotionButton(onClick = onChoose, modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 48.dp)) {

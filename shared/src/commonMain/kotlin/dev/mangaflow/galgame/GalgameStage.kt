@@ -56,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -90,8 +91,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -155,6 +158,7 @@ internal fun GalgameStage(
     primaryLabel: @Composable (GalGame) -> String = { "开始游戏" },
     sourceTools: (@Composable () -> Unit)? = null,
     emptyMessage: String? = null,
+    onRetryEmpty: (() -> Unit)? = null,
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -191,18 +195,29 @@ internal fun GalgameStage(
         }
         val hasStage = scenic && current != null
         val cardHeight = when {
-            short -> (maxHeight * .28f).coerceIn(74.dp, 118.dp)
+            short -> (maxHeight * .25f).coerceIn(58.dp, 108.dp)
             wideStage -> (maxHeight * .22f).coerceIn(115.dp, 208.dp)
             else -> (maxWidth * .35f).coerceIn(102.dp, 158.dp)
         }
         val shelfHeight = cardHeight + if (short) 12.dp else 20.dp
+        val contentInsets = screenFitContentInsets()
+        val density = LocalDensity.current
+        val direction = LocalLayoutDirection.current
+        val availableWidth = maxWidth - with(density) {
+            (contentInsets.getLeft(density, direction) + contentInsets.getRight(density, direction)).toDp()
+        }
+        val availableHeight = maxHeight - with(density) {
+            (contentInsets.getTop(density) + contentInsets.getBottom(density)).toDp()
+        }
+        val typeScale = density.fontScale.coerceAtLeast(1f)
+        val upperShelf = availableWidth >= 900.dp * typeScale && availableHeight >= 500.dp * typeScale &&
+            availableWidth > availableHeight
 
         if (hasStage) {
             GalStageBackdrop(current, wideStage, Modifier.fillMaxSize())
         }
 
         Column(Modifier.fillMaxSize()) {
-            val contentInsets = screenFitContentInsets()
             GalStageHeader(
                 view = view,
                 query = query,
@@ -226,15 +241,24 @@ internal fun GalgameStage(
 
             when {
                 current == null -> GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage,
-                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) },
+                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty,
                     Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(contentInsets.only(
                         WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)).padding(horizontal = side))
                 !scenic -> GalGameGrid(games, current.id, side, onSelect, onDetails,
                     Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(contentInsets.only(
                         WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)))
                 else -> {
+                    val currentShelf by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
+                        GalCoverShelf(games, current.id, cardHeight, side, short, onSelect, onDetails, frame)
+                    }
+                    // Move the same pager and focus group instead of recreating them on resize.
+                    val placeShelf = remember { movableContentOf<Modifier> { frame -> currentShelf(frame) } }
+                    if (upperShelf) {
+                        placeShelf(Modifier.fillMaxWidth().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal)))
+                    }
                     Spacer(Modifier.weight(1f))
-                    Column(Modifier.fillMaxWidth().galStageFooterShade(shelfHeight, wideStage, highContrast)
+                    Column(Modifier.fillMaxWidth().galStageFooterShade(
+                        if (upperShelf) 0.dp else shelfHeight, wideStage, highContrast)
                         .windowInsetsPadding(contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))) {
                         GalStageTitle(
                             game = current,
@@ -252,10 +276,7 @@ internal fun GalgameStage(
                                 bottom = if (short) 5.dp else 11.dp,
                             ),
                         )
-                        GalCoverShelf(
-                            games, current.id, cardHeight, side, short, onSelect, onDetails,
-                            Modifier.fillMaxWidth(),
-                        )
+                        if (!upperShelf) placeShelf(Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -436,21 +457,21 @@ private fun Modifier.galStageFooterShade(shelfHeight: Dp, wide: Boolean, highCon
             radius = radius,
         )
         val shelfTop = titleHeight.coerceAtMost(size.height)
-        val rail = Brush.verticalGradient(
+        val rail = if (shelfTop < size.height) Brush.verticalGradient(
             0f to Color.Transparent,
             .43f to GalNight.copy(alpha = if (highContrast) .40f else .18f),
             1f to GalNight.copy(alpha = if (highContrast) .73f else .46f),
             startY = shelfTop,
             endY = size.height,
-        )
+        ) else null
         val titleWidth = size.width * if (wide) .70f else 1.35f
         onDrawBehind {
             val scaleX = (titleWidth / radius).coerceAtLeast(1f)
             withTransform({ scale(scaleX, 1f, center) }) {
                 drawCircle(titleProtection, radius = radius, center = center)
             }
-            drawRect(rail, topLeft = Offset(0f, shelfTop),
-                size = Size(size.width, (size.height - shelfTop).coerceAtLeast(0f)))
+            if (rail != null) drawRect(rail, topLeft = Offset(0f, shelfTop),
+                size = Size(size.width, size.height - shelfTop))
         }
     }
 
@@ -503,9 +524,13 @@ private fun GalStageTitle(
                 }
                 Text(primaryLabel, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            GalStageIcon("作品详情", onDetails) { Icon(Icons.Outlined.Info, "作品详情", tint = GalInk) }
+            if (!discover) {
+                GalStageIcon("作品详情", onDetails, enabled = !busy) {
+                    Icon(Icons.Outlined.Info, "作品详情", tint = GalInk)
+                }
+            }
             val action = if (game.favorite) "取消收藏" else "收藏"
-            GalStageIcon(action, onToggleFavorite) {
+            GalStageIcon(action, onToggleFavorite, enabled = !busy) {
                 Icon(if (game.favorite) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder,
                     action, tint = if (game.favorite) GalAccent else GalInk)
             }
@@ -588,7 +613,7 @@ private fun GalCoverShelf(
         GalCover(
             game = game,
             selected = game.id == selectedId,
-            onSelect = open,
+            onSelect = { onSelect(game.id) },
             onKeyboardFocus = { onSelect(game.id) },
             onActivate = open,
             modifier = Modifier.fillMaxSize(),
@@ -704,6 +729,7 @@ private fun GalStageEmpty(
     onImport: () -> Unit,
     onClearQuery: () -> Unit,
     onOpenLibrary: () -> Unit,
+    onRetry: (() -> Unit)?,
     modifier: Modifier,
 ) {
     val hasQuery = query.isNotBlank()
@@ -716,12 +742,14 @@ private fun GalStageEmpty(
         else -> "添加你的第一部 Galgame"
     }
     val action = when {
+        onRetry != null -> "重试来源"
         hasQuery -> "清除搜索"
         view == GalView.DISCOVER -> null
         view == GalView.RECENT || view == GalView.FAVORITES -> "打开游戏库"
         else -> "添加游戏"
     }
     val onClick = when {
+        onRetry != null -> onRetry
         hasQuery -> onClearQuery
         view == GalView.RECENT || view == GalView.FAVORITES -> onOpenLibrary
         else -> onImport

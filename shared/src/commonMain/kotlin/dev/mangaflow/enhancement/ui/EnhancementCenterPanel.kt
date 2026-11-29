@@ -21,6 +21,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
+import dev.mangaflow.anime.ui.desktopMotionStatus
 import dev.mangaflow.anime.ui.AnimeTextField
 import dev.mangaflow.anime.ui.currentEnhancementProtection
 import dev.mangaflow.anime.ui.currentPictureSubmission
@@ -386,6 +387,7 @@ internal fun EnhancementSettingsContent(
                     EnhancementValue("补帧状态", when {
                         !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
                         currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
+                        platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
                         motion?.phase == AnimeVideoEnhancementPhase.FAILED -> "未成功"
                         motion?.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "使用原帧率"
                         motion?.phase == AnimeVideoEnhancementPhase.WAITING -> "正在准备"
@@ -399,9 +401,10 @@ internal fun EnhancementSettingsContent(
                         motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L -> "已生成插值帧"
                         else -> "尚无运行回执"
                     })
-                    motion?.detail?.takeIf { it.isNotBlank() }?.let {
-                        EnhancementQuiet(it, error = motion?.phase == AnimeVideoEnhancementPhase.FAILED)
-                    }
+                    motion?.detail?.takeIf { detail ->
+                        detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP ||
+                            motion.phase != AnimeVideoEnhancementPhase.ACTIVE)
+                    }?.let { EnhancementQuiet(it, error = motion.phase == AnimeVideoEnhancementPhase.FAILED) }
                     motion?.let { state ->
                         state.outputInterpolatedFrames?.takeIf { it >= 0L }?.let { output ->
                             EnhancementValue("插值帧 · 累计", "已生成 ${state.synthesizedFrames} / 视频输出 $output")
@@ -414,10 +417,10 @@ internal fun EnhancementSettingsContent(
                             "同时开启时，先按原分辨率补帧，再做画质增强。1080p 是补帧输入范围；增强需要处理补帧后的更多画面，实际速度取决于设备与组合负载。")
                     }
                     motion?.targetFps?.takeIf { it.isFinite() && it > 0.0 }?.let {
-                        EnhancementValue("本次处理目标", formatDecimal(it, 1) + " FPS")
+                        EnhancementValue("补帧目标", formatDecimal(it, 1) + " FPS")
                     }
                     current.frameMetrics?.outputFps?.takeIf { flowing && it.isFinite() && it >= 0.0 }?.let {
-                        EnhancementValue("实测视频输出", formatDecimal(it, 1) + " FPS")
+                        EnhancementValue("实时输出帧率", formatDecimal(it, 1) + " FPS")
                     }
                 }
             }

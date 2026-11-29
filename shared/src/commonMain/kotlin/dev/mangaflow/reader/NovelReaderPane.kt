@@ -1,12 +1,14 @@
 package dev.mangaflow.reader
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,7 +52,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,18 +73,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -92,6 +100,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -119,15 +128,19 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -150,6 +163,21 @@ private enum class NovelInspector { SETTINGS, SEARCH, BOOKMARKS }
 private data class NovelFindMatch(val index: Int, val start: Int)
 
 private data class NovelFindResults(val query: String, val matches: List<NovelFindMatch>)
+
+private data class NovelFindOrigin(
+    val readingBlock: Int,
+    val visualBlock: Int,
+    val visualOffset: Int,
+    val viewport: IntSize,
+    val textSize: Int,
+    val leading: Int,
+)
+
+private data class NovelFindReturn(val origin: NovelFindOrigin, val revision: Int)
+
+private class NovelRailInput(val revision: Int, var observedBlock: Int, val viewport: IntSize) {
+    var valid = true
+}
 
 @Composable
 internal fun NovelReaderPane(
@@ -233,13 +261,15 @@ private fun NovelChapterReadingSurface(
     }
     val lineHeight = appearance.textSize * (1.6f + appearance.leading * .23f)
     val desktop = platformKind == PlatformKind.DESKTOP
+    val keyboardReading = desktop || LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val imageContext = LocalMangaContext.current
     val imagePolicy = remember(imageContext) { ExperiencePolicyStore.get(imageContext) }
     val imageLimit by remember(imagePolicy) {
         imagePolicy.state.map { IntSize(it.runtime.previewWidthPx, it.runtime.previewHeightPx) }.distinctUntilChanged()
     }.collectAsState(initial = imagePolicy.state.value.runtime.let { IntSize(it.previewWidthPx, it.previewHeightPx) })
     val lastIndex = document.blocks.lastIndex.coerceAtLeast(0)
-    val list = rememberLazyListState(position.coerceIn(0, lastIndex))
+    val entryBlock = position.coerceIn(0, lastIndex)
+    val list = rememberLazyListState(entryBlock)
     val visibleBlock by remember(list) { derivedStateOf { list.firstVisibleItemIndex } }
     val atChapterEnd by remember(list) { derivedStateOf {
         list.layoutInfo.totalItemsCount > 0 && !list.canScrollForward && !list.isScrollInProgress
@@ -254,7 +284,11 @@ private fun NovelChapterReadingSurface(
     val scope = rememberCoroutineScope()
     val reportPosition by rememberUpdatedState(onPosition)
     val screenPaging by rememberUpdatedState(appearance.screenPaging)
+    val edgePagingMotion by rememberUpdatedState(LocalMotionEnabled.current)
     var lastReported by remember(list) { mutableIntStateOf(-1) }
+    var readingBlock by remember(list) { mutableIntStateOf(entryBlock) }
+    var scrollRevision by remember(list) { mutableIntStateOf(0) }
+    var railInput by remember(list) { mutableStateOf<NovelRailInput?>(null) }
     var controlsVisible by remember { mutableStateOf(true) }
     var inspector by remember { mutableStateOf<NovelInspector?>(null) }
     // Keep the content mounted while the shared desktop and dialog surfaces close.
@@ -262,7 +296,9 @@ private fun NovelChapterReadingSurface(
     var findFocusRequest by remember { mutableIntStateOf(0) }
     var appliedFindRequest by remember { mutableIntStateOf(findRequest) }
     var findQuery by remember { mutableStateOf("") }
-    var returnAfterFind by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var findStart by remember { mutableStateOf<NovelFindOrigin?>(null) }
+    var returnAfterFind by remember { mutableStateOf<NovelFindOrigin?>(null) }
+    var pendingFindReturn by remember { mutableStateOf<NovelFindReturn?>(null) }
     var selectedImage by remember { mutableStateOf<NovelBlock.Image?>(null) }
     var pendingSeek by remember { mutableStateOf<Float?>(null) }
     val focus = remember { FocusRequester() }
@@ -298,7 +334,16 @@ private fun NovelChapterReadingSurface(
         }
     }
 
+    fun findOrigin(): NovelFindOrigin? {
+        if (list.layoutInfo.visibleItemsInfo.isEmpty()) return null
+        return NovelFindOrigin(readingBlock, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
+            list.layoutInfo.viewportSize, appearance.textSize, appearance.leading)
+    }
     fun showInspector(next: NovelInspector) {
+        if (next == NovelInspector.SEARCH && inspector != NovelInspector.SEARCH && returnAfterFind == null) {
+            // Opening the desktop inspector or software keyboard can reflow the reader.
+            findStart = findOrigin()
+        }
         inspector = next
         lastInspector = next
         controlsVisible = true
@@ -307,46 +352,153 @@ private fun NovelChapterReadingSurface(
     fun toggleInspector(next: NovelInspector) {
         if (inspector == next) inspector = null else showInspector(next)
     }
-    fun jumpTo(index: Int, fromSearch: Boolean) {
-        if (index !in document.blocks.indices) return
-        if (fromSearch && returnAfterFind == null)
-            returnAfterFind = list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset
-        inspector = null
-        scope.launch {
-            list.scrollToItem(index)
-        }
-    }
-    fun returnToSearchStart() {
-        val (index, offset) = returnAfterFind ?: return
-        returnAfterFind = null
-        findQuery = ""
-        inspector = null
-        scope.launch {
-            list.scrollToItem(index, offset)
-        }
-    }
-    fun applyAppearance(next: NovelReadingAppearance) {
-        if (next.textSize != appearance.textSize || next.leading != appearance.leading)
-            list.requestScrollToItem(list.firstVisibleItemIndex)
-        updateAppearance(next)
-    }
-
-    fun saveVisibleBlock(index: Int) {
+    fun saveReadingBlock(index: Int) {
         if (index in document.blocks.indices && index != lastReported) {
             lastReported = index
             reportPosition(index)
         }
     }
+    fun recordViewportMove(from: Int) {
+        val index = list.firstVisibleItemIndex
+        if (index != from && index in document.blocks.indices) readingBlock = index
+    }
+    fun recordRailMove(input: NovelRailInput) {
+        if (input.viewport != list.layoutInfo.viewportSize) input.valid = false
+        if (!input.valid || input.revision != scrollRevision) return
+        recordViewportMove(input.observedBlock)
+        input.observedBlock = list.firstVisibleItemIndex
+    }
+    fun isBlockVisible(index: Int): Boolean {
+        val viewport = list.layoutInfo
+        return viewport.visibleItemsInfo.any { item ->
+            item.index == index && item.offset < viewport.viewportEndOffset &&
+                item.offset + item.size > viewport.viewportStartOffset
+        }
+    }
+    fun goToBlock(index: Int, offset: Int = 0, checkpoint: Int = index, onArrival: () -> Unit = {}) {
+        if (index !in document.blocks.indices || checkpoint !in document.blocks.indices) return
+        val revision = ++scrollRevision
+        scope.launch {
+            if (scrollRevision != revision) return@launch
+            list.scrollToItem(index, offset)
+            if (scrollRevision != revision) return@launch
+            if ((index != checkpoint || offset != 0) && !isBlockVisible(checkpoint)) {
+                // A backfilled pixel origin is not allowed to hide the exact saved block.
+                list.scrollToItem(checkpoint)
+            }
+            if (scrollRevision != revision || !isBlockVisible(checkpoint)) return@launch
+            readingBlock = checkpoint
+            saveReadingBlock(checkpoint)
+            onArrival()
+        }
+    }
+    fun moveByUser(delta: Float, animated: Boolean) {
+        val revision = ++scrollRevision
+        scope.launch {
+            if (scrollRevision != revision) return@launch
+            list.scroll {
+                if (scrollRevision != revision) return@scroll
+                fun move(step: Float): Float {
+                    if (scrollRevision != revision) return 0f
+                    val from = list.firstVisibleItemIndex
+                    val consumed = scrollBy(step)
+                    if (consumed != 0f) recordViewportMove(from)
+                    return consumed
+                }
+                if (animated) {
+                    var travelled = 0f
+                    animate(0f, delta, animationSpec = tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)) { value, _ ->
+                        travelled += move(value - travelled)
+                    }
+                } else move(delta)
+            }
+        }
+    }
+    val nativeScroll = remember(list) {
+        object : NestedScrollConnection {
+            private var before: Int? = null
+            private var flinging = false
+
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                before = if (available.y != 0f && (source == NestedScrollSource.UserInput ||
+                        source == NestedScrollSource.SideEffect && flinging)) list.firstVisibleItemIndex else null
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val from = before
+                before = null
+                if (from != null && consumed.y != 0f &&
+                    (source == NestedScrollSource.UserInput || source == NestedScrollSource.SideEffect && flinging)) {
+                    if (source == NestedScrollSource.UserInput) scrollRevision++
+                    recordViewportMove(from)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                flinging = available.y != 0f
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                flinging = false
+                return Velocity.Zero
+            }
+        }
+    }
+    fun jumpTo(index: Int, fromSearch: Boolean) {
+        if (index !in document.blocks.indices) return
+        if (fromSearch && returnAfterFind == null) {
+            returnAfterFind = findStart?.takeIf { it.readingBlock == readingBlock } ?: findOrigin()
+        }
+        inspector = null
+        goToBlock(index)
+    }
+    fun returnToSearchStart() {
+        val origin = returnAfterFind ?: return
+        inspector = null
+        pendingFindReturn = NovelFindReturn(origin, ++scrollRevision)
+    }
+    fun restoreFindOrigin(origin: NovelFindOrigin) {
+        val sameMetrics = origin.viewport == list.layoutInfo.viewportSize &&
+            origin.textSize == appearance.textSize && origin.leading == appearance.leading
+        val index = if (sameMetrics) origin.visualBlock else origin.readingBlock
+        goToBlock(index, if (sameMetrics) origin.visualOffset else 0, origin.readingBlock) {
+            if (returnAfterFind == origin) {
+                returnAfterFind = null
+                findStart = null
+                findQuery = ""
+            }
+        }
+    }
+    fun applyAppearance(next: NovelReadingAppearance) {
+        if (next.textSize != appearance.textSize || next.leading != appearance.leading) {
+            scrollRevision++
+            list.requestScrollToItem(readingBlock)
+        }
+        updateAppearance(next)
+    }
+
     LaunchedEffect(list) {
-        snapshotFlow { list.firstVisibleItemIndex to list.isScrollInProgress }
-            .filter { (_, scrolling) -> !scrolling }
-            .collect { (index, _) -> saveVisibleBlock(index) }
+        snapshotFlow {
+            // Layout is a readiness gate, not the source of the logical reading position.
+            readingBlock.takeIf { list.layoutInfo.visibleItemsInfo.isNotEmpty() }
+        }.filterNotNull().collectLatest { block ->
+            if (lastReported >= 0) delay(160)
+            if (block == readingBlock) saveReadingBlock(block)
+        }
+    }
+    fun saveAtExit() {
+        if (list.layoutInfo.visibleItemsInfo.isEmpty()) return
+        railInput?.let(::recordRailMove)
+        saveReadingBlock(readingBlock)
     }
     DisposableEffect(list) {
-        onDispose { saveVisibleBlock(list.firstVisibleItemIndex) }
+        onDispose { saveAtExit() }
     }
-    LaunchedEffect(desktop, inspector, selectedImage) {
-        if (desktop && inspector == null && selectedImage == null) focus.requestFocus()
+    LaunchedEffect(keyboardReading, inspector, selectedImage) {
+        if (keyboardReading && inspector == null && selectedImage == null) focus.requestFocus()
     }
     LaunchedEffect(findRequest) {
         if (findRequest != appliedFindRequest) {
@@ -355,11 +507,11 @@ private fun NovelChapterReadingSurface(
         }
     }
     fun leave(action: () -> Unit) {
-        saveVisibleBlock(list.firstVisibleItemIndex)
+        saveAtExit()
         action()
     }
     ReaderWindow(appearance.keepScreenOn, controlsVisible || inspector != null || selectedImage != null,
-        colors.surface.luminance() > .5f)
+        paper.luminance() > .5f)
 
     val inspectorContent: @Composable () -> Unit = {
         when (lastInspector) {
@@ -373,15 +525,27 @@ private fun NovelChapterReadingSurface(
 
     BoxWithConstraints(Modifier.fillMaxSize().background(paper)) {
         val canDock = desktop && maxWidth >= 920.dp
+        val compactLandscape = maxWidth >= 640.dp && maxWidth > maxHeight * 1.15f && maxHeight < 480.dp
+        val spreadChrome = desktop || compactLandscape
         val headingInsets = readerStatusInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
         val dockInsets = readerNavigationInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-        ReaderWorkspace(canDock, inspector != null, 314.dp, panel = inspectorContent) {
+        ReaderWorkspace(canDock, inspector != null, 314.dp, panel = inspectorContent) { inspectorMounted ->
+            LaunchedEffect(inspectorMounted, inspector, pendingFindReturn) {
+                val request = pendingFindReturn ?: return@LaunchedEffect
+                if (inspectorMounted || inspector != null) return@LaunchedEffect
+                // Wait until the reader regains the space occupied by the desktop inspector.
+                withFrameNanos { }
+                if (pendingFindReturn == request) {
+                    pendingFindReturn = null
+                    if (scrollRevision == request.revision) restoreFindOrigin(request.origin)
+                }
+            }
             Box(Modifier.fillMaxSize().background(paper)) {
                 Box(Modifier.fillMaxSize().mangaHazeSource(backdrop)
                     .focusRequester(focus).onPreviewKeyEvent { event ->
-                        if (!desktop || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        if (!keyboardReading || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         if (event.key == Key.F && event.isCtrlPressed && textPositions.isNotEmpty()) {
                             showInspector(NovelInspector.SEARCH)
                             return@onPreviewKeyEvent true
@@ -393,13 +557,13 @@ private fun NovelChapterReadingSurface(
                             Key.DirectionDown -> viewport * .12f
                             Key.DirectionLeft, Key.PageUp -> -viewport * .88f
                             Key.DirectionRight, Key.PageDown, Key.Spacebar -> viewport * .88f
-                            Key.MoveHome -> { list.requestScrollToItem(0); return@onPreviewKeyEvent true }
-                            Key.MoveEnd -> { list.requestScrollToItem(lastIndex); return@onPreviewKeyEvent true }
+                            Key.MoveHome -> { goToBlock(0); return@onPreviewKeyEvent true }
+                            Key.MoveEnd -> { goToBlock(lastIndex); return@onPreviewKeyEvent true }
                             else -> return@onPreviewKeyEvent false
                         }
-                        scope.launch { list.scrollBy(step) }
+                        moveByUser(step, animated = false)
                         true
-                    }.focusable(enabled = desktop)
+                    }.focusable(enabled = keyboardReading)
                     .pointerInput(list) {
                         detectTapGestures { tap ->
                             val direction = when {
@@ -409,17 +573,19 @@ private fun NovelChapterReadingSurface(
                                 else -> 0
                             }
                             if (direction == 0) controlsVisible = !controlsVisible
-                            else scope.launch { list.animateScrollBy(direction * list.novelViewportHeight() * .88f) }
+                            else moveByUser(direction * list.novelViewportHeight() * .88f, animated = edgePagingMotion)
                         }
                     },
                     contentAlignment = Alignment.TopCenter) {
-                    val sidePadding = if (desktop) 38.dp else 24.dp
+                    val sidePadding = if (desktop) 38.dp else if (compactLandscape) 28.dp else 24.dp
                     val textWidth = (appearance.textSize * 39 + if (desktop) 76 else 48).dp
                     LazyColumn(
-                        modifier = Modifier.widthIn(max = textWidth).fillMaxSize(),
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                            .widthIn(max = textWidth).fillMaxSize().nestedScroll(nativeScroll),
                         state = list,
                         contentPadding = PaddingValues(start = sidePadding, end = sidePadding,
-                            top = 90.dp, bottom = 120.dp),
+                            top = if (compactLandscape) 72.dp else 90.dp,
+                            bottom = if (compactLandscape) 98.dp else 120.dp),
                         verticalArrangement = Arrangement.spacedBy((8 + appearance.leading * 4).dp),
                     ) {
                         itemsIndexed(document.blocks, key = { index, _ -> index }) { index, block ->
@@ -444,11 +610,30 @@ private fun NovelChapterReadingSurface(
                             Text("这一章没有可显示的内容", color = ink, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
-                    if (desktop) DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                    if (desktop) DesktopVerticalScrollbar(list, Modifier.align(Alignment.CenterEnd).fillMaxHeight().pointerInput(list) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            // The desktop scrollbar uses its own adapter rather than nested scroll.
+                            val input = NovelRailInput(++scrollRevision, list.firstVisibleItemIndex, list.layoutInfo.viewportSize)
+                            railInput = input
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                    recordRailMove(input)
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                if (railInput == input) railInput = null
+                            }
+                            scope.launch {
+                                withFrameNanos { }
+                                recordRailMove(input)
+                            }
+                        }
+                    })
                 }
                 val chrome = updateTransition(controlsVisible, label = "novel-reader-chrome")
                 ReaderToolPresence(chrome, top = true, modifier = Modifier.align(Alignment.TopCenter)) { interactive ->
-                    ReaderHeadingBar(desktop, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
+                    ReaderHeadingBar(spreadChrome, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
                         modifier = Modifier.windowInsetsPadding(headingInsets).widthIn(max = 1120.dp).fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         identity = {
@@ -476,21 +661,21 @@ private fun NovelChapterReadingSurface(
                         .fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
                         cornerRadius = 28.dp, role = GlassSurfaceRole.READING_DOCK, trackPointer = true,
                         softCard = true, preferSource = true) {
-                        ReaderDockGroups(desktop, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
+                        ReaderDockGroups(spreadChrome, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
                             progress = {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     if (lastIndex > 0) {
-                                        ReaderSeekBar(pendingSeek ?: visibleBlock.toFloat(),
+                                        ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
                                             onValueChange = { pendingSeek = it },
                                             onValueChangeFinished = {
                                                 val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
                                                 pendingSeek = null
-                                                if (destination != null) scope.launch { list.scrollToItem(destination) }
+                                                if (destination != null) goToBlock(destination)
                                             }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
                                             valueRange = 0f..lastIndex.toFloat(),
                                             valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
                                     }
-                                    if (returnAfterFind != null) TextButton(onClick = ::returnToSearchStart, enabled = interactive) {
+                                    if (returnAfterFind != null) MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
                                         Text("返回查找前")
                                     }
                                 }
@@ -531,7 +716,7 @@ private fun NovelChapterReadingSurface(
                     }
                     val request = rememberNovelIllustrationRequest(image, sourceId, preview)
                     ReaderZoomableImage(request, "章节插图", Modifier.fillMaxSize(), onClick = { selectedImage = null })
-                    TextButton(onClick = { selectedImage = null }, modifier = Modifier.align(Alignment.TopEnd)
+                    MotionTextButton(onClick = { selectedImage = null }, modifier = Modifier.align(Alignment.TopEnd)
                         .windowInsetsPadding(headingInsets).padding(12.dp)) { Text("关闭插图", color = Color.White) }
                 }
             }
@@ -642,7 +827,7 @@ private fun NovelBookmarkPanel(
         ReaderPanelHeading("段落书签", "关闭段落书签", onClose)
         if (currentParagraph != null && onBookmark != null) {
             val bookmarked = currentParagraph in bookmarkedPositions
-            TextButton(onClick = { onBookmark(currentParagraph, !bookmarked) }) {
+            MotionTextButton(onClick = { onBookmark(currentParagraph, !bookmarked) }) {
                 Text(if (bookmarked) "移除当前段落的书签" else "为当前段落加书签")
             }
         }
@@ -748,8 +933,8 @@ private fun NovelIllustration(image: NovelBlock.Image, sourceId: String, limit: 
                     contentScale = ContentScale.Fit, onSuccess = { displayReady = true; failed = false },
                     onError = { displayReady = false; failed = true })
             }
-            if (failed) TextButton(onClick = { attempt++ }) { Text("重试插图") }
-            else if (displayReady) TextButton(onClick = onOpen, modifier = Modifier.align(Alignment.BottomEnd)) { Text("放大") }
+            if (failed) MotionTextButton(onClick = { attempt++ }) { Text("重试插图") }
+            else if (displayReady) MotionTextButton(onClick = onOpen, modifier = Modifier.align(Alignment.BottomEnd)) { Text("放大") }
         }
     }
 }

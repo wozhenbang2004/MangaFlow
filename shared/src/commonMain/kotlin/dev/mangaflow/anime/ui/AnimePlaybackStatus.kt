@@ -148,45 +148,39 @@ internal fun AnimeInlineVideoQuality(playback: AnimePlayerState, modifier: Modif
     AnimeQuietVideoText(caption, description, modifier, alpha = .56f, maximumLines = 1)
 }
 
-/** Exposes the source and the observed enhancement stage for the current playback. */
+/** The desktop HUD reads only frames published by the current renderer. */
 @Composable
 internal fun AnimeDesktopVideoResolution(playback: AnimePlayerState, modifier: Modifier = Modifier) {
-    val sample = playback.nativeVideoStatistics ?: return
-    val input = sample.decoderInputSize?.let { videoDimensions(it.width, it.height) } ?: return
-    val effect = playback.videoEnhancement
-    val output = sample.confirmedSpatialOutputSize?.takeIf {
-        !playback.preEnhanced && playback.isPlaying && effect.phase == AnimeVideoEnhancementPhase.ACTIVE &&
-            !effect.renderedOriginalFallback && effect.outputWidth == it.width && effect.outputHeight == it.height &&
-            monotonicTimeMillis() - sample.sampledAtMillis in 0L until 1_800L
-    }?.let { videoDimensions(it.width, it.height) }
-    val shaderScale = effect.shaderScale.takeIf { playback.isPlaying && !effect.renderedOriginalFallback }
-    val source = if (playback.preEnhanced) "增强文件" else "片源"
-    val pictureStatus = if (playback.preEnhanced) null else when {
-        output != null -> "增强输出 $output"
-        shaderScale == 4 -> "4× 双阶段着色器"
-        shaderScale == 2 -> "2× 着色器"
-        shaderScale == 1 -> "1× 修复"
-        effect.mode == AnimeVideoEnhancementMode.OFF -> null
-        effect.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "增强已挂载 · 等待输出确认"
-        effect.phase == AnimeVideoEnhancementPhase.ACTIVE && playback.isPlaying -> "增强运行中"
-        effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "增强不可用"
-        effect.phase == AnimeVideoEnhancementPhase.FAILED -> "增强异常"
-        else -> null
-    }
-    val caption = listOfNotNull("$source $input", pictureStatus).joinToString(" · ")
-    val description = buildString {
-        append(if (playback.preEnhanced) "增强文件的实际解码尺寸 " else "片源的实际解码尺寸 ")
-        append(input.replace("×", " 乘 "))
-        if (output != null) {
-            append("；已核对的 DirectML 视频滤镜输出 ")
-            append(output.replace("×", " 乘 "))
-            append("，不是屏幕分辨率或呈现回执")
-        } else if (pictureStatus != null) {
-            append("。")
-            append(effect.detail ?: pictureStatus)
+    val size = playback.nativeVideoStatistics?.renderedVideoSize
+    val fps = playback.frameMetrics?.outputFps.takeIf { playback.isPlaying && !playback.playbackSuppressed }
+    if (size == null && fps == null) return
+    val dimensions = size?.let { videoDimensions(it.width, it.height) } ?: "—"
+    val rate = fps?.let { formatDecimal(it, 1) } ?: "—"
+    AnimeQuietVideoText("$dimensions · $rate FPS", "渲染输出 $dimensions，实时帧率 $rate FPS",
+        modifier, alpha = .72f, maximumLines = 1)
+}
+
+internal fun AnimePlayerState.desktopMotionStatus(): String = when (val result = realtimeMotion) {
+    null -> if (currentEnhancementProtection()?.motion == true) "补帧暂缓" else "等待补帧"
+    else -> when (result.phase) {
+        AnimeVideoEnhancementPhase.OFF -> "补帧已关闭"
+        AnimeVideoEnhancementPhase.WAITING -> "正在准备补帧"
+        AnimeVideoEnhancementPhase.CONFIGURED -> "等待补帧输出"
+        AnimeVideoEnhancementPhase.UNAVAILABLE -> "当前补帧未生效"
+        AnimeVideoEnhancementPhase.FAILED -> "补帧失败"
+        AnimeVideoEnhancementPhase.ACTIVE -> {
+            val fps = frameMetrics?.outputFps
+            val source = sourceFps?.times(speed)
+            val target = result.targetFps?.times(speed)
+            when {
+                !isPlaying || playbackSuppressed -> "暂停测量"
+                fps == null || source == null -> "补帧运行中，正在测量"
+                fps <= source * 1.07 -> "补帧运行中，输出帧率偏低"
+                target != null && fps < target * .94 -> "补帧已生效，输出未达目标"
+                else -> "补帧已生效"
+            }
         }
     }
-    AnimeQuietVideoText(caption, description, modifier, alpha = .48f, maximumLines = 2)
 }
 
 @Composable
@@ -398,27 +392,21 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         val recent = playback?.frameMetrics?.takeIf { flowing }
         val output = recent?.outputFps?.takeIf { it.isFinite() && it >= 0.0 }
         val presented = playback?.presentedFps?.takeIf { flowing && it.isFinite() && it >= 0.0 }
-        val estimate = native?.estimatedFilterFps?.takeIf { flowing && recent != null }
         val current = when {
             presented != null -> "呈现 ${formatDecimal(presented, 1)} fps"
             output != null -> "视频输出 ${formatDecimal(output, 1)} fps"
-            estimate != null -> "滤镜估计 ${formatDecimal(estimate, 1)} fps"
             playback == null -> "帧率 —"
             playback.isBuffering -> "帧率 · 缓冲中"
             !flowing -> "帧率 · 已暂停"
             recent == null -> "帧率 · 采样中"
             else -> "输出帧率未提供"
         }
-        val sourceFps = playback?.sourceFps?.takeIf { desktop && it.isFinite() && it > 0 }
-        val value = sourceFps?.let { "源 ${formatDecimal(it, 1)} · $current" } ?: current
         val description = when {
             presented != null -> "播放器实际呈现帧率 ${formatDecimal(presented, 1)} 帧每秒"
-            output != null -> "最近 ${formatDecimal(checkNotNull(recent).windowDurationMs / 1000.0, 1)} 秒视频输出帧释放回调实测。"
-            estimate != null -> "以最近视频帧的时间戳估算滤镜输出频率。屏幕呈现帧率未测得。"
-            else -> value
+            output != null -> "最近 ${formatDecimal(checkNotNull(recent).windowDurationMs / 1000.0, 1)} 秒的实测视频输出。"
+            else -> current
         }
-        val sourceDescription = sourceFps?.let { "片源标称 ${formatDecimal(it, 1)} fps。" }.orEmpty()
-        add(EnhancementReadout(EnhancementMetric.PRESENTED_FPS, value, sourceDescription + description))
+        add(EnhancementReadout(EnhancementMetric.PRESENTED_FPS, current, description))
     }
     if (EnhancementMetric.DROPPED_FRAMES in metrics) {
         fun count(value: Long?) = value?.takeIf { it >= 0L }?.toString() ?: "—"

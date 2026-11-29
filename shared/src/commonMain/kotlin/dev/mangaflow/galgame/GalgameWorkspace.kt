@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -24,12 +27,15 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.text.KeyboardOptions
@@ -41,6 +47,7 @@ import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.rememberFolderPicker
@@ -105,6 +112,8 @@ internal fun GalgameWorkspace(
     searchRequest: Int,
     active: Boolean,
     modifier: Modifier = Modifier,
+    homeGameId: String? = null,
+    onHomeGameConsumed: () -> Unit = {},
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
@@ -132,6 +141,20 @@ internal fun GalgameWorkspace(
     val items = library.items.orEmpty()
     val acceptsStageInput = active && !importing && editor == null && launchIssue == null &&
         !sourcePickerOpen && selectedOnlineDetail == null
+    val acceptsHomeGame = acceptsStageInput && !working && library.loaded
+    val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
+
+    LaunchedEffect(library, homeGameId, acceptsHomeGame) {
+        val id = homeGameId ?: return@LaunchedEffect
+        if (!acceptsHomeGame) return@LaunchedEffect
+        // Home opens a library preview; starting the runner is still an explicit stage action.
+        if (library.items.orEmpty().any { it.id == id }) {
+            viewName = GalView.STAGE.name
+            query = ""
+            selectedId = id
+        }
+        consumeHomeGame()
+    }
 
     fun notify(message: String) = PlatformNotices.show(message)
 
@@ -293,6 +316,12 @@ internal fun GalgameWorkspace(
     } else filtered
     val activeSelection = if (discover) discovered?.stageId else selectedId
     val selected = stageItems.firstOrNull { it.id == activeSelection } ?: stageItems.firstOrNull()
+    val allDiscoverSourcesFailed = feeds.size == sourceList.size && feeds.values.all { it.error != null }
+
+    fun retryDiscover() {
+        refresh++
+        steamHero = emptyMap()
+    }
 
     fun storedDetail(game: GalGame): GalOnlineGame? {
         val provider = game.onlineSource ?: return null
@@ -344,14 +373,17 @@ internal fun GalgameWorkspace(
         },
         sourceTools = if (discover) ({
             MotionTextButton(onClick = { sourcePickerOpen = true }) {
-                Text(source?.title ?: "全部来源", color = Color.White)
+                Text(source?.title ?: "全部来源", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }) else null,
-        emptyMessage = if (!discover) null else when {
+        emptyMessage = if (!discover) {
+            "暂时无法读取本机游戏库，已有数据未改动。".takeIf { library.unreadable }
+        } else when {
             feeds.size < sourceList.size -> "正在加载线上作品…"
-            feeds.values.all { it.error != null } -> "暂时连不上所选来源"
+            allDiscoverSourcesFailed -> "暂时连不上所选来源"
             else -> "没有找到匹配的线上作品"
-        })
+        },
+        onRetryEmpty = if (discover && allDiscoverSourcesFailed) ({ retryDiscover() }) else null)
 
     if (sourcePickerOpen) GalPanel("线上来源", { sourcePickerOpen = false }) {
         MotionTextButton(onClick = { sourceName = null; selectedDiscoverId = null; sourcePickerOpen = false }) { Text("全部来源") }
@@ -363,7 +395,7 @@ internal fun GalgameWorkspace(
                 MotionTextButton(onClick = { if (!openPlatformUrl(context, option.home)) notify("无法打开来源网站。") }) { Text("访问来源") }
             }
         }
-        MotionTextButton(onClick = { refresh++; steamHero = emptyMap(); sourcePickerOpen = false }) { Text("刷新来源") }
+        MotionTextButton(onClick = { retryDiscover(); sourcePickerOpen = false }) { Text("刷新来源") }
     }
 
     selectedOnlineDetail?.let { online ->
@@ -389,8 +421,8 @@ internal fun GalgameWorkspace(
             }))
     }
 
-    if (importing) GalPanel("添加游戏", { if (!working) importing = false }) {
-        MotionTextButton(onClick = { importing = false; viewName = GalView.DISCOVER.name }) { Text("从线上来源找游戏") }
+    if (importing) GalPanel("添加游戏", { importing = false }, dismissEnabled = !working) {
+        MotionTextButton(onClick = { importing = false; viewName = GalView.DISCOVER.name }, enabled = !working) { Text("从线上来源找游戏") }
         Text("选择解压后的游戏目录，漫流会查找启动文件和可以使用的插画。")
         MotionButton(onClick = { chooseFolder() }, enabled = !working) { Text("选择游戏目录") }
         MotionTextButton(onClick = {
@@ -507,7 +539,7 @@ private fun GalgameEditor(
     val canSave = !busy && draft.title.isNotBlank() && steamValid && executableValid &&
         (draft.game.folderUri != null || (draft.steam.trim().toIntOrNull() ?: 0) > 0)
 
-    GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, footer = {
+    GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, dismissEnabled = !busy, footer = {
         if (!deleteConfirmation) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MotionButton(onClick = { onSave(draft) }, enabled = canSave) { Text("保存到游戏库") }
             MotionTextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
@@ -517,7 +549,7 @@ private fun GalgameEditor(
             Text("从漫流移除《${draft.title}》的游戏库记录？本地文件会保留。")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MotionTextButton(onClick = { deleteConfirmation = false }) { Text("返回") }
-                MotionButton(onClick = onRemove) { Text("移除记录") }
+                MotionButton(onClick = onRemove, enabled = !busy) { Text("移除记录") }
             }
             return@GalPanel
         }
@@ -695,7 +727,7 @@ private fun GalOnlinePanel(
         direct.forEach { item ->
             GalFileActions(item.label, downloads.states[item.key],
                 onStart = { onDownload(item) }, onCancel = { downloads.cancel(item.key) },
-                onOpen = { file -> openDownloaded(item.key, file) }, onBind = onBind)
+                onOpen = { file -> openDownloaded(item.key, file) }, onBind = onBind, canBind = canSave)
         }
         if (game.directFiles.isNotEmpty() && direct.isEmpty()) Text("本机平台没有作者直发包。")
         if (game.source == GalSource.STEAM) MotionButton(onClick = {
@@ -742,7 +774,8 @@ private fun GalOnlinePanel(
                                 }
                             }, onCancel = { downloads.cancel(key) },
                             onOpen = { file -> openDownloaded(key, file) }, onBind = onBind,
-                            resolving = resolvingResource == resource)
+                            canBind = canSave, resolving = resolvingResource == resource,
+                            canStart = resolvingResource == null)
                     }
                 }
             }
@@ -761,10 +794,11 @@ private fun GalFileActions(
     onCancel: () -> Unit,
     onOpen: (GalDownloadedFile) -> Unit,
     onBind: () -> Unit,
+    canBind: Boolean,
     resolving: Boolean = false,
+    canStart: Boolean = true,
 ) {
     fun amount(bytes: Long): String = when {
-        bytes >= 1024L * 1024 * 1024 -> "${bytes / (1024L * 1024)} MB"
         bytes >= 1024L * 1024 -> "${bytes / (1024L * 1024)} MB"
         else -> "${bytes / 1024L} KB"
     }
@@ -788,11 +822,13 @@ private fun GalFileActions(
                     else -> "打开下载文件"
                 })
             }
-            if (!file.fileName.endsWith(".apk", ignoreCase = true)) MotionTextButton(onClick = onBind) { Text("关联已解压的游戏目录") }
+            if (!file.fileName.endsWith(".apk", ignoreCase = true)) {
+                MotionTextButton(onClick = onBind, enabled = canBind) { Text("关联已解压的游戏目录") }
+            }
         }
         GalDownloadPhase.FAILED, null -> {
             if (state?.message != null) Text(state.message, color = MaterialTheme.colorScheme.error)
-            MotionButton(onClick = onStart, enabled = !resolving) {
+            MotionButton(onClick = onStart, enabled = canStart && !resolving) {
                 Text(if (resolving) "正在获取下载地址…" else if (state?.phase == GalDownloadPhase.FAILED) "重新下载 · $label" else "下载 · $label")
             }
         }
@@ -803,16 +839,24 @@ private fun GalFileActions(
 private fun GalPanel(
     title: String,
     onDismiss: () -> Unit,
+    dismissEnabled: Boolean = true,
     footer: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    MotionDialog(visible = true, onDismissRequest = onDismiss, maximumWidth = 620.dp,
+    MotionDialog(visible = true, onDismissRequest = { if (dismissEnabled) onDismiss() }, maximumWidth = 620.dp,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
             Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(title, style = MaterialTheme.typography.headlineSmall)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(title, style = MaterialTheme.typography.headlineSmall, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    MotionIconButton(onClick = onDismiss, enabled = dismissEnabled, tooltip = "关闭") {
+                        Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                    }
+                }
                 Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
                 if (footer != null) footer()

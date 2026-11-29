@@ -159,6 +159,8 @@ data class AnimeNativeVideoStatistics(
     val decoderInputSize: IntSize? = null,
     /** DirectML spatial output corroborated by its live model receipt and native filter dimensions. */
     val confirmedSpatialOutputSize: IntSize? = null,
+    /** Measured video area in the renderer's published buffer, independent of model scale. */
+    val renderedVideoSize: IntSize? = null,
 )
 
 /** Native compressed-buffer observations. Missing measurements are deliberately not inferred from targets. */
@@ -431,6 +433,14 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
                 }
             }
         }
+    }
+
+    /** Rebuild the native renderer within the current episode and source. */
+    protected fun reopenForRendererChange() {
+        val current = state.value
+        val media = request ?: return
+        openNow(media.copy(positionMs = current.positionMs, playWhenReady = current.playWhenReady,
+            onStartupWaitExpired = null), sameSession = true)
     }
 
     final override fun play() = command {

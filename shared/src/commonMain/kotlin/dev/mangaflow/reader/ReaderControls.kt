@@ -50,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -65,12 +66,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -139,8 +142,10 @@ internal fun ReaderDialogSurface(
 internal val LocalReaderActionFinished = staticCompositionLocalOf<() -> Unit> { {} }
 
 /** Watch the artwork viewport itself, not an invisible overlay that could intercept a drag or wheel. */
-internal fun Modifier.readerMouseEdgeReveal(topWidth: Dp, dockWidth: Dp, onReveal: () -> Unit): Modifier =
-    pointerInput(topWidth, dockWidth) {
+@Composable
+internal fun Modifier.readerMouseEdgeReveal(topWidth: Dp, dockWidth: Dp, onReveal: () -> Unit): Modifier {
+    val reveal by rememberUpdatedState(onReveal)
+    return pointerInput(topWidth, dockWidth) {
         val edge = 16.dp.toPx()
         val sideClearance = 12.dp.toPx()
         val topHalf = topWidth.toPx() / 2f
@@ -159,16 +164,22 @@ internal fun Modifier.readerMouseEdgeReveal(topWidth: Dp, dockWidth: Dp, onRevea
                 val fromCenter = kotlin.math.abs(x - size.width / 2f)
                 val inside = withinWidth && y >= 0f && y < size.height &&
                     (y < band && fromCenter <= topHalf || y >= size.height - band && fromCenter <= dockHalf)
-                // Only an edge entry can change UI state, not every Windows mouse move.
-                if (inside && !atEdge && !mouse.pressed && !mouse.previousPressed && !mouse.isConsumed) onReveal()
-                atEdge = inside
+                // A drag crossing the edge must not spend the next intentional hover.
+                if (!inside) atEdge = false
+                else if (!atEdge && !mouse.pressed && !mouse.previousPressed && !mouse.isConsumed) {
+                    atEdge = true
+                    reveal()
+                }
             }
         }
     }
+}
 
 /** Observe gestures the artwork accepted. Child taps, hover and unconsumed movement keep the tools available. */
-internal fun Modifier.readerArtworkGesture(enabled: Boolean, onRead: () -> Unit): Modifier =
-    if (!enabled) this else pointerInput(onRead) {
+@Composable
+internal fun Modifier.readerArtworkGesture(enabled: Boolean, onRead: () -> Unit): Modifier {
+    val read by rememberUpdatedState(onRead)
+    return if (!enabled) this else pointerInput(Unit) {
         val origins = mutableMapOf<PointerId, Offset>()
         val slopSquared = viewConfiguration.touchSlop * viewConfiguration.touchSlop
         awaitPointerEventScope {
@@ -176,7 +187,7 @@ internal fun Modifier.readerArtworkGesture(enabled: Boolean, onRead: () -> Unit)
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Final)
                 if (event.type == PointerEventType.Scroll) {
-                    if (event.changes.any { it.isConsumed && it.scrollDelta != Offset.Zero }) onRead()
+                    if (event.changes.any { it.isConsumed && it.scrollDelta != Offset.Zero }) read()
                     continue
                 }
                 if (origins.isEmpty() && event.changes.none { it.pressed }) continue
@@ -187,7 +198,7 @@ internal fun Modifier.readerArtworkGesture(enabled: Boolean, onRead: () -> Unit)
                         change.position != change.previousPosition &&
                         (change.position - origin).getDistanceSquared() >= slopSquared) {
                         reported = true
-                        onRead()
+                        read()
                     }
                     if (!change.pressed) origins.remove(change.id)
                 }
@@ -195,6 +206,7 @@ internal fun Modifier.readerArtworkGesture(enabled: Boolean, onRead: () -> Unit)
             }
         }
     }
+}
 
 /** Attach only to real control surfaces so the space between the two desktop capsules belongs to the page. */
 internal fun Modifier.readerControlContact(holds: MutableInteractionSource): Modifier = pointerInput(holds) {
@@ -367,6 +379,7 @@ internal fun ReaderSeekBar(
     val pressed by interactions.collectIsPressedAsState()
     val dragged by interactions.collectIsDraggedAsState()
     val focused by interactions.collectIsFocusedAsState()
+    val keyboardFocus = focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val layoutDirection = LocalLayoutDirection.current
     val lastHoverIndex = (pageCount ?: 0) - 1
     val desktopRuler = platformKind == PlatformKind.DESKTOP && pageCount != null
@@ -385,13 +398,14 @@ internal fun ReaderSeekBar(
     )
     val fraction = ((value - valueRange.start) /
         (valueRange.endInclusive - valueRange.start).coerceAtLeast(.001f)).coerceIn(0f, 1f)
-    val inspect = canInspect && !engaged && hoverIndex >= 0
+    val inspect = canInspect && !engaged && hovering && hoverIndex >= 0
     val bubbleFraction = if (inspect) hoverIndex.toFloat() / lastHoverIndex else fraction
-    val bubbleShown = engaged || hovering
+    val bubbleShown = enabled && (engaged || hovering || floatingRulerLabel && keyboardFocus)
     val bubbleReveal = animateFloatAsState(if (bubbleShown) 1f else 0f,
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
-    val previewText = valueLabel?.invoke(value.coerceIn(valueRange)) ?: pageCount?.let { count ->
+    val previewValue = if (inspect) hoverIndex.toFloat().coerceIn(valueRange) else value.coerceIn(valueRange)
+    val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
         val index = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, (count - 1).coerceAtLeast(0))
         "${index + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
@@ -404,9 +418,11 @@ internal fun ReaderSeekBar(
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Final)
                 val mouse = event.changes.firstOrNull { it.type == PointerType.Mouse }
-                if (event.type == PointerEventType.Exit || mouse == null || mouse.pressed) {
+                if (event.type == PointerEventType.Exit || mouse == null || mouse.pressed ||
+                    mouse.position.x < 0f || mouse.position.x >= size.width ||
+                    mouse.position.y < 0f || mouse.position.y >= size.height) {
                     hovering = false
-                    if (event.changes.any { it.pressed }) hoverIndex = -1
+                    hoverIndex = -1
                     continue
                 }
                 if (event.type != PointerEventType.Enter && event.type != PointerEventType.Move) continue

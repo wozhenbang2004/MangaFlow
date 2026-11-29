@@ -193,6 +193,7 @@ internal fun CommunityPanel(
     filterOpen: Boolean = false,
     onFilterDismiss: () -> Unit = {},
     onFilterChanged: (Boolean) -> Unit = {},
+    inputBlocked: Boolean = false,
 ) {
     var selectedSource by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var longOnly by rememberSaveable(mangaId) { mutableStateOf(false) }
@@ -200,6 +201,7 @@ internal fun CommunityPanel(
     var filterPresent by remember(mangaId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val acceptsInput = active && !inputBlocked
     SideEffect { if (active) { onScrollTarget(listState); onFilterChanged(selectedSource != null || longOnly || !hidePromotions) } }
     // A fresh visit starts at the newest item, including a restored tab. Requesting
     // the next layout also prevents its old item key from restoring the prior offset.
@@ -209,6 +211,13 @@ internal fun CommunityPanel(
             // No animated traversal through previously viewed older comments.
             listState.requestScrollToItem(0)
         } else {
+            onFilterDismiss()
+            listState.stopScroll()
+        }
+    }
+    // A sibling drawer is not a new comments visit. Stop a fling without abandoning the feed or resetting its anchor.
+    LaunchedEffect(inputBlocked) {
+        if (inputBlocked) {
             onFilterDismiss()
             listState.stopScroll()
         }
@@ -265,18 +274,18 @@ internal fun CommunityPanel(
     val allUnavailable = relevantSources.isNotEmpty() && unavailableSources.size == relevantSources.size
     val resetPosition = { scope.launch { listState.scrollToItem(0) }; Unit }
     Box(modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().then(if (captureBackdrop && (filterOpen || filterPresent) && active)
+        Column(Modifier.fillMaxSize().then(if (captureBackdrop && (filterOpen || filterPresent) && acceptsInput)
             Modifier.mangaHazeSource(backdrop) else Modifier)) {
             DetailCommentFilter(backdrop, sources, selectedSource, longOnly, hidePromotions,
-                visible = filterOpen && active, onPresenceChange = { filterPresent = it },
+                visible = filterOpen && acceptsInput, onPresenceChange = { filterPresent = it },
                 onSelect = { selectedSource = it; resetPosition() },
                 onLongOnly = { longOnly = it; resetPosition() },
                 onHidePromotions = { hidePromotions = it; resetPosition() },
                 onRetry = onRetry, onMatch = onMatch, onDismiss = onFilterDismiss)
             val desktop = platformKind == PlatformKind.DESKTOP
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                LazyColumn(state = listState, userScrollEnabled = active,
-                    modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 756.dp).fillMaxSize().motionInputGate(active),
+                LazyColumn(state = listState, userScrollEnabled = acceptsInput,
+                    modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 756.dp).fillMaxSize().motionInputGate(acceptsInput),
                     contentPadding = PaddingValues(start = 16.dp, end = if (desktop) 28.dp else 16.dp, bottom = bottomPadding)) {
                     items(clusters, key = { it.key }) { cluster ->
                         CuratedReviewCluster(mangaId, cluster, sourcesById, hidePromotions, loadReplies)
@@ -297,7 +306,8 @@ internal fun CommunityPanel(
                         }
                     }
                 }
-                if (desktop && active) DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                if (desktop && active) DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd).fillMaxHeight()
+                    .motionInputGate(acceptsInput))
             }
         }
     }

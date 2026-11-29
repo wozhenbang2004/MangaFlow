@@ -27,7 +27,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,8 +43,6 @@ import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.sources.AnimeEpisodeDiscussion
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.ui.CommunityPanel
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ReviewSourceMark
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -110,7 +111,7 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             val shownEpisode = currentEpisode ?: episode
             val loadedSource = result?.source
-            if (loadedSource != null && platformKind == PlatformKind.DESKTOP) {
+            if (loadedSource != null) {
                 ReviewSourceMark(loadedSource.id, size = 20.dp)
             }
             Column(Modifier.weight(1f).padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -118,7 +119,16 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
                 Text(listOfNotNull(title, animeEpisodeSubtitle(shownEpisode)?.takeUnless { it == title }).joinToString(" · "),
                     Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (loadedSource != null) AnimeQuietLabel("Bangumi · 已显示 ${loadedSource.reviews.size} 条评论")
+                if (loadedSource != null) {
+                    val provider = loadedSource.name.ifBlank { "Bangumi" }
+                    val caption = when {
+                        loading -> "$provider · 正在刷新评论"
+                        error != null && hasComments -> "$provider · 刷新失败，保留已加载评论"
+                        error != null -> "$provider · 刷新失败"
+                        else -> "$provider · ${loadedSource.reviews.size} 条评论"
+                    }
+                    AnimeQuietLabel(caption, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
             if (canRead) {
                 if (hasComments) DetailAction(
@@ -127,9 +137,10 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
                     selected = filterOpen || filterChanged, enabled = visible,
                     onClick = { filterOpen = !filterOpen })
                 MotionIconButton(onClick = { revision++ }, enabled = visible && !loading,
-                    modifier = Modifier.size(44.dp), tooltip = "刷新本集讨论") {
+                    modifier = Modifier.size(44.dp).semantics { contentDescription = "刷新本集讨论" },
+                    tooltip = "刷新本集讨论") {
                     if (loading && hasComments) MotionBusyIndicator(Modifier.size(16.dp))
-                    else Icon(Icons.Outlined.Refresh, "刷新本集讨论", Modifier.size(19.dp))
+                    else Icon(Icons.Outlined.Refresh, null, Modifier.size(19.dp))
                 }
             }
         }

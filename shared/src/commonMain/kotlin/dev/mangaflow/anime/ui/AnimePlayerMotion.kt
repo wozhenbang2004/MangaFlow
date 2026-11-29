@@ -75,22 +75,43 @@ internal data class AnimeSeekPreview(val originMs: Long, val positionMs: Long)
  * takes precedence on hybrid devices, while Material still owns all input and semantics. */
 @Composable
 internal fun AnimeTimelineSlot(desktop: Boolean, duration: Long, preview: State<AnimeSeekPreview?>,
-    modifier: Modifier, content: @Composable (Modifier) -> Unit) {
+    pointerDrag: MutableState<Boolean?>, modifier: Modifier, content: @Composable (Modifier) -> Unit) {
     val pointer = remember(preview, desktop) { mutableStateOf<Float?>(null) }
-    val hover = if (!desktop) Modifier else Modifier.pointerInput(pointer) {
+    val hover = if (!desktop) Modifier else Modifier.pointerInput(pointer, pointerDrag) {
         try {
             awaitPointerEventScope {
+                var pressX: Float? = null
                 while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val contact = event.changes.firstOrNull { it.pressed || it.previousPressed }
+                    if (contact?.pressed == true) {
+                        if (!contact.previousPressed) {
+                            pointerDrag.value = false
+                            pressX = contact.position.x
+                        } else if (pressX?.let { abs(contact.position.x - it) >= viewConfiguration.touchSlop } == true) {
+                            pointerDrag.value = true
+                        }
+                    } else {
+                        pressX = null
+                    }
                     val mouse = event.changes.firstOrNull { it.type == PointerType.Mouse }
                     pointer.value = if (mouse != null && !mouse.pressed && !mouse.previousPressed &&
                         (event.type == PointerEventType.Move || event.type == PointerEventType.Enter)) {
                         val inset = minOf(14.dp.toPx(), size.width / 2f)
                         ((mouse.position.x - inset) / (size.width - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
                     } else null
+                    if (contact?.pressed == false) {
+                        // Keep the physical gesture classified while Material processes the release.
+                        // Subsequent keyboard/accessibility adjustments are not physical contact.
+                        awaitPointerEvent(PointerEventPass.Final)
+                        pointerDrag.value = null
+                    }
                 }
             }
-        } finally { pointer.value = null }
+        } finally {
+            pointer.value = null
+            pointerDrag.value = null
+        }
     }
     Box(modifier.then(hover)) {
         content(Modifier.fillMaxWidth())

@@ -4284,6 +4284,26 @@ private fun ReaderPageImage(
     var handedOffPrefetchProgress by remember(attempt) { mutableStateOf<ReaderTransferSnapshot?>(null) }
     var error by remember(attempt) { mutableStateOf<String?>(null) }
     var loading by remember(attempt) { mutableStateOf(true) }
+    var automaticRetries by remember(originalCacheIdentity) { mutableIntStateOf(0) }
+    var retryPending by remember(attempt) { mutableStateOf(false) }
+    val remoteOriginal = page.sourceImageToken.isNotEmpty() || page.url.startsWith("https:") || page.url.startsWith("http:")
+    fun queueImageRetry(failure: Throwable? = null): Boolean {
+        if (!remoteOriginal || !pageVisible || !attempt.acceptsResult || automaticRetries >= 2 ||
+            failure != null && !canRetryReaderImage(failure)) return false
+        attempt.stopped = true
+        retryPending = true
+        error = null
+        loading = true
+        return true
+    }
+    LaunchedEffect(attempt, retryPending, pageVisible) {
+        if (!retryPending || !pageVisible) return@LaunchedEffect
+        delay(if (automaticRetries == 0) 400L else 1_000L)
+        if (attempt.active && retryPending && visible()) {
+            automaticRetries++
+            reload++
+        }
+    }
     LaunchedEffect(attempt, pageVisible, loading, error) {
         loadFailed(pageVisible && !loading && error != null)
     }
@@ -4361,13 +4381,12 @@ private fun ReaderPageImage(
                 val waitLimit = recovery.imageTimeoutSeconds.coerceAtLeast(1).toLong() * 1000L
                 slowLoading = idle >= recovery.slowLoadSeconds.coerceAtLeast(1).toLong() * 1000L
                 if (idle >= waitLimit) {
-                    attempt.stopped = true
-                    // Stop only this page's captured optional Coil transfer. Cancellation is
-                    // not completion: its owner retains the request and permits until it exits.
+                    // Stop only this page's captured optional Coil transfer. Its owner
+                    // retains the request and permits until cancellation settles.
                     pendingPrefetch?.request?.dispose()
-                    // Native mutex waits and image processing have separate stages; only
-                    // admitted transport inactivity can count as a source timeout.
                     val sourceTimeout = readerTimeoutIsSource(observed, pageTransfer)
+                    if (sourceTimeout && queueImageRetry()) break
+                    attempt.stopped = true
                     error = if (sourceTimeout) "本页连接超时" else "本页准备等待超时"
                     sourceFailure(if (sourceTimeout)
                         IllegalStateException("本页连接超时") else null)
@@ -4384,7 +4403,12 @@ private fun ReaderPageImage(
     }
     var previousRetrySerial by remember(originalCacheIdentity) { mutableIntStateOf(externalRetrySerial) }
     LaunchedEffect(externalRetrySerial) {
-        if (externalRetrySerial > previousRetrySerial) reload++
+        if (externalRetrySerial > previousRetrySerial) {
+            retryPending = false
+            automaticRetries = 0
+            attempt.stopped = true
+            reload++
+        }
         previousRetrySerial = externalRetrySerial
     }
     var detailStatus by remember(originalCacheIdentity, reload) { mutableStateOf<ReaderDetailStatus?>(null) }
@@ -4419,8 +4443,8 @@ private fun ReaderPageImage(
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (failure: Exception) {
-            // A failed persistent fetch must not immediately repeat the same HTTP request in Coil.
-            if (attempt.acceptsResult) {
+            // Retry through the same resolver used by “重试本页”, after the old attempt ends.
+            if (attempt.acceptsResult && !queueImageRetry(failure)) {
                 loading = false
                 error = failure.message ?: "图片暂时无法读取"
                 sourceFailure(failure)
@@ -4528,6 +4552,7 @@ private fun ReaderPageImage(
                         val width = result.image.width
                         val height = result.image.height
                         if (width > 0 && height > 0) {
+                            automaticRetries = 0
                             loadedImage = LoadedReaderImage(result.diskCacheKey, IntSize(width, height), previewSize,
                                 result.memoryCacheKey, attempt, requested,
                                 result.image.takeIf { platformKind == PlatformKind.DESKTOP })
@@ -4557,7 +4582,10 @@ private fun ReaderPageImage(
                             fileRecoveryAttempted = true
                             failedMaterializedUrl = requested.url
                             loadedImage = null
+                            attempt.stopped = true
                             reload++
+                        } else if (queueImageRetry(result.throwable)) {
+                            if (requested.url.startsWith("file:")) failedMaterializedUrl = requested.url
                         } else {
                             loading = false
                             error = readerPrefetchErrorLabel(result.throwable)
@@ -4751,6 +4779,7 @@ private fun ReaderPageImage(
                             receivedBytes = it.receivedBytes, expectedBytes = it.expectedBytes)
                     },
                     stage = when {
+                        retryPending -> "正在重新请求本页"
                         prefetchFailure != null && transportProgress.receivedBytes == 0L -> "预读未完成 · 正在载入本页"
                         awaitingPrefetch && reload > 0 -> "正在结束本页旧请求"
                         awaitingPrefetch -> "接续本页预读"
@@ -4764,10 +4793,12 @@ private fun ReaderPageImage(
                     modifier = feedbackPosition.onSizeChanged { feedbackHeight = it.height },
                     alternatives = sourceAlternatives,
                     readySourceVariants = readySourceVariants,
-                    onRetry = { attempt.stopped = true; reload++ }, onSwitch = onQuickSwitch, onMore = onMoreSources,
+                    onRetry = { retryPending = false; automaticRetries = 0; attempt.stopped = true; reload++ },
+                    onSwitch = onQuickSwitch, onMore = onMoreSources,
                     onRepairPage = onRepairPage,
                     onControls = onShowControls,
                     onStop = {
+                        retryPending = false
                         attempt.stopped = true; error = "已停止等待"; loading = false; loadChanged(false)
                         pendingPrefetch?.request?.dispose()
                     },

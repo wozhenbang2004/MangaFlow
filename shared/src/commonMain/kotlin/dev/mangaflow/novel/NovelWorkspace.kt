@@ -1,16 +1,23 @@
 package dev.mangaflow.novel
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -33,11 +40,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -49,17 +59,43 @@ import dev.mangaflow.reader.NovelReaderPane
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.EmptyMessage
+import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.QuietLoading
+import dev.mangaflow.ui.mangaCoverCard
+import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private data class NovelSelection(val book: NovelBook, val alternatives: List<NovelBook>)
-private data class NovelReadingTarget(val book: NovelBook, val volumeId: String, val chapter: NovelChapter, val position: Int)
+private data class NovelReadingTarget(
+    val book: NovelBook,
+    val volumeId: String,
+    val chapter: NovelChapter,
+    val position: Int,
+    val requireExactPosition: Boolean = false,
+)
 private data class NovelCatalogueKey(val feed: NovelFeed, val query: String, val sourceIds: List<String>)
 private enum class NovelPersonalSheet { TOOLS, SOURCES, COPY_CLOUD, WENKU_SHELF, STATISTICS }
+
+/** Preserve the source boundary even when two providers use the same ID or an ID contains punctuation. */
+internal fun NovelBookKey.homeResumeKey(): String = "${sourceId.length}:$sourceId$id"
+
+internal fun NovelServices.homeResumeCheckpoints(snapshot: NovelLibraryState): List<NovelCheckpoint> {
+    if (snapshot.readUnavailable) return emptyList()
+    val sources = (online + local).mapTo(mutableSetOf(), NovelSource::id)
+    val offline = snapshot.downloads.mapTo(mutableSetOf()) { NovelChapterKey(it.book.key, it.chapter.id) }
+    return snapshot.progress.filter { point ->
+        point.book.sourceId.isNotBlank() && point.book.id.isNotBlank() && point.volumeId.isNotBlank() &&
+            point.chapter.id.isNotBlank() && point.blockIndex >= 0 &&
+            (NovelChapterKey(point.book.key, point.chapter.id) in offline ||
+                !point.chapter.locked && point.book.sourceId in sources)
+    }
+}
 
 @Composable
 internal fun NovelWorkspace(
@@ -76,10 +112,15 @@ internal fun NovelWorkspace(
     navigation: @Composable () -> Unit,
     onNestedBackChange: (Boolean) -> Unit,
     onFindAvailable: (Boolean) -> Unit,
+    homeResumeBookKey: String? = null,
+    onHomeResumeConsumed: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
     val library by services.library.state.collectAsState()
+    val resumableBooks = remember(services, library) {
+        services.homeResumeCheckpoints(library).associateBy { it.book.key }
+    }
     val transfers by services.downloads.collectAsState()
     val transfersLoading by services.downloadLoading.collectAsState()
     val transferNotice by services.downloadNotice.collectAsState()
@@ -199,7 +240,13 @@ internal fun NovelWorkspace(
     }
     LaunchedEffect(active, readingTarget, readerRetry) {
         val requested = readingTarget ?: return@LaunchedEffect
-        if (active) documentResult = novelResult { services.read(requested.book, requested.chapter) }
+        if (active) documentResult = novelResult {
+            services.read(requested.book, requested.chapter).also { document ->
+                require(!requested.requireExactPosition || requested.position in document.blocks.indices) {
+                    "这个章节的正文已变化，无法回到上次阅读的位置。"
+                }
+            }
+        }
     }
 
     fun open(book: NovelBook, alternatives: List<NovelBook> = emptyList()) {
@@ -212,11 +259,17 @@ internal fun NovelWorkspace(
         reading = null
     }
 
-    fun read(book: NovelBook, volumeKey: String, chapter: NovelChapter, position: Int? = null) {
+    fun read(book: NovelBook, volumeKey: String, chapter: NovelChapter, position: Int? = null, requireExactPosition: Boolean = false) {
         val history = library.chapterProgress.firstOrNull { it.book.key == book.key && it.chapter.id == chapter.id }
         if (selection?.book?.key != book.key) open(book)
         volumeId = volumeKey
-        reading = NovelReadingTarget(book, volumeKey, chapter, position ?: history?.blockIndex ?: 0)
+        reading = NovelReadingTarget(book, volumeKey, chapter, position ?: history?.blockIndex ?: 0, requireExactPosition)
+    }
+
+    fun resumeBook(key: NovelBookKey) {
+        val latest = services.homeResumeCheckpoints(services.library.state.value).firstOrNull { it.book.key == key }
+        if (latest == null) problem = "这部轻小说的上次阅读位置已不可用。"
+        else read(latest.book, latest.volumeId, latest.chapter, latest.blockIndex, requireExactPosition = true)
     }
 
     fun goBack() {
@@ -256,6 +309,34 @@ internal fun NovelWorkspace(
             selection = null
             if (tab.feed == null) tabName = NovelTab.DISCOVER.name
         }
+    }
+    val activeNow by rememberUpdatedState(active)
+    val homeResumeKeyNow by rememberUpdatedState(homeResumeBookKey)
+    val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
+    var handledHomeResume by remember(services) { mutableStateOf<String?>(null) }
+    LaunchedEffect(services, active, homeResumeBookKey) {
+        val requested = homeResumeBookKey
+        if (requested == null) {
+            handledHomeResume = null
+            return@LaunchedEffect
+        }
+        if (!active || requested == handledHomeResume) return@LaunchedEffect
+        services.library.awaitLoaded()
+        if (!activeNow || homeResumeKeyNow != requested) return@LaunchedEffect
+        val snapshot = services.library.state.value
+        val point = services.homeResumeCheckpoints(snapshot).firstOrNull { it.book.key.homeResumeKey() == requested }
+        handledHomeResume = requested
+        if (point != null) {
+            personalSheet = null
+            discussion = null
+            trackingBook = null
+            problem = null
+            read(point.book, point.volumeId, point.chapter, point.blockIndex, requireExactPosition = true)
+        } else {
+            problem = if (snapshot.readUnavailable) "暂时无法读取轻小说的阅读记录。"
+                else "这部轻小说的上次阅读位置已不可用。"
+        }
+        consumeHomeResume()
     }
 
     fun runWork(fallback: String, task: suspend () -> Unit) {
@@ -357,7 +438,7 @@ internal fun NovelWorkspace(
                 NovelWorkStatus(current.book.title, detailResult?.exceptionOrNull()?.novelMessage("作品加载失败"),
                     onBack = ::goBack, onRetry = { detailRetry++ })
             } else saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
-                val resume = library.progress.firstOrNull { it.book.key == detail.book.key }
+                val resume = resumableBooks[detail.book.key]
                 val workTransfers = transfers.filterKeys { it.book == detail.book.key }
                 val offline = library.downloads.filter { it.book.key == detail.book.key }.mapTo(mutableSetOf()) { it.chapter.id }
                 val local = detail.book.sourceId == services.local.id
@@ -372,10 +453,7 @@ internal fun NovelWorkspace(
                         if (volumeId == it) chapterRetry++ else volumeId = it
                     },
                     onRead = { chapter -> volumeId?.let { read(detail.book, it, chapter) } },
-                    onResume = {
-                        if (resume != null) read(detail.book, resume.volumeId, resume.chapter)
-                        else volumeId?.let { id -> chapters.firstOrNull { !it.locked }?.let { read(detail.book, id, it) } }
-                    },
+                    onResume = { resumeBook(detail.book.key) },
                     onDownload = { chapter -> volumeId?.let { requestDownload(detail.book, it, chapter) } },
                     onSave = { runWork("无法保存书架") {
                         services.library.setSaved(detail.book, library.saved.none { it.key == detail.book.key })
@@ -436,9 +514,10 @@ internal fun NovelWorkspace(
                     onNavigation = navigation, searchRequest = searchRequest,
                 )
             }
-        } else {
+        } else saveable.SaveableStateProvider("personal/" + tab.name) {
             NovelPersonalPane(
                 tab = tab, onTab = selectTab, navigation = navigation, library = library, downloads = transfers,
+                resumableBooks = resumableBooks,
                 transfersLoading = transfersLoading, transferNotice = transferNotice,
                 onOpenTools = { personalSheet = NovelPersonalSheet.TOOLS },
                 sourceLabel = services::label, onImport = {
@@ -446,8 +525,8 @@ internal fun NovelWorkspace(
                 },
                 importing = importing, onOpenBook = { open(it) },
                 following = followedUpdates, onCheckFollowing = services::refreshFollowing,
-                onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex) },
-                onResume = { read(it.book, it.volumeId, it.chapter) },
+                onOpenBookmark = { read(it.book, it.volumeId, it.chapter, it.blockIndex, requireExactPosition = true) },
+                onResume = { resumeBook(it.book.key) },
                 onOpenDownload = { read(it.book, it.volumeId, it.chapter) },
                 onRemoveDownload = { saveConfirmation = it },
                 onRemoveHistory = { historyConfirmation = it },
@@ -527,7 +606,8 @@ internal suspend fun <T> novelResult(task: suspend () -> T): Result<T> = try {
 
 @Composable
 private fun NovelWorkStatus(title: String, error: String?, onBack: () -> Unit, onRetry: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().windowInsetsPadding(
+        screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)).padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.ArrowBack, "返回")
@@ -554,6 +634,7 @@ private fun NovelPersonalPane(
     onTab: (NovelTab) -> Unit,
     navigation: @Composable () -> Unit,
     library: NovelLibraryState,
+    resumableBooks: Map<NovelBookKey, NovelCheckpoint>,
     downloads: Map<NovelChapterKey, NovelDownloadJob>,
     transfersLoading: Boolean,
     transferNotice: String?,
@@ -575,9 +656,12 @@ private fun NovelPersonalPane(
     onCancelDownload: (NovelDownloadJob) -> Unit,
 ) {
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
     val pendingDownloads = downloads.takeUnless { downloadFilter == 2 }.orEmpty()
     val savedDownloads = library.downloads.takeUnless { downloadFilter == 1 }.orEmpty()
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().windowInsetsPadding(
+        screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)),
+        horizontalAlignment = Alignment.CenterHorizontally) {
         NovelWorkspaceHeader(tab, onTab, navigation, actions = if (tab == NovelTab.SHELF) ({
             MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
@@ -615,11 +699,13 @@ private fun NovelPersonalPane(
                         "在作品目录里选择要下载的章节。")
                 }
             }
-        } else LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        } else LazyColumn(
+            Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxSize().padding(horizontal = 16.dp),
+            state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             when (tab) {
                 NovelTab.SHELF -> items(library.saved, key = { "s/" + it.sourceId + "/" + it.id }) { book ->
-                    val resume = library.progress.firstOrNull { it.book.key == book.key }
+                    val resume = resumableBooks[book.key]
                     val status = following[book.key].takeIf { book.key in library.following }
                     val tracking = when {
                         status?.checking == true -> "正在检查"
@@ -631,13 +717,13 @@ private fun NovelPersonalPane(
                     val subtitle = listOfNotNull(resume?.chapter?.title, tracking)
                         .joinToString(" · ").ifBlank { book.author }
                     NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), onOpen = { onOpenBook(book) }) {
-                        if (resume != null) TextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
+                        if (resume != null) MotionTextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
                     }
                 }
                 NovelTab.HISTORY -> {
                     items(library.progress, key = { "h/" + it.book.sourceId + "/" + it.book.id }) { entry ->
                     NovelPersonalRow(entry.book, entry.chapter.title, sourceLabel(entry.book.sourceId), onOpen = { onResume(entry) }) {
-                        MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(40.dp)) {
+                            MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.DeleteOutline, "删除历史")
                         }
                     }
@@ -668,23 +754,23 @@ private fun NovelPersonalPane(
                                 sourceLabel(job.book.sourceId), onOpen = { onOpenBook(job.book) }) {
                                 when (job.status) {
                                     NovelDownloadStatus.FAILED, NovelDownloadStatus.PAUSED ->
-                                        TextButton(onClick = { onResumeDownload(job) }) {
+                                        MotionTextButton(onClick = { onResumeDownload(job) }) {
                                             Text(if (job.status == NovelDownloadStatus.FAILED) "重试" else "继续")
                                         }
                                     NovelDownloadStatus.QUEUED, NovelDownloadStatus.DOWNLOADING ->
-                                        TextButton(onClick = { onPauseDownload(job) }) { Text("暂停") }
+                                        MotionTextButton(onClick = { onPauseDownload(job) }) { Text("暂停") }
                                 }
                                 if (job.status == NovelDownloadStatus.FAILED) {
-                                    MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(38.dp)) {
+                                    MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp)) {
                                         Icon(Icons.Outlined.DeleteOutline, "移除失败记录")
                                     }
-                                } else TextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
+                                } else MotionTextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
                             }
                         }
                         items(workDownloads, key = { "d/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id }) { entry ->
                             NovelPersonalRow(entry.book, entry.chapter.title + " · 已下载",
                                 sourceLabel(entry.book.sourceId), onOpen = { onOpenDownload(entry) }) {
-                                MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(40.dp)) {
+                                MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
                                 }
                             }
@@ -700,15 +786,24 @@ private fun NovelPersonalPane(
 @Composable
 private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, onOpen: () -> Unit,
                              actions: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onOpen).padding(vertical = 6.dp),
+    val interaction = remember(book.key) { MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        NovelCover(book, Modifier.size(width = 44.dp, height = 62.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            ChapterSourceLogo(book.sourceId, source)
+        Row(Modifier.weight(1f).heightIn(min = 48.dp)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                onClick = onOpen)
+            .motionPress(interaction, pressedScale = .985f)
+            .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            NovelCover(book, Modifier.size(width = 44.dp, height = 62.dp).mangaCoverCard(6.dp, shadowRadius = 4.dp),
+                contentScale = ContentScale.Fit)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ChapterSourceLogo(book.sourceId, source)
+            }
         }
-        actions()
+        Row(verticalAlignment = Alignment.CenterVertically) { actions() }
     }
 }

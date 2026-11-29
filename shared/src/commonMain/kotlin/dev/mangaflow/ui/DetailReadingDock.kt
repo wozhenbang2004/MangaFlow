@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -55,8 +56,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +74,7 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
@@ -263,7 +267,14 @@ internal fun DetailActionDock(
                 } finally { release() }
             })
             .motionPress(interaction, enabled = enabled, pressedScale = .985f)
-            .semantics(mergeDescendants = true) { contentDescription = content.description }
+            .semantics(mergeDescendants = true) {
+                contentDescription = content.description
+                // Make the current work's actual alternatives available without
+                // requiring a screen-reader user to find the dock's drag gesture.
+                if (hasTouchOptions && enabled) customActions = options.map { option ->
+                    CustomAccessibilityAction(option.label) { option.onClick(); true }
+                }
+            }
         Box(Modifier.align(BiasAlignment(collapse, 1f)).width(width)
             .onSizeChanged { onHeightChanged(it.height) }.graphicsLayer {
                 alpha = visibility.coerceIn(0f, 1f)
@@ -366,11 +377,12 @@ internal fun DetailActionDock(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DockOption(label: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(48.dp).combinedClickable(role = Role.Button, onClick = onClick)
-        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = DetailForeground, fontSize = 15.sp)
+    MotionTextButton(onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+            Text(label, color = DetailForeground, fontSize = 15.sp)
+        }
     }
 }

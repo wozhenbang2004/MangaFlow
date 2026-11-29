@@ -37,12 +37,14 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.data.SearchTarget
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.flow.collect
 
 private data class AnimeRoute(
@@ -118,12 +120,15 @@ internal fun AnimeWorkspace(
     onDestinationChange: (AnimeWorkspaceDestination) -> Unit = {},
     onOpenMangaDownloads: () -> Unit = {},
     onNestedBackChange: (Boolean) -> Unit = {},
+    homeResumeId: String? = null,
+    onHomeResumeConsumed: () -> Unit = {},
 ) {
     AnimeRatingHost(controller, backdrop, active,
         listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
-            requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange)
+            requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
+            homeResumeId, onHomeResumeConsumed)
     }
 }
 
@@ -146,6 +151,8 @@ private fun AnimeWorkspaceContent(
     onDestinationChange: (AnimeWorkspaceDestination) -> Unit = {},
     onOpenMangaDownloads: () -> Unit = {},
     onNestedBackChange: (Boolean) -> Unit = {},
+    homeResumeId: String? = null,
+    onHomeResumeConsumed: () -> Unit = {},
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val playbackPhase by controller.playbackPhase.collectAsStateWithLifecycle()
@@ -154,6 +161,7 @@ private fun AnimeWorkspaceContent(
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
     var lastBroadcastTab by rememberSaveable { mutableStateOf(AnimeDiscoveryTab.CALENDAR.name) }
     var consumedNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
+    var handledHomeResumeRequest by rememberSaveable { mutableIntStateOf(0) }
     val page = if (tab == 1) AnimeWorkspacePage.LIBRARY else
         AnimeWorkspacePage.entries.firstOrNull { it.discovery == state.discoveryTab } ?: AnimeWorkspacePage.HOME
     val pane = when {
@@ -753,6 +761,38 @@ private fun AnimeWorkspaceContent(
             AnimeWorkspaceDestination.CALENDAR -> selectBroadcast()
             AnimeWorkspaceDestination.SEASON -> selectDiscovery(AnimeDiscoveryTab.SEASON)
             AnimeWorkspaceDestination.RANKING -> selectDiscovery(AnimeDiscoveryTab.RANKING)
+        }
+    }
+
+    // A Home tile is an explicit resume, not a second player or a detail link. Wait for the
+    // destination reset above: otherwise it can close the newly resumed work.
+    val homeResumeReady = rootActive && !searchExpanded &&
+        requestedDestination == AnimeWorkspaceDestination.HOME && displayedDestination == AnimeWorkspaceDestination.HOME &&
+        navigationRequest != 0 && navigationRequest == consumedNavigationRequest &&
+        searchRequest == consumedSearchRequest && backRequest == consumedBackRequest
+    val homeContext = LocalMangaContext.current
+    val consumeHomeResume by rememberUpdatedState(onHomeResumeConsumed)
+    LaunchedEffect(controller, homeContext, navigationRequest, homeResumeId, homeResumeReady) {
+        val subjectId = homeResumeId?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
+        if (!homeResumeReady || handledHomeResumeRequest == navigationRequest) return@LaunchedEffect
+        handledHomeResumeRequest = navigationRequest
+        consumeHomeResume()
+        val live = controller.state.value
+        val phase = controller.playbackPhase.value
+        if (live.detail != null || live.detailLoading || live.detailError != null || live.resolving ||
+            live.playbackTarget != null || phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED) return@LaunchedEffect
+
+        // Re-read the same loaded library used by the controller, not the Home card's old checkpoint.
+        val library = AnimeLibraryStore.get(homeContext).loadedReadableSnapshot()
+        val entry = library?.entries?.get(subjectId)
+        val progress = entry?.resume
+        if (library != null && entry != null && progress != null && entry.subject.id == subjectId &&
+            progress.belongsToWatchHistory(subjectId) && progress.updatedAt > (library.clearedHistoryAt[subjectId] ?: -1L) &&
+            progress.updatedAt > (library.dismissedResume[subjectId] ?: -1L)) {
+            resume(entry)
+        } else {
+            selectLibrary(history = true)
+            PlatformNotices.show("上次观看记录暂不可用，已打开观看历史。")
         }
     }
 

@@ -176,6 +176,20 @@ private enum class DownloadFilter(val label: String) {
         ACTIVE -> !saved
         SAVED -> saved
     }
+
+    fun completedCondition(): Boolean? = when (this) {
+        ALL -> null
+        ACTIVE -> false
+        SAVED -> true
+    }
+}
+
+private data class DownloadDeletionRequest(
+    val targets: List<DownloadEntry>,
+    val visibleFilter: DownloadFilter? = null,
+    val completedOnly: Boolean = false,
+) {
+    fun completedCondition(): Boolean? = if (completedOnly) true else visibleFilter?.completedCondition()
 }
 
 /** A desktop inspection is of one visible download, not a work, chapter name or reusable row ID. */
@@ -255,9 +269,14 @@ fun DownloadsScreen(
     var desktopInspection by remember(desktopScope) { mutableStateOf<DesktopDownloadInspection?>(null) }
     var desktopQualityReturn by remember(desktopScope) { mutableStateOf<DesktopDownloadInspection?>(null) }
     var removingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var pendingDeletion by remember { mutableStateOf<List<DownloadEntry>?>(null) }
+    var pendingDeletion by remember(store, adultProfile, includedSourceIds, excludedSourceIds) {
+        mutableStateOf<DownloadDeletionRequest?>(null)
+    }
     var managing by rememberSaveable { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // Retain the identity the user selected, not a reusable chapter row ID.
+    var selectedTasks by remember(store, adultProfile, includedSourceIds, excludedSourceIds) {
+        mutableStateOf<Map<String, DownloadEntry>>(emptyMap())
+    }
     var expandedBooks by rememberSaveable { mutableStateOf(listOf<String>()) }
     var showImportSources by remember { mutableStateOf(false) }
     var showQueueActions by remember { mutableStateOf(false) }
@@ -305,8 +324,30 @@ fun DownloadsScreen(
         preparations.filter { sourceIncluded(it.manga.sourceId) }
     }
     val manageableEntries = remember(visibleEntries, removingIds) { visibleEntries.filterNot { it.id in removingIds } }
-    val selectedEntries = remember(manageableEntries, selectedIds) { manageableEntries.filter { it.id in selectedIds } }
+    fun matchesSelection(expected: DownloadEntry, current: DownloadEntry): Boolean =
+        sameDownloadTask(expected, current) && expected.manga.sourceId == current.manga.sourceId &&
+            expected.progress.generation == current.progress.generation
+
+    val selectedEntries = remember(manageableEntries, selectedTasks, filter) {
+        manageableEntries.filter { current ->
+            selectedTasks[current.id]?.let { matchesSelection(it, current) } == true &&
+                filter.includes(current.status == DownloadStatus.COMPLETED)
+        }
+    }
+    val selectedIds = remember(selectedEntries) { selectedEntries.mapTo(mutableSetOf(), DownloadEntry::id) }
+    fun selectTasks(entries: List<DownloadEntry>) { selectedTasks = entries.associateBy(DownloadEntry::id) }
     val entriesById = remember(visibleEntries) { visibleEntries.associateBy(DownloadEntry::id) }
+    fun resolveDeletion(request: DownloadDeletionRequest): List<DownloadEntry> {
+        if (!active || request.visibleFilter?.let { it != filter } == true) return emptyList()
+        val completed = request.completedCondition()
+        val live = store.entries.value.associateBy(DownloadEntry::id)
+        return request.targets.mapNotNull { expected ->
+            live[expected.id]?.takeIf {
+                matchesSelection(expected, it) && sourceIncluded(it.manga.sourceId) && it.id !in removingIds &&
+                    (completed == null || (it.status == DownloadStatus.COMPLETED) == completed)
+            }
+        }
+    }
     val historyById = remember(history, includedSourceIds, excludedSourceIds) {
         history.filter { sourceIncluded(it.manga.sourceId) }.associateBy { it.manga.id }
     }
@@ -348,7 +389,11 @@ fun DownloadsScreen(
     }
 
     fun selectFilter(next: DownloadFilter) {
-        if (filter != next && desktop) clearDesktopInspection()
+        if (filter == next) return
+        if (desktop) clearDesktopInspection()
+        // Bulk actions belong to the visible filter, regardless of which UI opened it.
+        selectedTasks = emptyMap()
+        pendingDeletion = null
         filter = next
     }
 
@@ -420,6 +465,8 @@ fun DownloadsScreen(
         filterMenuExpanded = false
         showNetworkSettings = false
         showImportSources = false
+        // A confirmation from a hidden page must be explicitly opened again.
+        if (!active) pendingDeletion = null
         // An exiting menu cannot open a new window after its owning page/scope changes.
         pendingNetworkSettings = false
         pendingEnhancement = false
@@ -523,7 +570,7 @@ fun DownloadsScreen(
         )
     }
 
-    BackHandler(enabled = managing) { managing = false; selectedIds = emptySet() }
+    BackHandler(enabled = managing) { managing = false; selectedTasks = emptyMap() }
 
     val archivePicker = rememberOpenDocumentPicker() { uri ->
         uri?.let {
@@ -595,13 +642,24 @@ fun DownloadsScreen(
     }
 
     fun toggleSelection(targets: List<DownloadEntry>) {
-        val ids = targets.map(DownloadEntry::id).filter { it in entriesById }.toSet()
-        if (ids.isEmpty()) return
-        selectedIds = if (ids.all { it in selectedIds }) selectedIds - ids else selectedIds + ids
+        if (!active) return
+        val allowed = targets.mapNotNull { expected ->
+            entriesById[expected.id]?.takeIf { current ->
+                matchesSelection(expected, current) && filter.includes(current.status == DownloadStatus.COMPLETED)
+            }
+        }.associateBy(DownloadEntry::id)
+        if (allowed.isEmpty()) return
+        val current = selectedEntries.associateBy(DownloadEntry::id)
+        val next = if (allowed.keys.all { it in selectedIds }) current - allowed.keys else current + allowed
+        if (next == current) return
+        selectedTasks = next
+        haptics.perform(dev.mangaflow.ui.motion.FeelEvent.Selection)
     }
 
-    fun removeWithUndo(targets: List<DownloadEntry>) {
-        val ids = targets.map(DownloadEntry::id).filter { it in entriesById }.toSet() - removingIds
+    fun removeWithUndo(targets: List<DownloadEntry>, completed: Boolean? = null) {
+        if (!active) return
+        val admitted = targets.distinctBy(DownloadEntry::id).filter { it.id in entriesById && it.id !in removingIds }
+        val ids = admitted.mapTo(mutableSetOf(), DownloadEntry::id)
         if (ids.isEmpty()) return
         removingIds = removingIds + ids
         snackbar.currentSnackbarData?.dismiss()
@@ -615,8 +673,8 @@ fun DownloadsScreen(
             } finally {
                 // Page navigation commits an already requested removal; undo never recreates deleted files.
                 if (!undone) withContext(NonCancellable) {
-                    ids.forEach { id ->
-                        try { store.remove(id) }
+                    admitted.forEach { task ->
+                        try { if (!store.removeIfSameTask(task, completed)) failed++ }
                         catch (_: Exception) { failed++ }
                     }
                 }
@@ -641,10 +699,10 @@ fun DownloadsScreen(
                             onClick = { enhanceChapters(selectedEntries) }, modifier = Modifier.size(44.dp), tooltip = "增强选中的已下载章节") {
                             Icon(Icons.Outlined.AutoAwesome, "增强选中的已下载章节", Modifier.size(20.dp), tint = secondary)
                         }
-                        MotionIconButton(enabled = selectedEntries.isNotEmpty(), onClick = { pendingDeletion = selectedEntries },
+                        MotionIconButton(enabled = selectedEntries.isNotEmpty(), onClick = { pendingDeletion = DownloadDeletionRequest(selectedEntries, visibleFilter = filter) },
                             modifier = Modifier.size(44.dp)) { Icon(Icons.Outlined.DeleteOutline, "删除选中的 ${selectedEntries.size} 话", Modifier.size(20.dp),
                                 tint = if (selectedEntries.isNotEmpty()) colors.error else secondary.copy(alpha = .4f)) }
-                        MotionIconButton(onClick = { managing = false; selectedIds = emptySet() }, modifier = Modifier.size(44.dp)) {
+                        MotionIconButton(onClick = { managing = false; selectedTasks = emptyMap() }, modifier = Modifier.size(44.dp)) {
                             Icon(Icons.Outlined.Close, "退出管理", Modifier.size(20.dp), tint = secondary)
                         }
                     } else {
@@ -699,7 +757,7 @@ fun DownloadsScreen(
                                     enhanceChapters(completedEntries)
                                 }
                                 CompactMenuAction(Icons.Outlined.Inventory2, "管理下载", enabled = manageableEntries.isNotEmpty()) {
-                                    showQueueActions = false; managing = true; selectedIds = emptySet()
+                                    showQueueActions = false; managing = true; selectedTasks = emptyMap()
                                 }
                                 if (activeEntries.isNotEmpty()) CompactMenuAction(Icons.Outlined.Pause, "全部暂停") {
                                     showQueueActions = false; dispatchQueue(QueueCommand.PAUSE, activeEntries)
@@ -714,7 +772,7 @@ fun DownloadsScreen(
                                     HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                                         color = foreground.copy(alpha = .07f))
                                     CompactMenuAction(Icons.Outlined.DeleteOutline, "清理已下载", destructive = true) {
-                                        showQueueActions = false; pendingDeletion = completedEntries
+                                        showQueueActions = false; pendingDeletion = DownloadDeletionRequest(completedEntries, completedOnly = true)
                                     }
                                 }
                             }
@@ -734,11 +792,11 @@ fun DownloadsScreen(
             }
             if (currentEntries.isEmpty()) false else {
                 managing = true
-                selectedIds = currentEntries.map(DownloadEntry::id).toSet()
+                selectTasks(currentEntries)
                 true
             }
         } else if (managing && event.key == Key.Delete && selectedEntries.isNotEmpty()) {
-            pendingDeletion = selectedEntries
+            pendingDeletion = DownloadDeletionRequest(selectedEntries, visibleFilter = filter)
             true
         } else false
     }.background(if (LocalWallpaperActive.current) Color.Transparent else MaterialTheme.colorScheme.background)) {
@@ -897,8 +955,8 @@ fun DownloadsScreen(
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                     fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
                                 Box(placement) {
-                                    SwipeToRemove(enabled = !managing && !desktop,
-                                        label = "删除这部作品的 ${chapters.size} 话下载", onRemove = { removeWithUndo(chapters) }) {
+                                    SwipeToRemove(enabled = active && pageFilter == filter && !managing && !desktop,
+                                        label = "删除这部作品的 ${chapters.size} 话下载", onRemove = { removeWithUndo(chapters, pageFilter.completedCondition()) }) {
                                         DownloadBookRow(chapters, repository, expanded, managing,
                                             selected = chapters.all { it.id in selectedIds }, refreshingIds = refreshingIds,
                                             onRead = {
@@ -909,7 +967,7 @@ fun DownloadsScreen(
                                                 onRead(target)
                                             },
                                             onSelect = { toggleSelection(chapters) },
-                                            onManage = { if (managing) toggleSelection(chapters) else { managing = true; selectedIds = chapters.map(DownloadEntry::id).toSet() } },
+                                            onManage = { if (managing) toggleSelection(chapters) else { managing = true; selectTasks(chapters) } },
                                             onExpand = {
                                                 if (desktopSplit) {
                                                     if (active && currentDesktopScope === desktopScope && pageFilter == filter) {
@@ -921,7 +979,7 @@ fun DownloadsScreen(
                                             onPause = { group -> dispatchQueue(QueueCommand.PAUSE, group) },
                                             onRetry = { group -> retrySelection(group) },
                                             onDetails = onDetails?.let { open -> { open(chapters.first().manga) } },
-                                            onRemove = { pendingDeletion = chapters }, inspectMode = desktopSplit,
+                                            onRemove = { pendingDeletion = DownloadDeletionRequest(chapters, visibleFilter = pageFilter) }, inspectMode = desktopSplit,
                                             active = active && pageFilter == filter,
                                             onInspect = { inspectDownload(it, pageFilter, selectWork = desktopSplit) },
                                             enhancementTasks = enhancementTasks)
@@ -940,14 +998,14 @@ fun DownloadsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     row.forEach { entry -> key(entry.id, entry.createdAt) {
                                         Box(Modifier.weight(1f)) {
-                                            SwipeToRemove(enabled = !managing && !desktop, label = "删除 ${entry.chapter.title} 下载",
-                                                onRemove = { removeWithUndo(listOf(entry)) }) {
+                                            SwipeToRemove(enabled = active && pageFilter == filter && !managing && !desktop, label = "删除 ${entry.chapter.title} 下载",
+                                                onRemove = { removeWithUndo(listOf(entry), pageFilter.completedCondition()) }) {
                                                 DownloadChapterRow(entry, managing, entry.id in selectedIds, refreshingIds,
                                                     onRead = { onRead(entry) }, onSelect = { toggleSelection(listOf(entry)) },
                                                     onManage = { if (managing) toggleSelection(listOf(entry)) else {
-                                                        managing = true; selectedIds = setOf(entry.id) } },
+                                                        managing = true; selectTasks(listOf(entry)) } },
                                                     onPause = { dispatchQueue(QueueCommand.PAUSE, listOf(it)) }, onRetry = { retrySelection(listOf(it)) },
-                                                    onRemove = { pendingDeletion = listOf(entry) },
+                                                    onRemove = { pendingDeletion = DownloadDeletionRequest(listOf(entry), visibleFilter = pageFilter) },
                                                     active = active && pageFilter == filter,
                                                     onInspect = { inspectDownload(it, pageFilter, selectWork = false) },
                                                     enhancementTasks = enhancementTasks)
@@ -981,8 +1039,8 @@ fun DownloadsScreen(
                     bottomPadding = 32.dp + bottomInset,
                     modifier = Modifier.weight(1f).fillMaxSize(),
                     onRead = onRead, onSelect = { toggleSelection(listOf(it)) },
-                    onManage = { managing = true; selectedIds = setOf(it.id) },
-                    onRemove = { pendingDeletion = listOf(it) },
+                    onManage = { managing = true; selectTasks(listOf(it)) },
+                    onRemove = { pendingDeletion = DownloadDeletionRequest(listOf(it), visibleFilter = paneFilter) },
                     onPause = { dispatchQueue(QueueCommand.PAUSE, listOf(it)) }, onRetry = { retrySelection(listOf(it)) },
                     onFindFocus = { chapterFieldFocused = it },
                     active = active, onInspect = { entry ->
@@ -1004,13 +1062,13 @@ fun DownloadsScreen(
                 .onSizeChanged { headerHeightPx = it.height },
                 navigation = navigation, minimumToolsWidth = 840.dp, horizontalInset = if (desktopSplit) 24.dp else contentInset) {
                 MotionTabs(filter.ordinal, DownloadFilter.entries.map { it.label }, { index ->
-                    selectFilter(DownloadFilter.entries[index]); selectedIds = emptySet()
+                    selectFilter(DownloadFilter.entries[index])
                 }, modifier = if (stackedTools) Modifier.width(360.dp * density.fontScale.coerceAtLeast(1f))
                     else Modifier.widthIn(max = 420.dp).weight(1f, fill = false),
                     treatment = MotionTabTreatment.Soft, controlHeight = 36.dp)
                 if (!stackedTools) Spacer(Modifier.weight(1f))
                 if (!managing) TextButton(enabled = manageableEntries.isNotEmpty(),
-                    onClick = { managing = true; selectedIds = emptySet() }) { Text("选择") }
+                    onClick = { managing = true; selectedTasks = emptyMap() }) { Text("选择") }
                 queueActions()
             }
         } else Column(Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
@@ -1039,7 +1097,6 @@ fun DownloadsScreen(
             onSelect = { index ->
                 filterMenuExpanded = false
                 selectFilter(DownloadFilter.entries[index])
-                selectedIds = emptySet()
             })
         Column(Modifier.align(Alignment.BottomCenter).padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp + bottomInset),
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1063,9 +1120,9 @@ fun DownloadsScreen(
         repository = repository as? dev.mangaflow.data.UnifiedMangaRepository,
         initialScene = NetworkDownloadScene.CATEGORIES)
 
-    pendingDeletion?.let { pendingTargets ->
-        val targets = pendingTargets.mapNotNull { entriesById[it.id] }
-        if (targets.isNotEmpty()) AlertDialog(onDismissRequest = { pendingDeletion = null }, shape = RoundedCornerShape(22.dp),
+    pendingDeletion?.let { request ->
+        val targets = request.targets
+        if (active && targets.isNotEmpty()) AlertDialog(onDismissRequest = { pendingDeletion = null }, shape = RoundedCornerShape(22.dp),
             containerColor = colors.surface,
             title = { Text("删除 ${targets.size} 话下载？", style = MaterialTheme.typography.titleMedium) },
             text = {
@@ -1076,10 +1133,15 @@ fun DownloadsScreen(
             },
             confirmButton = {
                 DownloadTextAction(onClick = {
+                    val liveTargets = resolveDeletion(request)
                     pendingDeletion = null
-                    managing = false
-                    selectedIds = emptySet()
-                    removeWithUndo(targets)
+                    if (liveTargets.size != targets.size) {
+                        scope.launch { snackbar.showSnackbar("下载任务已变化，请重新选择") }
+                    } else {
+                        managing = false
+                        selectedTasks = emptyMap()
+                        removeWithUndo(liveTargets, request.completedCondition())
+                    }
                 }) { Text("删除", color = colors.error) }
             }, dismissButton = { DownloadTextAction(onClick = { pendingDeletion = null }) { Text("取消", color = secondary) } })
     }

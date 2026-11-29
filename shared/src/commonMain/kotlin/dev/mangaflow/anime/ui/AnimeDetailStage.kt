@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -114,48 +115,61 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 /** The provider can supply a poster or a landscape image. Keep faces clear of the controls in either case. */
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
-    backdrop: HazeState, topInset: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
+    backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, onSummary: () -> Unit) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
     val context = LocalMangaContext.current
-    // The same decoded artwork serves the whole range of wide-window sizes.
-    val request = remember(context, source, url) {
+    // One bounded request per height regime; never decode as the collapsing header animates.
+    val request = remember(context, source, url, compact) {
         if (url.isBlank()) null else ImageRequest.Builder(imagePlatformContext(context))
-            .animeArtwork(url, source).softwareBitmap().size(1600, 1080).crossfade(false).build()
+            .animeArtwork(url, source).softwareBitmap().size(if (compact) 1120 else 1600, if (compact) 720 else 1080)
+            .crossfade(false).build()
     }
     val painter = key(source, url) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
     val imageState by painter.state.collectAsState()
     val image = (imageState as? AsyncImagePainter.State.Success)?.result?.image
-    val landscape = image != null && image.width > 0 && image.height > 0 && image.width >= image.height * 1.16f
-    val hasArt = url.isNotBlank() && imageState !is AsyncImagePainter.State.Error
+    val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
+    val landscape = aspect != null && aspect >= 1.18f
+    val expectsArtwork = url.isNotBlank() && imageState !is AsyncImagePainter.State.Error
     val hue = rememberAnimePosterTint(url, source, image)
     val accessibility = LocalGlassAccessibilitySettings.current
     val colors = MaterialTheme.colorScheme
     val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
-    val paper = if (opaque || hue == null) colors.surface else lerp(colors.surface, hue, .10f)
+    val paper = if (opaque || hue == null) colors.surface else lerp(colors.surface, hue, .14f)
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
     val alternate = listOf(subject.originalTitle, metadata?.originalTitle.orEmpty(), metadata?.title.orEmpty())
         .firstOrNull { it.isNotBlank() && it != subject.title }
     val summary = subject.description.ifBlank { metadata?.description.orEmpty() }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    Box(Modifier.fillMaxWidth().clipToBounds().then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
+    Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
+        .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(paper)) {
-            if (hasArt) {
-                val artWidth = if (landscape && !opaque) .64f else .46f
-                Box(Modifier.align(Alignment.CenterEnd).fillMaxWidth(artWidth).fillMaxHeight().clipToBounds()
-                    .drawWithCache {
+            if (expectsArtwork) {
+                BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
+                    .fillMaxWidth(if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
+                    val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+                    val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
+                    // A sideways image only bleeds when its original proportions fit the actual art region.
+                    // Otherwise it stays on its own side of the text, entirely visible.
+                    val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
+                        .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
+                        .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
+                    Box(artSlot, contentAlignment = Alignment.Center) {
+                        if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
+                        Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
+                            alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
+                            contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
+                    }
+                    if (bleed) Box(Modifier.matchParentSize().drawWithCache {
                         val rtl = layoutDirection == LayoutDirection.Rtl
-                        val dissolve = if (opaque || !landscape) null else Brush.horizontalGradient(
-                            0f to paper, .26f to paper.copy(alpha = .9f), .43f to paper.copy(alpha = .22f),
-                            .53f to paper.copy(alpha = 0f),
+                        val protection = Brush.horizontalGradient(
+                            0f to paper, .38f to paper, .52f to paper.copy(alpha = .46f),
+                            .72f to paper.copy(alpha = 0f),
                             startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
-                        onDrawWithContent { drawContent(); if (dissolve != null) drawRect(dissolve) }
-                    }) {
-                    Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                        alignment = if (landscape) BiasAlignment(0f, -.30f) else Alignment.Center,
-                        contentScale = if (landscape) ContentScale.Crop else ContentScale.Fit)
+                        onDrawBehind { drawRect(protection) }
+                    })
                 }
             }
             if (!opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -164,7 +178,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                     onDrawBehind { drawRect(edge) }
                 })
         }
-        Column(Modifier.fillMaxWidth(if (hasArt) .54f else .82f)
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (expectsArtwork) .54f else .82f)
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
                 top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
@@ -176,7 +190,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (facts.isNotEmpty()) Text(facts, color = colors.onSurfaceVariant,
+                if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active && !collapsed, Modifier.weight(1f, fill = false))

@@ -294,7 +294,7 @@ internal fun EnhancementFrameOptions(policy: EnhancementPolicy, onChange: (Enhan
     EnhancementChoices(FrameQuality.entries, policy.frameQuality, label = { it.label },
         onSelect = { onChange(policy.copy(frameQuality = it)) }, description = "插帧质量", columns = 4)
     EnhancementQuiet(if (platformKind == PlatformKind.DESKTOP)
-        "轻量档使用 RIFE v4.22 Lite，支持 720p 以内与最高 2× 帧率。均衡档使用完整模型。"
+        "轻量档使用 RIFE v4.22 Lite，最高为源帧率的 2×。NVIDIA 硬解路径支持 1080p，DirectML 路径支持 720p。均衡档使用完整模型。"
         else "只有均衡档可开启实时补帧；其他档位用于兼容的离线处理。")
     Spacer(Modifier.height(12.dp))
     EnhancementValue("切镜保护", "始终启用")

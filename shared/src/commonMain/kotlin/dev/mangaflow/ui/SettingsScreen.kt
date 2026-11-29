@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import dev.mangaflow.data.Manga
+
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.AnimeController
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -135,6 +137,10 @@ import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.stateDescription
@@ -215,6 +221,7 @@ fun SettingsScreen(
     onOpenMangaTracking: (() -> Unit)? = null,
     lanReadingConflictCount: Int = 0,
     desktopFindRequest: Int = 0,
+    appearancePreview: Manga? = null,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     if (!libraryReady) {
@@ -244,17 +251,16 @@ fun SettingsScreen(
     val foreground = colors.onSurface
     val secondary = colors.onSurfaceVariant
     val desktop = platformKind == PlatformKind.DESKTOP
-    val appearanceManga = if (desktop) remember(libraryStore) {
-        kotlinx.coroutines.flow.combine(libraryStore.history, libraryStore.favorites) { history, favorites ->
-            history.firstOrNull { it.manga.coverUrl.isNotBlank() }?.manga
-                ?: favorites.firstOrNull { it.coverUrl.isNotBlank() }
-        }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = null).value else null
+    // The root resolves the profile before supplying a real preview work.
+    val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
-    val settingsFocus = androidx.compose.ui.platform.LocalFocusManager.current
     val settingsScroll = rememberLazyListState()
+    var displayedCategory by rememberSaveable { mutableStateOf(settingsCategory) }
     LaunchedEffect(settingsCategory, desktop) {
-        if (desktop) { settingsFocus.clearFocus(); settingsScroll.scrollToItem(0) }
+        if (desktop && displayedCategory != settingsCategory) {
+            settingsScroll.scrollToItem(0)
+            displayedCategory = settingsCategory
+        }
     }
     val cacheScope = rememberCoroutineScope()
     var showStorage by remember { mutableStateOf(false) }
@@ -291,6 +297,11 @@ fun SettingsScreen(
     var showNetworkDownloads by remember { mutableStateOf(false) }
     var showExperience by remember { mutableStateOf(false) }
     val foundHeader = remember { BringIntoViewRequester() }
+    val foundHeaderFocus = remember { FocusRequester() }
+    val inputMode = LocalInputModeManager.current
+    val focusableSearchHeaders = remember {
+        setOf("mode", "page-turn", "paper", "fonts", "wallpaper", "backup")
+    }
     var foundSetting by remember { mutableStateOf<String?>(null) }
     var findRequest by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     var lastFindArrival by remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -302,7 +313,9 @@ fun SettingsScreen(
         findRequest++
     }
     fun searchTarget(key: String): Modifier = if (desktop && key == foundSetting) {
-        Modifier.bringIntoViewRequester(foundHeader).drawBehind {
+        Modifier.bringIntoViewRequester(foundHeader)
+            .then(if (key in focusableSearchHeaders) Modifier.focusRequester(foundHeaderFocus) else Modifier)
+            .drawBehind {
             val amount = arrival.value
             if (amount > 0f) {
                 drawRoundRect(colors.primary.copy(alpha = .10f * amount), cornerRadius = CornerRadius(8.dp.toPx()))
@@ -313,12 +326,16 @@ fun SettingsScreen(
             }
         }
     } else Modifier
-    LaunchedEffect(findRequest, foundSetting, screenActive, motion) {
+    LaunchedEffect(findRequest, foundSetting, settingsCategory, screenActive, motion) {
         arrival.snapTo(0f)
         if (!desktop || !screenActive || foundSetting == null || findRequest <= lastFindArrival) return@LaunchedEffect
-        lastFindArrival = findRequest
         androidx.compose.runtime.withFrameNanos { }
         foundHeader.bringIntoView()
+        lastFindArrival = findRequest
+        if (foundSetting?.let { it in focusableSearchHeaders } == true && inputMode.inputMode == InputMode.Keyboard) {
+            // The actual disclosure control can own focus, not its scroll wrapper.
+            runCatching { foundHeaderFocus.requestFocus() }
+        }
         arrival.snapTo(1f)
         kotlinx.coroutines.delay(650)
         if (motion) arrival.animateTo(0f, tween(MangaMotion.Enter, easing = MangaMotion.ExitEasing))
@@ -729,16 +746,12 @@ fun SettingsScreen(
                             }
                             update.release?.let { release ->
                                 if (release.notes.isNotBlank()) {
-                                    if (desktop) SettingsDisclosure("更新说明", release.versionName, Icons.Outlined.Info,
+                                    SettingsDisclosure("更新说明", release.versionName, Icons.Outlined.Info,
                                         expandedNotes, { expandedNotes = !expandedNotes }, compact = true) {
                                         androidx.compose.foundation.text.selection.SelectionContainer {
                                             Text(release.notes, style = MaterialTheme.typography.bodyMedium, color = foreground)
                                         }
-                                    } else Text(release.notes,
-                                        modifier = Modifier.padding(start = 32.dp).clickable(role = Role.Button,
-                                            onClickLabel = if (expandedNotes) "收起更新说明" else "展开更新说明") { expandedNotes = !expandedNotes },
-                                        style = MaterialTheme.typography.bodySmall, color = secondary,
-                                        maxLines = if (expandedNotes) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                                 if (update.phase == UpdatePhase.AVAILABLE && release.bytes > 0 && update.downloaded == 0L) {
                                     Text(settingsBytes(release.bytes), style = MaterialTheme.typography.bodySmall,

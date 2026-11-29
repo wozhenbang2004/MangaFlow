@@ -20,6 +20,7 @@ import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
 import dev.mangaflow.anime.player.AnimeEnhancementProtectionCause
+import dev.mangaflow.anime.ui.desktopMotionStatus
 import dev.mangaflow.anime.ui.currentEnhancementProtection
 import dev.mangaflow.anime.ui.currentPictureSubmission
 import dev.mangaflow.enhancement.EnhancementContent
@@ -191,9 +192,9 @@ private fun AnimeEnhancementStatus(
         effect?.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "当前增强不可用 · 原因见处理页"
         effect?.mode == AnimeVideoEnhancementMode.OFF -> if (prepared != null) "增强帧已备，等待复用" else "当前使用原画"
         recentlySubmitting -> "正在提交增强帧"
-        desktop && effect?.phase == AnimeVideoEnhancementPhase.ACTIVE -> "已观测到增强运行"
+        desktop && effect?.phase == AnimeVideoEnhancementPhase.ACTIVE -> "画质增强已生效"
         effect?.phase == AnimeVideoEnhancementPhase.ACTIVE -> if (playing) "等待当前位置的增强帧" else "增强已配置，正等待播放"
-        desktop && effect?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "增强已加载 · 执行待观测"
+        desktop && effect?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "等待确认画质增强输出"
         effect?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "增强已配置 · 等待处理样本"
         else -> "等待增强处理样本"
     }
@@ -221,7 +222,9 @@ private fun AnimeEnhancementStatus(
                     else MaterialTheme.colorScheme.onSurfaceVariant)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stateLabel, style = MaterialTheme.typography.titleSmall)
-                EnhancementQuiet(processingLabel)
+                val motionLabel = playback?.takeIf { desktop && hasSession &&
+                    (it.realtimeMotion != null || protection?.motion == true) }?.desktopMotionStatus()
+                EnhancementQuiet(listOfNotNull(processingLabel, motionLabel).joinToString(" · "))
             }
         }
         MotionTabs(scope, listOf("播放", "处理", "设备"), onSelect = {
@@ -231,18 +234,23 @@ private fun AnimeEnhancementStatus(
             modifier = Modifier.fillMaxWidth(), controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
         when (scope) {
             0 -> {
-                AnimeMetricGrid(listOf(
-                    (if (playback?.preEnhanced == true) "增强文件帧率" else "源视频帧率") to
-                        animeFps(playback?.sourceFps.takeIf { hasSession }),
-                    "所选帧率目标" to animeFps(metrics?.targetFps),
-                    when {
-                        presentedFps != null -> "屏幕呈现" to animeFps(presentedFps)
-                        currentFps != null -> "视频输出" to animeFps(currentFps)
-                        estimatedFps != null || desktop -> "滤镜帧率估计" to animeFps(estimatedFps)
-                        else -> "视频输出" to "—"
-                    },
-                    "前方缓冲" to animeSeconds(playback?.bufferedAheadMs?.takeIf { hasSession && it >= 0 }?.div(1000.0)),
-                ))
+                if (desktop) AnimeMetricGrid(listOf(
+                    "实时输出帧率" to animeFps(currentFps),
+                    "输出分辨率" to (native?.renderedVideoSize?.let { dimensions(it.width, it.height) } ?: "—"),
+                )) else {
+                    AnimeMetricGrid(listOf(
+                        (if (playback?.preEnhanced == true) "增强文件帧率" else "源视频帧率") to
+                            animeFps(playback?.sourceFps.takeIf { hasSession }),
+                        "所选帧率目标" to animeFps(metrics?.targetFps),
+                        when {
+                            presentedFps != null -> "屏幕呈现" to animeFps(presentedFps)
+                            currentFps != null -> "视频输出" to animeFps(currentFps)
+                            estimatedFps != null -> "滤镜帧率估计" to animeFps(estimatedFps)
+                            else -> "视频输出" to "—"
+                        },
+                        "前方缓冲" to animeSeconds(playback?.bufferedAheadMs?.takeIf { hasSession && it >= 0 }?.div(1000.0)),
+                    ))
+                }
                 AnimeMetricRow("$recentWindow · 丢帧", frameMetrics?.recentDroppedFrames?.let { "$it 帧" } ?: "—")
                 frameMetrics?.recentDropPercent?.let {
                     AnimeMetricRow("$recentWindow · 丢帧占比", formatDecimal(it, 1) + "%")
@@ -254,28 +262,18 @@ private fun AnimeEnhancementStatus(
                     !hasSession -> "尚无本集数据。— 表示未采集，不代表数值为零。"
                     !playing -> "播放未在进行，当前帧率与近期丢帧暂停采样。"
                     presentedFps != null -> "屏幕呈现取自播放器实际呈现的帧。"
-                    currentFps != null -> "视频输出为播放器输出回调的实测帧率，不是屏幕刷新率；近期丢帧随时间更新。"
+                    desktop && currentFps != null -> "按渲染器实际输出的画面计数。"
+                    desktop -> "正在采集实时输出。"
+                    currentFps != null -> "按播放器的视频输出回调计数。"
                     estimatedFps != null -> "内核按帧时间戳估算滤镜帧率。当前屏幕呈现帧率未采集。"
                     else -> "正在等待当前采样；未提供的读数保留为空，不以目标帧率代替。"
                 })
                 EnhancementDivider()
-                playback?.displayRefreshHz?.takeIf { hasSession }?.let {
-                    AnimeMetricRow("播放屏幕刷新率", formatDecimal(it, 1) + " Hz")
-                }
-                AnimeMetricRow(if (playback?.preEnhanced == true) "增强文件尺寸" else "视频输入尺寸", inputSize ?: "—")
-                if (desktop) {
-                    val filtered = native?.filterOutputSize?.let { dimensions(it.width, it.height) }
-                    val viewport = playback?.playbackViewportSize?.takeIf { hasSession }?.let { dimensions(it.width, it.height) }
-                    AnimeMetricRow("渲染前尺寸", filtered ?: "未报告")
-                    if (playing && playback?.preEnhanced != true) effect?.shaderScale?.let { scale ->
-                        AnimeMetricRow("画质着色器", when (scale) {
-                            4 -> "4× 双阶段放大"
-                            2 -> "2× 放大"
-                            else -> "1× 修复"
-                        })
+                if (!desktop) {
+                    playback?.displayRefreshHz?.takeIf { hasSession }?.let {
+                        AnimeMetricRow("播放屏幕刷新率", formatDecimal(it, 1) + " Hz")
                     }
-                    AnimeMetricRow("播放视口尺寸", viewport ?: "未测得")
-                    if (hasSession) EnhancementQuiet("渲染前尺寸来自内核交给渲染器的帧。超分在渲染器内处理，随后按视口缩放。视口包含黑边。")
+                    AnimeMetricRow(if (playback?.preEnhanced == true) "增强文件尺寸" else "视频输入尺寸", inputSize ?: "—")
                 }
                 if (playback?.preEnhanced != true && (!desktop || submittedSize != null))
                     AnimeMetricRow("已提交帧尺寸", submittedSize ?: "—")
@@ -283,7 +281,14 @@ private fun AnimeEnhancementStatus(
                     ?.let { enhancementBytes(it) + "/s" } ?: "—")
                 EnhancementDetailToggle(playbackDetails, { playbackDetails = !playbackDetails }, "累计与原生统计")
                 if (playbackDetails) {
-                    AnimeMetricRow("屏幕呈现帧率", animeFps(presentedFps))
+                    if (desktop) {
+                        AnimeMetricRow("原始帧率", animeFps(playback?.sourceFps))
+                        AnimeMetricRow("补帧目标", animeFps(playback?.realtimeMotion?.targetFps ?: metrics?.targetFps))
+                        AnimeMetricRow("视频输入尺寸", inputSize ?: "—")
+                        AnimeMetricRow("渲染前尺寸", native?.filterOutputSize?.let { dimensions(it.width, it.height) } ?: "—")
+                        AnimeMetricRow("前方缓冲", animeSeconds(playback?.bufferedAheadMs?.takeIf { it >= 0 }?.div(1000.0)))
+                        playback?.displayRefreshHz?.let { AnimeMetricRow("屏幕刷新率", formatDecimal(it, 1) + " Hz") }
+                    } else AnimeMetricRow("屏幕呈现帧率", animeFps(presentedFps))
                     AnimeMetricRow("已呈现帧 · 累计", animeCount(playback?.presentedFrames.takeIf { hasSession }))
                     if (playback?.nativeVideoStatistics == null) {
                         AnimeMetricRow("解码/输出缓冲丢弃 · 累计", animeCount(playback?.droppedFrames.takeIf { hasSession }))
@@ -297,7 +302,7 @@ private fun AnimeEnhancementStatus(
                         AnimeMetricRow("输出延迟帧 · 估计", animeCount(native.estimatedDelayedFrames))
                         EnhancementQuiet("来源：mpv 原生属性。输出延迟帧是内核估计。")
                     }
-                    EnhancementQuiet("视频输出按输出帧释放回调计数，不等于屏幕 Present。累计计数可能在定位或重建后重置，不代表当前是否流畅。")
+                    EnhancementQuiet("累计计数可能在定位或重建后重置。")
                 }
                 if (playback?.phase == AnimePlayerPhase.ERROR) playback.error?.takeIf { it.isNotBlank() }
                     ?.let { EnhancementQuiet(it, error = true) }

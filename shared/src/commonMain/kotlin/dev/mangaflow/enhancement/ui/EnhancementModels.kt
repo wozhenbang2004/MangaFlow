@@ -155,6 +155,26 @@ private fun InstallationProgress(progress: EngineProgress?) {
 }
 
 @Composable
+internal fun AnimeQuickPictureModelChoices(inventory: EngineInventory, policy: EnhancementPolicy,
+    enabled: Boolean, onSelect: (String?) -> Unit) {
+    val content = EnhancementContent.ANIME
+    val choices = remember(inventory, policy) {
+        val candidate = policy.copy(tier = policy.tier.takeUnless { it == QualityTier.ORIGINAL } ?: QualityTier.BALANCED,
+            realtimeEnhancementEnabled = true)
+        modelChoices(inventory, content).filter { row ->
+            row.selectionId?.let { enhancementModelSelectionPolicy(content, candidate, inventory, it) } != null
+        }
+    }
+    ModelChoiceRow("使用预设", "", policy.modelId == null, enabled, onClick = { onSelect(null) })
+    choices.forEach { row ->
+        key(row.key) {
+            ModelChoiceRow(row.title, row.scaleLabel, row.selectionId == policy.modelId, enabled,
+                onClick = { onSelect(row.selectionId) })
+        }
+    }
+}
+
+@Composable
 internal fun EnhancementModelList(
     inventory: EngineInventory,
     progress: Map<String, EngineProgress>,
@@ -366,7 +386,7 @@ private fun ModelListTools(title: String, onImport: () -> Unit, onRefresh: () ->
 }
 
 @Composable
-private fun ModelChoiceRow(
+internal fun ModelChoiceRow(
     title: String,
     summary: String,
     selected: Boolean,

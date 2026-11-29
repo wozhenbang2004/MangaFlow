@@ -3,7 +3,7 @@ package dev.mangaflow.anime.player
 /** Recent native observations, independent of the counters retained for diagnostic details. */
 data class AnimePlaybackFrameMetrics(
     val windowDurationMs: Long,
-    /** Wall-clock rate of output-frame release callbacks, not display refresh or physical Present. */
+    /** Wall-clock rate of frames released by the player or published by its renderer. */
     val outputFps: Double? = null,
     val recentDroppedFrames: Long? = null,
     val recentDropPercent: Double? = null,
