@@ -16,6 +16,7 @@
         <package android:name="dev.enginehost" />
         <package android:name="com.winlator" />
         <package android:name="app.gamenative" />
+        <provider android:authorities="dev.enginehost.capabilities" />
         <intent>
             <action android:name="android.intent.action.TRANSLATE" />
         </intent>
@@ -51,6 +52,8 @@
         </activity>
         <activity android:name="dev.mangaflow.update.UpdateInstallActivity" android:exported="false"
             android:launchMode="singleTop" android:excludeFromRecents="true" />
+        <activity android:name="dev.mangaflow.galgame.GalgameWebActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name=".RelayLinkAuthorizationActivity" android:exported="false"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name=".WallpaperImportActivity"

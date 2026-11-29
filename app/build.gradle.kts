@@ -13,7 +13,7 @@ tasks.register<Sync>("stageInferenceAars") {
 android {
     namespace = "dev.mangaflow"
     compileSdk = 37
-    compileSdkMinor = 0
+    compileSdkMinor = 2
     buildToolsVersion = "36.0.0"
     defaultConfig {
         applicationId = "dev.mangaflow"

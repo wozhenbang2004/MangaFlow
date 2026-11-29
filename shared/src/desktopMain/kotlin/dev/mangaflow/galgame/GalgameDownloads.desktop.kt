@@ -155,7 +155,7 @@ private fun galPackageDirectory(context: PlatformContext, create: Boolean): Path
     return resolved
 }
 
-private fun readableGalPackage(context: PlatformContext, file: GalDownloadedFile): Path? = runCatching {
+internal fun readableGalPackage(context: PlatformContext, file: GalDownloadedFile): Path? = runCatching {
     if (!galPlatformAvailable || file.nativeId != null) return null
     val uri = URI(file.location)
     if (uri.scheme != "file" || uri.isOpaque || uri.query != null || uri.fragment != null) return null

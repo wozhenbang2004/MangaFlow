@@ -1,0 +1,33 @@
+package dev.mangaflow.galgame
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import dev.mangaflow.platform.PlatformContext
+
+internal actual val galSaveBackupsAvailable: Boolean = false
+
+@Composable
+internal actual fun rememberGalBackupExportPicker(onResult: (String?) -> Unit): GalBackupExportLauncher =
+    remember(onResult) { GalBackupExportLauncher { onResult(null) } }
+
+@Composable
+internal actual fun rememberGalBackupImportPicker(onResult: (String?) -> Unit): GalBackupExportLauncher =
+    remember(onResult) { GalBackupExportLauncher { onResult(null) } }
+
+internal actual suspend fun prepareGalSaveFolder(context: PlatformContext, game: GalGame, uri: String): String =
+    error("此平台暂不支持 Galgame 存档备份。")
+
+internal actual suspend fun readGalSaveBackups(context: PlatformContext, gameId: String): List<GalSaveBackup> = emptyList()
+
+internal actual suspend fun createGalSaveBackup(context: PlatformContext, game: GalGame): GalSaveBackup =
+    error("此平台暂不支持 Galgame 存档备份。")
+
+internal actual suspend fun restoreGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String): GalSaveBackup? =
+    error("此平台暂不支持 Galgame 存档恢复。")
+
+internal actual suspend fun exportGalSaveBackup(context: PlatformContext, game: GalGame, backupId: String, uri: String) {
+    error("此平台暂不支持 Galgame 存档导出。")
+}
+
+internal actual suspend fun importGalSaveBackup(context: PlatformContext, game: GalGame, uri: String): GalSaveBackup =
+    error("此平台暂不支持 Galgame 存档导入。")

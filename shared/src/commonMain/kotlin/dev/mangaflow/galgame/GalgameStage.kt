@@ -184,6 +184,18 @@ internal fun GalgameStage(
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val current = selected?.takeIf { game -> games.any { it.id == game.id } } ?: games.firstOrNull()
 
+    ObserveGalController(active && !busy && !showSearch) { action ->
+        when (action) {
+            GalControllerAction.BACK -> if (view != GalView.STAGE && view != GalView.DISCOVER) onView(GalView.STAGE) else onNavigate()
+            GalControllerAction.CONFIRM -> current?.let { if (discover) onDetails(it) else onPlay(it) }
+            else -> if (current != null && games.isNotEmpty()) {
+                val from = games.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+                val step = if (action == GalControllerAction.LEFT || action == GalControllerAction.UP) -1 else 1
+                onSelect(games[(from + step).coerceIn(games.indices)].id)
+            }
+        }
+    }
+
     BoxWithConstraints(modifier.fillMaxSize().background(GalNight).motionInputGate(active)) {
         val wideStage = maxWidth >= 660.dp || maxWidth > maxHeight * 1.18f
         val short = maxHeight < 430.dp

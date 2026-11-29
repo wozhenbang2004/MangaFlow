@@ -113,7 +113,7 @@ kotlin {
     android {
         namespace = "dev.mangaflow.shared"
         compileSdk {
-            version = release(37) { minorApiLevel = 0 }
+            version = release(37) { minorApiLevel = 2 }
         }
         buildToolsVersion = "36.0.0"
         minSdk = 26
@@ -178,6 +178,10 @@ kotlin {
             api("org.jetbrains.compose.material3:material3:1.9.0")
         }
         androidMain.dependencies {
+            implementation("net.lingala.zip4j:zip4j:2.11.5")
+            implementation("org.apache.commons:commons-compress:1.28.0")
+            implementation("org.tukaani:xz:1.10")
+            implementation("me.zhanghai.android.libarchive:library:1.1.7")
             listOf("exoplayer", "exoplayer-hls", "exoplayer-dash", "datasource-okhttp",
                 "database", "session", "ui", "ui-compose", "effect", "transformer").forEach { module ->
                 implementation("androidx.media3:media3-$module:$media3Version")
@@ -212,6 +216,9 @@ kotlin {
             implementation(files(optionalOnnxApi.flatMap { it.archiveFile }))
         }
         desktopMain.dependencies {
+            implementation("net.lingala.zip4j:zip4j:2.11.5")
+            implementation("org.apache.commons:commons-compress:1.28.0")
+            implementation("org.tukaani:xz:1.10")
             implementation("com.github.oshi:oshi-core:6.12.0")
             implementation("net.java.dev.jna:jna-platform:5.18.1")
             val cudaAdapter = providers.gradleProperty("mangaWindowsCudaMpvDesktop").orNull

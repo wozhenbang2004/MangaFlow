@@ -34,6 +34,7 @@ internal data class GalDirectDownload(
     val platform: GalDownloadPlatform,
     val sha256: String? = null,
     val keyHint: String? = null,
+    val archivePassword: String? = null,
 ) {
     val key: String get() = keyHint ?: url.substringBefore('?')
     val availableHere: Boolean get() = when (platform) {
@@ -52,13 +53,28 @@ internal data class GalDirectDownload(
 
 internal data class GalDownloadedFile(val location: String, val fileName: String, val nativeId: Long? = null)
 
-internal enum class GalDownloadPhase { WAITING, TRANSFERRING, READY, FAILED }
+internal val GalDownloadedFile.isArchive: Boolean
+    get() = fileName.substringAfterLast('.', "").lowercase() in setOf("zip", "7z", "rar")
+
+internal data class GalPreparedPackage(val folder: GalFolder, val installedRoot: String)
+
+internal expect suspend fun prepareGalDownloadedArchive(
+    context: PlatformContext,
+    file: GalDownloadedFile,
+    password: String?,
+    onProgress: (Long) -> Unit,
+): GalPreparedPackage
+
+internal expect suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String)
+
+internal enum class GalDownloadPhase { WAITING, TRANSFERRING, PREPARING, READY, FAILED }
 internal data class GalDownloadState(
     val phase: GalDownloadPhase,
     val received: Long = 0,
     val total: Long? = null,
     val file: GalDownloadedFile? = null,
     val message: String? = null,
+    val installedGameId: String? = null,
 )
 
 internal expect suspend fun downloadGalPackage(
@@ -77,6 +93,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val disk = Mutex()
     private val permits = Semaphore(2)
+    private val preparation = Semaphore(1)
     private val jobs = mutableMapOf<String, Job>()
     private var restored = false
 
@@ -95,32 +112,52 @@ internal class GalDownloadCenter(context: PlatformContext) {
             val file = GalDownloadedFile(row.optString("location"), row.optString("name"),
                 row.optLong("nativeId").takeIf { it > 0 })
             if (file.location.isNotBlank() && galDownloadedFileAvailable(application, file)) {
-                valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file)
+                valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file,
+                    installedGameId = row.optString("game").takeIf(String::isNotBlank))
             }
         }
         states = valid + states
         restored = true
     }
 
-    fun start(item: GalDirectDownload, onFinished: suspend () -> Unit) {
+    fun start(item: GalDirectDownload, onFinished: suspend () -> Unit) =
+        enqueue(item, null, onFinished)
+
+    fun startGame(item: GalDirectDownload, register: suspend (GalPreparedPackage) -> String) =
+        enqueue(item, register, {})
+
+    private fun enqueue(
+        item: GalDirectDownload,
+        register: (suspend (GalPreparedPackage) -> String)?,
+        onFinished: suspend () -> Unit,
+    ) {
         val key = item.key
         if (!item.isUsable() || jobs[key]?.isActive == true) return
+        val existing = states[key]
+        if (existing?.file != null) {
+            if (register != null && existing.file.isArchive && existing.installedGameId == null) {
+                prepare(key, item.archivePassword, register)
+            }
+            return
+        }
         set(key, GalDownloadState(GalDownloadPhase.WAITING))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 restore()
-                permits.withPermit {
+                val file = permits.withPermit {
                     set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING))
-                    val file = downloadGalPackage(application, item) { received, total ->
+                    downloadGalPackage(application, item) { received, total ->
                         withContext(Dispatchers.Main.immediate) {
                             set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING, received, total))
                         }
                     }
-                    set(key, GalDownloadState(GalDownloadPhase.READY, file = file))
-                    try { storeReceipts() } finally { onFinished() }
                 }
+                set(key, GalDownloadState(GalDownloadPhase.READY, file = file))
+                storeReceipts()
+                if (register != null && file.isArchive) unpack(key, file, item.archivePassword, register)
+                onFinished()
             } catch (cancelled: CancellationException) {
-                states = states - key
+                if (states[key]?.file == null) states = states - key
                 throw cancelled
             } catch (failure: Exception) {
                 if (states[key]?.phase != GalDownloadPhase.READY) set(key, GalDownloadState(GalDownloadPhase.FAILED,
@@ -131,6 +168,61 @@ internal class GalDownloadCenter(context: PlatformContext) {
         }
         jobs[key] = job
         job.start()
+    }
+
+    fun prepare(key: String, password: String?, register: suspend (GalPreparedPackage) -> String) {
+        val state = states[key] ?: return
+        val file = state.file?.takeIf(GalDownloadedFile::isArchive) ?: return
+        if (state.phase != GalDownloadPhase.READY || jobs[key]?.isActive == true) return
+        set(key, state.copy(phase = GalDownloadPhase.PREPARING, message = null))
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                unpack(key, file, password, register)
+            } finally {
+                jobs.remove(key)
+            }
+        }
+        jobs[key] = job
+        job.start()
+    }
+
+    private suspend fun unpack(
+        key: String,
+        file: GalDownloadedFile,
+        password: String?,
+        register: suspend (GalPreparedPackage) -> String,
+    ) {
+        var retainedId: String? = states[key]?.installedGameId
+        var registered = false
+        var prepared: GalPreparedPackage? = null
+        set(key, GalDownloadState(GalDownloadPhase.PREPARING, file = file))
+        try {
+            preparation.withPermit {
+                prepared = prepareGalDownloadedArchive(application, file, password?.takeIf(String::isNotEmpty)) { count ->
+                    scope.launch { if (states[key]?.phase == GalDownloadPhase.PREPARING) {
+                        set(key, GalDownloadState(GalDownloadPhase.PREPARING, received = count, file = file))
+                    } }
+                }
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    retainedId = register(checkNotNull(prepared))
+                    registered = true
+                    set(key, GalDownloadState(GalDownloadPhase.READY, file = file, installedGameId = retainedId))
+                    storeReceipts()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            set(key, GalDownloadState(GalDownloadPhase.READY, file = file, installedGameId = retainedId))
+            throw cancelled
+        } catch (failure: Exception) {
+            set(key, GalDownloadState(GalDownloadPhase.READY, file = file, installedGameId = retainedId,
+                message = failure.message?.take(150) ?: "无法自动解压游戏包。"))
+        } finally {
+            if (!registered) prepared?.let { value ->
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { discardGalPreparedArchive(application, value.installedRoot) }
+                }
+            }
+        }
     }
 
     fun cancel(key: String) { jobs[key]?.cancel() }
@@ -146,11 +238,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
     }
 
     private suspend fun storeReceipts() = disk.withLock {
-        val results = states.mapNotNull { (key, state) -> state.file?.let { key to it } }
+        val results = states.filterValues { it.file != null }
         withContext(Dispatchers.IO) {
             val rows = JSONArray()
-            for ((key, file) in results) rows.put(JSONObject().put("key", key).put("location", file.location)
-                .put("name", file.fileName).put("nativeId", file.nativeId ?: 0L))
+            for ((key, state) in results) {
+                val file = checkNotNull(state.file)
+                rows.put(JSONObject().put("key", key).put("location", file.location)
+                    .put("name", file.fileName).put("nativeId", file.nativeId ?: 0L).put("game", state.installedGameId))
+            }
             check(prefs.edit().putString("files", rows.toString()).commit())
         }
     }

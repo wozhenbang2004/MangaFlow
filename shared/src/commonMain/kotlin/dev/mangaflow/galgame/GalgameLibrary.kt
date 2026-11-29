@@ -11,13 +11,19 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
+import dev.mangaflow.ui.platform.PlatformNotices
 
 internal enum class GalView(val title: String) {
     DISCOVER("发现"), STAGE("舞台"), LIBRARY("游戏库"), RECENT("最近"), FAVORITES("收藏")
@@ -31,6 +37,8 @@ internal enum class GalEngine(val title: String) {
 
 internal enum class GalRunner(val title: String, val releasePage: String? = null) {
     AUTO("自动选择"), WINDOWS("Windows 本地启动"),
+    WINDOWS_JAPANESE("Windows 日语转区"),
+    KIRIKIRI_WEB("吉里吉里 · 漫流内运行"),
     ENGINEHOST("Enginehost", "https://github.com/mytop-project/enginehost/releases/tag/v0.1.5-dev.702"),
     WINLATOR("Winlator-CN", "https://github.com/hostei33/winlator-cn/releases/tag/v0.4.11.2"),
     STEAM("Steam", "https://github.com/utkarshdalal/GameNative/releases/tag/v1.4.1")
@@ -54,6 +62,9 @@ internal data class GalGame(
     val onlineSource: GalSource? = null,
     val onlinePage: String? = null,
     val browserPlayable: Boolean = false,
+    val playtimeMillis: Long = 0L,
+    val saveFolderUri: String? = null,
+    val localeLauncherUri: String? = null,
 )
 
 internal data class GalFolder(
@@ -68,7 +79,11 @@ internal data class GalFolder(
 
 internal enum class GalLaunchStatus { STARTED, HANDED_OFF, RUNNER_MISSING, SETUP_REQUIRED, INVALID_ENTRY, FAILED }
 
-internal data class GalLaunchResult(val status: GalLaunchStatus, val message: String)
+internal data class GalLaunchResult(
+    val status: GalLaunchStatus,
+    val message: String,
+    val session: GalRunningSession? = null,
+)
 
 internal expect val galPlatformAvailable: Boolean
 internal expect fun galPlatformRunners(): List<GalRunner>
@@ -151,6 +166,7 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("bangumi", game.bangumiId ?: 0).put("favorite", game.favorite)
     .put("added", game.addedAt).put("opened", game.lastOpenedAt)
     .put("onlineSource", game.onlineSource?.name).put("onlinePage", game.onlinePage).put("browserPlayable", game.browserPlayable)
+    .put("playtime", game.playtimeMillis).put("saveFolder", game.saveFolderUri).put("localeLauncher", game.localeLauncherUri)
 
 internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     id = entry.optString("id").also { require(it.isNotBlank()) },
@@ -164,12 +180,21 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     addedAt = entry.optLong("added"), lastOpenedAt = entry.optLong("opened"),
     onlineSource = GalSource.entries.firstOrNull { it.name == entry.optString("onlineSource") },
     onlinePage = entry.optString("onlinePage", null), browserPlayable = entry.optBoolean("browserPlayable"),
+    playtimeMillis = entry.optLong("playtime").coerceAtLeast(0),
+    saveFolderUri = entry.optString("saveFolder", null),
+    localeLauncherUri = entry.optString("localeLauncher", null),
 )
 
-internal class GalGameLibrary(context: PlatformContext) {
+internal class GalGameLibrary(private val context: PlatformContext) {
     val downloads = GalDownloadCenter(context)
     private val prefs by lazy { preferences(context, "galgame_library_v1") }
     private val writeLock = Mutex()
+    private val saveLock = Mutex()
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    var activeSessions by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var activeSaveGame by mutableStateOf<String?>(null)
+        private set
     var items by mutableStateOf<List<GalGame>?>(null)
         private set
     var loaded by mutableStateOf(false)
@@ -193,7 +218,32 @@ internal class GalGameLibrary(context: PlatformContext) {
     fun newGame(title: String) = GalGame(randomUuid(), title.take(200), addedAt = wallTimeMillis())
 
     suspend fun save(game: GalGame) = mutate { current ->
-        if (current.any { it.id == game.id }) current.map { if (it.id == game.id) game else it } else current + game
+        if (current.none { it.id == game.id }) current + game
+        else current.map { entry ->
+            if (entry.id != game.id) entry else game.copy(
+                lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
+                playtimeMillis = entry.playtimeMillis,
+                saveFolderUri = entry.saveFolderUri,
+            )
+        }
+    }
+
+    suspend fun saveBatch(games: List<GalGame>) = mutate { current ->
+        val ids = current.mapTo(hashSetOf()) { it.id }
+        val folders = current.mapNotNullTo(hashSetOf()) { it.folderUri?.galFolderKey() }
+        current + games.filter { game ->
+            val folder = game.folderUri?.galFolderKey()
+            if (game.id in ids || (folder != null && folder in folders)) false
+            else {
+                ids += game.id
+                if (folder != null) folders += folder
+                true
+            }
+        }
+    }
+
+    private fun String.galFolderKey(): String = trimEnd('/').let {
+        if (platformKind == PlatformKind.DESKTOP) it.lowercase() else it
     }
 
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
@@ -224,6 +274,73 @@ internal class GalGameLibrary(context: PlatformContext) {
 
     suspend fun noteOpened(id: String) = mutate { current ->
         current.map { if (it.id == id) it.copy(lastOpenedAt = wallTimeMillis()) else it }
+    }
+
+    fun trackSession(id: String, session: GalRunningSession?) {
+        if (session == null || id in activeSessions) return
+        activeSessions = activeSessions + id
+        sessionScope.launch {
+            var recorded = 0L
+            try {
+                while (true) {
+                    val finished = withTimeoutOrNull(30_000L) { session.completion.await() }
+                    val elapsed = finished ?: session.elapsedMillis()
+                    val increment = (elapsed - recorded).coerceAtLeast(0)
+                    if (increment > 0) {
+                        try {
+                            mutate { current -> current.map { entry ->
+                                if (entry.id != id) entry else entry.copy(playtimeMillis =
+                                    entry.playtimeMillis + increment.coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+                            } }
+                            recorded = elapsed
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (_: Exception) {
+                            if (finished != null) PlatformNotices.show("未能保存此次游玩时长。")
+                        }
+                    }
+                    if (finished != null) break
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: Exception) {
+                PlatformNotices.show("无法继续记录此次游玩时长。")
+            } finally {
+                activeSessions = activeSessions - id
+            }
+        }
+    }
+
+    suspend fun setSaveFolder(id: String, uri: String?) = withSaveOperation(id) { game ->
+        val folder = uri?.let { prepareGalSaveFolder(context, game, it) }
+        mutate { current -> current.map { if (it.id == id) it.copy(saveFolderUri = folder) else it } }
+    }
+
+    suspend fun saveBackups(gameId: String): List<GalSaveBackup> = saveLock.withLock {
+        readGalSaveBackups(context, gameId)
+    }
+
+    suspend fun createSaveBackup(gameId: String): GalSaveBackup =
+        withSaveOperation(gameId) { createGalSaveBackup(context, it) }
+
+    suspend fun restoreSaveBackup(gameId: String, backupId: String): GalSaveBackup? =
+        withSaveOperation(gameId) { restoreGalSaveBackup(context, it, backupId) }
+
+    suspend fun exportSaveBackup(gameId: String, backupId: String, uri: String) =
+        withSaveOperation(gameId) { exportGalSaveBackup(context, it, backupId, uri) }
+
+    suspend fun importSaveBackup(gameId: String, uri: String): GalSaveBackup =
+        withSaveOperation(gameId) { importGalSaveBackup(context, it, uri) }
+
+    private suspend fun <T> withSaveOperation(id: String, operation: suspend (GalGame) -> T): T = saveLock.withLock {
+        check(id !in activeSessions) { "请先退出游戏。" }
+        val game = checkNotNull(items.orEmpty().firstOrNull { it.id == id }) { "找不到此游戏。" }
+        activeSaveGame = id
+        try {
+            operation(game)
+        } finally {
+            activeSaveGame = null
+        }
     }
 
     suspend fun remove(id: String) = mutate { current -> current.filterNot { it.id == id } }

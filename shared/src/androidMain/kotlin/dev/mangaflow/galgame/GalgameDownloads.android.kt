@@ -68,7 +68,7 @@ internal actual suspend fun downloadGalPackage(
 
     try {
         receiveGamePackage(firstUrl) { body ->
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 29 && !item.key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX)) {
                 saveToAndroidDownloads(context, name, expectedHash, body, onProgress)
             } else {
                 saveToPrivateDownloads(context, name, expectedHash, body, onProgress)
@@ -278,7 +278,50 @@ internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDow
     }.isSuccess
 }
 
-private fun storedGameUri(context: PlatformContext, file: GalDownloadedFile): Uri? {
+internal suspend fun verifyAndroidGalRuntimeApk(
+    context: PlatformContext,
+    file: GalDownloadedFile,
+    expectedHash: String,
+): Boolean = withContext(Dispatchers.IO) {
+    if (!file.fileName.endsWith(".apk", ignoreCase = true)) return@withContext false
+    val uri = storedGameUri(context, file) ?: return@withContext false
+    val digest = MessageDigest.getInstance("SHA-256")
+    try {
+        val stream = context.contentResolver.openInputStream(uri) ?: return@withContext false
+        stream.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+            .equals(expectedHash, ignoreCase = true)
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+internal fun openAndroidGalRuntimeInstaller(context: PlatformContext, file: GalDownloadedFile): Boolean {
+    val uri = storedGameUri(context, file) ?: return false
+    return try {
+        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, APK_MIME).apply {
+            clipData = ClipData.newRawUri(file.fileName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+        true
+    } catch (_: android.content.ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+internal fun storedGameUri(context: PlatformContext, file: GalDownloadedFile): Uri? {
     val uri = Uri.parse(file.location)
     if (uri.scheme != "content") return null
     val parts = uri.pathSegments

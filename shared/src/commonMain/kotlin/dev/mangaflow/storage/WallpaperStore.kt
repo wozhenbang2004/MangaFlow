@@ -4,6 +4,8 @@ import dev.mangaflow.platform.PlatformContext as Context
 import dev.mangaflow.platform.storage.*
 import dev.mangaflow.platform.storage.StorageFile as File
 import dev.mangaflow.platform.AtomicLong
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
@@ -55,6 +57,7 @@ data class WallpaperItem(
     val kind: WallpaperKind = WallpaperKind.IMAGE,
     val name: String = "",
     val adjustment: WallpaperAdjustment = WallpaperAdjustment(),
+    val referenced: Boolean = false,
 )
 
 data class WallpaperState(
@@ -71,7 +74,7 @@ data class WallpaperState(
     val adjustment: WallpaperAdjustment = WallpaperAdjustment(strength = strength),
 )
 
-/** Selected local media is copied, never executed or unpacked as a wallpaper project. */
+/** The app owns ordinary imports and any generated posters. Workshop originals stay referenced. */
 class WallpaperStore private constructor(context: Context) {
     private val app = context.applicationContext
     private val directory = File(app.filesDir, "wallpaper")
@@ -145,6 +148,56 @@ class WallpaperStore private constructor(context: Context) {
         }
     }
 
+    internal suspend fun referenceWorkshopMedia(path: String, kind: WallpaperKind, displayName: String) =
+        withContext(Dispatchers.IO) {
+            require(platformKind == PlatformKind.DESKTOP) { "仅桌面端可以引用本机壁纸。" }
+            val request = intent.incrementAndGet()
+            val media = File(path).canonicalFile
+            require(media.isFile && media.length() > 0) { "原始壁纸文件已移动或被移除。" }
+            val previousItem = synchronized(lock) { _state.value.items.firstOrNull { it.mediaPath == media.path } }
+            if (previousItem != null && previousItem.kind == kind && (kind == WallpaperKind.IMAGE ||
+                    previousItem.posterPath?.let { File(it).isFile } == true)) {
+                synchronized(lock) {
+                    if (intent.get() != request) throw CancellationException("Wallpaper selection changed")
+                    val previous = _state.value
+                    val item = previous.items.firstOrNull { it.mediaPath == media.path }
+                        ?: throw CancellationException("Wallpaper was removed")
+                    publishLocked(current(previous, item))
+                    updateRotationLocked(restart = true)
+                }
+                return@withContext
+            }
+
+            val poster = if (kind == WallpaperKind.VIDEO) File(directory, "${randomUuid()}.jpg") else null
+            var published = false
+            try {
+                if (poster != null) {
+                    check(directory.isDirectory || directory.mkdirs()) { "无法准备壁纸预览，请检查剩余空间。" }
+                    createWallpaperVideoPoster(media, poster)
+                } else require(storageImageBounds(media) != null) { "无法读取这张原图。" }
+                currentCoroutineContext().ensureActive()
+                synchronized(lock) {
+                    if (intent.get() != request) throw CancellationException("Wallpaper selection changed")
+                    val previous = _state.value
+                    if (previousItem != null && previous.items.none { it.mediaPath == media.path }) {
+                        throw CancellationException("Wallpaper was removed")
+                    }
+                    val name = displayName.filterNot { it < ' ' || it == '\u007f' }.trim().take(180)
+                    val added = WallpaperItem(media.path, poster?.path, kind, name,
+                        previousItem?.adjustment ?: WallpaperAdjustment(strength = previous.strength), referenced = true)
+                    val items = if (previousItem == null) previous.items + added else previous.items.map {
+                        if (it.mediaPath == media.path) added else it
+                    }
+                    publishLocked(current(previous.copy(items = items), added))
+                    updateRotationLocked(restart = true)
+                    published = true
+                }
+            } finally {
+                if (!published) poster?.delete()
+                else deleteOwned(previousItem?.posterPath)
+            }
+        }
+
     fun setStrength(value: Float, persist: Boolean = true) {
         val path = _state.value.mediaPath
         if (path != null) updateAdjustment(path, persist) { it.copy(strength = value) }
@@ -187,7 +240,7 @@ class WallpaperStore private constructor(context: Context) {
             updateRotationLocked()
             previous
         }
-        cleanup.launch { old.items.forEach { deleteOwned(it.mediaPath); deleteOwned(it.posterPath) } }
+        cleanup.launch { old.items.forEach(::deleteItemFiles) }
     }
 
     fun select(path: String) = synchronized(lock) {
@@ -208,7 +261,7 @@ class WallpaperStore private constructor(context: Context) {
             updateRotationLocked(restart = true)
             item
         }
-        cleanup.launch { deleteOwned(removed.mediaPath); deleteOwned(removed.posterPath) }
+        cleanup.launch { deleteItemFiles(removed) }
     }
 
     fun setRotationEnabled(enabled: Boolean) = synchronized(lock) {
@@ -256,7 +309,9 @@ class WallpaperStore private constructor(context: Context) {
 
     private fun current(previous: WallpaperState, item: WallpaperItem?): WallpaperState = previous.copy(
         mediaPath = item?.mediaPath, posterPath = item?.posterPath, kind = item?.kind ?: WallpaperKind.IMAGE,
-        name = item?.name.orEmpty(), error = null, revision = previous.revision + 1,
+        name = item?.name.orEmpty(), error = if (item?.referenced == true && !File(item.mediaPath).isFile) {
+            "原始壁纸文件已移动或被移除。"
+        } else null, revision = previous.revision + 1,
         strength = item?.adjustment?.strength ?: previous.strength,
         adjustment = item?.adjustment ?: WallpaperAdjustment(strength = previous.strength),
     )
@@ -264,7 +319,8 @@ class WallpaperStore private constructor(context: Context) {
     private fun publishLocked(next: WallpaperState) {
         val items = JSONArray()
         next.items.forEach { item -> items.put(JSONObject().put("path", item.mediaPath).put("poster", item.posterPath)
-            .put("kind", item.kind.name).put("name", item.name).put("adjustment", adjustmentJson(item.adjustment))) }
+            .put("kind", item.kind.name).put("name", item.name).put("adjustment", adjustmentJson(item.adjustment))
+            .put("referenced", item.referenced)) }
         check(prefs.edit().putString("items", items.toString()).putString("path", next.mediaPath)
             .putString("poster", next.posterPath).putString("kind", next.kind.name).putString("name", next.name)
             .putFloat("strength", next.strength).putBoolean("rotation", next.rotationEnabled)
@@ -288,10 +344,14 @@ class WallpaperStore private constructor(context: Context) {
             val array = JSONArray(prefs.getString("items", "[]").orEmpty())
             (0 until array.length()).mapNotNull { index ->
                 val item = array.optJSONObject(index) ?: return@mapNotNull null
-                val media = item.optString("path").takeIf { it.isNotBlank() && owned(it) } ?: return@mapNotNull null
+                val referenced = platformKind == PlatformKind.DESKTOP && item.optBoolean("referenced", false)
+                val media = item.optString("path").takeIf {
+                    it.isNotBlank() && if (referenced) File(it).nativePath.isAbsolute else owned(it)
+                }
+                    ?: return@mapNotNull null
                 WallpaperItem(media, item.optString("poster").takeIf { it.isNotBlank() && owned(it) },
                     runCatching { WallpaperKind.valueOf(item.optString("kind")) }.getOrDefault(WallpaperKind.IMAGE),
-                    item.optString("name").take(180), readAdjustment(item.optJSONObject("adjustment"), strength))
+                    item.optString("name").take(180), readAdjustment(item.optJSONObject("adjustment"), strength), referenced)
             }.distinctBy(WallpaperItem::mediaPath)
         }.getOrDefault(emptyList()).let { saved ->
             // Older builds update only the single selection keys; keep that image alongside the saved list.
@@ -308,7 +368,9 @@ class WallpaperStore private constructor(context: Context) {
             selected?.name.orEmpty(), selected?.adjustment?.strength ?: strength, items = items,
             rotationEnabled = prefs.getBoolean("rotation", false) && items.size > 1, rotationMinutes = minutes,
             adjustment = selected?.adjustment ?: WallpaperAdjustment(strength = strength),
-            error = if (path != null && (selected == null || !File(selected.mediaPath).isFile)) "壁纸文件不存在，请重新选择。" else null)
+            error = if (path != null && (selected == null || !File(selected.mediaPath).isFile)) {
+                if (selected?.referenced == true) "原始壁纸文件已移动或被移除。" else "壁纸文件不存在，请重新选择。"
+            } else null)
     }
 
     private fun adjustmentJson(value: WallpaperAdjustment): JSONObject = JSONObject()
@@ -332,6 +394,10 @@ class WallpaperStore private constructor(context: Context) {
 
     private fun owned(path: String): Boolean = runCatching { File(path).canonicalFile.parentFile == directory.canonicalFile }.getOrDefault(false)
     private fun deleteOwned(path: String?) { if (path != null && owned(path)) File(path).delete() }
+    private fun deleteItemFiles(item: WallpaperItem) {
+        if (!item.referenced) deleteOwned(item.mediaPath)
+        deleteOwned(item.posterPath)
+    }
 
     companion object {
         val ROTATION_INTERVALS = listOf(1, 5, 10, 30, 60)

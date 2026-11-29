@@ -98,6 +98,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+internal expect val localWallpaperEngineAvailable: Boolean
+
+@Composable
+internal expect fun LocalWallpaperEngineSheet(
+    visible: Boolean,
+    store: WallpaperStore,
+    onDismiss: () -> Unit,
+    onApplied: () -> Unit,
+)
+
 /** The current preview keeps its place; thumbnails select, while management stays disclosed. */
 @Composable
 internal fun WallpaperSettings(
@@ -119,6 +129,7 @@ internal fun WallpaperSettings(
     var formatDetails by remember { mutableStateOf(false) }
     var pcVisible by remember { mutableStateOf(false) }
     var steamVisible by remember { mutableStateOf(false) }
+    var localEngineVisible by remember { mutableStateOf(false) }
     var removal by remember { mutableStateOf<WallpaperItem?>(null) }
     var clearRequested by remember { mutableStateOf(false) }
     var removalVisible by remember { mutableStateOf(false) }
@@ -175,6 +186,7 @@ internal fun WallpaperSettings(
         }
     }
     val addLocal = { finishAdjustment(); picker.launch(arrayOf("image/*", "video/*")) }
+    val addFromLocalEngine = { finishAdjustment(); localEngineVisible = true }
     val addFromPc = { finishAdjustment(); pcVisible = true }
     val addFromSteam = { finishAdjustment(); steamVisible = true }
     PreferenceWorkspace(modifier, preview = {
@@ -244,11 +256,13 @@ internal fun WallpaperSettings(
                     Icon(Icons.Outlined.AddPhotoAlternate, null, Modifier.size(17.dp))
                     Text("添加", Modifier.padding(start = 5.dp))
                 }
-                DesktopActionPopup(importMenu, listOf(
-                    DesktopMenuAction("本地图片或视频", icon = Icons.Outlined.AddPhotoAlternate, onClick = addLocal),
-                    DesktopMenuAction("Steam 创意工坊", icon = Icons.Outlined.Storefront, onClick = addFromSteam),
-                    DesktopMenuAction("连接电脑", icon = Icons.Outlined.Computer, onClick = addFromPc)
-                ), onDismiss = { importMenu = false })
+                DesktopActionPopup(importMenu, buildList {
+                    add(DesktopMenuAction("本地图片或视频", icon = Icons.Outlined.AddPhotoAlternate, onClick = addLocal))
+                    if (localWallpaperEngineAvailable) add(
+                        DesktopMenuAction("本机 Wallpaper Engine", icon = Icons.Outlined.Computer, onClick = addFromLocalEngine))
+                    add(DesktopMenuAction("Steam 创意工坊", icon = Icons.Outlined.Storefront, onClick = addFromSteam))
+                    add(DesktopMenuAction("连接电脑", icon = Icons.Outlined.Computer, onClick = addFromPc))
+                }, onDismiss = { importMenu = false })
             }
             if (!desktop) {
             MotionIconButton(onClick = addFromSteam, enabled = !importing,
@@ -304,6 +318,8 @@ internal fun WallpaperSettings(
       Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (desktop && current == null) {
             PreferenceSectionLabel("更多来源")
+            if (localWallpaperEngineAvailable) SettingsLinkRow("本机 Wallpaper Engine", "浏览已下载作品",
+                Icons.Outlined.Computer, compact = true, enabled = !importing, onClick = addFromLocalEngine)
             SettingsLinkRow("Steam 创意工坊", "浏览、收藏与订阅", Icons.Outlined.Storefront,
                 compact = true, enabled = !importing, onClick = addFromSteam)
             SettingsLinkRow("连接电脑", "从 Wallpaper Engine 接收", Icons.Outlined.Computer,
@@ -427,7 +443,9 @@ internal fun WallpaperSettings(
                     }
                 }
                 if (formatDetails) Text(
-                    "支持设备可读取的图片与静音视频，单个最多 512 MB。视频切后台会暂停。\n创意工坊仅导入原图片或视频，实时场景暂不支持；也可通过「连接电脑」接收。本地选择仍可继续使用。",
+                    "支持设备可读取的图片与静音视频，普通导入单个最多 512 MB。视频切后台会暂停。\n" +
+                        if (localWallpaperEngineAvailable) "本机 Wallpaper Engine 可直接引用已下载的图片或视频。场景和网页可交给 Wallpaper Engine 设置为 Windows 桌面。"
+                        else "创意工坊仅导入原图片或视频；也可通过「连接电脑」接收。",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
         }
@@ -441,6 +459,12 @@ internal fun WallpaperSettings(
     })
     WallpaperPcSheet(onDismiss = { pcVisible = false }, visible = pcVisible, backdrop = backdrop)
     SteamWallpaperSheet(onDismiss = { steamVisible = false }, visible = steamVisible, backdrop = backdrop)
+    if (localWallpaperEngineAvailable) LocalWallpaperEngineSheet(
+        visible = localEngineVisible,
+        store = store,
+        onDismiss = { localEngineVisible = false },
+        onApplied = { localEngineVisible = false; feedback.perform(FeelEvent.Confirm) },
+    )
     MotionDialog(visible = removalVisible,
         onDismissRequest = { removalVisible = false }) {
         Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow, tonalElevation = 0.dp) {

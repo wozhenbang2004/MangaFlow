@@ -62,3 +62,8 @@
 - 现有作者直发、itch.io 页游和 CnGal 版本信息保留为可选来源。详情的 CnGal 发行清单不再展示 Steam 项。
 
 [鲲普通资源路由](https://github.com/KunMoe/kun-galgame-forum/blob/5d2b0b70d625f768f782bdd33bd9c344cce468cd/apps/api/internal/galgame/resourceapiv1/register.go#L96) · [鲲作品页和横幅出处](https://www.kungal.com/galgame/24) · [GalZY 开放接口](https://github.com/youyou-sudo/galzy/blob/58397f1306d638d7375b86a8671a742e685903ca/apps/web/src/markdown/openapi.md) · [GalZY 下载按钮](https://github.com/youyou-sudo/galzy/blob/58397f1306d638d7375b86a8671a742e685903ca/apps/web/src/components/home/game/download-options.tsx)
+## 下载后安装与运行器
+
+- 作品详情下载 ZIP、7z 或 RAR 后流式解压到应用管理目录，检查文件路径、总字节和链接，成功后才写入游戏库。已有版本保留。识别出明确 EXE 时可以从详情启动，多个可能的启动文件交给用户选择。解压失败保留下载文件，可补输密码后重试。分卷文件和需单独执行的系统安装包仍通过对应工具处理。
+- Android 受管游戏位于应用的共享媒体目录。官方 MIT 吉里吉里 SDL2 Web 运行核心按需下载和校验，首个兼容范围为单个可独立运行的 `data.xp3`。Enginehost 及 Winlator-CN 另以核验后的上游安装包按需交付，外部运行器仍负责自身授权、核心或容器配置。Android 的 RAR 解包使用 libarchive，支持未加密的受支持格式，含加密条目或部分旧固实 RAR 时保留原包。
+- Windows 支持批量识别本地目录、XInput 导航和选择本机日语转区工具。可追踪的本机游戏进程计入实测游玩时长。Android 和 Windows 可备份专用存档目录、恢复选定快照、手动导入导出跨设备 ZIP，恢复前保留保护快照。外部运行器的时长和自动云同步尚未提供。
