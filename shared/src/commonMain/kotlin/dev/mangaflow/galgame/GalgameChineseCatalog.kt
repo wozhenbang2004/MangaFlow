@@ -89,7 +89,6 @@ private fun cnGalRelease(release: JSONObject): GalOnlineRelease? {
     val link = release.optString("link").trim().takeIf { it.isNotEmpty() && it.length <= 2048 } ?: return null
     val platform = release.optString("publishPlatformType").lowercase()
     val url = link.toHttpUrlOrNull() ?: when (platform) {
-        "steam", "0" -> positiveStoreId(link)?.let { animePublicUrl("https://store.steampowered.com/app/$it/") }
         "taptap", "1" -> positiveStoreId(link)?.let { animePublicUrl("https://www.taptap.cn/app/$it") }
         "epic", "2" -> link.takeIf(epicProductSlug::matches)?.let { animePublicUrl("https://store.epicgames.com/zh-CN/p/$it") }
         "appstore", "3" -> link.takeIf(appleProductSlug::matches)?.let { animePublicUrl("https://apps.apple.com/cn/app/$it") }
@@ -105,9 +104,6 @@ private fun cnGalRelease(release: JSONObject): GalOnlineRelease? {
     if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return null
     val parts = url.pathSegments.filter(String::isNotEmpty)
     val label = when (url.host.lowercase()) {
-        "store.steampowered.com" -> "Steam 商店".takeIf {
-            parts.firstOrNull() == "app" && positiveStoreId(parts.getOrNull(1).orEmpty()) != null
-        }
         "www.taptap.cn", "taptap.cn", "www.taptap.io", "taptap.io" -> "TapTap".takeIf {
             parts.firstOrNull() == "app" && positiveStoreId(parts.getOrNull(1).orEmpty()) != null
         }

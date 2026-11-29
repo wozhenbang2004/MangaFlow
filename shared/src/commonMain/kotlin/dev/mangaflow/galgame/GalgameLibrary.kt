@@ -215,8 +215,7 @@ internal class GalGameLibrary(context: PlatformContext) {
     }
 
     private fun List<GalGame>.findOnline(game: GalOnlineGame): GalGame? = firstOrNull { entry ->
-        entry.id == game.stageId || (entry.onlineSource == game.source && entry.onlinePage == game.pageUrl) ||
-            (game.steamId != null && entry.steamId == game.steamId)
+        entry.id == game.stageId || (entry.onlineSource == game.source && entry.onlinePage == game.pageUrl)
     }
 
     suspend fun toggleFavorite(id: String) = mutate { current ->

@@ -52,3 +52,13 @@
 | GAL-12 从详情到库 | 下载写临时状态并在成功后公布文件，同时把作品加入游戏库。Windows 可打开文件位置，Android APK 点安装时交给系统确认。解压后的 Windows 游戏可关联目录并启动。下载完成收据在再次打开应用时以文件存在为准。 |
 
 可比开源实现。 [Sena Repo 的下载服务](https://github.com/404-GCross/Sena-Repo/blob/4a53d2f20e3d712f3b4ce24fa5aff34d21b29f7c/client/lib/services/download_service.dart) · [GameNative 自有商店队列](https://github.com/utkarshdalal/GameNative/tree/v1.4.1/app/src/main/cpp/gn-download/rust/src/store_dl) · [鲲点击后获取地址的实现](https://github.com/KunMoe/kun-galgame-forum/blob/5d2b0b70d625f768f782bdd33bd9c344cce468cd/apps/web/app/components/galgame/resource/letmoe/DownloadModal.vue#L29) · [残夏发布](https://github.com/chucinigerenji/zanka/releases/tag/v0.1.0) · [晨昏线未眠发布](https://github.com/MisakaMikoto114514hhh/MorningDuskLine/releases/tag/v1.0.0)
+
+## 第三方资源站优先 · 2026-11-29
+
+用户要求「galgame肯定是通过第三方资源站下载玩啊。。。不能是steam」。发现默认选中鲲 Galgame，《苍之彼方的四重奏》首屏使用鲲站作品的 1920×1080 横幅。移除 Steam 目录查询与发现、详情内的安装入口。旧的本机启动记录仍保留其用户设置。
+
+- 鲲 Galgame 的作品详情同时读取普通鲲站和一起萌的游戏资源。普通资源点击后才领取有效链接、提取码和解压密码。符合文件合同的直链交给漫流下载队列，网盘地址可直接打开并复制对应密码。
+- GalZY 通过公开搜索和文件树提供独立目录，用户点击后按该站正常下载流程获取地址。在签发受限或文件不适合当前设备时保留对应资源页。
+- 现有作者直发、itch.io 页游和 CnGal 版本信息保留为可选来源。详情的 CnGal 发行清单不再展示 Steam 项。
+
+[鲲普通资源路由](https://github.com/KunMoe/kun-galgame-forum/blob/5d2b0b70d625f768f782bdd33bd9c344cce468cd/apps/api/internal/galgame/resourceapiv1/register.go#L96) · [鲲作品页和横幅出处](https://www.kungal.com/galgame/24) · [GalZY 开放接口](https://github.com/youyou-sudo/galzy/blob/58397f1306d638d7375b86a8671a742e685903ca/apps/web/src/markdown/openapi.md) · [GalZY 下载按钮](https://github.com/youyou-sudo/galzy/blob/58397f1306d638d7375b86a8671a742e685903ca/apps/web/src/components/home/game/download-options.tsx)

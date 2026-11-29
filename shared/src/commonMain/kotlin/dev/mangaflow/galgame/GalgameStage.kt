@@ -249,7 +249,7 @@ internal fun GalgameStage(
                         WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)))
                 else -> {
                     val currentShelf by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
-                        GalCoverShelf(games, current.id, cardHeight, side, short, onSelect, onDetails, frame)
+                        GalCoverShelf(games, current.id, cardHeight, side, short, view == GalView.DISCOVER, onSelect, onDetails, frame)
                     }
                     // Move the same pager and focus group instead of recreating them on resize.
                     val placeShelf = remember { movableContentOf<Modifier> { frame -> currentShelf(frame) } }
@@ -557,6 +557,7 @@ private fun GalCoverShelf(
     height: Dp,
     side: Dp,
     short: Boolean,
+    openOnTap: Boolean,
     onSelect: (String) -> Unit,
     onDetails: (GalGame) -> Unit,
     modifier: Modifier,
@@ -613,7 +614,7 @@ private fun GalCoverShelf(
         GalCover(
             game = game,
             selected = game.id == selectedId,
-            onSelect = { onSelect(game.id) },
+            onSelect = if (openOnTap) open else ({ onSelect(game.id) }),
             onKeyboardFocus = { onSelect(game.id) },
             onActivate = open,
             modifier = Modifier.fillMaxSize(),

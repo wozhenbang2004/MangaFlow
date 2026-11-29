@@ -88,15 +88,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
         val receipt = withContext(Dispatchers.IO) {
             runCatching { JSONArray(prefs.getString("files", "[]") ?: "[]") }.getOrElse { JSONArray() }
         }
-        val valid = buildMap {
-            repeat(receipt.length()) { index ->
-                val row = receipt.optJSONObject(index) ?: return@repeat
-                val key = row.optString("key").takeIf(String::isNotBlank) ?: return@repeat
-                val file = GalDownloadedFile(row.optString("location"), row.optString("name"),
-                    row.optLong("nativeId").takeIf { it > 0 })
-                if (file.location.isNotBlank() && galDownloadedFileAvailable(application, file)) {
-                    put(key, GalDownloadState(GalDownloadPhase.READY, file = file))
-                }
+        val valid = mutableMapOf<String, GalDownloadState>()
+        for (index in 0 until receipt.length()) {
+            val row = receipt.optJSONObject(index) ?: continue
+            val key = row.optString("key").takeIf(String::isNotBlank) ?: continue
+            val file = GalDownloadedFile(row.optString("location"), row.optString("name"),
+                row.optLong("nativeId").takeIf { it > 0 })
+            if (file.location.isNotBlank() && galDownloadedFileAvailable(application, file)) {
+                valid[key] = GalDownloadState(GalDownloadPhase.READY, file = file)
             }
         }
         states = valid + states
