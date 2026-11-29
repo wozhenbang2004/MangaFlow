@@ -80,6 +80,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StarOutline
@@ -533,9 +534,6 @@ fun DetailScreen(
         val imeBottom = WindowInsets.ime.getBottom(density)
         val directoryKeyboard = platformKind != PlatformKind.DESKTOP && activeSection == 0 && imeBottom > 0
         val desktopWidth = minOf(maxWidth, 1440.dp)
-        val desktopMargin = if (desktopWidth >= 1100.dp) 28.dp else 16.dp
-        val columnGap = if (desktopWidth >= 1040.dp) 24.dp else 12.dp
-        val summaryWidth = (desktopWidth * .30f).coerceIn(242.dp * fontScale.coerceAtMost(1.4f), 388.dp)
         // Retain the largest real dock clearance: condensing must not move the last chapter rows.
         val bottomInset = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
         val readingInsetFloor = if (compactLandscape) 48f else 56f
@@ -551,42 +549,27 @@ fun DetailScreen(
             .exclude(screenFitViewportInsets()).asPaddingValues().calculateBottomPadding() else bottomInset
         val stageHeight = unobscuredHeight - statusInset - stageBottomInset
         val androidLandscape = platformKind == PlatformKind.ANDROID && maxWidth > unobscuredHeight * 1.12f
-        val splitWidth = if (compactLandscape) 552.dp else 600.dp
-        val splitHeight = if (compactLandscape) 218.dp else 252.dp
-        val compactArtworkStage = androidLandscape && desktopWidth >= splitWidth && fontScale <= 1.4f &&
-            stageHeight >= splitHeight && (stageHeight < 446.dp || desktopWidth < 840.dp)
         val stageGutter = when {
-            compactArtworkStage && compactLandscape -> 10.dp
-            compactArtworkStage -> 12.dp
+            compactLandscape -> 10.dp
             desktopWidth >= 1100.dp -> 28.dp
-            else -> 20.dp
+            else -> 14.dp
         }
-        val catalogueWidth = when {
-            compactArtworkStage && compactLandscape -> (desktopWidth * .50f).coerceIn(280.dp, 440.dp)
-            compactArtworkStage -> (desktopWidth * .47f).coerceIn(292.dp, 440.dp)
-            else -> (desktopWidth * .38f).coerceIn(324.dp, 480.dp)
-        }
+        val columnGap = if (desktopWidth >= 1040.dp) 22.dp else 10.dp
+        val stageScale = fontScale.coerceAtMost(1.35f)
+        val catalogueWidth = (desktopWidth * (if (compactLandscape) .45f else .40f))
+            .coerceIn((if (compactLandscape) 242.dp else 280.dp) * stageScale, 510.dp)
         val artworkWidth = desktopWidth - catalogueWidth - stageGutter * 2 - columnGap
-        val artworkStage = compactArtworkStage || artworkFirst && desktopWidth >= 840.dp && stageHeight >= 446.dp &&
-            (platformKind == PlatformKind.DESKTOP || maxWidth > unobscuredHeight) &&
-            artworkWidth >= 390.dp * fontScale && catalogueWidth >= 306.dp * fontScale
-        // Retain the restricted edition's existing desktop fallback while the
-        // larger shared artwork stage is unavailable.
-        val desktopDetail = adultProfile && !artworkStage && platformKind == PlatformKind.DESKTOP &&
-            maxWidth >= 768.dp * fontScale.coerceAtMost(1.65f) && maxHeight >= 390.dp
-        val fixedDetail = desktopDetail || artworkStage
-        val desktopHeroHeight = if (desktopDetail && desktopWidth >= 920.dp * fontScale &&
-            availableHeight >= 610.dp * fontScale) (availableHeight * .31f).coerceIn(195.dp, 246.dp) else null
-        val compactHero = fixedDetail || availableHeight < 600.dp
+        val fixedDetail = artworkFirst && maxWidth >= unobscuredHeight * 1.12f &&
+            stageHeight >= 196.dp && artworkWidth >= 225.dp * stageScale
+        val compactHero = availableHeight < 600.dp
         val shortArtworkFloor = if (androidLandscape) 286.dp else 330.dp
         val shortArtwork = artworkFirst && !fixedDetail && !directoryKeyboard &&
             availableHeight >= shortArtworkFloor && availableHeight < 420.dp &&
             maxWidth >= 560.dp && fontScale <= 1.65f
         val collapsedHero = !fixedDetail && availableHeight < 420.dp && !shortArtwork
-        // Compact artwork has no inline metrics. Wider summaries keep their rating entry
-        // with their metadata, while the work information sheet remains available when scrolled.
-        val ratingsInToolbar = !adultProfile && (compactArtworkStage || !artworkStage && maxWidth >= 560.dp &&
-            (shortArtwork || collapsedHero))
+        // In the fixed scene ratings sit with the optional work tools. In the scrollable
+        // layout the shortcut appears only when there is no inline ratings strip.
+        val ratingsInToolbar = !adultProfile && (fixedDetail || maxWidth >= 560.dp && (shortArtwork || collapsedHero))
         val seamHeight = if (collapsedHero) 0.dp else 6.dp
         // Safety belongs to the artwork's content, not a clipped viewport below the toolbar.
         val toolbarClearance = statusInset + (if (compactLandscape) 48.dp else 56.dp)
@@ -718,79 +701,19 @@ fun DetailScreen(
         val toolbarWidth = if (fixedDetail) Modifier.width(desktopWidth)
             else Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxWidth()
         Box(Modifier.fillMaxSize().mangaHazeSource(readingBackdrop).background(informationTone)) {
-            val summaryScroll = rememberScrollState()
-            if (artworkStage) {
-                // The catalogue is its own reading plane. No oversized glass slab sits over the cover.
+            if (fixedDetail) {
+                val bottomClearance = if (directoryKeyboard) 0.dp
+                    else bottomInset + (if (compactLandscape) 6.dp else 14.dp)
                 Row(Modifier.width(desktopWidth).fillMaxHeight().align(Alignment.TopCenter)
-                    .padding(start = stageGutter, end = stageGutter,
-                        top = toolbarClearance + (if (compactLandscape) 4.dp else 8.dp),
-                        bottom = if (directoryKeyboard) 0.dp else bottomInset + (if (compactLandscape) 6.dp else 12.dp)),
-                    horizontalArrangement = Arrangement.spacedBy(columnGap)) {
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            Column(Modifier.fillMaxSize().verticalScroll(summaryScroll)
-                                .padding(start = 4.dp, end = if (compactLandscape) 6.dp else 12.dp,
-                                    bottom = if (compactLandscape) 4.dp else 10.dp)) {
-                                HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone,
-                                    compact = compactArtworkStage, artworkHeadroom = 0.dp,
-                                    desktopSummary = !compactArtworkStage, shortArtwork = compactArtworkStage,
-                                    compactLandscape = compactLandscape,
-                                    shortArtworkHeight = if (compactLandscape) (stageHeight * .39f).coerceIn(78.dp, 124.dp)
-                                        else (stageHeight - 156.dp).coerceIn(92.dp, 164.dp),
-                                    interactive = active, artworkStageHeight = if (compactArtworkStage) null
-                                        else (availableHeight * .43f).coerceIn(148.dp, 350.dp),
-                                    adultProfile = adultProfile,
-                                    onPosterHeight = { posterHeightPx.intValue = it },
-                                    onRatings = if (adultProfile) null else ({ fullRatings = true }),
-                                    onAuthor = onAuthor?.let { action -> { name -> action(current, name) } },
-                                    onTag = onTag?.let { action -> { tag -> action(current, tag) } }, collapse = { 0f })
-                            }
-                            if (platformKind == PlatformKind.DESKTOP)
-                                DesktopVerticalScrollbar(summaryScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-                        }
-                        if (!directoryKeyboard) Box(Modifier.fillMaxWidth().padding(top = if (compactLandscape) 4.dp else 8.dp, start = 4.dp)) {
-                            dock(Modifier.widthIn(max = if (compactLandscape) 290.dp else 390.dp).fillMaxWidth(), true)
-                        }
+                    .padding(horizontal = stageGutter), horizontalArrangement = Arrangement.spacedBy(columnGap)) {
+                    LandscapeWorkScene(current, coverPainter, compactLandscape,
+                        Modifier.weight(1f).fillMaxHeight().padding(top = toolbarClearance, bottom = bottomClearance)) { position ->
+                        if (!directoryKeyboard) dock(position, true)
                     }
                     placeSection(DetailSectionPlacement(
-                        Modifier.width(catalogueWidth).fillMaxHeight().background(
-                            informationTone.copy(alpha = if (opaqueInformation) 1f else .82f)), 12.dp,
+                        Modifier.width(catalogueWidth).fillMaxHeight().padding(top = statusInset + 4.dp, bottom = bottomClearance)
+                            .background(informationTone.copy(alpha = if (opaqueInformation) 1f else .78f)), 12.dp,
                     ))
-                }
-            } else if (desktopDetail) {
-                val book: @Composable () -> Unit = {
-                    HeroBookInformation(current, coverPainter, artworkBackdrop, informationTone,
-                        compact = true, artworkHeadroom = 0.dp, adultProfile = adultProfile, desktopSummary = true,
-                        interactive = active,
-                        desktopHeroHeight = desktopHeroHeight, desktopReadAction = {
-                            dock(Modifier.widthIn(max = 350.dp).fillMaxWidth(), true)
-                        }, onPosterHeight = { posterHeightPx.intValue = it },
-                        onRatings = if (adultProfile) null else ({ fullRatings = true }),
-                        onAuthor = onAuthor?.let { action -> { name -> action(current, name) } },
-                        onTag = onTag?.let { action -> { tag -> action(current, tag) } }, collapse = { 0f })
-                }
-                val frame = Modifier.width(desktopWidth).fillMaxHeight().align(Alignment.TopCenter)
-                    .padding(start = desktopMargin, end = desktopMargin, top = toolbarClearance + 8.dp,
-                        bottom = 10.dp + bottomInset)
-                if (desktopHeroHeight != null) {
-                    Column(frame, verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        book()
-                        sectionPane(Modifier.fillMaxWidth().weight(1f).background(informationTone,
-                            RoundedCornerShape(16.dp)).padding(top = 8.dp), 14.dp) {}
-                    }
-                } else Row(frame, horizontalArrangement = Arrangement.spacedBy(columnGap)) {
-                    Column(Modifier.width(summaryWidth).fillMaxHeight()) {
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            Column(Modifier.fillMaxSize().verticalScroll(summaryScroll)
-                                .padding(end = 10.dp, bottom = 8.dp)) { book() }
-                            DesktopVerticalScrollbar(summaryScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-                        }
-                        Box(Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp)) {
-                            dock(Modifier.fillMaxWidth(), true)
-                        }
-                    }
-                    sectionPane(Modifier.weight(1f).fillMaxHeight().background(informationTone,
-                        RoundedCornerShape(16.dp)).padding(top = 8.dp), 12.dp) {}
                 }
             } else {
                 Column(Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxSize()
@@ -875,9 +798,8 @@ fun DetailScreen(
                 }
             }
             // Record the title's contrast veil with the scene so the controls see the same artwork.
-            Box(toolbarWidth.height(toolbarClearance + 24.dp).align(Alignment.TopCenter).drawBehind {
+            if (!fixedDetail) Box(toolbarWidth.height(toolbarClearance + 24.dp).align(Alignment.TopCenter).drawBehind {
                 val reveal = when {
-                    fixedDetail -> .48f
                     collapsedHero -> 1f
                     else -> ((header.collapsedFraction - .68f) / .32f).coerceIn(0f, 1f)
                 }
@@ -919,25 +841,24 @@ fun DetailScreen(
                 if (artworkFirst) Box(Modifier.matchParentSize().drawWithCache {
                     // Manga supplies one cover here, not a second landscape asset. The original
                     // appears once, fitted; the rest of the scene gets its colour, not a blown-up crop.
-                    val fieldWidth = if (artworkStage) (artworkWidth + stageGutter * 2).toPx()
+                    val fieldWidth = if (fixedDetail) (artworkWidth + stageGutter * 2).toPx()
                         else viewportWidth.toPx()
-                    val left = if (artworkStage) (size.width - desktopWidth.toPx()) / 2f
+                    val left = if (fixedDetail) (size.width - desktopWidth.toPx()) / 2f
                         else (size.width - fieldWidth) / 2f
-                    val focalX = left + fieldWidth * .45f
+                    val focalX = left + fieldWidth * (if (fixedDetail) .69f else .45f)
                     val accent = if (opaqueInformation) informationTone else
-                        lerp(informationTone, coverColor, appearance.strength * .36f)
+                        lerp(informationTone, coverColor, appearance.strength * (if (fixedDetail) .64f else .36f))
                     val field = Brush.radialGradient(
                         colors = listOf(accent, informationTone),
                         center = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - focalX else focalX,
-                            size.height * (if (artworkStage) .38f else .25f)),
+                            size.height * (if (fixedDetail) .50f else .25f)),
                         radius = maxOf(1f, fieldWidth * (.52f + appearance.blur * .012f)),
                     )
                     onDrawBehind { drawRect(field) }
                 }) else Box(Modifier.matchParentSize().drawWithCache {
                     // The sharp poster keeps the colour of its surroundings. The copy sits on paper.
-                    val sceneWidth = if (desktopDetail) desktopWidth.toPx() else viewportWidth.toPx()
-                    val bookWidth = if (desktopDetail) summaryWidth.toPx() else sceneWidth
-                    val start = (size.width - sceneWidth) / 2f
+                    val bookWidth = viewportWidth.toPx()
+                    val start = (size.width - bookWidth) / 2f
                     fun absoluteX(fraction: Float): Float {
                         val x = start + bookWidth * fraction
                         return if (layoutDirection == LayoutDirection.Rtl) size.width - x else x
@@ -949,8 +870,7 @@ fun DetailScreen(
                         start = Offset(absoluteX(.15f), 0f), end = Offset(absoluteX(.59f), 0f),
                     )
                     val height = size.height.coerceAtLeast(1f)
-                    val posterTop = if (desktopDetail) toolbarClearance + 20.dp
-                        else artworkHeadroom + if (androidEditorial) 8.dp else 12.dp
+                    val posterTop = artworkHeadroom + (if (androidEditorial) 8.dp else 12.dp)
                     val fadeEnd = if (posterHeightPx.intValue > 0)
                         (posterTop.toPx() + posterHeightPx.intValue).coerceIn(1f, height) else height
                     val foot = Brush.verticalGradient(
@@ -960,8 +880,7 @@ fun DetailScreen(
                     onDrawBehind {
                         if (opaqueInformation || bookWidth <= 0f) drawRect(informationTone) else {
                             drawRect(side)
-                            val travel = if (desktopDetail) summaryScroll.value.toFloat() else -header.heightOffset
-                            val shift = travel.coerceIn(0f, fadeEnd)
+                            val shift = (-header.heightOffset).coerceIn(0f, fadeEnd)
                             if (shift >= fadeEnd) drawRect(informationTone) else {
                                 translate(top = -shift) { drawRect(foot) }
                                 if (shift > 0f) drawRect(informationTone, topLeft = Offset(0f, size.height - shift),
@@ -980,7 +899,7 @@ fun DetailScreen(
             })
         }
         // Both overlays sample the artwork, poster and moving content; neither is part of its own source.
-        Box(toolbarWidth.align(Alignment.TopCenter)) {
+        val toolbar: @Composable () -> Unit = {
             ArtworkToolbar(header, compact = fixedDetail || collapsedHero, fixedArtwork = fixedDetail,
                 compactLandscape = compactLandscape,
                 manga = current, backdrop = readingBackdrop, favorite = isFavorite,
@@ -993,6 +912,9 @@ fun DetailScreen(
                 },
                 onRetryCover = { coverFailed = false; coverRetry++ })
         }
+        if (fixedDetail) Box(toolbarWidth.align(Alignment.TopCenter).padding(horizontal = stageGutter)) {
+            Box(Modifier.width(artworkWidth).align(Alignment.TopStart)) { toolbar() }
+        } else Box(toolbarWidth.align(Alignment.TopCenter)) { toolbar() }
         if (!fixedDetail) Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter)
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Bottom))
             .padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.BottomStart) {
@@ -1032,6 +954,67 @@ fun DetailScreen(
                 },
                 onDismiss = { if (pendingDownload == pending) { pendingDownload = null; pendingDownloadAnchor = null } },
                 anchor = pendingDownloadAnchor, repository = repository)
+        }
+    }
+}
+
+/** The landscape scene has one stationary work cluster and never participates in catalogue scroll. */
+@Composable
+private fun LandscapeWorkScene(
+    manga: Manga,
+    cover: Painter,
+    compact: Boolean,
+    modifier: Modifier,
+    readAction: @Composable (Modifier) -> Unit,
+) {
+    BoxWithConstraints(modifier) {
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val room = maxHeight / fontScale
+        val narrow = maxWidth < 360.dp * fontScale
+        val coverShare = when {
+            narrow -> .37f
+            compact -> .43f
+            else -> .50f
+        }
+        val titleSize = when {
+            room < 145.dp -> 18.sp
+            compact || narrow -> 22.sp
+            room < 320.dp -> 30.sp
+            else -> 39.sp
+        }
+        val gap = if (compact) 9.dp else 18.dp
+        val byline = manga.authors.firstOrNull(String::isNotBlank).orEmpty()
+        val metadata = listOf(byline, manga.status.trim().ifBlank { manga.latestChapter.trim() })
+            .filter(String::isNotBlank).joinToString(" · ")
+        val synopsis = manga.description.trim().takeUnless { it == manga.title.trim() }.orEmpty()
+        Row(Modifier.fillMaxSize().padding(start = if (compact) 4.dp else 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(gap)) {
+            Column(Modifier.weight(1f - coverShare).fillMaxHeight()
+                .padding(bottom = if (compact) 4.dp else 16.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp, Alignment.Bottom)) {
+                Text(manga.title, Modifier.fillMaxWidth().semantics { heading() },
+                    style = browseTitleStyle(titleSize, (titleSize.value * 1.18f).sp), color = DetailForeground,
+                    maxLines = if (room < 120.dp) 1 else 2, overflow = TextOverflow.Ellipsis)
+                if (room >= 156.dp && metadata.isNotEmpty()) Text(metadata, color = DetailSecondary,
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (room >= 330.dp && !narrow && synopsis.isNotEmpty()) Text(synopsis, color = DetailSecondary,
+                    style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                readAction(Modifier.widthIn(max = if (compact) 252.dp else 348.dp).fillMaxWidth())
+            }
+            BoxWithConstraints(Modifier.weight(coverShare).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                val intrinsic = cover.intrinsicSize
+                val decoded = intrinsic != Size.Unspecified && intrinsic.width.isFinite() && intrinsic.width > 0f &&
+                    intrinsic.height.isFinite() && intrinsic.height > 0f
+                val ratio = if (decoded) intrinsic.width / intrinsic.height else 2f / 3f
+                val coverWidth = minOf(maxWidth, maxHeight * ratio)
+                val frame = Modifier.size(coverWidth, coverWidth / ratio)
+                    .mangaSharedCover(manga.id).mangaCoverCard(if (compact) 8.dp else 12.dp,
+                        shadowRadius = if (compact) 5.dp else 12.dp)
+                Box(frame.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+                    if (!decoded) Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp), tint = DetailMuted)
+                    if (manga.coverUrl.isNotBlank()) Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                }
+            }
         }
     }
 }
@@ -1085,15 +1068,39 @@ private fun ArtworkToolbar(
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         ArtworkAction(Icons.Outlined.Info, "作品资料", backdrop, glassAlpha, tint, glassTone, onIntroduction,
             enabled = active, compactLandscape = compactLandscape)
-        if (coverFailed) ArtworkAction(Icons.Outlined.Refresh, "重新加载封面", backdrop, glassAlpha, tint, glassTone,
-            onRetryCover, enabled = active, compactLandscape = compactLandscape)
-        onOpenRatings?.let { open ->
-            ArtworkAction(Icons.Outlined.StarOutline, "各站评分", backdrop, glassAlpha, tint, glassTone, open,
-                enabled = active, compactLandscape = compactLandscape)
-        }
-        onOpenTracking?.let { open ->
-            ArtworkAction(Icons.Outlined.CloudSync, "漫画账号进度", backdrop, glassAlpha, tint, glassTone, open,
-                enabled = active, compactLandscape = compactLandscape)
+        if (fixedArtwork) {
+            if (coverFailed || onOpenRatings != null || onOpenTracking != null) Box {
+                var toolsOpen by remember(manga.id) { mutableStateOf(false) }
+                LaunchedEffect(active) { if (!active) toolsOpen = false }
+                ArtworkAction(Icons.Outlined.MoreHoriz, "作品操作", backdrop, glassAlpha, tint, glassTone,
+                    onClick = { toolsOpen = !toolsOpen }, enabled = active, compactLandscape = compactLandscape)
+                CompactGlassPopover(visible = toolsOpen && active, backdrop = backdrop,
+                    onDismiss = { toolsOpen = false }, maximumWidth = 208.dp) {
+                    if (coverFailed) CompactMenuAction(Icons.Outlined.Refresh, "重新加载封面") {
+                        toolsOpen = false
+                        onRetryCover()
+                    }
+                    onOpenRatings?.let { open -> CompactMenuAction(Icons.Outlined.StarOutline, "各站评分") {
+                        toolsOpen = false
+                        open()
+                    } }
+                    onOpenTracking?.let { open -> CompactMenuAction(Icons.Outlined.CloudSync, "漫画账号进度") {
+                        toolsOpen = false
+                        open()
+                    } }
+                }
+            }
+        } else {
+            if (coverFailed) ArtworkAction(Icons.Outlined.Refresh, "重新加载封面", backdrop, glassAlpha, tint, glassTone,
+                onRetryCover, enabled = active, compactLandscape = compactLandscape)
+            onOpenRatings?.let { open ->
+                ArtworkAction(Icons.Outlined.StarOutline, "各站评分", backdrop, glassAlpha, tint, glassTone, open,
+                    enabled = active, compactLandscape = compactLandscape)
+            }
+            onOpenTracking?.let { open ->
+                ArtworkAction(Icons.Outlined.CloudSync, "漫画账号进度", backdrop, glassAlpha, tint, glassTone, open,
+                    enabled = active, compactLandscape = compactLandscape)
+            }
         }
         key(manga.sourceId, manga.id) {
             ArtworkFavoriteAction(favorite, active, backdrop, glassAlpha, tint, glassTone, compactLandscape, onToggleFavorite)
@@ -1212,11 +1219,6 @@ private fun HeroBookInformation(
     interactive: Boolean = true,
     shortArtwork: Boolean = false,
     compactLandscape: Boolean = false,
-    shortArtworkHeight: Dp = 92.dp,
-    desktopSummary: Boolean = false,
-    desktopHeroHeight: Dp? = null,
-    artworkStageHeight: Dp? = null,
-    desktopReadAction: @Composable () -> Unit = {},
 ) {
     val infoVisible by remember(collapse, interactive) { derivedStateOf { interactive && collapse() < .98f } }
     val density = LocalDensity.current
@@ -1243,12 +1245,6 @@ private fun HeroBookInformation(
     val posterAspect by animateFloatAsState(targetAspect,
         if (LocalMotionEnabled.current) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
         label = "detail-poster-aspect")
-    if (desktopSummary) {
-        DesktopBookSummary(manga, cover, posterAspect, adultProfile, onPosterHeight,
-            onRatings, onAuthor, onTag, desktopHeroHeight, artworkStageHeight, desktopReadAction,
-            interactive = interactive, arrival = { copyArrival?.value ?: 1f })
-        return
-    }
     val ink = DetailForeground
     val titleDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f
     val editorial = platformKind == PlatformKind.ANDROID && !adultProfile
@@ -1269,7 +1265,7 @@ private fun HeroBookInformation(
             editorial -> .40f
             else -> .38f
         }
-        val posterWidth = if (shortArtwork) minOf(shortArtworkHeight * (76f / 92f), contentWidth * .42f) else
+        val posterWidth = if (shortArtwork) minOf(76.dp, contentWidth * .42f) else
             minOf(contentWidth * posterShare, if (editorial) 260.dp else 224.dp,
                 (contentWidth - 136.dp).coerceAtLeast(72.dp))
         val infoWidth = with(density) {
@@ -1294,7 +1290,7 @@ private fun HeroBookInformation(
                             Icon(Icons.AutoMirrored.Outlined.MenuBook, null,
                                 tint = ink.copy(alpha = .16f), modifier = Modifier.size(36.dp))
                             Box(Modifier.fillMaxWidth()
-                                .then(if (shortArtwork) Modifier.height(shortArtworkHeight) else Modifier.aspectRatio(posterAspect))
+                                .then(if (shortArtwork) Modifier.height(92.dp) else Modifier.aspectRatio(posterAspect))
                                 .clip(RoundedCornerShape(11.dp))) {
                                 if (manga.coverUrl.isNotBlank())
                                     Image(cover, contentDescription = null, contentScale = ContentScale.Fit,
@@ -1340,94 +1336,6 @@ private fun HeroBookInformation(
                         compact = true, onExpand = onRatings)
                     else if (!adultProfile) MangaBrowseSource(manga, Modifier.padding(top = 6.dp), foreground = ink.copy(alpha = .80f))
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DesktopBookSummary(
-    manga: Manga, cover: Painter, aspect: Float, adultProfile: Boolean, onPosterHeight: (Int) -> Unit,
-    onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
-    heroHeight: Dp?, artworkStageHeight: Dp?, readAction: @Composable () -> Unit, arrival: () -> Float,
-    interactive: Boolean,
-) {
-    val window = LocalMangaWindow.current
-    val colors = MaterialTheme.colorScheme
-    val ink = DetailForeground
-    val poster: @Composable (Modifier) -> Unit = { frame ->
-        BoxWithConstraints(frame, contentAlignment = Alignment.Center) {
-            val width = minOf(maxWidth, maxHeight * aspect)
-            Box(Modifier.size(width, width / aspect).onSizeChanged { onPosterHeight(it.height) }
-                .mangaSharedCover(manga.id).mangaCoverCard(8.dp, shadowRadius = 7.dp)
-                .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(32.dp), tint = colors.onSurfaceVariant)
-                if (manga.coverUrl.isNotBlank())
-                    Image(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            }
-        }
-    }
-    val identity: @Composable () -> Unit = {
-        if (adultProfile) MangaBrowseSource(manga, foreground = DetailSecondary)
-        Text(manga.title, style = if (heroHeight != null || artworkStageHeight != null) browseTitleStyle(33.sp, 40.sp)
-            else browseTitleStyle(25.sp, 32.sp),
-            color = ink, modifier = Modifier.graphicsLayer {
-                val rest = 1f - arrival()
-                alpha = 1f - rest * .25f
-                translationY = 6.dp.toPx() * rest
-            }.semantics { heading() })
-        if (manga.authors.any(String::isNotBlank)) AuthorNames(manga.authors, ink, enabled = interactive, onAuthor = onAuthor)
-        val publication = listOfNotNull(manga.status.takeIf(String::isNotBlank),
-            manga.latestChapter.takeIf(String::isNotBlank)?.let { "更新 · $it" }).joinToString("　·　")
-        if (publication.isNotBlank()) Text(mangaNumberText(publication), style = MaterialTheme.typography.bodySmall,
-            color = DetailSecondary)
-    }
-    val details: @Composable () -> Unit = {
-        HeroSynopsis(manga, ink, lines = if (heroHeight != null) 3 else 4)
-        DetailTags(manga, includeState = false, enabled = interactive, onTag = onTag, maximumVisible = 5,
-            largeTouchTarget = adultProfile)
-        if (onRatings != null) DetailRatingStrip(manga, ink, enabled = interactive, compact = true, onExpand = onRatings)
-        else if (!adultProfile) MangaBrowseSource(manga, foreground = DetailSecondary)
-    }
-    if (artworkStageHeight != null) {
-        // Album-art stage and editorial type share one area with no surrounding card.
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            poster(Modifier.fillMaxWidth().height(artworkStageHeight))
-            Column(Modifier.widthIn(max = 520.dp).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                identity()
-                details()
-            }
-        }
-    } else if (heroHeight != null) {
-        Row(Modifier.fillMaxWidth().height(heroHeight)
-            .padding(horizontal = 18.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-            poster(Modifier.width(heroHeight * .71f).fillMaxHeight())
-            Column(Modifier.weight(1.15f).fillMaxHeight()) {
-                val identityScroll = rememberScrollState()
-                Box(Modifier.fillMaxWidth().weight(1f)) {
-                    Column(Modifier.fillMaxSize().verticalScroll(identityScroll).padding(end = 9.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
-                    DesktopVerticalScrollbar(identityScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-                }
-                Spacer(Modifier.height(8.dp))
-                readAction()
-            }
-            val detailScroll = rememberScrollState()
-            Box(Modifier.weight(1f).fillMaxHeight()) {
-                Column(Modifier.fillMaxSize().verticalScroll(detailScroll).padding(start = 3.dp, end = 13.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)) { details() }
-                DesktopVerticalScrollbar(detailScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-            }
-        }
-    } else {
-        val height = if (window.shortHeight) 143.dp else (window.height * .25f).coerceIn(154.dp, 230.dp)
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            poster(Modifier.fillMaxWidth().height(height))
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                identity()
-                details()
             }
         }
     }

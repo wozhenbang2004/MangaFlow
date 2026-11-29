@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +60,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -108,13 +111,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -141,6 +148,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.stateDescription
@@ -180,6 +188,7 @@ import dev.mangaflow.storage.WebDavBackupStore
 import dev.mangaflow.storage.WallpaperStore
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
@@ -195,6 +204,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val LocalAndroidSettingsWorkspace = staticCompositionLocalOf { false }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -253,10 +264,14 @@ fun SettingsScreen(
     val foreground = colors.onSurface
     val secondary = colors.onSurfaceVariant
     val desktop = platformKind == PlatformKind.DESKTOP
+    val window = LocalMangaWindow.current
+    val androidLandscape = platformKind == PlatformKind.ANDROID &&
+        (compactLandscape || window.width > window.height * 1.10f)
     // The root resolves the profile before supplying a real preview work.
     val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
     val settingsScroll = rememberLazyListState()
+    val androidCategoryScrolls = if (platformKind == PlatformKind.ANDROID) List(4) { rememberLazyListState() } else emptyList()
     var displayedCategory by rememberSaveable { mutableStateOf(settingsCategory) }
     LaunchedEffect(settingsCategory, desktop) {
         if (desktop && displayedCategory != settingsCategory) {
@@ -290,7 +305,11 @@ fun SettingsScreen(
     var webDavPresent by remember { mutableStateOf(false) }
     var webDavConnectionOnly by remember { mutableStateOf(false) }
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
-    var expandedSetting by rememberSaveable { mutableStateOf<String?>(null) }
+    val defaultExpandedSetting = rememberSaveable { mutableStateOf<String?>(null) }
+    val androidExpandedSettings = if (platformKind == PlatformKind.ANDROID) List(4) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    } else emptyList()
+    var expandedSetting by (if (androidLandscape) androidExpandedSettings[settingsCategory] else defaultExpandedSetting)
     var showBodySources by remember { mutableStateOf(false) }
     val openBodySources = onOpenBodySources ?: { showBodySources = true }
     var showAnimeSources by remember { mutableStateOf(false) }
@@ -501,7 +520,7 @@ fun SettingsScreen(
     val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
     val inset = if (compactLandscape) 14.dp else 20.dp
     Box(Modifier.fillMaxSize()) {
-    LazyColumn(state = settingsScroll,
+    LazyColumn(state = if (androidLandscape) androidCategoryScrolls[settingsCategory] else settingsScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
             if (LocalWallpaperActive.current) Color.Transparent else colors.background),
         contentPadding = PaddingValues(start = inset, end = inset, top = paneTopPadding,
@@ -509,7 +528,7 @@ fun SettingsScreen(
     ) {
         item {
             // Keep the import controls composed while scrolling; their in-progress copy owns this lifetime.
-            val selected = if (desktop) settingsCategory else null
+            val selected = if (desktop || androidLandscape) settingsCategory else null
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
                 SettingsSection("阅读", sourceBackdrop, compactLandscape) {
@@ -802,7 +821,7 @@ fun SettingsScreen(
                 }
                 }
             }
-            if (desktop) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
+            if (desktop || androidLandscape) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
             else Column(Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 14.dp else 24.dp)) { sections() }
         }
@@ -837,7 +856,21 @@ fun SettingsScreen(
             foundSetting = null
             settingsCategory = index
         }, contentTopPadding, links, desktopFindRequest, settingsContent)
-    } else settingsContent(contentTopPadding)
+    } else {
+        val latestSettingsContent by rememberUpdatedState(settingsContent)
+        val pane = remember { movableContentOf<Dp> { inset -> latestSettingsContent(inset) } }
+        if (androidLandscape) {
+            val keyboard = LocalSoftwareKeyboardController.current
+            AndroidLandscapeSettingsLayout(settingsCategory, contentTopPadding, screenActive, onSelect = { index ->
+                if (index != settingsCategory) {
+                    keyboard?.hide()
+                    settingsCategory = index
+                }
+            }) { inset ->
+                CompositionLocalProvider(LocalAndroidSettingsWorkspace provides true) { pane(inset) }
+            }
+        } else pane(contentTopPadding)
+    }
 
     if (showBodySources && sourceRegistry != null) {
         BodySourceSettingsSheet(sourceRegistry, sourceBackdrop, plugins = sourcePlugins,
@@ -1288,14 +1321,61 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 }
 
 @Composable
+private fun AndroidLandscapeSettingsLayout(
+    selected: Int,
+    topPadding: Dp,
+    active: Boolean,
+    onSelect: (Int) -> Unit,
+    content: @Composable (Dp) -> Unit,
+) {
+    val categories = remember {
+        listOf("阅读" to Icons.AutoMirrored.Outlined.MenuBook, "外观" to Icons.Outlined.Palette,
+            "数据" to Icons.Outlined.Storage, "应用" to Icons.Outlined.Tune)
+    }
+    val colors = MaterialTheme.colorScheme
+    val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding).imePadding()) {
+        val railWidth = minOf(maxWidth * .34f, (maxWidth * .21f).coerceIn(104.dp, 174.dp))
+        Row(Modifier.fillMaxSize().padding(start = 12.dp)) {
+            Column(Modifier.width(railWidth).fillMaxHeight().padding(end = 8.dp, bottom = bottom)
+                .verticalScroll(rememberScrollState()).selectableGroup()) {
+                MotionNavigationColumn(selected, categories.size, routeMarker = true) { index, modifier ->
+                    val (label, icon) = categories[index]
+                    val current = index == selected
+                    val interaction = remember { MutableInteractionSource() }
+                    val color = if (current) colors.primary else colors.onSurfaceVariant
+                    Row(modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .selectable(current, enabled = active, interactionSource = interaction, indication = null,
+                            role = Role.Tab, onClick = { onSelect(index) })
+                        .motionPress(interaction, enabled = active, pressedScale = .98f)
+                        .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(icon, null, Modifier.size(17.dp), tint = color)
+                        Text(label, color = color, style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .52f)))
+            Box(Modifier.weight(1f).fillMaxHeight()) { content(6.dp) }
+        }
+    }
+}
+
+@Composable
 private fun SettingsSection(title: String, backdrop: HazeState?, compact: Boolean,
     content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
-    if (platformKind == PlatformKind.DESKTOP) {
-        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold,
+    val desktop = platformKind == PlatformKind.DESKTOP
+    if (desktop || LocalAndroidSettingsWorkspace.current) {
+        Column(Modifier.fillMaxWidth().padding(top = if (desktop) 6.dp else 0.dp),
+            verticalArrangement = Arrangement.spacedBy(if (desktop) 20.dp else 6.dp)) {
+            Text(title, style = if (desktop) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.semantics { heading() })
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp),
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (desktop) 5.dp else 2.dp),
                 content = content)
         }
         return
@@ -1338,6 +1418,7 @@ internal fun SettingsDisclosure(
     val motion = LocalMotionEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val workspace = LocalAndroidSettingsWorkspace.current
     val reveal = animateFloatAsState(if (expanded) 1f else 0f,
         if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(), label = "setting-disclosure")
     Column(Modifier.fillMaxWidth().then(if (desktop) Modifier.drawBehind {
@@ -1355,10 +1436,11 @@ internal fun SettingsDisclosure(
                 .clickable(interactionSource = interaction, indication = null,
                     role = if (compact) Role.Button else null, onClick = onToggle)
                 .motionPress(interaction, pressedScale = .99f)
-                .heightIn(min = if (desktop) 54.dp else if (compact) 44.dp else 52.dp)
-                .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = 6.dp),
+                .heightIn(min = if (desktop) 54.dp else if (workspace) 48.dp else if (compact) 44.dp else 52.dp)
+                .padding(horizontal = if (desktop) 10.dp else if (workspace) 6.dp else 0.dp,
+                    vertical = if (workspace) 4.dp else 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(if (compact || workspace) 10.dp else 12.dp)) {
                 SettingsRowIcon(icon, selected = expanded)
                 if (stacked) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1368,11 +1450,11 @@ internal fun SettingsDisclosure(
                     }
                 } else {
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                        color = colors.onSurface, maxLines = if (compact) 1 else Int.MAX_VALUE,
-                        overflow = if (compact) TextOverflow.Ellipsis else TextOverflow.Clip)
+                        color = colors.onSurface, maxLines = if (compact || workspace) 1 else Int.MAX_VALUE,
+                        overflow = if (compact || workspace) TextOverflow.Ellipsis else TextOverflow.Clip)
                     if (value.isNotBlank()) Text(value, Modifier.weight(.85f), textAlign = TextAlign.End,
                         style = MaterialTheme.typography.bodySmall, color = if (expanded) colors.primary else colors.onSurfaceVariant,
-                        maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
+                            maxLines = if (compact || workspace) 1 else 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (compact && modified) Box(Modifier.size(4.dp).clip(CircleShape)
                     .background(colors.primary))
@@ -1383,7 +1465,7 @@ internal fun SettingsDisclosure(
             }
         }
         if (value.isBlank()) header(false) else BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val minimum = if (desktop) 396.dp else if (compact) 300.dp else 260.dp
+            val minimum = if (desktop) 396.dp else if (compact || workspace) 300.dp else 260.dp
             header(maxWidth < minimum * LocalDensity.current.fontScale.coerceAtLeast(1f))
         }
         Column(Modifier.fillMaxWidth().clipToBounds().motionInputGate(expanded)
@@ -1404,8 +1486,8 @@ internal fun SettingsDisclosure(
                 }
             }
             .padding(start = if (desktop) 14.dp else 0.dp, end = if (desktop) 14.dp else 0.dp,
-                top = if (desktop) 8.dp else 4.dp, bottom = if (desktop) 16.dp else if (compact) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 10.dp), content = content)
+                top = if (desktop) 8.dp else 4.dp, bottom = if (desktop) 16.dp else if (compact || workspace) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact || workspace) 4.dp else 10.dp), content = content)
     }
 }
 
@@ -1450,7 +1532,8 @@ internal fun <T> SettingsChoices(choices: List<Pair<T, String>>, selected: T, on
         selected = choices.indexOfFirst { it.first == selected }, labels = choices.map { it.second },
         onSelect = { onSelected(choices[it].first) }, role = Role.RadioButton,
         track = colors.onSurface.copy(alpha = .045f), indicator = colors.surface,
-        fullWidthIndicator = true, controlHeight = 44.dp, treatment = MotionTabTreatment.Soft,
+        fullWidthIndicator = true, controlHeight = if (LocalAndroidSettingsWorkspace.current) 48.dp else 44.dp,
+        treatment = MotionTabTreatment.Soft,
         fontSize = MaterialTheme.typography.bodyMedium.fontSize,
         selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
     )
@@ -1461,13 +1544,14 @@ internal fun SettingsToggle(title: String, checked: Boolean, icon: ImageVector, 
     onCheckedChange: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
+    val workspace = LocalAndroidSettingsWorkspace.current
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).preferencePointerSurface(interaction)
             .toggleable(checked, enabled = enabled, interactionSource = interaction, indication = null,
                 role = Role.Switch, onValueChange = onCheckedChange)
             .motionPress(interaction, enabled = enabled, pressedScale = .99f)
-            .graphicsLayer { alpha = if (enabled) 1f else .45f }.heightIn(min = 52.dp)
-            .padding(horizontal = if (platformKind == PlatformKind.DESKTOP) 10.dp else 0.dp),
+            .graphicsLayer { alpha = if (enabled) 1f else .45f }.heightIn(min = if (workspace) 48.dp else 52.dp)
+            .padding(horizontal = if (platformKind == PlatformKind.DESKTOP) 10.dp else if (workspace) 6.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1485,13 +1569,15 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val workspace = LocalAndroidSettingsWorkspace.current
     val row: @Composable (Boolean) -> Unit = { trailing ->
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).preferencePointerSurface(interaction)
             .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .motionPress(interaction, enabled = enabled, pressedScale = .99f)
             .then(if (enabled) Modifier else Modifier.graphicsLayer { alpha = .5f })
-            .heightIn(min = if (desktop) 54.dp else if (compact) 48.dp else 56.dp)
-            .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = if (compact) 6.dp else 8.dp),
+            .heightIn(min = if (desktop) 54.dp else if (compact || workspace) 48.dp else 56.dp)
+            .padding(horizontal = if (desktop) 10.dp else if (workspace) 6.dp else 0.dp,
+                vertical = if (workspace) 4.dp else if (compact) 6.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             SettingsRowIcon(icon)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1506,8 +1592,9 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
                 contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
         }
     }
-    if (inlineDetail && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {
-        row(maxWidth >= (if (desktop) 396.dp else 260.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f))
+    if ((inlineDetail || workspace) && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val minimum = if (desktop) 396.dp else if (workspace) 300.dp else 260.dp
+        row(maxWidth >= minimum * LocalDensity.current.fontScale.coerceAtLeast(1f))
     } else row(false)
 }
 

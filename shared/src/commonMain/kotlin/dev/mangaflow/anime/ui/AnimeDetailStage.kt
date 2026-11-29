@@ -101,7 +101,7 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
-    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit) {
+    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, artworkPane: Boolean = false) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -128,26 +128,27 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
         .firstOrNull { it.isNotBlank() && it != subject.title }
     val summary = subject.description.ifBlank { metadata?.description.orEmpty() }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
+    Box(Modifier.fillMaxWidth().heightIn(min = if (artworkPane || expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(paper)) {
             if (expectsArtwork) {
                 BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
-                    .fillMaxWidth(if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
+                    .fillMaxWidth(if (artworkPane) 1f else if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
                     val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
                     val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
                     // A sideways image only bleeds when its original proportions fit the actual art region.
                     // Otherwise it stays on its own side of the text, entirely visible.
                     val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
-                        .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
-                        .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
+                        .fillMaxWidth(if (artworkPane) .82f else if (landscape && !opaque) .60f else 1f).fillMaxHeight()
+                        .padding(top = topInset + 4.dp, end = if (artworkPane) 8.dp else if (compact) 16.dp else 28.dp,
+                            bottom = if (artworkPane) 30.dp else 14.dp)
                     Box(artSlot, contentAlignment = Alignment.Center) {
                         if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
                         Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
                             alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
                             contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
                     }
-                    if (bleed) Box(Modifier.matchParentSize().drawWithCache {
+                    if (bleed && !artworkPane) Box(Modifier.matchParentSize().drawWithCache {
                         val rtl = layoutDirection == LayoutDirection.Rtl
                         val protection = Brush.horizontalGradient(
                             0f to paper, .38f to paper, .52f to paper.copy(alpha = .46f),
@@ -157,19 +158,21 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                     })
                 }
             }
-            if (!opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .height(if (compact) 12.dp else 22.dp).drawWithCache {
-                    val edge = Brush.verticalGradient(listOf(colors.surface.copy(alpha = 0f), colors.surface))
+            if (artworkPane || !opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .height(if (artworkPane) 116.dp else if (compact) 12.dp else 22.dp).drawWithCache {
+                    val edge = if (artworkPane) Brush.verticalGradient(0f to paper.copy(alpha = 0f),
+                        .56f to paper.copy(alpha = if (opaque) .98f else .86f), 1f to paper)
+                    else Brush.verticalGradient(listOf(colors.surface.copy(alpha = 0f), colors.surface))
                     onDrawBehind { drawRect(edge) }
                 })
         }
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (expectsArtwork) .54f else .82f)
-            .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (artworkPane) 1f else if (expectsArtwork) .54f else .82f)
+            .padding(start = if (artworkPane) 10.dp else if (compact) 22.dp else 30.dp, end = if (artworkPane) 10.dp else 14.dp,
                 top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
             Text(subject.title, Modifier.semantics { heading() }, color = colors.onSurface,
-                style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 28.sp else 34.sp,
-                    lineHeight = if (compact) 34.sp else 41.sp),
+                style = animeWorkTitleStyle(large = true).copy(fontSize = if (artworkPane) 19.sp else if (compact) 28.sp else 34.sp,
+                    lineHeight = if (artworkPane) 23.sp else if (compact) 34.sp else 41.sp),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (!compact && alternate != null) Text(alternate, color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

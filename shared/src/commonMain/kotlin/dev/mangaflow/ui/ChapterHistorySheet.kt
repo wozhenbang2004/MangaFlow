@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -140,7 +141,7 @@ internal fun ChapterHistorySheet(manga: Manga, library: LibraryStore,
 @Composable
 internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
     onContinue: (ReadingProgress) -> Unit, onBack: (() -> Unit)? = null, embedded: Boolean = false,
-    onClose: (() -> Unit)? = null) {
+    onClose: (() -> Unit)? = null, lead: (@Composable () -> Unit)? = null) {
     val context = LocalContext.current.applicationContext
     val revision by library.chapterHistoryRevision.collectAsStateWithLifecycle()
     var records by remember(manga.id) { mutableStateOf<List<ChapterHistoryRow>?>(null) }
@@ -192,7 +193,7 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { failed = true }
     }
-    Column(Modifier.fillMaxWidth()) {
+    val header: @Composable () -> Unit = {
         Row(Modifier.fillMaxWidth().padding(start = if (embedded) 0.dp else if (onBack == null) 16.dp else 8.dp,
             end = 16.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -211,11 +212,19 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
                 Icon(Icons.Outlined.Close, "关闭最近阅读", Modifier.size(18.dp))
             }
         }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        if (lead == null) header()
         val list = androidx.compose.runtime.key(manga.id) { rememberLazyListState() }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val table = fitsDesktopIndex(maxWidth, 530.dp)
         LazyColumn(Modifier.fillMaxWidth().then(if (embedded) Modifier else Modifier.heightIn(max = 480.dp).navigationBarsPadding()),
             state = list, contentPadding = PaddingValues(start = if (embedded) 0.dp else 16.dp, end = 16.dp, bottom = 16.dp)) {
+            if (lead != null) item(key = "selected-work") {
+                lead()
+                Spacer(Modifier.height(8.dp))
+                header()
+            }
             if (failed) item(key = "retry") {
                 if (platformKind == PlatformKind.DESKTOP) CatalogueState("章节记录暂未读取",
                     if (records.isNullOrEmpty()) "可以重新读取本机保存的章节位置。" else "仍可打开下面已经载入的章节。") {

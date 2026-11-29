@@ -223,22 +223,22 @@ internal fun NovelDetailPane(
             .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val width = minOf(maxWidth, MangaLayout.DetailWidth)
         val compactLandscape = isCompactNovelLandscape(maxWidth, maxHeight)
-        val inset = if (compactLandscape) 12.dp else MangaLayout.sidePadding(width)
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val short = maxHeight < 416.dp
-        // Keep search and chapter state in one list as the overview moves beside it.
-        // Choose the arrangement before IME padding so opening search cannot move its field.
-        val split = if (compactLandscape) width >= 540.dp + 75.dp * (scale - 1f)
-            else platformKind == PlatformKind.ANDROID && short && width > maxHeight * 1.35f &&
-                width >= 620.dp + 140.dp * (scale - 1f)
+        // Decide from the safe viewport before IME padding. The same keyed chapter
+        // list stays beside the stage and retains its query and scroll position.
+        val split = isNovelLandscapeWorkspace(maxWidth, maxHeight, scale) &&
+            maxWidth >= 524.dp + 94.dp * (scale - 1f)
+        val workspaceMaxWidth = if (split) MangaLayout.DesktopWorkspaceWidth else MangaLayout.DetailWidth
+        val width = minOf(maxWidth, workspaceMaxWidth)
+        val inset = if (compactLandscape) 12.dp else MangaLayout.sidePadding(width)
         val overviewWidth = if (compactLandscape) (width * .34f).coerceIn(182.dp, 272.dp)
-            else (width * .36f).coerceIn(232.dp, 340.dp)
-        val paneGap = if (compactLandscape) 12.dp else 18.dp
+            else (width * .40f).coerceIn(212.dp, 530.dp)
+        val paneGap = if (compactLandscape) 12.dp else 26.dp
         val catalogueWidth = width - inset * 2 - (if (split) overviewWidth + paneGap else 0.dp)
         val compactTools = catalogueWidth < 435.dp * scale
-        val wideArtwork = !short && width >= 740.dp * scale
+        val wideArtwork = !split && !short && width >= 740.dp * scale
         val catalogueIndex = if (split) 0 else 1
         val showHeaderTitle by remember(chapterList, split) {
             derivedStateOf { !split && chapterList.firstVisibleItemIndex > 0 }
@@ -263,7 +263,7 @@ internal fun NovelDetailPane(
         }
         val coverHeight = when {
             compactLandscape -> (maxHeight * .29f).coerceIn(72.dp, 104.dp)
-            split -> (maxHeight * .39f).coerceIn(88.dp, 132.dp)
+            split -> (maxHeight * .36f).coerceIn(96.dp, 244.dp)
             short -> 100.dp
             wideArtwork && maxHeight >= 630.dp -> 226.dp
             wideArtwork -> 176.dp
@@ -293,14 +293,15 @@ internal fun NovelDetailPane(
         }
         val overview: @Composable () -> Unit = {
             NovelDetailHero(
-                book, sourceName, sourceCount, coverHeight, wideArtwork, short, compactLandscape,
+                book, sourceName, sourceCount, coverHeight, wideArtwork, short, compactLandscape, split,
                 onSources = onOpenSources,
                 onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
             ) {
-                if (compactLandscape) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                if (split || compactLandscape) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (readTarget != null) readDock(
-                        Modifier.weight(1f, fill = false).widthIn(max = 104.dp * scale.coerceAtMost(1.6f)))
+                        Modifier.weight(1f, fill = false).widthIn(max =
+                            if (compactLandscape) 104.dp * scale.coerceAtMost(1.6f) else 296.dp))
                     DetailAction(Icons.Outlined.MoreHoriz, "作品操作", onClick = { sheet = NovelDetailSheet.BOOK_ACTIONS })
                 } else {
                     HeaderGlassSurface(backdrop, Modifier.widthIn(max = if (split) overviewWidth else width - inset * 2)) {
@@ -316,7 +317,7 @@ internal fun NovelDetailPane(
                 }
             }
         }
-        Column(Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxSize().imePadding().onPreviewKeyEvent { event ->
+        Column(Modifier.widthIn(max = workspaceMaxWidth).fillMaxSize().imePadding().onPreviewKeyEvent { event ->
             if (!desktop || !event.isCtrlPressed || event.key != Key.F) false
             else {
                 if (event.type == KeyEventType.KeyDown) {
@@ -431,7 +432,7 @@ internal fun NovelDetailPane(
                     }
                 }
             }
-            if (!compactLandscape) readDock(Modifier.padding(horizontal = inset, vertical = 6.dp))
+            if (!split && !compactLandscape) readDock(Modifier.padding(horizontal = inset, vertical = 6.dp))
         }
 
         sheet?.let { current ->
@@ -500,6 +501,7 @@ private fun NovelDetailHero(
     wideArtwork: Boolean,
     short: Boolean,
     compactLandscape: Boolean,
+    landscapeStage: Boolean,
     onSources: (() -> Unit)?,
     onIntroduction: () -> Unit,
     actions: @Composable () -> Unit,
@@ -509,7 +511,7 @@ private fun NovelDetailHero(
         NovelCover(book, Modifier.size(width = coverHeight * (2f / 3f), height = coverHeight)
             .mangaCoverCard(8.dp, shadowRadius = 6.dp), contentScale = ContentScale.Fit)
     }
-    val tonalField = if (wideArtwork) Modifier.background(Brush.horizontalGradient(listOf(
+    val tonalField = if (wideArtwork || landscapeStage && !compactLandscape) Modifier.background(Brush.horizontalGradient(listOf(
         colors.background, lerp(colors.background, colors.surfaceVariant, .46f), colors.background,
     ))).padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
     Column(Modifier.fillMaxWidth().then(tonalField),
@@ -521,7 +523,8 @@ private fun NovelDetailHero(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
                 Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
                     style = if (compactLandscape) browseTitleStyle(18.sp, 22.sp)
-                        else if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
+                        else if (wideArtwork || landscapeStage && !short) browseTitleStyle(32.sp, 39.sp)
+                        else browseTitleStyle(22.sp, 28.sp),
                     maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
                 if (book.author.isNotBlank()) {
                     Text(book.author, color = DetailSecondary, style = MaterialTheme.typography.bodySmall,

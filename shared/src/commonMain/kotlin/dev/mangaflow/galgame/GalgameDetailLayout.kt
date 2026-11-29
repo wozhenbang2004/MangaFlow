@@ -1,12 +1,20 @@
 package dev.mangaflow.galgame
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,13 +25,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
@@ -35,48 +40,61 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil3.compose.AsyncImage
+import coil3.compose.rememberAsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
+import dev.mangaflow.ui.MangaDarkColorScheme
+import dev.mangaflow.ui.coverDecodeSize
+import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.screenFitContentInsets
-import kotlinx.coroutines.launch
 
 private val DetailSceneNight = Color(0xFF171B25)
 private val DetailSceneInk = Color(0xFFF8F7F4)
@@ -132,36 +150,120 @@ internal fun GalWorkDetailLayout(
     body: @Composable () -> Unit,
 ) {
     BackHandler(enabled = active, onBack = onBack)
+    val backdrop = rememberHazeState()
     val currentActions by rememberUpdatedState(actions)
     val placeActions = remember { movableContentOf { currentActions() } }
-    val backdrop = rememberHazeState()
+    val currentTabs by rememberUpdatedState<@Composable () -> Unit> {
+        GalDetailTabs(tab, { if (active) onSelectTab(it) }, loading)
+    }
+    val placeTabs = remember { movableContentOf { currentTabs() } }
+    val currentWorkspace by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
+        state.SaveableStateProvider("${game.stageId}:${tab.name}") {
+            val compact = LocalGalCompactDetail.current
+            Column(frame.verticalScroll(rememberScrollState()).padding(
+                top = if (compact) 9.dp else 16.dp, bottom = if (compact) 14.dp else 24.dp,
+            ), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
+            }
+        }
+    }
+    val placeWorkspace = remember { movableContentOf<Modifier> { frame -> currentWorkspace(frame) } }
     Surface(Modifier.fillMaxSize().motionInputGate(active), color = DetailSceneNight) {
-        Box(Modifier.fillMaxSize()) {
-            GalDetailArtwork(game, Modifier.matchParentSize().mangaHazeSource(backdrop))
-            BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(screenFitContentInsets())) {
-                val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, maxHeight)
-                val typography = MaterialTheme.typography
-                val bodyTypography = remember(typography, compact) {
-                    if (compact) typography.copy(
-                        headlineSmall = typography.headlineSmall.copy(fontSize = 20.sp, lineHeight = 25.sp),
-                        titleLarge = typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 23.sp),
-                        titleMedium = typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                        bodyLarge = typography.bodyLarge.copy(fontSize = 14.sp, lineHeight = 20.sp),
-                        labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
-                    ) else typography
-                }
-                CompositionLocalProvider(LocalGalCompactDetail provides compact) {
-                    MaterialTheme(typography = bodyTypography) {
-                        Column(Modifier.fillMaxSize()) {
-                            GalDetailNavigation(tab, { if (active) onSelectTab(it) }, { if (active) onBack() }, backdrop)
-                            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(if (compact) 1.dp else 2.dp),
-                                color = DetailSceneInk, trackColor = Color.Transparent)
-                            state.SaveableStateProvider("${game.stageId}:${tab.name}") {
-                                if (tab == GalDetailTab.OVERVIEW) {
-                                    GalDetailOverview(game, backdrop, placeActions, body, Modifier.weight(1f).fillMaxWidth())
-                                } else {
-                                    GalDetailInformation(game, backdrop, placeActions, body, Modifier.weight(1f).fillMaxWidth())
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val insets = screenFitContentInsets()
+            val padding = insets.asPaddingValues()
+            val direction = LocalLayoutDirection.current
+            val startInset = padding.calculateStartPadding(direction)
+            val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
+            val usableHeight = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
+            val landscape = usableWidth >= 480.dp && usableHeight >= 160.dp && usableWidth >= usableHeight * 1.15f
+            val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(usableWidth, usableHeight)
+            val short = usableHeight < 340.dp
+            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val stageWidth = if (landscape) {
+                maxOf(usableWidth * (if (compact) .43f else .48f), 202.dp + 36.dp * (fontScale - 1f))
+                    .coerceAtMost(usableWidth * .49f)
+            } else 0.dp
+            val stageFraction = if (landscape) ((startInset + stageWidth) / maxWidth).coerceIn(0f, 1f) else null
+            val accessibility = LocalPlatformAccessibilityPreferences.current
+            val typography = MaterialTheme.typography
+            val bodyTypography = remember(typography, compact) {
+                if (compact) typography.copy(
+                    headlineSmall = typography.headlineSmall.copy(fontSize = 20.sp, lineHeight = 25.sp),
+                    titleLarge = typography.titleLarge.copy(fontSize = 18.sp, lineHeight = 23.sp),
+                    titleMedium = typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                    bodyLarge = typography.bodyLarge.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                    labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                ) else typography
+            }
+            GalDetailArtwork(game, stageFraction, Modifier.matchParentSize().mangaHazeSource(backdrop))
+            CompositionLocalProvider(LocalGalCompactDetail provides compact) {
+                MaterialTheme(
+                    colorScheme = if (landscape) MangaDarkColorScheme else MaterialTheme.colorScheme,
+                    typography = bodyTypography,
+                ) {
+                    val edge = if (compact) 12.dp else if (short) 16.dp else 26.dp
+                    val insetFrame = Modifier.fillMaxSize().windowInsetsPadding(insets)
+                    val showMetadata = usableHeight >= 255.dp && (!short || fontScale <= 1.35f)
+                    if (stageFraction != null) {
+                        val inkFloor = if (accessibility.increaseContrast || accessibility.reduceTransparency) 1f else .82f
+                        val edgeInk = DetailSceneNight.copy(alpha = maxOf(.96f, inkFloor))
+                        val rtl = direction == LayoutDirection.Rtl
+                        val gradientStart = stageFraction * .48f
+                        val shadeStops = if (rtl) arrayOf(
+                            0f to edgeInk,
+                            1f - stageFraction to DetailSceneNight.copy(alpha = inkFloor),
+                            1f - gradientStart to Color.Transparent,
+                        ) else arrayOf(
+                            gradientStart to Color.Transparent,
+                            stageFraction to DetailSceneNight.copy(alpha = inkFloor),
+                            1f to edgeInk,
+                        )
+                        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(*shadeStops))
+                            .background(Brush.verticalGradient(
+                                .50f to Color.Transparent,
+                                .78f to DetailSceneNight.copy(alpha = .45f),
+                                1f to DetailSceneNight.copy(alpha = .91f),
+                            )))
+                        Row(insetFrame) {
+                            Column(Modifier.width(stageWidth).fillMaxHeight().padding(horizontal = edge)) {
+                                GalDetailBack({ if (active) onBack() }, backdrop, compact,
+                                    Modifier.padding(top = if (compact) 2.dp else 8.dp))
+                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
+                                    GalDetailSceneFooter(game, backdrop, placeActions,
+                                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true)
+                                            .padding(bottom = if (compact) 8.dp else edge),
+                                        short = short, showMetadata = showMetadata)
                                 }
+                            }
+                            Column(Modifier.weight(1f).fillMaxHeight().padding(end = edge, start = edge / 2)) {
+                                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                                    placeTabs()
+                                    placeWorkspace(Modifier.weight(1f).fillMaxWidth())
+                                }
+                            }
+                        }
+                    } else {
+                        Column(insetFrame) {
+                            Row(Modifier.fillMaxWidth().background(DetailSceneNight.copy(alpha = .83f))
+                                .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                GalDetailBack({ if (active) onBack() }, backdrop, compact)
+                                Box(Modifier.weight(1f)) { placeTabs() }
+                            }
+                            Box(Modifier.fillMaxWidth().height((usableHeight * .38f).coerceAtMost(360.dp)),
+                                contentAlignment = Alignment.BottomStart) {
+                                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                                    .42f to Color.Transparent, 1f to DetailSceneNight.copy(alpha = .95f),
+                                )))
+                                GalDetailSceneFooter(game, backdrop, placeActions,
+                                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true)
+                                        .padding(horizontal = edge, vertical = if (short) 5.dp else 16.dp),
+                                    short = short, showMetadata = showMetadata)
+                            }
+                            Box(Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.surface),
+                                contentAlignment = Alignment.TopCenter) {
+                                placeWorkspace(Modifier.widthIn(max = 760.dp).fillMaxWidth().fillMaxHeight()
+                                    .padding(horizontal = edge))
                             }
                         }
                     }
@@ -172,68 +274,90 @@ internal fun GalWorkDetailLayout(
 }
 
 @Composable
-private fun GalDetailArtwork(game: GalOnlineGame, modifier: Modifier) {
+private fun GalDetailArtwork(game: GalOnlineGame, stageFraction: Float?, modifier: Modifier) {
+    val context = LocalMangaContext.current
     val artwork = game.artwork?.takeUnless(String::isBlank)
     val cover = game.cover?.takeUnless(String::isBlank)
     var artworkFailed by remember(game.stageId, artwork) { mutableStateOf(false) }
-    val image = artwork?.takeUnless { artworkFailed } ?: cover
-    var ratio by remember(game.stageId, image) { mutableFloatStateOf(0f) }
-    BoxWithConstraints(modifier.background(Brush.horizontalGradient(listOf(DetailSceneNight, Color(0xFF394451))))) {
-        val viewportRatio = maxWidth / maxHeight.coerceAtLeast(1.dp)
-        val scenic = image == artwork && ratio >= 1.35f && ratio / viewportRatio in .72f..1.42f
-        if (image != null) AsyncImage(
-            model = image, contentDescription = null, modifier = Modifier.fillMaxSize(),
-            contentScale = if (scenic) ContentScale.Crop else ContentScale.Fit,
-            alignment = if (scenic) Alignment.Center else BiasAlignment(.65f, 0f),
-            onSuccess = { success ->
-                val decoded = success.result.image
-                ratio = if (decoded.width > 0 && decoded.height > 0) decoded.width.toFloat() / decoded.height else 0f
-            },
-            onError = {
-                ratio = 0f
-                if (image == artwork && cover != image) artworkFailed = true
-            },
-        )
+    val source = artwork?.takeUnless { artworkFailed } ?: cover
+    BoxWithConstraints(modifier.clipToBounds().background(
+        Brush.horizontalGradient(listOf(DetailSceneNight, Color(0xFF394451))),
+    )) {
+        if (source != null) {
+            val density = LocalDensity.current
+            val targetWidth = with(density) { coverDecodeSize(maxWidth, 1f).width }
+                .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 1088 else 1600)
+            val targetHeight = with(density) { coverDecodeSize(maxHeight, 1f).height }
+                .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 896 else 1200)
+            val frameRatio = maxWidth / maxHeight.coerceAtLeast(1.dp)
+            val request = remember(context, source, targetWidth, targetHeight) {
+                ImageRequest.Builder(imagePlatformContext(context)).data(source)
+                    .size(targetWidth, targetHeight).crossfade(0).build()
+            }
+            key(game.stageId, request) {
+                var decoded by remember { mutableStateOf(false) }
+                val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
+                    onSuccess = { decoded = true }, onError = {
+                        decoded = false
+                        if (source == artwork && cover != source) artworkFailed = true
+                    })
+                val intrinsic = painter.intrinsicSize
+                val ratio = if (decoded && intrinsic.isSpecified && intrinsic.width > 0 && intrinsic.height > 0 &&
+                    intrinsic.width.isFinite() && intrinsic.height.isFinite()) intrinsic.width / intrinsic.height else 0f
+                val motion = LocalMotionEnabled.current
+                val opacity = animateFloatAsState(if (ratio > 0f) 1f else 0f, if (motion)
+                    tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-detail-artwork")
+                if (ratio > 0f) {
+                    val scenic = source == artwork && ratio >= 1.35f && ratio / frameRatio in .72f..1.42f
+                    val frame = when {
+                        scenic -> Modifier.fillMaxSize()
+                        stageFraction != null -> Modifier.align(Alignment.TopStart).fillMaxWidth(stageFraction)
+                            .fillMaxHeight(.76f).padding(top = 12.dp, start = 12.dp)
+                        else -> Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.52f)
+                    }
+                    Image(painter, contentDescription = null, modifier = frame.graphicsLayer { alpha = opacity.value },
+                        contentScale = if (scenic) ContentScale.Crop else ContentScale.Fit,
+                        alignment = if (stageFraction != null) Alignment.Center else Alignment.TopCenter)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun GalDetailNavigation(
-    tab: GalDetailTab,
-    onSelectTab: (GalDetailTab) -> Unit,
-    onBack: () -> Unit,
-    backdrop: HazeState,
-) {
-    val tabs = GalDetailTab.entries
-    val labels = tabs.map(GalDetailTab::title)
-    val compact = LocalGalCompactDetail.current
-    val density = LocalDensity.current
-    val tabSize = if (compact) 12.sp else 13.sp
-    val tabWidths = measureGalCompactTabs(labels, tabSize)
-    val selected = tabs.indexOf(tab)
-    val labelWidth = galCompactTabsWidth(tabWidths)
-    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(
-        listOf(DetailSceneNight.copy(alpha = .83f), DetailSceneNight.copy(alpha = .36f), Color.Transparent),
-    )).padding(start = if (compact) 8.dp else 10.dp, end = if (compact) 8.dp else 10.dp,
-        top = if (compact) 1.dp else 4.dp, bottom = if (compact) 2.dp else 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+private fun GalDetailBack(onBack: () -> Unit, backdrop: HazeState, compact: Boolean, modifier: Modifier = Modifier) {
+    Box(modifier) {
         GalDetailGlass(backdrop, cornerRadius = if (compact) 18.dp else 22.dp) {
             MotionIconButton(onClick = onBack, tooltip = "返回") {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回",
                     modifier = Modifier.size(if (compact) 18.dp else 24.dp))
             }
         }
-        BoxWithConstraints(Modifier.weight(1f)) {
+    }
+}
+
+@Composable
+private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit, loading: Boolean) {
+    val tabs = GalDetailTab.entries
+    val labels = tabs.map(GalDetailTab::title)
+    val compact = LocalGalCompactDetail.current
+    val density = LocalDensity.current
+    val tabSize = if (compact) 12.sp else 13.sp
+    val selected = tabs.indexOf(tab)
+    val slotWidth = maxOf(if (compact) 40.dp else 44.dp, measureGalCompactTabs(labels, tabSize).max())
+    val scroll = rememberScrollState()
+    Column(Modifier.fillMaxWidth()) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
             val viewport = maxWidth
-            val scroll = rememberScrollState()
-            val left = tabWidths.take(selected).fold(GalCompactTabEdge) { offset, width -> offset + width + GalCompactTabGap }
-            val right = left + tabWidths[selected] + GalCompactTabEdge
-            LaunchedEffect(selected, viewport, left, right) {
+            val railWidth = maxOf(viewport, slotWidth * tabs.size)
+            val cell = railWidth / tabs.size
+            LaunchedEffect(selected, viewport, cell) {
                 val target = with(density) {
+                    val left = (cell * selected).roundToPx()
+                    val right = (cell * (selected + 1)).roundToPx()
                     when {
-                        left.roundToPx() < scroll.value -> left.roundToPx()
-                        right.roundToPx() > scroll.value + viewport.roundToPx() -> (right - viewport).roundToPx()
+                        left < scroll.value -> left
+                        right > scroll.value + viewport.roundToPx() -> right - viewport.roundToPx()
                         else -> scroll.value
                     }.coerceAtLeast(0)
                 }
@@ -241,117 +365,15 @@ private fun GalDetailNavigation(
             }
             Box(Modifier.horizontalScroll(scroll)) {
                 MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
-                    modifier = Modifier.width(labelWidth),
-                    foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = .72f),
-                    compact = true, treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
-                    fontSize = tabSize, controlHeight = if (compact) 42.dp else 48.dp)
+                    modifier = Modifier.width(railWidth).focusGroup(),
+                    foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = .76f),
+                    treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
+                    fontSize = tabSize, controlHeight = if (compact) 44.dp else 48.dp)
             }
         }
-    }
-}
-
-@Composable
-private fun GalDetailOverview(
-    game: GalOnlineGame,
-    backdrop: HazeState,
-    actions: @Composable () -> Unit,
-    body: @Composable () -> Unit,
-    modifier: Modifier,
-) {
-    BoxWithConstraints(modifier) {
-        val compactLandscape = LocalGalCompactDetail.current
-        val compact = maxHeight < 350.dp || compactLandscape
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val sceneHeight = maxOf(maxHeight, (if (compactLandscape) 104.dp else 124.dp) * fontScale)
-        val edge = if (compactLandscape) {
-            if (maxWidth >= 760.dp) 18.dp else 14.dp
-        } else if (maxWidth < 610.dp) 16.dp else 28.dp
-        val showMetadata = !compactLandscape || (maxHeight >= 252.dp && fontScale <= 1.35f)
-        val scroll = rememberLazyListState()
-        val motion = LocalMotionEnabled.current
-        val coroutine = rememberCoroutineScope()
-        LazyColumn(Modifier.fillMaxSize(), state = scroll) {
-            item("scene") {
-                Box(Modifier.fillMaxWidth().height(sceneHeight), contentAlignment = Alignment.BottomStart) {
-                    GalDetailFooterShade(Modifier.fillMaxWidth().fillMaxHeight(if (compactLandscape) .43f else .58f)
-                        .align(Alignment.BottomCenter))
-                    Row(Modifier.fillMaxWidth().padding(horizontal = edge, vertical = if (compactLandscape) 7.dp else edge),
-                        horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 8.dp),
-                        verticalAlignment = Alignment.Bottom) {
-                        GalDetailSceneFooter(game, backdrop, actions, Modifier.weight(1f), compact,
-                            showTitle = true, showMetadata = showMetadata)
-                        GalDetailGlass(backdrop, cornerRadius = if (compactLandscape) 18.dp else 22.dp) {
-                            MotionIconButton(onClick = {
-                                coroutine.launch {
-                                    if (motion) scroll.animateScrollToItem(1) else scroll.scrollToItem(1)
-                                }
-                            }, tooltip = "作品资料") {
-                                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "作品资料",
-                                    modifier = Modifier.size(if (compactLandscape) 18.dp else 24.dp))
-                            }
-                        }
-                    }
-                }
-            }
-            item("information") {
-                Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface),
-                    contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = 940.dp).fillMaxWidth().padding(horizontal = edge,
-                        vertical = if (compactLandscape) 10.dp else 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 8.dp else 12.dp)) {
-                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun GalDetailInformation(
-    game: GalOnlineGame,
-    backdrop: HazeState,
-    actions: @Composable () -> Unit,
-    body: @Composable () -> Unit,
-    modifier: Modifier,
-) {
-    BoxWithConstraints(modifier) {
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val compactLandscape = LocalGalCompactDetail.current
-        val split = if (compactLandscape) maxWidth >= 570.dp + 124.dp * (fontScale - 1f)
-            else maxWidth >= 630.dp * fontScale && maxWidth > maxHeight * 1.05f
-        val compact = maxHeight < 340.dp || compactLandscape
-        val showMetadata = !compactLandscape || (maxHeight >= 252.dp && fontScale <= 1.35f)
-        val stageFraction = if (compactLandscape) .37f else .39f
-        val scroll = rememberScrollState()
-        val surface = MaterialTheme.colorScheme.surface
-        val information by rememberUpdatedState<@Composable (Modifier) -> Unit> { bounds ->
-            Column(bounds.background(surface.copy(alpha = .96f))
-                .verticalScroll(scroll).padding(horizontal = if (compactLandscape) 12.dp else 20.dp,
-                    vertical = if (compactLandscape) 8.dp else 14.dp),
-                verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 6.dp else 10.dp)) {
-                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
-            }
-        }
-        val placeInformation = remember { movableContentOf<Modifier> { bounds -> information(bounds) } }
-        if (split) {
-            Row(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(stageFraction).fillMaxHeight(), contentAlignment = Alignment.BottomStart) {
-                    GalDetailFooterShade(Modifier.fillMaxWidth().fillMaxHeight(if (compactLandscape) .48f else .64f)
-                        .align(Alignment.BottomCenter))
-                    GalDetailSceneFooter(game, backdrop, actions,
-                        Modifier.padding(horizontal = if (compactLandscape) 12.dp else 18.dp,
-                            vertical = if (compactLandscape) 7.dp else 18.dp), compact,
-                        showTitle = true, showMetadata = showMetadata)
-                }
-                placeInformation(Modifier.weight(1f - stageFraction).fillMaxHeight())
-            }
-        } else {
-            Column(Modifier.fillMaxSize()) {
-                placeInformation(Modifier.weight(1f).fillMaxWidth())
-                GalDetailSceneFooter(game, backdrop, actions, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
-                    compact = true, showTitle = false, showMetadata = false)
-            }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(DetailSceneInk.copy(alpha = .15f))) {
+            if (loading) LinearProgressIndicator(Modifier.fillMaxSize(),
+                color = DetailSceneInk, trackColor = Color.Transparent)
         }
     }
 }
@@ -362,23 +384,22 @@ private fun GalDetailSceneFooter(
     backdrop: HazeState,
     actions: @Composable () -> Unit,
     modifier: Modifier,
-    compact: Boolean,
-    showTitle: Boolean,
+    short: Boolean,
     showMetadata: Boolean,
 ) {
-    val compactLandscape = LocalGalCompactDetail.current
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 3.dp else 5.dp)) {
-        if (showTitle) {
-            Text(game.title, Modifier.semantics { heading() }, color = DetailSceneInk, maxLines = if (compact) 1 else 2,
-                overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
-                style = if (compact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineLarge)
-            val context = listOfNotNull(game.info.developer, game.released, game.source.title).distinct().joinToString(" · ")
-            if (showMetadata) Text(context, color = DetailSceneInk.copy(alpha = .85f),
-                maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-        }
-        GalDetailGlass(backdrop, cornerRadius = if (compactLandscape) 20.dp else 24.dp) {
-            Box(Modifier.heightIn(min = 44.dp).horizontalScroll(rememberScrollState())
-                .padding(if (compactLandscape) 1.dp else 3.dp)) { actions() }
+    val compact = LocalGalCompactDetail.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
+        val titleStyle = if (short) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineLarge
+        Text(game.title, Modifier.semantics { heading() }, color = DetailSceneInk, maxLines = 2,
+            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = titleStyle.copy(
+                shadow = Shadow(DetailSceneNight, Offset(0f, 2f), 9f),
+            ))
+        val context = listOfNotNull(game.info.developer, game.released, game.source.title).distinct().joinToString(" · ")
+        if (showMetadata) Text(context, color = DetailSceneInk.copy(alpha = .85f), maxLines = 1,
+            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        GalDetailGlass(backdrop, cornerRadius = if (compact) 20.dp else 24.dp) {
+            Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())
+                .padding(if (compact) 1.dp else 3.dp)) { actions() }
         }
     }
 }
@@ -389,11 +410,4 @@ private fun GalDetailGlass(backdrop: HazeState, cornerRadius: Dp, content: @Comp
         surfaceColor = DetailSceneNight, contentColor = DetailSceneInk, elevation = 0.dp, preferSource = true) {
         content()
     }
-}
-
-@Composable
-private fun GalDetailFooterShade(modifier: Modifier) {
-    Box(modifier.background(Brush.verticalGradient(
-        0f to Color.Transparent, .60f to DetailSceneNight.copy(alpha = .46f), 1f to DetailSceneNight.copy(alpha = .87f),
-    )))
 }

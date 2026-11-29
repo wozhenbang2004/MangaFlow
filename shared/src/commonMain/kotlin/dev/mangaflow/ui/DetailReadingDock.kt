@@ -126,7 +126,7 @@ internal fun DetailReadingDock(
         else -> "暂无可读章节"
     }
     val options = buildList {
-        if (firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
+        if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
         if (onContents != null) add(DetailDockOption("章节列表", onClick = onContents))
     }
     DetailActionDock(mangaId, backdrop, DetailDockContent(
@@ -351,7 +351,7 @@ internal fun DetailActionDock(
                                     }
                                 }
                             }
-                            if (percent != null && collapse < 1f) {
+                            if (percent != null && collapse < 1f && (!compactLandscape || width >= 190.dp * fontScale)) {
                                 Spacer(Modifier.width((if (compactLandscape) 7.dp else 12.dp) * (1f - collapse)))
                                 Box(Modifier.width((if (compactLandscape) 34.dp else 42.dp) * fontScale * (1f - collapse)).clipToBounds()
                                     .graphicsLayer { alpha = (1f - collapse * 2f).coerceIn(0f, 1f) },

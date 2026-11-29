@@ -69,6 +69,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.StarOutline
@@ -795,6 +796,9 @@ internal fun DiscoverArtworkStage(
     embedded: Boolean = false,
     showSource: Boolean = false,
     surroundingChrome: Dp = 0.dp,
+    landscapeSceneHeight: Dp? = null,
+    catalogueButton: Modifier = Modifier,
+    onBrowseCatalogue: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
@@ -808,9 +812,10 @@ internal fun DiscoverArtworkStage(
         else -> DiscoverStageShape.PhonePortrait
     }
     val short = shape == DiscoverStageShape.PhoneLandscape
-    val stacked = shape == DiscoverStageShape.PhonePortrait || shape == DiscoverStageShape.TabletPortrait ||
-        window.width - gridInset * 2 < 390.dp * window.fontScale
-    val railAbove = !stacked && landscape
+    val standalone = landscapeSceneHeight != null
+    val stacked = !standalone && (shape == DiscoverStageShape.PhonePortrait || shape == DiscoverStageShape.TabletPortrait ||
+        window.width - gridInset * 2 < 390.dp * window.fontScale)
+    val railAbove = !standalone && !stacked && landscape
     val compactPhone = platformKind == PlatformKind.ANDROID && short && !stacked &&
         isCompactLandscapeViewport(window.width, window.height)
     val tightPhone = compactPhone && window.height < 325.dp && window.fontScale <= 1.18f
@@ -845,7 +850,7 @@ internal fun DiscoverArtworkStage(
     }
     val sourceRoom = if (showSource && !compactPhone) 25.dp else 0.dp
     val compactStripSpacing = if (compactPhone) 7.dp else 0.dp
-    val stageHeight = maxOf(desiredHeight, chromeClearance + posterStripHeight + compactStripSpacing +
+    val stageHeight = landscapeSceneHeight ?: maxOf(desiredHeight, chromeClearance + posterStripHeight + compactStripSpacing +
         (captionRoom + sourceRoom) * window.fontScale)
     if (selected == null) {
         Box(Modifier.fillMaxWidth().height(stageHeight).padding(top = chromeClearance), contentAlignment = Alignment.Center) {
@@ -900,8 +905,9 @@ internal fun DiscoverArtworkStage(
         intrinsic.width / intrinsic.height else 0f
     // Manga supplies only a cover, not an invented banner asset or crop focus. A genuine
     // similarly shaped image can fill the scene; unfamiliar artwork keeps its full bounds.
-    val compositionRatio = window.width / stageHeight
-    val fullScene = !stacked && ratio >= 1.45f && ratio / compositionRatio in .85f..1.18f && !opaqueScene
+    val compositionRatio = window.width / stageHeight.coerceAtLeast(1.dp)
+    val fullScene = !stacked && ratio >= 1.45f &&
+        ratio / compositionRatio in (if (standalone) .72f..1.35f else .85f..1.18f) && !opaqueScene
     val sceneInk = Color(0xFFFDFBF7)
     // Composite a small, consistently dark surface only under ink. Even a white
     // patch of artwork behind it stays readable; the surrounding scene is untouched.
@@ -920,7 +926,7 @@ internal fun DiscoverArtworkStage(
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
     val titleBlock: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
-            Column(if (fullScene) Modifier
+            Column(if (fullScene && !standalone) Modifier
                 .background(sceneShade, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 6.dp) else Modifier,
                 verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
@@ -1010,6 +1016,17 @@ internal fun DiscoverArtworkStage(
                 Image(decoded.painter, null, Modifier.fillMaxSize().mangaSharedCover(selected.id, placement)
                     .graphicsLayer { alpha = if (motion && !decoded.immediateArrival) artworkArrival.value else 1f },
                     contentScale = ContentScale.Crop)
+                if (standalone) {
+                    val ink = Color(0xFF111218)
+                    val fades = listOf(ink.copy(alpha = .91f), ink.copy(alpha = .68f), ink.copy(alpha = .04f))
+                    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
+                        if (layoutDirection == LayoutDirection.Rtl) fades.reversed() else fades)))
+                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                        .65f to Color.Transparent, 1f to ink.copy(alpha = .88f))))
+                }
+            } else if (standalone && (decoded.ready || decoded.hasPreview) && !opaqueScene) {
+                Image(decoded.painter, null, Modifier.fillMaxSize().graphicsLayer { alpha = .12f },
+                    contentScale = ContentScale.Crop)
             }
         }
         Column(Modifier.fillMaxSize().padding(top = chromeClearance),
@@ -1027,7 +1044,23 @@ internal fun DiscoverArtworkStage(
                     else artwork(Modifier.weight(.59f).fillMaxHeight())
                 }
             }
-            if (!railAbove) strip()
+            if (!railAbove) {
+                if (onBrowseCatalogue == null) strip()
+                else Row(Modifier.fillMaxWidth().padding(bottom = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) { if (works.size > 1) strip() }
+                    dev.mangaflow.ui.motion.MotionTextButton(onClick = onBrowseCatalogue, enabled = visibleAction,
+                        modifier = catalogueButton.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp),
+                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                            contentColor = if (fullScene) sceneInk else colors.onSurface)
+                    ) {
+                        Icon(Icons.Outlined.GridView, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("全部作品", style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
         }
     }
 }

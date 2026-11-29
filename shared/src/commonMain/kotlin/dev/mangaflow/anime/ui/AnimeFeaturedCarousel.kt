@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -25,12 +26,14 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.ViewModule
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -108,6 +111,7 @@ import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.*
 import kotlinx.coroutines.Job
@@ -146,6 +150,7 @@ internal fun AnimeFeaturedCarousel(
     wide: Boolean,
     navigationInset: Dp,
     viewportHeight: Dp,
+    onOpenCatalogue: (() -> Unit)? = null,
 ) {
     if (entries.isEmpty()) return
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -153,6 +158,7 @@ internal fun AnimeFeaturedCarousel(
         val motion = LocalMotionEnabled.current
         val window = LocalMangaWindow.current
         val desktop = platformKind == PlatformKind.DESKTOP
+        val catalogueStage = onOpenCatalogue != null
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
         val compactLandscape = platformKind == PlatformKind.ANDROID && wide &&
@@ -160,7 +166,7 @@ internal fun AnimeFeaturedCarousel(
         // Keep a visible return to the catalogue below the artwork on a phone-sized fold.
         val captionReserve = if (compactLandscape) 80.dp + 24.dp * (fontScale - 1f) else 88.dp * fontScale
         val compactNavigationReserve = if (entries.size > 1) 48.dp else 0.dp
-        val foldReveal = if (compactLandscape) (viewportHeight * .13f).coerceIn(34.dp, 46.dp)
+        val foldReveal = if (compactLandscape && !catalogueStage) (viewportHeight * .13f).coerceIn(34.dp, 46.dp)
             .coerceAtMost((bodyHeight - captionReserve - compactNavigationReserve - 4.dp).coerceAtLeast(0.dp)) else 0.dp
         val showcaseBody = (bodyHeight - foldReveal).coerceAtLeast(1.dp)
         val compactStrip = showcaseBody < 365.dp * fontScale
@@ -169,7 +175,7 @@ internal fun AnimeFeaturedCarousel(
         val stripHeight = tileHeight + if (compactLandscape) 10.dp else 16.dp
         val stripWidth = tileWidth * entries.size + 7.dp * entries.lastIndex +
             if (desktop && motion) 51.dp else 0.dp
-        val upperStrip = wide && entries.size > 1 && maxWidth >= stripWidth + 44.dp &&
+        val upperStrip = !catalogueStage && wide && entries.size > 1 && maxWidth >= stripWidth + 44.dp &&
             showcaseBody >= stripHeight + captionReserve
         val stageControls = if (entries.size > 1 && !upperStrip) 48.dp else 0.dp
         val fullStage = if (wide) bodyHeight >= 242.dp * fontScale + stageControls
@@ -182,11 +188,13 @@ internal fun AnimeFeaturedCarousel(
         val preferredWidth = (maxWidth - galleryInset * 2 - peek).coerceAtLeast(1.dp)
         val compactLayout = !wide && (preferredWidth < 272.dp * fontScale || fontScale > 1.35f)
         val footerHeight = when {
+            catalogueStage -> tileHeight + if (compactLandscape) 6.dp else 12.dp
             entries.size == 1 || upperStrip -> 0.dp
             edgeToEdge || desktop -> 48.dp
             else -> 10.dp
         }
         val itemHeight = when {
+            catalogueStage -> (viewportHeight - footerHeight).coerceAtLeast(1.dp)
             compactLandscape -> navigationInset + (showcaseBody - footerHeight - 4.dp).coerceAtLeast(1.dp)
             shortWideStage -> navigationInset + (bodyHeight - footerHeight - 6.dp).coerceAtLeast(1.dp)
             stage -> navigationInset + minOf(bodyHeight - footerHeight - 22.dp, preferredWidth * 1.65f)
@@ -295,7 +303,7 @@ internal fun AnimeFeaturedCarousel(
         val keyboardFocus = hasFocus && inputMode.inputMode == InputMode.Keyboard
         val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
         val allowRotation = desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
-        var rotationRequested by rememberSaveable { mutableStateOf(true) }
+        var rotationRequested by rememberSaveable { mutableStateOf(!catalogueStage) }
         LaunchedEffect(keyboardFocus) { if (keyboardFocus) rotationRequested = false }
         val autoAdvance = allowRotation && rotationRequested && active && visible && resumed &&
             LocalWindowInfo.current.isWindowFocused && !hovered && !dragged && !keyboardFocus
@@ -324,7 +332,9 @@ internal fun AnimeFeaturedCarousel(
         }
         val imageWidthPx = decodePixels(preferredWidth).let { if (desktop || stage) it.coerceAtMost(2048) else it }
         val imageHeightPx = decodePixels(itemHeight).let { if (stage) it.coerceAtMost(2048) else it }
-        var stripHasFocus by remember(upperStrip) { mutableStateOf(false) }
+        var stripHasFocus by remember(upperStrip, catalogueStage) { mutableStateOf(false) }
+        val controlsInset = if (compactLandscape) 14.dp else 24.dp
+        val catalogueShowsLabel = maxWidth >= 720.dp * fontScale
         val rotationButton: @Composable () -> Unit = {
             if (allowRotation) {
                 val rotationAction = if (rotationRequested) "暂停自动轮换" else "继续自动轮换"
@@ -391,7 +401,32 @@ internal fun AnimeFeaturedCarousel(
                         }
                     })
             }
-            if (entries.size > 1 && !upperStrip) Row(Modifier.align(Alignment.BottomStart)
+            if (onOpenCatalogue != null) {
+                val colors = MaterialTheme.colorScheme
+                val access = LocalGlassAccessibilitySettings.current
+                val tint = coverTints[artworkKeys[settledPage]]
+                val railColor by animateColorAsState(
+                    if (access.reduceTransparency || access.increaseContrast || tint == null) colors.surface else lerp(colors.surface, tint, .12f),
+                    if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(), label = "anime-catalogue-rail")
+                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(footerHeight).background(railColor)
+                    .padding(horizontal = controlsInset), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    AnimeFeaturedPosterStrip(entries, settledPage, requestedKey, active, visible,
+                        tileWidth = tileWidth, tileHeight = tileHeight,
+                        onSelect = { selectPage(it) }, onPreviewFocus = ::previewFocusedPage, rotationButton = rotationButton,
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+                            .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup())
+                    if (catalogueShowsLabel) MotionTextButton(onClick = onOpenCatalogue, enabled = active,
+                        modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
+                        Icon(Icons.Outlined.ViewModule, null, Modifier.size(19.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("浏览目录", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    } else MotionIconButton(onClick = onOpenCatalogue, enabled = active, modifier = Modifier.size(44.dp),
+                        tooltip = "浏览目录") {
+                        Icon(Icons.Outlined.ViewModule, "浏览目录", Modifier.size(20.dp))
+                    }
+                }
+            } else if (entries.size > 1 && !upperStrip) Row(Modifier.align(Alignment.BottomStart)
                 .fillMaxWidth().padding(end = peek).height(footerHeight),
                 verticalAlignment = Alignment.CenterVertically) {
                 rotationButton()

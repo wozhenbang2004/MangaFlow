@@ -154,6 +154,7 @@ private fun AnimeWorkspaceContent(
     val sourceBrowseState by controller.sourceBrowse.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
+    var discoveryCatalogue by rememberSaveable { mutableStateOf(false) }
     var lastBroadcastTab by rememberSaveable { mutableStateOf(AnimeDiscoveryTab.CALENDAR.name) }
     var consumedNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
     var handledHomeResumeRequest by rememberSaveable { mutableIntStateOf(0) }
@@ -267,7 +268,8 @@ private fun AnimeWorkspaceContent(
     }
     val currentDestinationChange by rememberUpdatedState(onDestinationChange)
     val nestedBackChange by rememberUpdatedState(onNestedBackChange)
-    val nestedBack = active && (playing || route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent)
+    val catalogueBack = route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue
+    val nestedBack = active && (playing || route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent || catalogueBack)
     LaunchedEffect(nestedBack) { nestedBackChange(nestedBack) }
     DisposableEffect(controller) { onDispose { nestedBackChange(false) } }
     LaunchedEffect(active, displayedDestination, navigationRequest, consumedNavigationRequest) {
@@ -700,6 +702,7 @@ private fun AnimeWorkspaceContent(
             playing -> closePlayback()
             route.depth == 1 -> returnFromDetail()
             directoryOpen -> returnFromDirectory()
+            catalogueBack -> discoveryCatalogue = false
             baseDestination != AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
         }
     }
@@ -805,7 +808,7 @@ private fun AnimeWorkspaceContent(
         }
     }
 
-    val canGoBack = route.depth > 0 || baseDestination != AnimeWorkspaceDestination.HOME
+    val canGoBack = route.depth > 0 || baseDestination != AnimeWorkspaceDestination.HOME || catalogueBack
     MotionBackHandler(active && canGoBack && !overlayVisible && !searchExpanded && !searchPresent,
         state = null, onBack = ::back)
 
@@ -843,7 +846,8 @@ private fun AnimeWorkspaceContent(
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
                             val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
-                            val workspaceTabs = shown.depth == 0 &&
+                            val cataloguePage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue
+                            val workspaceTabs = shown.depth == 0 && !cataloguePage &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                             val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
@@ -861,6 +865,7 @@ private fun AnimeWorkspaceContent(
                             }
                             val returnLabel = when {
                                 shown.depth == 0 && directoryDetailOpen -> "返回片源目录"
+                                cataloguePage -> "返回发现"
                                 rankingPage -> "返回发现"
                                 shown.relatedDepth > 0 && detailHistory.lastOrNull()?.tagQuery != null -> "返回标签结果"
                                 shown.relatedDepth > 0 -> "返回上一部番剧"
@@ -870,7 +875,7 @@ private fun AnimeWorkspaceContent(
                             val primaryTabs: @Composable () -> Unit = {
                                 val select: (Int) -> Unit = { index ->
                                     if (rootActive) when (index) {
-                                        0 -> selectDiscovery(AnimeDiscoveryTab.HOME)
+                                        0 -> { discoveryCatalogue = false; selectDiscovery(AnimeDiscoveryTab.HOME) }
                                         1 -> selectBroadcast()
                                         else -> Unit
                                     }
@@ -885,8 +890,9 @@ private fun AnimeWorkspaceContent(
                                     controlHeight = 44.dp, fontSize = animePrimaryTypeSize)
                             }
                             Column {
-                                AnimeWorkspaceHeader(root = shown.depth == 0 && !directoryDetailOpen && !rankingPage,
+                                AnimeWorkspaceHeader(root = shown.depth == 0 && !directoryDetailOpen && !rankingPage && !cataloguePage,
                                     title = if (shown.depth == 0) (if (directoryDetailOpen) sourceBrowseState.selectedTitle?.title.orEmpty()
+                                        else if (cataloguePage) "番剧目录"
                                         else if (desktopBar) (if (workspaceTabs) "番剧" else baseDestination.label)
                                         else "番剧 · ${baseDestination.label}") else
                                         shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情",
@@ -895,15 +901,16 @@ private fun AnimeWorkspaceContent(
                                     showTitle = shownDetail == null || heroCollapsed,
                                     tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
                                     navigation = {
-                                        if (shown.depth == 0 && !directoryDetailOpen && !rankingPage) navigation()
+                                        if (shown.depth == 0 && !directoryDetailOpen && !rankingPage && !cataloguePage) navigation()
                                         else MotionIconButton(onClick = {
                                             when {
+                                                cataloguePage -> if (rootActive) discoveryCatalogue = false
                                                 rankingPage -> if (rootActive) selectDiscovery(AnimeDiscoveryTab.HOME)
                                                 shown.depth == 0 -> returnFromDirectory()
                                                 else -> returnFromDetail()
                                             }
                                         }, enabled = active && shown.key == route.key && !searchExpanded && !searchPresent &&
-                                            !overlayVisible && (!rankingPage || rootActive),
+                                            !overlayVisible && (!(rankingPage || cataloguePage) || rootActive),
                                             modifier = Modifier.size(44.dp), tooltip = returnLabel) {
                                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, returnLabel, Modifier.size(20.dp))
                                         }
@@ -932,6 +939,8 @@ private fun AnimeWorkspaceContent(
                                         onOpenItem = ::openDiscoveryItem,
                                         onManage = ::showWorkActions, active = paneActive,
                                         onResume = ::resume,
+                                        catalogueVisible = discoveryCatalogue,
+                                        onOpenCatalogue = { if (paneActive) discoveryCatalogue = true },
                                         onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
                                         contentTopPadding = headerInset,
                                         contentBottomPadding = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding())

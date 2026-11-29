@@ -150,7 +150,7 @@ internal fun RecentReadingSheet(
                 val warmCovers = ordinaryCovers && resumeAfterClose == null && !searching && chapter == null
                 CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
                     if (split && matches.isNotEmpty()) {
-                        DesktopReadingHistory(matches, repository, library, position, true, resume,
+                        LandscapeReadingHistory(matches, repository, library, position, true, resume,
                             onRemove = { removals.request(it, onRemoveHistory) },
                             modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                             selection = selection, onSelect = select, warmCovers = warmCovers)

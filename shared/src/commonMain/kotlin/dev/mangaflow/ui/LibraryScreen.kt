@@ -314,7 +314,7 @@ fun LibraryScreen(
         UnifiedShelfScope.SITE -> siteBooksPosition ?: localBooksPosition
     }
     val historyPosition = rememberLazyListState()
-    var desktopHistoryBook by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
+    var selectedHistoryBook by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     LaunchedEffect(active, showHistory, shelfScope, siteSource?.id) {
         if (!active || showHistory || shelfScope != UnifiedShelfScope.LOCAL) localBooksPosition.stopScroll()
         if (!active || showHistory || shelfScope != UnifiedShelfScope.COPY) copyBooksPosition.stopScroll()
@@ -436,8 +436,12 @@ fun LibraryScreen(
     val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, usableHeight)
     val shelfWidth = (maxWidth - 140.dp).coerceAtMost((if (adultProfile) 284 else 196).dp).coerceAtLeast(112.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
-    val splitHistory = desktop && maxWidth >= 720.dp * density.fontScale.coerceAtLeast(1f) &&
-        maxHeight - headerPadding > 300.dp && visibleHistory.isNotEmpty()
+    val historyFontScale = density.fontScale.coerceAtLeast(1f)
+    val phoneHistory = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.20f &&
+        maxWidth >= 548.dp + 118.dp * (historyFontScale - 1f) &&
+        maxHeight - headerPadding - bottomInset >= 174.dp + 35.dp * (historyFontScale - 1f)
+    val splitHistory = visibleHistory.isNotEmpty() && (phoneHistory ||
+        desktop && maxWidth >= 720.dp * historyFontScale && maxHeight - headerPadding > 300.dp)
     val warmCovers = active && libraryReady && ordinaryCovers &&
         !showCollections && !showStats && !libraryActionsOpen && chapterHistoryManga == null &&
         managedId == null && draggedFavorite == null && opening?.loading != true
@@ -450,10 +454,13 @@ fun LibraryScreen(
             else CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
                 if (tab == 1 && splitHistory) {
-                    DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, active && showHistory,
-                        onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
-                            top = headerPadding + 8.dp, bottom = 16.dp + bottomInset), desktopHistoryBook,
-                        { desktopHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
+                    LandscapeReadingHistory(visibleHistory, repository, libraryStore, historyPosition, active && showHistory,
+                        onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(
+                            start = if (phoneHistory) 12.dp else 20.dp, end = if (phoneHistory) 12.dp else 20.dp,
+                            top = headerPadding + if (phoneHistory) 3.dp else 8.dp,
+                            bottom = bottomInset + if (phoneHistory) 4.dp else 16.dp), selectedHistoryBook,
+                        { selectedHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
+                        compact = phoneHistory,
                         header = if (copyNotice != null && importCopy != null) ({
                             CopyShelfImportHint(copyNotice, active && showHistory, importCopy)
                         }) else null)

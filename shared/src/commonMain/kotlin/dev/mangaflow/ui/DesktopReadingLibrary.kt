@@ -118,11 +118,13 @@ private fun DesktopReadingLead(
     progress: ReadingProgress, repository: MangaRepository, active: Boolean,
     onContinue: (ReadingProgress) -> Unit, onDetails: ((Manga) -> Unit)?, prominent: Boolean = false,
     onHistory: (() -> Unit)? = null,
+    compact: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val narrow = maxWidth < 318.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val narrow = maxWidth < (if (compact) 249.dp else 318.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val coverWidth = when {
+            compact -> 44.dp
             !prominent || narrow -> 68.dp
             maxWidth < 440.dp -> 88.dp
             else -> 108.dp
@@ -132,8 +134,11 @@ private fun DesktopReadingLead(
                 .mangaCoverCard(8.dp, shadowRadius = 5.dp))
         }
         val information: @Composable () -> Unit = {
-            Text(progress.manga.title, style = if (prominent) browseTitleStyle(24.sp, 30.sp)
-                else MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+            Text(progress.manga.title, style = when {
+                compact -> browseTitleStyle(17.sp, 21.sp)
+                prominent -> browseTitleStyle(24.sp, 30.sp)
+                else -> MaterialTheme.typography.titleLarge
+            }, fontWeight = FontWeight.SemiBold,
                 fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(mangaNumberText(recentReadingLocation(progress)), style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -160,8 +165,9 @@ private fun DesktopReadingLead(
         }
         val currentActions by rememberUpdatedState(actions)
         val placeActions = remember { movableContentOf { currentActions() } }
-        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (prominent) 18.dp else 12.dp),
+        Column(verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 9.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(
+                if (compact) 8.dp else if (prominent) 18.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 cover()
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (prominent) 7.dp else 3.dp)) {
@@ -179,11 +185,12 @@ private data class HistorySelection(val key: String, val positions: Map<String, 
 /** The selected book and its chapter history use the same scoped local record. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun DesktopReadingHistory(
+internal fun LandscapeReadingHistory(
     history: List<ReadingProgress>, repository: MangaRepository, library: LibraryStore, listState: LazyListState,
     active: Boolean, onContinue: (ReadingProgress) -> Unit, onRemove: (String) -> Unit,
     modifier: Modifier, selection: String?, onSelect: (String) -> Unit,
-    onDetails: ((Manga) -> Unit)? = null, warmCovers: Boolean = false, header: (@Composable () -> Unit)? = null,
+    onDetails: ((Manga) -> Unit)? = null, warmCovers: Boolean = false, compact: Boolean = false,
+    header: (@Composable () -> Unit)? = null,
 ) {
     val positions = remember(history) {
         buildMap<String, Int>(history.size) {
@@ -224,17 +231,20 @@ internal fun DesktopReadingHistory(
             arrival.animateTo(0f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
         }
     }
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-        Box(Modifier.weight(.38f).fillMaxHeight().background(colors.surfaceContainerLow.copy(alpha = .82f),
-            RoundedCornerShape(15.dp)).padding(horizontal = 8.dp, vertical = 5.dp)) {
-            LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = listState,
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 20.dp)) {
+        val libraryPaper = colors.surfaceContainerLow.copy(alpha = if (compact) .40f else .82f)
+        Box(Modifier.weight(.38f).fillMaxHeight().background(libraryPaper, RoundedCornerShape(if (compact) 10.dp else 15.dp))
+            .padding(horizontal = if (compact) 3.dp else 8.dp, vertical = if (compact) 2.dp else 5.dp)) {
+            LazyColumn(Modifier.fillMaxSize().padding(end = if (compact) 2.dp else 8.dp), state = listState,
                 contentPadding = PaddingValues(bottom = 16.dp)) {
                 if (header != null) item(key = "history-notice") { header() }
                 groups.forEach { (date, records) ->
                     item(key = "date:$date") {
                         Text(readingHistoryDay(date, today), Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
-                            .padding(start = 10.dp, top = 10.dp, bottom = 7.dp).semantics { heading() },
-                            style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                            .padding(start = 10.dp, top = if (compact) 4.dp else 10.dp,
+                                bottom = if (compact) 3.dp else 7.dp).semantics { heading() },
+                            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                            color = colors.onSurfaceVariant)
                     }
                     items(records, key = { "work:" + it.historyBookKey() }) { record ->
                         val chosen = record.historyBookKey() == selectedKey
@@ -251,6 +261,8 @@ internal fun DesktopReadingHistory(
                         }
                         Box(Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)) {
                             DesktopContextMenuArea(actions) {
+                                SwipeToRemove(enabled = compact && active, onRemove = { onRemove(record.manga.id) },
+                                    label = "移除阅读记录") {
                                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
                                     .drawBehind { drawRect(selectionColor.value) }
                                     .semantics { this.selected = chosen }
@@ -258,7 +270,7 @@ internal fun DesktopReadingHistory(
                                     .onPreviewKeyEvent { event ->
                                         if (!active || event.isCtrlPressed || event.isAltPressed ||
                                             event.isShiftPressed || event.isMetaPressed) { resumeKey = null; false } else when (event.key) {
-                                            Key.Enter, Key.NumPadEnter -> {
+                                            Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> {
                                                 if (event.type == KeyEventType.KeyDown) resumeKey = event.key
                                                 else if (event.type == KeyEventType.KeyUp && resumeKey == event.key) {
                                                     resumeKey = null
@@ -272,10 +284,13 @@ internal fun DesktopReadingHistory(
                                         }
                                     }.combinedClickable(enabled = active, interactionSource = interaction, indication = null,
                                         role = Role.Button, onClickLabel = "查看章节记录", onClick = select,
-                                        onDoubleClick = { onContinue(record) }).motionPress(interaction, active, .99f)
-                                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        onDoubleClick = if (compact) null else ({ onContinue(record) }))
+                                    .motionPress(interaction, active, .99f).heightIn(min = 48.dp)
+                                    .padding(horizontal = if (compact) 6.dp else 9.dp, vertical = if (compact) 4.dp else 7.dp),
                                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    MangaCover(record.manga, repository, Modifier.size(38.dp, 53.dp).mangaCoverCard(5.dp, shadowRadius = 2.dp))
+                                    MangaCover(record.manga, repository,
+                                        Modifier.size(if (compact) 28.dp else 38.dp, if (compact) 40.dp else 53.dp)
+                                            .mangaCoverCard(5.dp, shadowRadius = 2.dp))
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text(record.manga.title, style = MaterialTheme.typography.titleSmall,
                                             color = if (chosen) colors.onPrimaryContainer else colors.onSurface,
@@ -285,12 +300,13 @@ internal fun DesktopReadingHistory(
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
+                                }
                             }
                         }
                     }
                 }
             }
-            DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd))
+            if (!compact) DesktopVerticalScrollbar(listState, Modifier.align(Alignment.CenterEnd))
         }
         // One chapter-history loader owns the visible work, including halfway through a direction change.
         Box(Modifier.weight(.62f).fillMaxHeight().clipToBounds()) {
@@ -300,9 +316,15 @@ internal fun DesktopReadingHistory(
                     translationY = displacement * 9.dp.toPx()
                     alpha = 1f - .16f * abs(displacement)
                 }) {
-                    DesktopReadingLead(selectedRecord, repository, active, onContinue, onDetails)
-                    Spacer(Modifier.height(15.dp))
-                    ChapterHistoryContent(selectedRecord.manga, library, onContinue = { if (active) onContinue(it) }, embedded = true)
+                    val summary: @Composable () -> Unit = {
+                        DesktopReadingLead(selectedRecord, repository, active, onContinue, onDetails, compact = compact)
+                    }
+                    if (!compact) {
+                        summary()
+                        Spacer(Modifier.height(15.dp))
+                    }
+                    ChapterHistoryContent(selectedRecord.manga, library, onContinue = { if (active) onContinue(it) },
+                        embedded = true, lead = summary.takeIf { compact })
                 }
             }
         }

@@ -2880,6 +2880,7 @@ private fun MangaFlowContent(
                                 } else closeSearch()
                             },
                             focusInputOnExpand = !retainAndroidSearch || !androidSearchReturnedFromDetail,
+                            landscapeWorkspace = platformKind == PlatformKind.ANDROID && landscapeWindow,
                             onPresenceChange = { searchPresent = it },
                             onForegroundState = { searchForeground = it },
                             onQuery = browseActions::setQuery,

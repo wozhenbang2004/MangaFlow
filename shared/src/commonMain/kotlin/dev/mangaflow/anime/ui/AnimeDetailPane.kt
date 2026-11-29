@@ -18,6 +18,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -52,6 +55,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -352,7 +356,7 @@ internal fun AnimeDetailPane(
         val toolbarPixels = with(density) { contentTopPadding.roundToPx() }
         val desktop = platformKind == PlatformKind.DESKTOP
         val compactWorkMinimum = if (compactLandscape) 168.dp else 182.dp
-        val catalogueMinimum = 316.dp + 60.dp * (fontScale - 1f).coerceAtMost(1f)
+        val catalogueMinimum = (if (compactLandscape) 278.dp else 316.dp) + 60.dp * (fontScale - 1f).coerceAtMost(1f)
         val splitPadding = if (compactLandscape) 14.dp else 24.dp
         val splitGap = if (compactLandscape) 12.dp else 20.dp
         val splitGutters = splitPadding * 2 + splitGap
@@ -363,6 +367,7 @@ internal fun AnimeDetailPane(
         } else maxWidth >= (if (desktop) 780.dp else 840.dp) * fontScale
         val width = minOf(maxWidth, if (wide) 1400.dp else 1080.dp)
         val landscapeStage = wide && roomHeight >= 460.dp * fontScale
+        val horizontalEpisodes = wide && (landscapeStage || width >= roomHeight * 1.22f)
         val compactCatalogue = wide && compactHero
         val compactStage = roomHeight < 620.dp * fontScale
         val stageHeight = if (compactStage || (subject.coverUrl.isBlank() && canonicalInfo?.coverUrl.isNullOrBlank())) 0.dp
@@ -371,6 +376,8 @@ internal fun AnimeDetailPane(
         val roomForPortraitCover = !wide && !compactHero && roomHeight >= 510.dp * fontScale
         // Preserve the full tab targets on phones instead of letting the comments actions shrink them.
         val workWidth = when {
+            horizontalEpisodes && !landscapeStage -> (width * .43f).coerceIn(compactWorkMinimum, 460.dp)
+                .coerceAtMost(width - catalogueMinimum - splitGutters)
             compactCatalogue && compactLandscape -> (width * .29f).coerceIn(compactWorkMinimum, 238.dp)
                 .coerceAtMost(width - catalogueMinimum - splitGutters)
             compactCatalogue -> (width * .34f).coerceIn(compactWorkMinimum, if (desktop) 342.dp else 300.dp)
@@ -527,7 +534,7 @@ internal fun AnimeDetailPane(
         } }
         val follow: @Composable () -> Unit = {
             AnimeDetailFollow(entry, backdrop, !state.libraryReadUnavailable, active && !stageCollapsed, native,
-                iconsOnly = landscapeStage || compactCatalogue, onFollow = { controller.setFollowed(subject, entry?.followed != true) },
+                iconsOnly = horizontalEpisodes || compactCatalogue, onFollow = { controller.setFollowed(subject, entry?.followed != true) },
                 onStatus = { controller.setWatchStatus(subject.id, it) }, onTracking = onTracking,
                 onPresence = { statusPresent = it })
         }
@@ -542,6 +549,13 @@ internal fun AnimeDetailPane(
                 AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
                     stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
                     stageCollapsed, primary, follow)
+            } else if (horizontalEpisodes) {
+                val actionHeight = if (showDock) maxOf(48.dp, with(density) { measuredDock.toDp() }) + 8.dp else 0.dp
+                val artworkHeight = (roomHeight + contentTopPadding - actionHeight - 12.dp).coerceAtLeast(96.dp)
+                AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
+                    artworkHeight, compact = true,
+                    active = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
+                    collapsed = false, play = null, follow = follow, artworkPane = true)
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
                 contentTopPadding = contentTopPadding + if (wide && !compactLandscape) 8.dp else 0.dp,
                 compactLandscape = compactLandscape,
@@ -875,7 +889,8 @@ internal fun AnimeDetailPane(
                                             native || sample.isNotEmpty() && sample.count { animeEpisodeSubtitle(it) != null } * 2 >= sample.size
                                         }
                                         val listRows = desktop && wide && namedCatalogue && freeWidth >= 300.dp * fontScale
-                                        val columns = if (listRows) ((freeWidth + 8.dp) / (282.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
+                                        val columns = if (horizontalEpisodes) 1
+                                            else if (listRows) ((freeWidth + 8.dp) / (282.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
                                             else animeEpisodeGridColumns(freeWidth, fontScale, wide)
                                         val rows = remember(episodes, columns) { episodes.chunked(columns) }
                                         val showStatus = episodes.isEmpty()
@@ -908,43 +923,49 @@ internal fun AnimeDetailPane(
                                             }
                                         }
                                         Column(Modifier.fillMaxSize()) {
-                                            if (!native && selectedTab == 0 && search.isEmpty() && rows.size > 9) {
+                                            if (!horizontalEpisodes && !native && selectedTab == 0 && search.isEmpty() && rows.size > 9) {
                                                 AnimeEpisodeRanges(rows, position, prefix, paneActive, horizontal)
                                             }
                                             Box(Modifier.weight(1f).fillMaxWidth()) {
-                                                LazyColumn(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive),
-                                                    state = position, userScrollEnabled = paneActive,
-                                                    contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp, bottom = listEnd),
-                                                    verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 8.dp)) {
+                                                val railWidth = ((if (compactLandscape) 148.dp else 210.dp) * fontScale.coerceAtMost(1.55f))
+                                                    .coerceAtMost(freeWidth.coerceAtLeast(48.dp))
+                                                val fixedRailItem = if (horizontalEpisodes) Modifier.width(railWidth) else Modifier
+                                                val episodeContent: LazyListScope.() -> Unit = {
                                                     if (hasStandaloneSource && compactCatalogue)
-                                                        item(key = "playback-sources") { sourceRow(Modifier) }
+                                                        item(key = "playback-sources") { sourceRow(fixedRailItem) }
                                                     if (state.libraryReadUnavailable) item(key = "library-read-warning") {
-                                                        AnimeDetailStatus("临时浏览 · 不保存进度", Icons.Outlined.Info,
-                                                            detail = "本地追番记录未能读取，原收藏与观看记录已保留。")
+                                                        Box(fixedRailItem) {
+                                                            AnimeDetailStatus("临时浏览 · 不保存进度", Icons.Outlined.Info,
+                                                                detail = "本地追番记录未能读取，原收藏与观看记录已保留。")
+                                                        }
                                                     }
                                                     if (showStatus) item(key = "episode-status") {
-                                                        when {
-                                                            state.detailLoading -> AnimeDetailStatus(if (detail.episodes.isEmpty()) "正在加载集数" else "正在更新集数",
-                                                                Icons.Outlined.Info, loading = true)
-                                                            state.detailError != null && detail.episodes.isEmpty() -> AnimeDetailStatus("集数暂不可用",
-                                                                Icons.Outlined.CloudOff, detail = state.detailError,
-                                                                actionLabel = "重新加载".takeUnless { retiredNativeSource },
-                                                                onAction = controller::retryCurrentDetail)
-                                                            pendingNativeCatalog != null -> AnimeDetailStatus(if (missingSelectedGroup) "原线路暂不可用" else "原线路尚未加载完整",
-                                                                Icons.Outlined.Info, detail = pendingNativeCatalog.notice,
-                                                                actionLabel = if (missingSelectedGroup) null else "继续加载原线路",
-                                                                onAction = { controller.refreshSource(pendingNativeCatalog.title.sourceId) })
-                                                            search.isNotEmpty() -> AnimeDetailStatus("没有匹配的集数", Icons.Outlined.Search,
-                                                                actionLabel = "清除查找", actionIcon = Icons.Outlined.Close, onAction = { episodeQuery = "" })
-                                                            else -> AnimeDetailStatus("暂无集数", Icons.Outlined.Info)
+                                                        Box(fixedRailItem) {
+                                                            when {
+                                                                state.detailLoading -> AnimeDetailStatus(if (detail.episodes.isEmpty()) "正在加载集数" else "正在更新集数",
+                                                                    Icons.Outlined.Info, loading = true)
+                                                                state.detailError != null && detail.episodes.isEmpty() -> AnimeDetailStatus("集数暂不可用",
+                                                                    Icons.Outlined.CloudOff, detail = state.detailError,
+                                                                    actionLabel = "重新加载".takeUnless { retiredNativeSource },
+                                                                    onAction = controller::retryCurrentDetail)
+                                                                pendingNativeCatalog != null -> AnimeDetailStatus(if (missingSelectedGroup) "原线路暂不可用" else "原线路尚未加载完整",
+                                                                    Icons.Outlined.Info, detail = pendingNativeCatalog.notice,
+                                                                    actionLabel = if (missingSelectedGroup) null else "继续加载原线路",
+                                                                    onAction = { controller.refreshSource(pendingNativeCatalog.title.sourceId) })
+                                                                search.isNotEmpty() -> AnimeDetailStatus("没有匹配的集数", Icons.Outlined.Search,
+                                                                    actionLabel = "清除查找", actionIcon = Icons.Outlined.Close, onAction = { episodeQuery = "" })
+                                                                else -> AnimeDetailStatus("暂无集数", Icons.Outlined.Info)
+                                                            }
                                                         }
                                                     }
                                                     if (missingResume) item(key = "missing-resume") {
-                                                        AnimeDetailStatus("上次观看记录已保留", Icons.Outlined.History,
-                                                            detail = "当前目录尚未找到对应剧集，不会用其他集替代。")
+                                                        Box(fixedRailItem) {
+                                                            AnimeDetailStatus("上次观看记录已保留", Icons.Outlined.History,
+                                                                detail = "当前目录尚未找到对应剧集，不会用其他集替代。")
+                                                        }
                                                     }
                                                     items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
-                                                        Row(horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 5.dp else 8.dp)) {
+                                                        Row(fixedRailItem, horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 5.dp else 8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
                                                                     episode.id == savedEpisode?.id,
@@ -956,7 +977,7 @@ internal fun AnimeDetailPane(
                                                                     libraryAvailable = !state.libraryReadUnavailable,
                                                                     onPlay = { onPlay(episode) }, onSources = { onSources(episode) },
                                                                     onCompleted = { controller.setEpisodeCompleted(episode.id, episode.id !in completed) },
-                                                                    listRow = listRows,
+                                                                    listRow = listRows || horizontalEpisodes, railCard = horizontalEpisodes,
                                                                     onMenuPresenceChange = { present -> if (present) episodeMenuOwner = episode.id
                                                                         else if (episodeMenuOwner == episode.id) episodeMenuOwner = null },
                                                                     modifier = Modifier.weight(1f).then(if (episode.id == locatedId) Modifier.drawWithContent {
@@ -972,7 +993,22 @@ internal fun AnimeDetailPane(
                                                         }
                                                     }
                                                 }
-                                                if (wide) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                                                val catalogueModifier = Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive)
+                                                val cataloguePadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp,
+                                                    bottom = if (horizontalEpisodes) bottomInset + 4.dp else listEnd)
+                                                if (horizontalEpisodes) {
+                                                    LazyRow(catalogueModifier.focusGroup().semantics { paneTitle = "选集" },
+                                                        state = position, userScrollEnabled = paneActive, contentPadding = cataloguePadding,
+                                                        verticalAlignment = if (compactLandscape) Alignment.CenterVertically else Alignment.Top,
+                                                        horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 7.dp else 12.dp),
+                                                        content = episodeContent)
+                                                } else {
+                                                    LazyColumn(catalogueModifier, state = position, userScrollEnabled = paneActive,
+                                                        contentPadding = cataloguePadding,
+                                                        verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 8.dp),
+                                                        content = episodeContent)
+                                                    if (wide) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                                                }
                                             }
                                         }
                                     }
@@ -994,7 +1030,7 @@ internal fun AnimeDetailPane(
                         .padding(end = workEndPadding, bottom = if (showDock) 8.dp else listEnd)) {
                         hero()
                         val summary = subject.description.ifBlank { canonicalInfo?.description.orEmpty() }
-                        if (desktop && detailTab != 1 && summary.isNotBlank()) {
+                        if (desktop && !horizontalEpisodes && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
                             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                                 Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1017,7 +1053,9 @@ internal fun AnimeDetailPane(
         } else Box(Modifier.widthIn(max = if (landscapeStage) 1400.dp else 1080.dp).fillMaxSize()
             .then(if (landscapeStage) Modifier.onGloballyPositioned(dockTransfer::recordPage) else Modifier)) {
             // Like the manga detail, drags outside a tile share the current catalogue's scroll owner.
-            val catalogueDrag = Modifier.scrollable(activeCatalogScroll, Orientation.Vertical, reverseDirection = true,
+            val stageDrag = rememberScrollableState { 0f }
+            val catalogueDrag = Modifier.scrollable(if (horizontalEpisodes) stageDrag else activeCatalogScroll,
+                Orientation.Vertical, reverseDirection = !horizontalEpisodes,
                 enabled = active && detailTab == 0 && !statusPresent && !discussionChecksPresent &&
                     !discussionFilter && episodeMenuOwner == null)
             Column(Modifier.fillMaxSize().then(if (detailTab == 0) Modifier.nestedScroll(scrolling) else Modifier)) {
@@ -1648,6 +1686,7 @@ private fun AnimeEpisodeCell(
     onMenuPresenceChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     listRow: Boolean = false,
+    railCard: Boolean = false,
 ) {
     var menuVisible by remember(episode.id) { mutableStateOf(false) }
     var menuMounted by remember(episode.id) { mutableStateOf(false) }
@@ -1662,7 +1701,17 @@ private fun AnimeEpisodeCell(
     }
     val selectSources = { if (active && !menuMounted) onSources() }
     LaunchedEffect(active) { if (!active) { menuVisible = false; sourcesAfterMenu = false } }
-    Box(modifier) {
+    val colors = MaterialTheme.colorScheme
+    var cardFocused by remember(episode.id) { mutableStateOf(false) }
+    val surface = if (railCard) {
+        val shape = RoundedCornerShape(12.dp)
+        Modifier.onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
+            .background(if (resume) colors.primaryContainer.copy(alpha = .48f) else colors.surfaceContainerLow, shape)
+            .border(if (cardFocused) 2.dp else 1.dp,
+                if (cardFocused) colors.primary else if (resume) colors.primary.copy(alpha = .46f)
+                else colors.outlineVariant.copy(alpha = .54f), shape)
+    } else Modifier
+    Box(modifier.then(surface)) {
         val openMenu = { if (active && !menuMounted) { menuMounted = true; menuVisible = true } }
         if (listRow) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
