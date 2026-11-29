@@ -93,6 +93,7 @@ internal fun DetailReadingDock(
     collapseProgress: () -> Float = { 0f },
     active: Boolean,
     persistent: Boolean = false,
+    compactLandscape: Boolean = false,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit = {},
     onContinue: (ReadingProgress) -> Unit,
@@ -137,6 +138,7 @@ internal fun DetailReadingDock(
         fraction = detailReadingFraction(displayedResume), percent = percent,
     ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
         persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
+        compactLandscape = compactLandscape,
         optionsLabel = "阅读选项", options = options, onActivate = {
             if (preferred != null) onContinuePreferred?.invoke()
             else if (resume != null) onContinue(resume)
@@ -176,6 +178,7 @@ internal fun DetailActionDock(
     hidden: Boolean = false,
     collapseProgress: () -> Float = { 0f },
     persistent: Boolean = false,
+    compactLandscape: Boolean = false,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit = {},
     optionsLabel: String,
@@ -201,7 +204,7 @@ internal fun DetailActionDock(
     // Read scroll progress only in the dock, not the whole detail scene.
     val collapse = if (desktop || persistent) 0f else if (motion) collapseProgress().coerceIn(0f, 1f)
         else if (collapseProgress() < .5f) 0f else 1f
-    val minimumHeight = lerp(56.dp, 36.dp, collapse)
+    val minimumHeight = lerp(if (compactLandscape) 48.dp else 56.dp, 36.dp, collapse)
     val shown = desktop || persistent || !hidden || actions
     val visibility by animateFloatAsState(if (shown) 1f else 0f,
         if (!motion) snap() else if (shown) spring(MangaMotion.PressDamping, MangaMotion.GestureStiffness)
@@ -210,7 +213,8 @@ internal fun DetailActionDock(
         if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "dock-saved-progress")
     val percent = content.percent
     if (visibility > .01f) BoxWithConstraints(modifier.fillMaxWidth()) {
-        val fullWidth = if (persistent) maxWidth else minOf(maxWidth, 280.dp + 40.dp * (fontScale - 1f).coerceIn(0f, 1f))
+        val preferredWidth = if (compactLandscape) 248.dp else 280.dp
+        val fullWidth = if (persistent) maxWidth else minOf(maxWidth, preferredWidth + 40.dp * (fontScale - 1f).coerceIn(0f, 1f))
         val compactWidth = minOf(fullWidth, 104.dp * fontScale.coerceAtMost(1.6f))
         val width = lerp(fullWidth, compactWidth, collapse)
         val available = active && shown && !actions && visibility > .4f
@@ -289,7 +293,7 @@ internal fun DetailActionDock(
                         scaleX = 1f - .015f * reach
                         scaleY = 1f + .045f * reach
                     },
-                        cornerRadius = if (fixedDesktop) 14.dp else lerp(28.dp, 18.dp, collapse),
+                        cornerRadius = if (fixedDesktop) 14.dp else lerp(if (compactLandscape) 23.dp else 28.dp, 18.dp, collapse),
                         role = GlassSurfaceRole.READING_DOCK,
                         surfaceColor = if (fixedDesktop) androidx.compose.ui.graphics.lerp(
                             colors.surface, colors.primary, if (canActivate) .14f else .045f) else null,
@@ -297,11 +301,12 @@ internal fun DetailActionDock(
                         interactionSource = interaction.takeIf { enabled }, preferSource = true,
                         softCard = true) {
                         Row(Modifier.fillMaxWidth().heightIn(min = minimumHeight)
-                            .padding(horizontal = lerp(16.dp, 10.dp, collapse), vertical = 4.dp),
+                            .padding(horizontal = lerp(if (compactLandscape) 12.dp else 16.dp, 10.dp, collapse),
+                                vertical = if (compactLandscape) 3.dp else 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Start) {
                             val progressColor = MaterialTheme.colorScheme.primary
-                            Box(Modifier.size(lerp(35.dp, 20.dp, collapse))
+                            Box(Modifier.size(lerp(if (compactLandscape) 28.dp else 35.dp, 20.dp, collapse))
                                 .background(progressColor.copy(alpha = .105f * (1f - collapse)), CircleShape),
                                 contentAlignment = Alignment.Center) {
                                 if (content.fraction != null) Canvas(Modifier.matchParentSize().padding(1.dp)) {
@@ -312,19 +317,20 @@ internal fun DetailActionDock(
                                 if (content.busy) MotionBusyIndicator(Modifier.size(lerp(18.dp, 13.dp, collapse)),
                                     color = DetailSecondary, strokeWidth = 1.5.dp)
                                 else {
-                                    val markSize = lerp(22.dp, 16.dp, collapse)
+                                    val markSize = lerp(if (compactLandscape) 18.dp else 22.dp, 16.dp, collapse)
                                     Icon(content.icon, null, tint = if (enabled) progressColor else DetailMuted,
                                         modifier = Modifier.size(markSize).graphicsLayer { alpha = 1f - pull })
                                     if (hasTouchOptions) Icon(Icons.Outlined.ExpandLess, null, tint = progressColor,
                                         modifier = Modifier.size(markSize).graphicsLayer { alpha = pull })
                                 }
                             }
-                            Spacer(Modifier.width(lerp(12.dp, 6.dp, collapse)))
+                            Spacer(Modifier.width(lerp(if (compactLandscape) 8.dp else 12.dp, 6.dp, collapse)))
                             Column(Modifier.weight(1f).clearAndSetSemantics {}) {
                                 val compact = if (content.title == content.compactTitle) 0f
                                     else ((collapse - .32f) / .36f).coerceIn(0f, 1f)
                                 val titleStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = (16f - 4f * collapse).sp, lineHeight = (22f - 5f * collapse).sp,
+                                    fontSize = (if (compactLandscape) 14f - 2f * collapse else 16f - 4f * collapse).sp,
+                                    lineHeight = (if (compactLandscape) 19f - 2f * collapse else 22f - 5f * collapse).sp,
                                     fontWeight = FontWeight.SemiBold)
                                 Box {
                                     if (compact < 1f) Text(content.title, color = DetailForeground, style = titleStyle,
@@ -336,21 +342,24 @@ internal fun DetailActionDock(
                                 }
                                 val chapterReveal = (1f - collapse / .6f).coerceIn(0f, 1f)
                                 if (content.caption.isNotBlank() && chapterReveal > 0f) {
-                                    Box(Modifier.height(18.dp * fontScale * chapterReveal).clipToBounds()
+                                    Box(Modifier.height((if (compactLandscape) 15.dp else 18.dp) * fontScale * chapterReveal).clipToBounds()
                                         .graphicsLayer { alpha = chapterReveal }) {
-                                        Text(content.caption, color = DetailSecondary, fontSize = 12.sp,
-                                            lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(content.caption, color = DetailSecondary,
+                                            fontSize = if (compactLandscape) 11.sp else 12.sp,
+                                            lineHeight = if (compactLandscape) 14.sp else 17.sp,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
                             if (percent != null && collapse < 1f) {
-                                Spacer(Modifier.width(12.dp * (1f - collapse)))
-                                Box(Modifier.width(42.dp * fontScale * (1f - collapse)).clipToBounds()
+                                Spacer(Modifier.width((if (compactLandscape) 7.dp else 12.dp) * (1f - collapse)))
+                                Box(Modifier.width((if (compactLandscape) 34.dp else 42.dp) * fontScale * (1f - collapse)).clipToBounds()
                                     .graphicsLayer { alpha = (1f - collapse * 2f).coerceIn(0f, 1f) },
                                     contentAlignment = Alignment.CenterEnd) {
                                     Row(Modifier.clearAndSetSemantics {}) {
                                         Text(percent.toString(), Modifier.alignByBaseline(), color = DetailForeground,
-                                            style = mangaMetricValueStyle(15.sp, 20.sp), maxLines = 1, softWrap = false)
+                                            style = if (compactLandscape) mangaMetricValueStyle(13.sp, 17.sp)
+                                                else mangaMetricValueStyle(15.sp, 20.sp), maxLines = 1, softWrap = false)
                                         Text("%", Modifier.alignByBaseline(), color = DetailSecondary,
                                             style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                                     }

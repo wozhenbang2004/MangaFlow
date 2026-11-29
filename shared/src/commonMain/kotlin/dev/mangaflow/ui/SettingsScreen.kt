@@ -223,6 +223,7 @@ fun SettingsScreen(
     desktopFindRequest: Int = 0,
     appearancePreview: Manga? = null,
     onOpenBodySources: (() -> Unit)? = null,
+    compactLandscape: Boolean = false,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     if (!libraryReady) {
@@ -498,18 +499,20 @@ fun SettingsScreen(
         else -> null
     }
     val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
+    val inset = if (compactLandscape) 14.dp else 20.dp
     Box(Modifier.fillMaxSize()) {
     LazyColumn(state = settingsScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
             if (LocalWallpaperActive.current) Color.Transparent else colors.background),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = paneTopPadding, bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+        contentPadding = PaddingValues(start = inset, end = inset, top = paneTopPadding,
+            bottom = (if (compactLandscape) 20.dp else 32.dp) + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
     ) {
         item {
             // Keep the import controls composed while scrolling; their in-progress copy owns this lifetime.
             val selected = if (desktop) settingsCategory else null
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
-                SettingsSection("阅读", sourceBackdrop) {
+                SettingsSection("阅读", sourceBackdrop, compactLandscape) {
                     if (desktop) PreferenceSectionLabel("翻页方式")
                     SettingsDisclosure("阅读顺序", when (preferences.mode) {
                         ReadingMode.VERTICAL -> "纵向滚动"
@@ -557,7 +560,7 @@ fun SettingsScreen(
                 }
                 }
                 RetainedSettingsCategory(1, selected) {
-                SettingsSection("外观", sourceBackdrop) {
+                SettingsSection("外观", sourceBackdrop, compactLandscape) {
                     if (desktop) PreferenceSectionLabel("作品详情")
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
@@ -578,7 +581,7 @@ fun SettingsScreen(
                 }
                 }
                 RetainedSettingsCategory(2, selected) {
-                SettingsSection("数据", sourceBackdrop) {
+                SettingsSection("数据", sourceBackdrop, compactLandscape) {
                     val lanReadingSyncEntry: @Composable () -> Unit = {
                         onOpenLanReadingSync?.let { open ->
                             SettingsLinkRow("局域网阅读同步", when {
@@ -659,7 +662,7 @@ fun SettingsScreen(
                 }
                 RetainedSettingsCategory(3, selected) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSection("应用", sourceBackdrop) {
+                    SettingsSection("应用", sourceBackdrop, compactLandscape) {
                         if (desktop) PreferenceSectionLabel("播放与连接")
                         SettingsLinkRow("体验策略", if (desktop) experienceModeLabel(experienceMode)
                             else "画质、补帧、缓冲与预读 · ${experienceModeLabel(experienceMode)}", Icons.Outlined.Tune,
@@ -800,7 +803,8 @@ fun SettingsScreen(
                 }
             }
             if (desktop) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
-            else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) { sections() }
+            else Column(Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 14.dp else 24.dp)) { sections() }
         }
     }
     if (desktop) DesktopVerticalScrollbar(settingsScroll,
@@ -1284,7 +1288,8 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 }
 
 @Composable
-private fun SettingsSection(title: String, backdrop: HazeState?, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsSection(title: String, backdrop: HazeState?, compact: Boolean,
+    content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     if (platformKind == PlatformKind.DESKTOP) {
         Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -1295,15 +1300,19 @@ private fun SettingsSection(title: String, backdrop: HazeState?, content: @Compo
         }
         return
     }
-    val shape = RoundedCornerShape(22.dp)
+    val radius = if (compact) 16.dp else 22.dp
+    val inset = if (compact) 12.dp else 16.dp
+    val shape = RoundedCornerShape(radius)
     val body: @Composable () -> Unit = {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        Column(Modifier.padding(horizontal = inset, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        PreferenceHeading(title, Modifier.padding(start = 16.dp))
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+        if (compact) Text(title, Modifier.padding(start = inset).semantics { heading() },
+            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        else PreferenceHeading(title, Modifier.padding(start = inset))
         if (backdrop != null) {
-            LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp,
+            LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(), cornerRadius = radius,
                 role = GlassSurfaceRole.PANEL, elevation = 0.dp) { body() }
         } else {
             Surface(Modifier.fillMaxWidth(), shape = shape, color = colors.surface,

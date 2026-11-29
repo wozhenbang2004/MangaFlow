@@ -122,13 +122,28 @@ internal fun SegmentedGlassHeader(
     secondary: (@Composable () -> Unit)? = null,
     tabInk: HeaderInkCells? = null,
     actionInset: Dp = 0.dp,
+    centeredTabs: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val actionInk = if (tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset)
     Column(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
         val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + actionsWidth
-        if (stacked) {
+        val centerFits = maxWidth >= controlsWidth + (maxOf(44.dp, actionsWidth) + 8.dp) * 2
+        if (centeredTabs && centerFits) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
+                HeaderGlassSurface(backdrop, Modifier.align(Alignment.TopStart).size(44.dp),
+                    quietShadow = true, ink = NavigationMenuInk) { navigation() }
+                Column(Modifier.align(Alignment.TopCenter).width(controlsWidth).graphicsLayer {
+                    alpha = controlsAlpha()
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }, content = content)
+                HeaderGlassSurface(backdrop, Modifier.align(Alignment.TopEnd).width(actionsWidth).graphicsLayer {
+                    alpha = controlsAlpha()
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }, quietShadow = true, ink = actionInk) { actions() }
+            }
+        } else if (stacked) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                     HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow, ink = NavigationMenuInk) { navigation() }

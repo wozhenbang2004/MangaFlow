@@ -2,6 +2,7 @@ package dev.mangaflow.galgame
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -31,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +57,7 @@ internal fun GalProfileGallery(
     canUse: Boolean,
     onUse: (GalWorkImage) -> Unit,
 ) {
+    val compact = LocalGalCompactDetail.current
     val context = LocalMangaContext.current
     val images = remember(game.stageId, game.profile.images, game.artwork, game.cover, game.info.screenshots) {
         buildList {
@@ -73,12 +77,17 @@ internal fun GalProfileGallery(
     for (kind in GalWorkImageKind.entries) {
         val group = byKind[kind] ?: continue
         Text(kind.title, style = MaterialTheme.typography.titleMedium)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 9.dp)) {
             items(group, key = GalWorkImage::url) { image ->
                 val portrait = kind == GalWorkImageKind.COVER
-                Column(Modifier.width(if (portrait) 110.dp else 228.dp)) {
+                val width = if (compact) { if (portrait) 78.dp else 154.dp }
+                    else if (portrait) 110.dp else 228.dp
+                val height = if (compact) { if (portrait) 104.dp else 86.dp }
+                    else if (portrait) 149.dp else 128.dp
+                Column(Modifier.width(width)) {
                     AsyncImage(model = galGalleryImageRequest(image), contentDescription = image.label ?: kind.title,
-                        contentScale = ContentScale.Crop, modifier = Modifier.fillMaxWidth().height(if (portrait) 149.dp else 128.dp)
+                        contentScale = if (compact && portrait) ContentScale.Fit else ContentScale.Crop,
+                        modifier = Modifier.fillMaxWidth().height(height)
                             .clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
                             .clickable(role = Role.Button, onClickLabel = "查看原图") { preview = image })
                     val caption = listOfNotNull(image.label, image.source).distinct().joinToString(" · ")
@@ -94,10 +103,12 @@ internal fun GalProfileGallery(
         fun step(direction: Int) { images.getOrNull(index + direction)?.let { preview = it } }
         MotionDialog(visible = true, onDismissRequest = { preview = null }, maximumWidth = 1160.dp,
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxWidth().padding(10.dp), shape = RoundedCornerShape(20.dp),
+            Surface(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp), shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                BoxWithConstraints(Modifier.fillMaxWidth().padding(10.dp)) {
-                    val previewHeight = (maxHeight * .68f).coerceIn(112.dp, 660.dp)
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp)) {
+                    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                    val previewHeight = if (compact) (maxHeight - 102.dp * fontScale).coerceIn(50.dp, 300.dp)
+                        else (maxHeight * .68f).coerceIn(112.dp, 660.dp)
                     Column(Modifier.fillMaxWidth()) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(image.label ?: image.kind.title, style = MaterialTheme.typography.titleMedium,
@@ -111,7 +122,8 @@ internal fun GalProfileGallery(
                                 modifier = Modifier.fillMaxWidth().height(previewHeight),
                                 contentScale = ContentScale.Fit)
                         }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        @Composable
+                        fun PreviewActions() {
                             MotionTextButton(onClick = { step(-1) }, enabled = index > 0) { Text("上一张") }
                             MotionTextButton(onClick = { step(1) }, enabled = index < images.lastIndex) { Text("下一张") }
                             MotionTextButton(onClick = { openPlatformUrl(context, image.url) }) { Text("打开原图") }
@@ -119,6 +131,11 @@ internal fun GalProfileGallery(
                                 Text(if (image.kind == GalWorkImageKind.COVER) "设为库封面" else "设为库横版图")
                             }
                         }
+                        if (compact) {
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically) { PreviewActions() }
+                        } else FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) { PreviewActions() }
                     }
                 }
             }

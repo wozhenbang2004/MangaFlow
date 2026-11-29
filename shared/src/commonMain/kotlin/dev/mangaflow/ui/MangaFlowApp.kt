@@ -39,6 +39,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 
 import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.ui.platform.*
@@ -142,6 +146,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -507,27 +512,35 @@ private fun AnimeWorkspaceDestination.sidebarEntry(): AnimeWorkspaceDestination?
 @Composable
 private fun DrawerDestinationLink(
     destination: SidebarDestination, profile: ContentProfile, selected: Boolean, enabled: Boolean,
-    modifier: Modifier, compact: Boolean = false, onSelect: (SidebarDestination) -> Unit,
+    modifier: Modifier, compact: Boolean = false, dense: Boolean = false, onSelect: (SidebarDestination) -> Unit,
 ) {
     val interactions = remember(destination) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val selectedInk = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) colors.onSurface else colors.primary
-    val shape = RoundedCornerShape(14.dp)
-    val fill = if (compact && selected) colors.surface else Color.Transparent
-    Row(modifier.heightIn(min = if (compact) 48.dp else 50.dp).background(fill, shape)
+    val shape = RoundedCornerShape(if (dense) 11.dp else 14.dp)
+    val fill = when {
+        dense && selected -> colors.primary.copy(alpha = .12f)
+        compact && selected -> colors.surface
+        else -> Color.Transparent
+    }
+    Row(modifier.heightIn(min = if (compact || dense) 48.dp else 50.dp).background(fill, shape)
         .selectable(selected = selected, enabled = enabled, role = Role.Tab,
             interactionSource = interactions, indication = null, onClick = { onSelect(destination) })
         .motionPress(interactions, enabled = enabled, pressedScale = .985f)
-        .padding(horizontal = if (compact) 5.dp else 14.dp, vertical = 6.dp),
+        .padding(horizontal = if (dense) 8.dp else if (compact) 5.dp else 14.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (compact) Arrangement.Center else Arrangement.Start) {
-        Box(Modifier.width(if (compact) 19.dp else 26.dp), contentAlignment = Alignment.Center) {
-            Icon(destination.icon, null, Modifier.size(if (compact) 17.dp else 22.dp),
+        Box(Modifier.width(if (compact || dense) 20.dp else 26.dp), contentAlignment = Alignment.Center) {
+            Icon(destination.icon, null, Modifier.size(if (dense) 18.dp else if (compact) 17.dp else 22.dp),
                 tint = if (selected) selectedInk else colors.onSurfaceVariant)
         }
-        Spacer(Modifier.width(if (compact) 5.dp else 11.dp))
+        Spacer(Modifier.width(if (compact || dense) 6.dp else 11.dp))
         Text(destination.title(profile),
-            style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyLarge,
+            style = when {
+                dense -> MaterialTheme.typography.bodyMedium
+                compact -> MaterialTheme.typography.labelLarge
+                else -> MaterialTheme.typography.bodyLarge
+            },
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = if (compact && !selected) colors.onSurfaceVariant else colors.onSurface,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -666,7 +679,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
     MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window)
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
@@ -1195,6 +1208,26 @@ private fun MangaFlowContent(
     val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
     val useKayoNavigation = kayoHomeAvailable
+    val compactLandscape = if (platformKind == PlatformKind.ANDROID) {
+        val direction = LocalLayoutDirection.current
+        val insetDensity = LocalDensity.current
+        // Stable system insets leave the browse chrome in place while the search IME is open.
+        val bars = WindowInsets.systemBars
+        val cutout = WindowInsets.displayCutout
+        val margin = LocalScreenFit.current.marginDp.dp * 2
+        val compact by remember(window, direction, insetDensity, bars, cutout, margin) {
+            val safe = bars.union(cutout)
+            derivedStateOf {
+                val size = window.value
+                val horizontal = safe.getLeft(insetDensity, direction) + safe.getRight(insetDensity, direction)
+                val vertical = safe.getTop(insetDensity) + safe.getBottom(insetDensity)
+                with(insetDensity) {
+                    isCompactLandscapeViewport(size.width - horizontal.toDp() - margin, size.height - vertical.toDp() - margin)
+                }
+            }
+        }
+        compact
+    } else false
     val desktopNavigationVisible = !useKayoNavigation && desktop && reading == null && canDock &&
         section != Section.HOME && section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
@@ -1522,10 +1555,15 @@ private fun MangaFlowContent(
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
-    val drawerWidth by remember(window) { derivedStateOf {
+    val drawerWidth by remember(window, compactLandscape) { derivedStateOf {
         val size = window.value
-        (296.dp + 48.dp * (size.fontScale - 1f)).coerceAtMost(360.dp)
-            .coerceAtMost((size.width - 24.dp).coerceAtLeast(1.dp))
+        val maxWidth = (size.width - 24.dp).coerceAtLeast(1.dp)
+        if (compactLandscape) {
+            val toolWidth = 348.dp + 48.dp * (size.fontScale - 1f)
+            toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 416.dp))
+        } else {
+            (296.dp + 48.dp * (size.fontScale - 1f)).coerceAtMost(minOf(maxWidth, 360.dp))
+        }
     } }
     var measuredDrawerWidth by remember { mutableFloatStateOf(0f) }
     var drawerSheet by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -1745,10 +1783,12 @@ private fun MangaFlowContent(
         drawerContent = {
             val useGlassTools = useKayoNavigation || !desktop
             val closeLabel = if (useKayoNavigation) "关闭工具" else "关闭导航"
+            val panelRadius = if (compactLandscape) 20.dp else 26.dp
+            val panelInset = if (compactLandscape) 6.dp else 10.dp
             ModalDrawerSheet(
                 modifier = Modifier.width(drawerWidth).onSizeChanged { measuredDrawerWidth = it.width.toFloat() }
-                    .then(if (useGlassTools) Modifier.padding(start = 8.dp, top = 10.dp, bottom = 10.dp) else Modifier),
-                drawerShape = RoundedCornerShape(if (useGlassTools) 26.dp else 0.dp),
+                    .then(if (useGlassTools) Modifier.padding(start = 8.dp, top = panelInset, bottom = panelInset) else Modifier),
+                drawerShape = RoundedCornerShape(if (useGlassTools) panelRadius else 0.dp),
                 drawerContainerColor = Color.Transparent,
                 drawerTonalElevation = 0.dp,
                 windowInsets = WindowInsets(0, 0, 0, 0),
@@ -1760,7 +1800,7 @@ private fun MangaFlowContent(
                     }
                 } else if (drawerVisible && frame is Frame.Root) {
                     LiquidGlassSurface(drawerBackdrop, Modifier.fillMaxSize()
-                        .onGloballyPositioned { drawerSheet = it }, cornerRadius = 26.dp,
+                        .onGloballyPositioned { drawerSheet = it }, cornerRadius = panelRadius,
                         role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
                         val selection = pendingSidebarDestination ?: highlightedSection
                         val (destinations, tools) = remember(profileSections, useKayoNavigation) {
@@ -1774,11 +1814,13 @@ private fun MangaFlowContent(
                             .semantics { paneTitle = if (useKayoNavigation) "工具" else "${contentProfile.title}导航" }
                             .then(if (drawerCanSelect) Modifier else Modifier.clearAndSetSemantics { }
                                 .focusProperties { canFocus = false })
-                            .padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            Row(Modifier.fillMaxWidth().padding(start = 14.dp, bottom = 6.dp),
+                            .padding(horizontal = if (compactLandscape) 8.dp else 12.dp,
+                                vertical = if (compactLandscape) 4.dp else 8.dp)) {
+                            Row(Modifier.fillMaxWidth().padding(start = if (compactLandscape) 8.dp else 14.dp,
+                                bottom = if (compactLandscape) 0.dp else 6.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 if (useKayoNavigation) Text("工具", Modifier.weight(1f),
-                                    style = MaterialTheme.typography.titleMedium)
+                                    style = if (compactLandscape) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
                                 else Column(Modifier.weight(1f)) {
                                     Text(APP_DISPLAY_NAME, style = MaterialTheme.typography.titleLarge,
                                         fontSize = 24.sp, lineHeight = 29.sp, letterSpacing = (-.6f).sp,
@@ -1786,7 +1828,7 @@ private fun MangaFlowContent(
                                     Text(appVersion, style = mangaMetricValueStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                MotionIconButton(modifier = Modifier.size(48.dp), enabled = drawerCanSelect,
+                                MotionIconButton(modifier = Modifier.size(if (compactLandscape) 44.dp else 48.dp), enabled = drawerCanSelect,
                                     onClick = { drawerAction = DrawerAction(DrawerValue.Closed) }, tooltip = closeLabel) {
                                     Icon(Icons.Outlined.Close, closeLabel, Modifier.size(18.dp))
                                 }
@@ -1794,7 +1836,26 @@ private fun MangaFlowContent(
                             if (!useKayoNavigation) ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
                                 modifier = Modifier.padding(bottom = 3.dp),
                                 enabled = drawerCanSelect && !rootHandoff)
-                            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)) {
+                            val listBounds = Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)
+                            if (compactLandscape) BoxWithConstraints(listBounds) {
+                                val columns = if (maxWidth >= 240.dp) 2 else 1
+                                val grouped = remember(destinations, columns) { destinations.chunked(columns) }
+                                Column(Modifier.fillMaxWidth()) {
+                                    grouped.forEach { group ->
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            group.forEach { destination ->
+                                                key(destination) {
+                                                    DrawerDestinationLink(destination, contentProfile, destination == selection,
+                                                        drawerCanSelect, Modifier.weight(1f).onGloballyPositioned {
+                                                            drawerTargets[destination] = it.boundsInRoot()
+                                                        }, dense = true, onSelect = selectDrawer)
+                                                }
+                                            }
+                                            if (group.size < columns) Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            } else Column(listBounds) {
                                 val selectedRow = rows.indexOf(SidebarNavigationRow.Destination(destinations.indexOf(selection)))
                                 MotionNavigationColumn(selected = selectedRow, itemCount = rows.size,
                                     selectionVisible = selectedRow >= 0, routeMarker = true) { index, itemModifier ->
@@ -2180,8 +2241,9 @@ private fun MangaFlowContent(
                         var chromeHeightPx by remember(current.section, chromeDensity, chromeTopInset) {
                             mutableIntStateOf(with(chromeDensity) { (48.dp + chromeTopInset).roundToPx() })
                         }
+                        val discoveryTabFontSize = if (compactLandscape) 13.sp else 14.sp
                         val discoveryTabsWidth = with(chromeDensity) {
-                            val labelSlot = maxOf(52.dp, 14.sp.toDp() * 2 + 24.dp)
+                            val labelSlot = maxOf(52.dp, discoveryTabFontSize.toDp() * 2 + 24.dp)
                             labelSlot * discoveryModes.size + 8.dp
                         }
                         var searchPresent by remember { mutableStateOf(searchExpanded) }
@@ -2238,7 +2300,7 @@ private fun MangaFlowContent(
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
                         }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
                             val discoveryTabHeight = with(chromeDensity) {
-                                maxOf(44.dp, 14.sp.toDp() * (if (fontScale > 1.3f) 2.6f else 1.3f) + 16.dp)
+                                maxOf(44.dp, discoveryTabFontSize.toDp() * (if (fontScale > 1.3f) 2.6f else 1.3f) + 16.dp)
                             }
                             val discoveryChromeBase = (if (discoveryStacked) 44.dp + 4.dp + discoveryTabHeight
                                 else maxOf(44.dp, discoveryTabHeight)) + 4.dp + chromeTopInset
@@ -2261,7 +2323,7 @@ private fun MangaFlowContent(
                                         drawerAction = DrawerAction(DrawerValue.Open)
                                     }) {
                                         Icon(if (useKayoNavigation) Icons.Outlined.MoreHoriz else Icons.Outlined.Menu,
-                                            description, Modifier.size(22.dp))
+                                            description, Modifier.size(if (compactLandscape) 19.dp else 22.dp))
                                     }
                                     if (showUpdate) Box(
                                         Modifier.align(Alignment.TopEnd).padding(8.dp).size(5.dp)
@@ -2606,6 +2668,7 @@ private fun MangaFlowContent(
                                     )
                                     Section.SETTINGS -> SettingsScreen(model.updates, model.library, onRequestNotifications,
                                         desktopFindRequest = settingsFindRequest,
+                                        compactLandscape = compactLandscape,
                                         appearancePreview = if (current.profile == profileKey && !animeMode && !galMode) {
                                             ordinaryHistory.firstOrNull { it.manga.coverUrl.isNotBlank() }?.manga
                                                 ?: ordinaryFavorites.firstOrNull { it.coverUrl.isNotBlank() }
@@ -2740,7 +2803,8 @@ private fun MangaFlowContent(
                                 SegmentedGlassHeader(searchBackdrop, navigation,
                                     controlsWidth = discoveryTabsWidth,
                                     actionsWidth = discoveryActionsWidth,
-                                    tabInk = rememberBrowseTabInk(discoveryLabels), actionInset = 8.dp,
+                                    tabInk = rememberBrowseTabInk(discoveryLabels, discoveryTabFontSize), actionInset = 8.dp,
+                                    centeredTabs = compactLandscape,
                                     quietShadow = platformKind == PlatformKind.ANDROID && !restrictedMode,
                                     modifier = Modifier.align(Alignment.TopCenter).onSizeChanged { chromeHeightPx = it.height }
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
@@ -2759,7 +2823,8 @@ private fun MangaFlowContent(
                                                 recentReadingOpen = true
                                             }) {
                                                 HistoryActionIcon(active = recentReadingOpen, description = "最近阅读",
-                                                    modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
+                                                    modifier = Modifier.size(if (compactLandscape) 19.dp else 22.dp),
+                                                    tint = MaterialTheme.colorScheme.onSurface)
                                             }
                                             // Match the fixed search trigger's 8dp inset in the root overlay.
                                             Spacer(Modifier.size(44.dp))
@@ -2785,7 +2850,8 @@ private fun MangaFlowContent(
                                                 val slot = bounds.width / discoveryModes.size
                                                 val left = bounds.left + slot * discoveryModes.indexOf(DiscoveryMode.RANKING).coerceAtLeast(0)
                                                 rankingAnchor = Rect(left, bounds.top, left + slot, bounds.bottom)
-                                            }.motionInputGate(rootActive && chromeReady)) { index ->
+                                            }.motionInputGate(rootActive && chromeReady),
+                                        fontSize = discoveryTabFontSize, indicatorHeight = if (compactLandscape) 30.dp else null) { index ->
                                         closeSearch()
                                         browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
                                     }

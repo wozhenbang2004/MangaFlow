@@ -432,6 +432,8 @@ fun LibraryScreen(
         ChapterHistorySheet(manga, libraryStore, onDismiss = { chapterHistoryManga = null }, onContinue = onContinue)
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
+    val usableHeight = maxHeight - topInset - bottomInset
+    val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, usableHeight)
     val shelfWidth = (maxWidth - 140.dp).coerceAtMost((if (adultProfile) 284 else 196).dp).coerceAtLeast(112.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     val splitHistory = desktop && maxWidth >= 720.dp * density.fontScale.coerceAtLeast(1f) &&
@@ -517,14 +519,28 @@ fun LibraryScreen(
                             maxWidth >= 900.dp -> 32.dp
                             maxWidth < 420.dp -> 14.dp
                             else -> 22.dp
-                        }) else 16.dp
-                        val gap = if (desktop && maxWidth >= 720.dp) 20.dp else 12.dp
+                        }) else if (compactLandscape) 12.dp else 16.dp
+                        val gap = when {
+                            desktop && maxWidth >= 720.dp -> 20.dp
+                            compactLandscape -> 8.dp
+                            else -> 12.dp
+                        }
                         val minimumWidth = 94.dp * fontScale
-                        val maximum = if (maxWidth >= 840.dp) 6 else if (maxWidth >= 600.dp) 4 else 3
+                        val maximum = when {
+                            compactLandscape -> 8
+                            maxWidth >= 840.dp -> 6
+                            maxWidth >= 600.dp -> 4
+                            else -> 3
+                        }
                         val perShelf = if (desktop) MangaLayout.columns(maxWidth, 8, 150.dp * fontScale, gap, shelfInset)
-                            else MangaLayout.columns(maxWidth, maximum, minimumWidth, gap, 16.dp)
-                        val decodeSize = if (desktop) density.coverDecodeSize(
-                            (maxWidth - shelfInset * 2 - gap * (perShelf - 1)) / perShelf, .7f) else null
+                            else MangaLayout.columns(maxWidth, maximum, minimumWidth, gap, shelfInset)
+                        val tileWidth = ((maxWidth - shelfInset * 2 - gap * (perShelf - 1)) / perShelf)
+                            .coerceAtLeast(1.dp)
+                        val coverHeight = if (compactLandscape)
+                            minOf(tileWidth / .7f, (usableHeight * .49f).coerceIn(96.dp, 164.dp))
+                        else null
+                        val decodeSize = if (desktop || compactLandscape) density.coverDecodeSize(tileWidth,
+                            coverHeight?.let { (tileWidth / it).coerceAtLeast(.1f) } ?: .7f) else null
                         BrowseCoverWarmup(visibleFavorites, repository, warmCovers && !showHistory,
                             favoritesPosition, perShelf) { it.sourceId + ":" + it.id }
                         LazyVerticalGrid(
@@ -541,8 +557,8 @@ fun LibraryScreen(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
-                                Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.fillMaxWidth().padding(bottom = if (compactLandscape) 2.dp else 8.dp)) {
+                                    if (!compactLandscape) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text("继续阅读", Modifier.weight(1f).padding(bottom = if (desktop) 10.dp else 0.dp)
                                             .semantics { heading() }, style = if (desktop) browseTitleStyle(24.sp, 31.sp)
                                                 else MaterialTheme.typography.titleLarge)
@@ -554,7 +570,7 @@ fun LibraryScreen(
                                     }
                                     if (desktop) DesktopResumeShelf(recent, repository, active && !showHistory, onContinue, onDetails,
                                         onHistory = { chapterHistoryManga = it })
-                                    else ContinueRow(recent.first(), repository, prominent = true,
+                                    else ContinueRow(recent.first(), repository, prominent = !compactLandscape,
                                         onContinue = { if (active) onContinue(it) })
                                 }
                             }
@@ -572,7 +588,11 @@ fun LibraryScreen(
                                         desktop && shelfScope == UnifiedShelfScope.COPY -> "拷贝收藏"
                                         else -> "我的收藏"
                                     }, Modifier.weight(1f, fill = false).semantics { heading() },
-                                        style = if (desktop) browseTitleStyle(22.sp, 29.sp) else MaterialTheme.typography.titleLarge,
+                                        style = when {
+                                            desktop -> browseTitleStyle(22.sp, 29.sp)
+                                            compactLandscape -> MaterialTheme.typography.titleSmall
+                                            else -> MaterialTheme.typography.titleLarge
+                                        },
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(visibleFavorites.size.toString() + if (siteShelf?.nextPage != null) "+" else "",
                                         style = mangaMetricValueStyle(),
@@ -731,7 +751,8 @@ fun LibraryScreen(
                                                     dragPoint = Offset.Unspecified
                                                 }
                                             },
-                                            modifier = Modifier.fillMaxWidth().aspectRatio(.7f),
+                                            modifier = Modifier.fillMaxWidth().then(
+                                                if (coverHeight != null) Modifier.height(coverHeight) else Modifier.aspectRatio(.7f)),
                                             decodeSize = decodeSize,
                                             coverPlacement = coverPlacement.takeIf { shareArtwork },
                                         )
@@ -774,12 +795,23 @@ fun LibraryScreen(
                                                 onLongClick = { onCancelOpen(); managedId = manga.id },
                                                 onClick = { onOpen(manga) })
                                             .motionPress(interaction, pressedScale = .99f, enabled = active)
-                                            .padding(start = 1.dp, end = 1.dp, top = 8.dp, bottom = 9.dp)) {
+                                            .padding(start = 1.dp, end = 1.dp,
+                                                top = if (compactLandscape) 4.dp else 8.dp,
+                                                bottom = if (compactLandscape) 4.dp else 9.dp)) {
                                             Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                                                 style = MaterialTheme.typography.titleSmall.copy(lineBreak = LineBreak.Heading),
-                                                fontSize = if (desktop) 16.sp else 15.sp, lineHeight = if (desktop) 22.sp else 20.sp,
+                                                fontSize = when {
+                                                    desktop -> 16.sp
+                                                    compactLandscape -> 13.sp
+                                                    else -> 15.sp
+                                                }, lineHeight = when {
+                                                    desktop -> 22.sp
+                                                    compactLandscape -> 17.sp
+                                                    else -> 20.sp
+                                                },
                                                 fontWeight = FontWeight.SemiBold,
-                                                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                minLines = if (compactLandscape) 1 else 2, maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis)
                                             // An adopted cloud chapter has no observed local page cursor.
                                             val progressText = preferred?.chapterTitle?.ifBlank { "继续阅读" } ?: saved?.let {
                                                 it.chapterTitle.ifBlank { "继续阅读" } +

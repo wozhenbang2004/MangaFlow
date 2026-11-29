@@ -19,11 +19,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -31,10 +33,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -141,6 +143,7 @@ import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.FeelEvent
@@ -149,6 +152,8 @@ import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
@@ -159,6 +164,10 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 
+internal fun isCompactNovelLandscape(width: Dp, usableHeight: Dp): Boolean =
+    platformKind == PlatformKind.ANDROID && width in 500.dp..920.dp &&
+        isCompactLandscapeViewport(width, usableHeight)
+
 @Composable
 internal fun NovelWorkspaceHeader(
     tab: NovelTab,
@@ -167,6 +176,7 @@ internal fun NovelWorkspaceHeader(
     modifier: Modifier = Modifier,
     actions: (@Composable () -> Unit)? = null,
     backdrop: HazeState = rememberHazeState(),
+    compactLandscape: Boolean = false,
 ) {
     val window = LocalMangaWindow.current
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -176,7 +186,22 @@ internal fun NovelWorkspaceHeader(
         val tabs: @Composable (Modifier) -> Unit = { area ->
             BrowseTabs(tab.ordinal, NovelTab.entries.map { it.label }, backdrop, area) { onTab(NovelTab.entries[it]) }
         }
-        if (inline) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions,
+        if (compactLandscape) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions, summary = {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val density = LocalDensity.current
+                val labelWidth = maxOf(48.dp, with(density) { 24.sp.toDp() } + 12.dp)
+                val minimum = labelWidth * NovelTab.entries.size
+                MotionTabs(
+                    tab.ordinal, NovelTab.entries.map { it.label }, onSelect = { onTab(NovelTab.entries[it]) },
+                    modifier = if (maxWidth >= minimum) Modifier.fillMaxWidth()
+                        else Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).width(minimum),
+                    treatment = MotionTabTreatment.Soft, selectionBackdrop = backdrop,
+                    fontSize = 12.sp, selectedFontWeight = FontWeight.SemiBold,
+                    unselectedFontWeight = FontWeight.Normal,
+                )
+            }
+        })
+        else if (inline) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions,
             summary = { tabs(Modifier.fillMaxWidth()) })
         else Column {
             PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions)
@@ -185,6 +210,7 @@ internal fun NovelWorkspaceHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NovelBrowsePane(
     tab: NovelTab,
@@ -227,9 +253,6 @@ internal fun NovelBrowsePane(
     var discoveryLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
     var updatesLayout by rememberSaveable { mutableStateOf(if (desktop) 0 else 3) }
     val layout = if (tab == NovelTab.LATEST) updatesLayout else discoveryLayout
-    val actualColumns = if (layout > 0) layout else MangaLayout.automaticDesktopColumns(
-        window.width, window.fontScale, 10.dp, MangaLayout.sidePadding(window.width),
-    )
     LaunchedEffect(searchRequest) {
         if (searchRequest > 0 && searchRequest != consumedSearchRequest) {
             consumedSearchRequest = searchRequest
@@ -252,7 +275,8 @@ internal fun NovelBrowsePane(
         else -> null
     }
 
-    Box(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+    BoxWithConstraints(modifier.fillMaxSize()
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
         .onPreviewKeyEvent { event ->
             if (!desktop || event.key != Key.F6 || !searchActive || state.groups.isEmpty() ||
                 sourcesOpen) return@onPreviewKeyEvent false
@@ -262,22 +286,31 @@ internal fun NovelBrowsePane(
             }
             true
         }) {
+        val compactLandscape = isCompactNovelLandscape(maxWidth, maxHeight)
+        val actualColumns = if (layout == 0) MangaLayout.automaticDesktopColumns(
+            maxWidth, window.fontScale, 10.dp, MangaLayout.sidePadding(maxWidth),
+        ) else if (compactLandscape) MangaLayout.columns(maxWidth, layout,
+            126.dp + 54.dp * (window.fontScale - 1f).coerceAtLeast(0f), 8.dp, 12.dp) else layout
+        val layoutControl: (@Composable () -> Unit)? = if (!searchActive && tab != NovelTab.POPULAR) ({
+            DiscoveryLayoutControl(
+                columns = layout, actualColumns = actualColumns, backdrop = backdrop, enabled = chromeReady,
+                onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
+                onPresenceChange = {},
+            )
+        }) else null
         Column(Modifier.fillMaxSize().mangaHazeSource(backdrop)) {
             NovelWorkspaceHeader(
                 tab = tab, onTab = {
                     editing = false
                     onTab(it)
-                }, onNavigation = onNavigation, backdrop = backdrop,
+                }, onNavigation = onNavigation, backdrop = backdrop, compactLandscape = compactLandscape,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     .graphicsLayer { alpha = 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) }
                     .motionInputGate(chromeReady),
                 actions = {
-                    if (!searchActive && tab != NovelTab.POPULAR) DiscoveryLayoutControl(
-                        columns = layout, actualColumns = actualColumns, backdrop = backdrop, enabled = chromeReady,
-                        onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
-                        onPresenceChange = {},
-                    )
-                    NovelSourceControl(sourceStatus, state.errors.isNotEmpty(), showSources)
+                    if (!compactLandscape) layoutControl?.invoke()
+                    NovelSourceControl(sourceStatus, state.errors.isNotEmpty(), showSources,
+                        label = if (compactLandscape && layoutControl != null) "浏览选项" else "小说来源")
                     Box(Modifier.size(44.dp))
                 },
             )
@@ -299,6 +332,7 @@ internal fun NovelBrowsePane(
                             onOpen = { openGroup(it) }, onLoadMore = onLoadMore, onSources = showSources,
                             onRefresh = onRefresh, selectedUnavailable = selectedUnavailable,
                             onResetSources = onResetSources,
+                            compactLandscape = compactLandscape,
                             discoveryStage = tab == NovelTab.DISCOVER && !editing && !searchActive &&
                                 resultQuery.isBlank() && (desktop || platformKind == PlatformKind.ANDROID),
                             featuredFocusRequest = featuredFocusRequest,
@@ -337,27 +371,27 @@ internal fun NovelBrowsePane(
                             NovelBrowseResults(state, names, searching = true, ranked = false, layout = 1,
                                 onOpen = { openGroup(it) }, onLoadMore = onLoadMore, onSources = showSources,
                                 onRefresh = onRefresh, compact = true, selectedUnavailable = selectedUnavailable,
-                                onResetSources = onResetSources)
+                                onResetSources = onResetSources, compactLandscape = compactLandscape)
                         }
                     }
                 }
             }
         }
+        if (sourcesOpen) NovelSourceSheet(
+            sourceOptions, selectedSources, state, backdrop, onSelectSource, onResetSources, onRetry, onRefresh,
+            layoutControl = layoutControl.takeIf { compactLandscape },
+        ) { sourcesOpen = false }
     }
-
-    if (sourcesOpen) NovelSourceSheet(
-        sourceOptions, selectedSources, state, backdrop, onSelectSource, onResetSources, onRetry, onRefresh,
-    ) { sourcesOpen = false }
 }
 
 @Composable
-private fun NovelSourceControl(status: String?, failed: Boolean, open: () -> Unit) {
+private fun NovelSourceControl(status: String?, failed: Boolean, open: () -> Unit, label: String = "小说来源") {
     val colors = MaterialTheme.colorScheme
     MotionIconButton(open, Modifier.size(44.dp).semantics {
         if (status != null) stateDescription = status
-    }, tooltip = "小说来源") {
+    }, tooltip = label) {
         Box {
-            Icon(Icons.Outlined.Tune, "小说来源", Modifier.size(20.dp))
+            Icon(Icons.Outlined.Tune, label, Modifier.size(20.dp))
             if (failed) Box(Modifier.align(Alignment.TopEnd).size(5.dp).background(colors.error, CircleShape))
         }
     }
@@ -380,6 +414,7 @@ private fun NovelBrowseResults(
     selectedUnavailable: Boolean = false,
     onResetSources: () -> Unit = onSources,
     discoveryStage: Boolean = false,
+    compactLandscape: Boolean = false,
     featuredFocusRequest: String? = null,
     onFeaturedFocusHandled: () -> Unit = {},
     onOpenFeatured: (String, List<NovelBook>) -> Unit = { _, group -> onOpen(group) },
@@ -458,20 +493,23 @@ private fun NovelBrowseResults(
                         Modifier.focusRequester(target)
                     } else Modifier
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 72.dp).then(targetModifier)
+                        Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 62.dp else 72.dp).then(targetModifier)
                             .background(if (focused) colors.primary.copy(alpha = .10f) else Color.Transparent,
                                 RoundedCornerShape(8.dp))
                             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                                 onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
-                            .motionPress(interaction).padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            .motionPress(interaction).padding(vertical = if (compactLandscape) 2.dp else 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 8.dp else 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        NovelCover(book, Modifier.size(50.dp, 72.dp).mangaCoverCard(7.dp, 4.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(book.title, style = browseTitleStyle(15.sp, 21.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            NovelCardNote(book, !searching)
-                            NovelSourceMarks(group, names)
+                        if (compactLandscape) NovelCompactBookCard(group, names, includeChapter = !searching)
+                        else {
+                            NovelCover(book, Modifier.size(50.dp, 72.dp).mangaCoverCard(7.dp, 4.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(book.title, style = browseTitleStyle(15.sp, 21.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                NovelCardNote(book, !searching)
+                                NovelSourceMarks(group, names)
+                            }
                         }
                     }
                 }
@@ -486,8 +524,8 @@ private fun NovelBrowseResults(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val padding = MangaLayout.sidePadding(maxWidth)
-        val gap = 10.dp
+        val padding = if (compactLandscape) 12.dp else MangaLayout.sidePadding(maxWidth)
+        val gap = if (compactLandscape) 8.dp else 10.dp
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val stageGroups = remember(discoveryStage, groups) {
             if (!discoveryStage) emptyList() else groups.asSequence()
@@ -497,23 +535,28 @@ private fun NovelBrowseResults(
         val window = LocalMangaWindow.current
         val compactStage = maxHeight < 416.dp * scale
         val landscape = desktop || window.width > window.height * 1.18f
-        val showStage = stageGroups.isNotEmpty() && (
-            landscape && maxWidth >= 550.dp + 110.dp * (scale - 1f) &&
-                maxHeight >= 176.dp + 60.dp * (scale - 1f) ||
-                maxWidth >= 720.dp * scale && maxHeight >= 420.dp * scale
-            )
+        val fitsStage = if (compactLandscape)
+            maxHeight >= 154.dp + 48.dp * (scale - 1f)
+        else (landscape && maxWidth >= 550.dp + 110.dp * (scale - 1f) &&
+            maxHeight >= 176.dp + 60.dp * (scale - 1f)) ||
+            (maxWidth >= 720.dp * scale && maxHeight >= 420.dp * scale)
+        val showStage = stageGroups.isNotEmpty() && fitsStage
         val gridGroups = remember(groups, stageGroups, showStage) {
             if (!showStage) groups else {
                 val featuredKeys = stageGroups.mapTo(mutableSetOf()) { it.first().key }
                 groups.filterNot { it.first().key in featuredKeys }
             }
         }
-        val stageHeight = if (compactStage) minOf(maxHeight - 16.dp, maxHeight * .88f)
+        val stageHeight = if (compactLandscape) minOf(
+            (maxHeight - 18.dp).coerceAtLeast(1.dp),
+            (maxHeight * .70f).coerceIn(136.dp + 34.dp * (scale - 1f), 202.dp + 40.dp * (scale - 1f)),
+        ) else if (compactStage) minOf(maxHeight - 16.dp, maxHeight * .88f)
             else (maxHeight * .66f).coerceIn(270.dp, 420.dp)
         val liveGroups by rememberUpdatedState(groups)
         val columns = if (layout == 0) MangaLayout.automaticDesktopColumns(
             maxWidth, LocalMangaWindow.current.fontScale, gap, padding,
-        ) else layout.coerceAtMost(MangaLayout.columns(maxWidth, layout, 72.dp, gap, padding))
+        ) else layout.coerceAtMost(MangaLayout.columns(maxWidth, layout,
+            if (compactLandscape) 126.dp + 54.dp * (scale - 1f) else 72.dp, gap, padding))
         val grid = rememberLazyGridState()
         NovelLoadNearEnd(gridGroups.size, state.hasMore, onLoadMore, { grid.isScrollInProgress }) {
             val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -521,19 +564,21 @@ private fun NovelBrowseResults(
         }
         LazyVerticalGrid(
             columns = GridCells.Fixed(columns), state = grid,
-            contentPadding = PaddingValues(horizontal = padding, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = padding, vertical = if (compactLandscape) 6.dp else 10.dp),
             horizontalArrangement = Arrangement.spacedBy(gap),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 8.dp else 14.dp),
         ) {
             if (showStage) item(key = "novel-discover-artwork", span = { GridItemSpan(maxLineSpan) }) {
-                NovelDiscoverArtwork(stageGroups, stageHeight, compactStage, names,
+                NovelDiscoverArtwork(stageGroups, stageHeight, compactStage, compactLandscape, names,
                     featuredFocusRequest, onFeaturedFocusHandled,
                     onOpen = { selected ->
                         liveGroups.firstOrNull { group -> group.any { novelResultKey(it) == selected } }
                             ?.let { onOpenFeatured(selected, it) }
                     })
             }
-            if (initialLoad) items(columns * 3) {
+            if (initialLoad && compactLandscape) item(span = { GridItemSpan(maxLineSpan) }) {
+                QuietLoading("正在查询小说来源")
+            } else if (initialLoad) items(columns * 3) {
                 DiscoveryCoverPlaceholder(columns > 3, showMetrics = false, showSource = true, showChapter = true,
                     desktopCatalogue = desktop)
             }
@@ -541,15 +586,16 @@ private fun NovelBrowseResults(
                 val book = group.first()
                 val interaction = remember { MutableInteractionSource() }
                 val focused = if (desktop) interaction.collectIsFocusedAsState().value else false
-                Column(
-                    Modifier.fillMaxWidth()
+                val target = Modifier.fillMaxWidth()
                         .background(if (focused) colors.primary.copy(alpha = .10f) else Color.Transparent,
                             RoundedCornerShape(8.dp))
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                             onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
-                        .motionPress(interaction),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
+                        .motionPress(interaction)
+                if (compactLandscape) Row(target.heightIn(min = 62.dp).padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    NovelCompactBookCard(group, names, includeChapter = true)
+                } else Column(target, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(8.dp, 6.dp))
                     Text(book.title, Modifier.padding(top = 3.dp), style = browseTitleStyle(14.sp, 19.sp, FontWeight.SemiBold),
                         maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
@@ -565,12 +611,25 @@ private fun NovelBrowseResults(
     }
 }
 
+@Composable
+private fun RowScope.NovelCompactBookCard(group: List<NovelBook>, names: Map<String, String>, includeChapter: Boolean) {
+    val book = group.first()
+    NovelCover(book, Modifier.size(39.dp, 58.dp).mangaCoverCard(5.dp, 2.dp), ContentScale.Fit)
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(book.title, style = browseTitleStyle(14.sp, 18.sp, FontWeight.SemiBold),
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        NovelCardNote(book, includeChapter)
+        NovelSourceMarks(group, names)
+    }
+}
+
 /** Discovery preview for the current feed; the full directory below owns paging. */
 @Composable
 private fun NovelDiscoverArtwork(
     groups: List<List<NovelBook>>,
     stageHeight: Dp,
     compact: Boolean,
+    compactLandscape: Boolean,
     names: Map<String, String>,
     focusRequest: String?,
     onFocusHandled: () -> Unit,
@@ -635,12 +694,16 @@ private fun NovelDiscoverArtwork(
         val stageBackdrop = rememberHazeState()
         val width = maxWidth
         val height = maxHeight
-        val pad = if (compact) 12.dp else 20.dp
+        val pad = if (compactLandscape) 8.dp else if (compact) 12.dp else 20.dp
         val railHeight = if (compact) 48.dp else 72.dp
-        val titleRoom = height - pad * 2 - (if (order.size > 1) railHeight + 8.dp else 0.dp)
+        val visualHeight = if (compactLandscape) minOf(38.dp, (height * .22f).coerceAtLeast(32.dp))
+            else railHeight
+        val hitWidth = maxOf(48.dp, railHeight * .85f)
+        val visualWidth = if (compactLandscape) visualHeight * .79f else hitWidth
+        val titleRoom = height - pad * 2 - (if (order.size > 1) railHeight + (if (compactLandscape) 3.dp else 8.dp) else 0.dp)
         val scale = density.fontScale.coerceAtLeast(1f)
-        val inlineAction = titleRoom < 110.dp * scale
-        val titleFont = if (inlineAction) 21.sp else if (compact) 28.sp else 37.sp
+        val inlineAction = compactLandscape || titleRoom < 110.dp * scale
+        val titleFont = if (compactLandscape) 19.sp else if (inlineAction) 21.sp else if (compact) 28.sp else 37.sp
         val decodeWidth = with(density) { coverDecodeSize(width, 1f).width }
             .coerceAtMost(if (MangaHazeRuntime.isLowRamDevice) 960 else 1408)
         val decodeHeight = with(density) { coverDecodeSize(height, 1f).height }
@@ -651,8 +714,9 @@ private fun NovelDiscoverArtwork(
         if (order.size > 1) LazyRow(
             state = rail,
             modifier = Modifier.align(Alignment.TopStart).padding(start = pad, top = pad)
-                .fillMaxWidth(if (compact) .62f else .69f).focusGroup().selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .fillMaxWidth(if (compactLandscape) .68f else if (compact) .62f else .69f)
+                .focusGroup().selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 3.dp else 8.dp),
             contentPadding = PaddingValues(end = 3.dp),
         ) {
             items(books, key = ::novelResultKey) { candidate ->
@@ -669,17 +733,18 @@ private fun NovelDiscoverArtwork(
                 }), if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
                     label = "novel-preview-outline")
                 val shape = RoundedCornerShape(7.dp)
-                Box(Modifier.size(maxOf(48.dp, railHeight * .85f), railHeight)
+                Box(Modifier.size(hitWidth, railHeight)
                     .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard) select(candidateKey) }
                     .selectable(selected = chosen, interactionSource = interaction, indication = null,
                         role = Role.Tab, onClick = { select(candidateKey) })
                     .semantics { contentDescription = candidate.title }
-                    .motionPress(interaction, pressedScale = .965f)
-                    .clip(shape)
-                    .background(colors.surface.copy(alpha = if (opaque) 1f else .86f))
-                    .border(if (chosen) 2.dp else 1.dp, outline, shape).padding(3.dp),
+                    .motionPress(interaction, pressedScale = .965f),
                     contentAlignment = Alignment.Center) {
-                    NovelCover(candidate, Modifier.fillMaxSize(), ContentScale.Fit, Color.Transparent)
+                    NovelCover(candidate, Modifier.size(visualWidth, visualHeight).clip(shape)
+                        .background(colors.surface.copy(alpha = if (opaque) 1f else .86f))
+                        .border(if (chosen) 2.dp else 1.dp, outline, shape)
+                        .padding(if (compactLandscape) 2.dp else 3.dp),
+                        ContentScale.Fit, Color.Transparent)
                 }
             }
         }
@@ -715,7 +780,7 @@ private fun NovelDiscoverArtwork(
                     if (byline.isNotBlank()) Text(byline, color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (titleRoom >= 193.dp * scale && book.latest.isNotBlank()) {
+                if (!compactLandscape && titleRoom >= 193.dp * scale && book.latest.isNotBlank()) {
                     Text(book.latest, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -898,10 +963,12 @@ private fun NovelSourceSheet(
     onReset: () -> Unit,
     onRetry: (String) -> Unit,
     onRefresh: () -> Unit,
+    layoutControl: (@Composable () -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop) { dismiss ->
-        NovelSheetHeading("轻小说来源", dismiss) {
+        NovelSheetHeading(if (layoutControl == null) "轻小说来源" else "浏览选项", dismiss) {
+            layoutControl?.invoke()
             MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新列表") {
                 Icon(Icons.Outlined.Refresh, "刷新列表", Modifier.size(19.dp))
             }

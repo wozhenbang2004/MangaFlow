@@ -298,6 +298,8 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
     refreshing: Boolean, onOrder: (AnimeDiscoveryOrder) -> Unit, onFilter: () -> Unit, onOpenRanking: (() -> Unit)?,
     gridActions: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val window = LocalMangaWindow.current
+    val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(window.width, window.height)
     val restrictions = animeHomeScope(query)
     val orders = animeDiscoveryOrders(AnimeDiscoveryProvider.DOUBAN)
     fun title(order: AnimeDiscoveryOrder): String = when (order) {
@@ -317,7 +319,8 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                     .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(title(query.order), Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                        style = if (compactLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
@@ -553,9 +556,14 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
         val readableWidth = gridWidth - inset * 2
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val viewportHeight = maxHeight
-        val showcaseHeight = (viewportHeight - contentTopPadding - contentBottomPadding).coerceAtLeast(1.dp)
+        val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
+        val safeHeight = (viewportHeight - contentTopPadding - safeBottom).coerceAtLeast(1.dp)
+        val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(readableWidth, safeHeight)
+        val showcaseBottom = if (compactLandscape) safeBottom else contentBottomPadding
+        val showcaseHeight = (viewportHeight - contentTopPadding - showcaseBottom).coerceAtLeast(1.dp)
+        val minimumShowcaseHeight = if (compactLandscape) 118.dp + 20.dp * fontScale else 112.dp + 36.dp * fontScale
         val wideFeature = featured.isNotEmpty() && readableWidth >= 500.dp &&
-            readableWidth >= showcaseHeight * 1.16f && showcaseHeight >= 112.dp + 36.dp * fontScale
+            readableWidth >= showcaseHeight * 1.16f && showcaseHeight >= minimumShowcaseHeight
         val trailingKeys = remember(works, columns) { works.takeLast(columns * 2).map { it.key }.toSet() }
         AnimeBrowsePagination(key = key to feed?.query, refreshKey = feed?.fetchedAt,
             itemCount = feed?.items?.size ?: 0, enabled = active && pagingAvailable,
@@ -572,6 +580,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 top = if (wideFeature) 0.dp else contentTopPadding + 4.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)),
             verticalArrangement = Arrangement.spacedBy(when {
+                compactLandscape -> 8.dp
                 columns == 1 -> 9.dp
                 desktop -> 20.dp
                 columns >= 4 -> 13.dp
@@ -583,7 +592,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                     onOpenScores = { entry -> if (active) onScores(entry.discoveryItem) },
                     onOpen = { entry -> if (active) onOpen(entry.discoveryItem) },
                     wide = wideFeature, navigationInset = if (wideFeature) contentTopPadding else 0.dp,
-                    viewportHeight = (viewportHeight - contentBottomPadding -
+                    viewportHeight = (viewportHeight - showcaseBottom -
                         (if (wideFeature) 0.dp else contentTopPadding + 4.dp)).coerceAtLeast(1.dp))
             }
             if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) { watchShelf() }

@@ -53,6 +53,8 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -79,11 +81,14 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compactLandscape = platformKind == PlatformKind.ANDROID &&
+            isCompactLandscapeViewport(maxWidth, LocalMangaWindow.current.height)
         val wide = maxWidth >= 600.dp * scale
-        val gap = if (wide) 14.dp else 10.dp
-        val targetWidth = (if (wide) 200.dp else 264.dp) * scale
+        val gap = if (compactLandscape) 8.dp else if (wide) 14.dp else 10.dp
+        val targetWidth = (if (compactLandscape) 172.dp else if (wide) 200.dp else 264.dp) * scale
         val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
         val cardWidth = when {
+            compactLandscape && entries.size == 1 -> minOf(maxWidth, 220.dp * scale)
             entries.size == 1 -> minOf(maxWidth, (if (wide) 260.dp else 344.dp) * scale)
             across > 1 -> (maxWidth - gap * (across - 1)) / across
             else -> (maxWidth - 64.dp).coerceAtLeast(targetWidth).coerceAtMost(344.dp * scale).coerceAtMost(maxWidth)
@@ -101,9 +106,11 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
             }
         }
         Column {
-            Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("继续观看", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 32.dp else 46.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("继续观看", Modifier.weight(1f).semantics { heading() },
+                    style = if (compactLandscape) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold, maxLines = if (compactLandscape) 1 else 2, overflow = TextOverflow.Ellipsis)
                 if (paged && !separateControls) pageControls()
             }
             if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -113,7 +120,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
-                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide,
+                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide, compactLandscape,
                             reflow = cardWidth < 205.dp * scale, onResume = { onResume(entry) })
                     }
                 }
@@ -125,7 +132,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
-    wide: Boolean, reflow: Boolean, onResume: () -> Unit) {
+    wide: Boolean, compactLandscape: Boolean, reflow: Boolean, onResume: () -> Unit) {
     val progress = entry.resume ?: return
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
@@ -138,6 +145,25 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         .clickable(interactionSource = interaction, indication = LocalIndication.current,
             enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
+    if (compactLandscape) {
+        val episode = animeWatchedEpisodeName(entry, progress)
+        val playbackPosition = animeWatchPosition(progress)
+        Row(click.heightIn(min = 50.dp).background(colors.surfaceContainerLow).padding(horizontal = 6.dp, vertical = 4.dp)
+            .semantics { stateDescription = "$episode，$playbackPosition" },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            AnimeResumePoster(entry, title, Modifier.size(32.dp, 46.dp), wide = false, preserveAspect = true)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (progress.completed) action else "$episode · $playbackPosition", Modifier.clearAndSetSemantics { },
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!progress.completed) animeWatchFraction(progress)?.let { fraction ->
+                    key(progress.episodeId) { AnimeWatchProgressLine(fraction, Modifier) }
+                }
+            }
+        }
+        return
+    }
     if (wide) {
         val hovered by interaction.collectIsHoveredAsState()
         val focused by interaction.collectIsFocusedAsState()
@@ -217,7 +243,8 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
 }
 
 @Composable
-private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean) {
+private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean,
+    preserveAspect: Boolean = false) {
     val subject = entry.subject
     val detail = entry.catalogDetail?.takeIf { it.subject.id == subject.id }
     val candidates = remember(subject, detail?.subject, entry.nativeMetadata, detail?.metadataSubject, entry.metadataAutoMatchDisabled) {
@@ -255,7 +282,8 @@ private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier:
                 ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(url, source).crossfade(false).build()
             }
             key(request) {
-                AsyncImage(request, null, Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha.value }, contentScale = ContentScale.Crop,
+                AsyncImage(request, null, Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha.value },
+                    contentScale = if (preserveAspect) ContentScale.Fit else ContentScale.Crop,
                     alignment = if (wide) BiasAlignment(0f, -.56f) else Alignment.Center,
                     onSuccess = {
                         if (selection == index) {

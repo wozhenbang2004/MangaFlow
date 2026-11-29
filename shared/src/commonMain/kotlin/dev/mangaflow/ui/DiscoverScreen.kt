@@ -1015,7 +1015,12 @@ private fun DiscoveryPane(
         showRefreshingIndicator = false,
     ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
-    val sidePadding = MangaLayout.sidePadding(maxWidth)
+    val safeInsets = screenFitContentInsets().asPaddingValues()
+    val safeBottom = safeInsets.calculateBottomPadding()
+    val usableHeight = (maxHeight - safeInsets.calculateTopPadding() - safeBottom).coerceAtLeast(1.dp)
+    val compactLandscape = !ranking && platformKind == PlatformKind.ANDROID &&
+        isCompactLandscapeViewport(maxWidth, usableHeight)
+    val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(maxWidth)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val indexed = fitsDesktopIndex(maxWidth)
     val gap = if (desktop && indexed) 18.dp else if (desktop) 12.dp else if (columns == 4) 8.dp else 10.dp
@@ -1058,7 +1063,8 @@ private fun DiscoveryPane(
     val showFeatured = recommended && (!adultProfile || scopedGallery) && (featured.isNotEmpty() || state.loading)
     val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
     val embeddedArtworkStage = supportsArtworkStage && scopedGallery && showFeatured
-    val stageWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
+    val stageWindow = MangaWindowSize(maxWidth,
+        if (compactLandscape) (maxHeight - safeBottom).coerceAtLeast(1.dp) else maxHeight, fontScale)
     val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
     SideEffect {
         if ((artworkStage || embeddedArtworkStage) && active && stageSelection == null && selectedFeature != null)
@@ -1082,14 +1088,19 @@ private fun DiscoveryPane(
         }, onMore = onMore)
     val sectionWidth = (maxWidth - inset * 2).coerceAtLeast(0.dp)
     val cellWidth = (sectionWidth - gap * (visibleColumns - 1)) / visibleColumns
+    // Keep the chosen column count on a short screen without turning the first row into
+    // posters taller than the viewport. The same work actions remain on the bounded tiles.
+    val compactRows = compactLandscape && (columns == 1 || cellWidth >= 130.dp * fontScale)
+    val compactCoverHeight = if (compactRows) (usableHeight * .245f).coerceIn(66.dp, 84.dp) else null
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
     val scrollSectionActions = sectionWidth < 132.dp
-    val showCategoryLabel = indexed || androidManga && sectionWidth >= 330.dp && fontScale <= 1.3f
+    val showCategoryLabel = indexed || androidManga && !compactLandscape && sectionWidth >= 330.dp && fontScale <= 1.3f
     // Put the larger gap below each book's caption, keeping the section heading close to its first row.
     val afterCover = when {
         ranking || columns == 1 -> 0.dp
+        compactRows -> 2.dp
         desktop -> 16.dp
         visibleColumns >= 4 -> 8.dp
         else -> 12.dp
@@ -1128,7 +1139,8 @@ private fun DiscoveryPane(
         } else Layout(modifier = Modifier.fillMaxWidth(), content = {
             Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                 Text(title, color = colors.onSurface, style = MaterialTheme.typography.titleLarge.copy(
-                    fontSize = if (desktop) 22.sp else 20.sp, lineHeight = if (desktop) 28.sp else 26.sp,
+                    fontSize = if (compactLandscape) 16.sp else if (desktop) 22.sp else 20.sp,
+                    lineHeight = if (compactLandscape) 20.sp else if (desktop) 28.sp else 26.sp,
                     letterSpacing = (-.3f).sp),
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
@@ -1150,7 +1162,7 @@ private fun DiscoveryPane(
             // A low strip of ink groups the three utility glyphs. Their touch targets stay full height.
             Row(Modifier.then(if (scrollSectionActions) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                 .drawBehind {
-                    val h = minOf(size.height, 32.dp.toPx())
+                    val h = minOf(size.height, (if (compactLandscape) 27.dp else 32.dp).toPx())
                     val insetX = minOf(size.width / 2f, 2.dp.toPx())
                     drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
                         Size(size.width - insetX * 2f, h), CornerRadius(h / 2f))
@@ -1188,7 +1200,7 @@ private fun DiscoveryPane(
                 featured, selectedFeature, repository, stageWindow, inset, 0.dp,
                 active = active && !layoutPresent, visible = heroVisible,
                 onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null,
-                desktopActions = desktopActions, embedded = true, showSource = true,
+                desktopActions = desktopActions, embedded = true, showSource = aggregateAdult || !compactLandscape,
                 surroundingChrome = topPadding + with(LocalDensity.current) { sourceHeaderHeight.toDp() } + 6.dp,
             )
         } else if (showFeatured) FeaturedCarousel(featured, repository,
@@ -1201,9 +1213,9 @@ private fun DiscoveryPane(
     LazyVerticalGrid(
         columns = GridCells.Fixed(visibleColumns), state = grid,
         contentPadding = PaddingValues(start = inset, end = inset, top = if (artworkStage) 0.dp else topPadding,
-            bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+            bottom = 32.dp + safeBottom),
         horizontalArrangement = Arrangement.spacedBy(gap),
-        verticalArrangement = Arrangement.spacedBy(if (indexed && (ranking || columns == 1)) 0.dp
+        verticalArrangement = Arrangement.spacedBy(if (compactRows) 6.dp else if (indexed && (ranking || columns == 1)) 0.dp
             else if (!ranking && columns == 1) 12.dp else 6.dp),
         modifier = Modifier.fillMaxSize().then(if (desktop) Modifier else Modifier.bottomPullLoad(pull))
             .then(if (initialLoad && (ranking || columns == 1 || coverPlaceholders)) Modifier.semantics {
@@ -1231,7 +1243,7 @@ private fun DiscoveryPane(
         if (!ranking)
             item(span = { GridItemSpan(maxLineSpan) }, key = "section", contentType = "section-control") {
                     // Keep the gallery and its section in one query-owned anchor.
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 10.dp)) {
                     if (adultProfile) gallery()
                     sectionControls()
                     if (indexed && columns == 1) DesktopIndexLabels(
@@ -1275,12 +1287,13 @@ private fun DiscoveryPane(
             }
         }
         if (initialLoad) {
-            if (ranking || columns == 1) {
-                items(4, key = { "loading-row:$it" }, contentType = { "list-placeholder" }) { index ->
+            if (ranking || columns == 1 || compactRows) {
+                items(if (compactRows) visibleColumns * 2 else 4,
+                    key = { "loading-row:$it" }, contentType = { "list-placeholder" }) { index ->
                     val label = loadingLabel.takeIf { index == 0 && !showFeatured }
                     if (indexed) DesktopBrowsePlaceholder(if (ranking) rankGutter.coerceAtLeast(44.dp) else 0.dp,
                         !adultProfile, label)
-                    else DiscoveryListPlaceholder(ranking, rankGutter, label)
+                    else DiscoveryListPlaceholder(ranking, rankGutter, label, compactCoverHeight)
                 }
             } else if (coverPlaceholders) items(visibleColumns * 2,
                 key = { "loading-cover:$it" }, contentType = { "cover-placeholder" }) {
@@ -1380,9 +1393,10 @@ private fun DiscoveryPane(
                                     showChapter = state.mode == DiscoveryMode.LATEST, showSource = mixedSources,
                                     showMetrics = !adultProfile, onManage = { onManage(manga) },
                                     onRatings = { onRatings(manga) }, onOpen = { onOpen(manga) })
-                                else if (list) BrowseListRow(manga, repository,
+                                else if (list || compactRows) BrowseListRow(manga, repository,
                                     showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
                                     showSource = mixedSources, showMetrics = !adultProfile,
+                                    compactCoverHeight = compactCoverHeight,
                                     onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
                                 else CoverTile(manga, repository, dense = true, narrow = visibleColumns >= 4,
                                     showSource = mixedSources, showMetrics = !adultProfile,
@@ -1487,21 +1501,27 @@ private fun Modifier.placeholderLines(ink: Color, vararg fractions: Float): Modi
 }
 
 @Composable
-private fun DiscoveryListPlaceholder(ranked: Boolean, rankGutter: Dp, loadingLabel: String?) {
+private fun DiscoveryListPlaceholder(ranked: Boolean, rankGutter: Dp, loadingLabel: String?, compactCoverHeight: Dp?) {
     val ink = MaterialTheme.colorScheme.onSurface
+    val coverHeight = if (ranked) BrowseRankCoverHeight else compactCoverHeight ?: BrowseListCoverHeight
+    val coverFrame = when {
+        ranked -> BrowseRankCoverFrame
+        compactCoverHeight != null -> Modifier.size(coverHeight * (2f / 3f), coverHeight)
+        else -> BrowseListCoverFrame
+    }
     Row(Modifier.fillMaxWidth().padding(vertical = if (ranked) 6.dp else 0.dp).clearAndSetSemantics {},
         verticalAlignment = Alignment.Top) {
         if (ranked) Spacer(Modifier.width(rankGutter))
-        Spacer((if (ranked) BrowseRankCoverFrame else BrowseListCoverFrame)
-            .background(ink.copy(alpha = .07f), RoundedCornerShape(9.dp)))
-        Column(Modifier.weight(1f).padding(start = 14.dp, end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp)
-            .heightIn(min = if (ranked) BrowseRankCoverHeight else BrowseListCoverHeight),
+        Spacer(coverFrame.background(ink.copy(alpha = .07f), RoundedCornerShape(if (compactCoverHeight != null) 6.dp else 9.dp)))
+        Column(Modifier.weight(1f).padding(start = if (compactCoverHeight != null) 8.dp else 14.dp,
+            end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp).heightIn(min = coverHeight),
             verticalArrangement = Arrangement.SpaceBetween) {
             if (loadingLabel != null) Text(loadingLabel, style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, minLines = 2, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
             else Text("", Modifier.placeholderLines(ink.copy(alpha = .075f), .74f, .46f),
-                style = browseTitleStyle(17.sp, 23.sp), minLines = 2, maxLines = 2)
+                style = if (compactCoverHeight != null) browseTitleStyle(14.sp, 18.sp) else browseTitleStyle(17.sp, 23.sp),
+                minLines = 2, maxLines = 2)
             Spacer(Modifier.height(22.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
                 .placeholderLines(ink.copy(alpha = .045f), .34f))
         }
@@ -1805,6 +1825,7 @@ private fun BrowseListRow(
     placement: String,
     showSource: Boolean = false,
     showMetrics: Boolean = true,
+    compactCoverHeight: Dp? = null,
     onCoverReady: (() -> Unit)? = null,
     onLongClick: () -> Unit,
     onRatings: () -> Unit,
@@ -1812,6 +1833,9 @@ private fun BrowseListRow(
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
+    val compact = compactCoverHeight != null
+    val coverHeight = compactCoverHeight ?: BrowseListCoverHeight
+    val coverFrame = if (compact) Modifier.size(coverHeight * (2f / 3f), coverHeight) else BrowseListCoverFrame
     Row(Modifier.fillMaxWidth().browseIntentWarmup(manga, repository, interaction)
         .combinedClickable(interactionSource = interaction,
         indication = null, role = Role.Button, onClickLabel = "查看${manga.title}",
@@ -1819,22 +1843,25 @@ private fun BrowseListRow(
             transition?.select?.invoke(MangaCoverKey(manga.id, placement))
             onClick()
         }).motionPress(interaction, pressedScale = .985f), verticalAlignment = Alignment.Top) {
-        MangaCover(manga, repository, BrowseListCoverFrame
-            .mangaSharedCover(manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp), onReady = onCoverReady)
+        MangaCover(manga, repository, coverFrame.mangaSharedCover(manga.id, placement)
+            .mangaCoverCard(if (compact) 6.dp else 9.dp, shadowRadius = if (compact) 4.dp else 7.dp),
+            scale = if (compact) ContentScale.Fit else ContentScale.Crop, onReady = onCoverReady)
         val note = browseNoteColor()
-        Column(Modifier.weight(1f).padding(start = 14.dp,
-            end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp).heightIn(min = BrowseListCoverHeight),
+        Column(Modifier.weight(1f).padding(start = if (compact) 8.dp else 14.dp,
+            end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp).heightIn(min = coverHeight),
             verticalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(manga.title, style = browseTitleStyle(17.sp, 23.sp), color = MaterialTheme.colorScheme.onSurface,
+                Text(manga.title, style = if (compact) browseTitleStyle(14.sp, 18.sp) else browseTitleStyle(17.sp, 23.sp),
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (showChapter && manga.latestChapter.isNotBlank()) BrowseChapterLine(manga.latestChapter)
-                if (manga.authors.isNotEmpty()) Text(manga.authors.take(2).joinToString(" / "),
+                if (manga.authors.isNotEmpty() && (!compact || !showChapter && !showSource)) Text(manga.authors.take(2).joinToString(" / "),
                     style = MaterialTheme.typography.bodySmall, color = note, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (showSource) MangaBrowseSource(manga, Modifier.padding(top = 4.dp), foreground = note)
             else if (showMetrics) MangaMetricBadges(manga, Modifier.fillMaxWidth().padding(top = 4.dp),
-                foreground = note, showMore = true, plain = true, onExpand = onRatings)
+                foreground = note, compact = compact, maxScores = if (compact) 1 else Int.MAX_VALUE,
+                showMore = true, plain = true, onExpand = onRatings)
         }
     }
 }

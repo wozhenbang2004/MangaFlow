@@ -806,6 +806,8 @@ fun DownloadsScreen(
         val listTop = if (desktop) 0.dp else contentTopPadding
         val desktopScale = density.fontScale.coerceAtLeast(1f)
         val workspaceHeight = maxHeight - contentTopPadding - bottomInset
+        val compactLandscape = platformKind == PlatformKind.ANDROID &&
+            isCompactLandscapeViewport(maxWidth, maxHeight - topInset - bottomInset)
         val desktopSplit = desktop && maxWidth >= 780.dp * desktopScale && workspaceHeight >= 230.dp * desktopScale &&
             orderedBooks.getValue(filter).isNotEmpty()
         val directoryWidth = (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
@@ -889,7 +891,8 @@ fun DownloadsScreen(
                     }
                     if (loading) {
                         item {
-                            Row(Modifier.fillMaxWidth().padding(vertical = 48.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.fillMaxWidth().padding(vertical = if (compactLandscape) 20.dp else 48.dp),
+                                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                                     if (showLoading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = foreground)
                                 }
@@ -900,11 +903,15 @@ fun DownloadsScreen(
                     } else if (visible.isEmpty() &&
                         (pageFilter == DownloadFilter.SAVED || visiblePreparations.isEmpty())) {
                         item {
-                            Column(Modifier.fillMaxWidth().padding(top = 72.dp, bottom = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Box(Modifier.size(64.dp).clip(RoundedCornerShape(22.dp)).background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(30.dp), tint = secondary)
+                            Column(Modifier.fillMaxWidth().padding(top = if (compactLandscape) 22.dp else 72.dp,
+                                bottom = if (compactLandscape) 16.dp else 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(Modifier.size(if (compactLandscape) 40.dp else 64.dp)
+                                    .clip(RoundedCornerShape(if (compactLandscape) 12.dp else 22.dp)).background(colors.surfaceVariant),
+                                    contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Outlined.Download, contentDescription = null,
+                                        modifier = Modifier.size(if (compactLandscape) 21.dp else 30.dp), tint = secondary)
                                 }
-                                Spacer(Modifier.height(18.dp))
+                                Spacer(Modifier.height(if (compactLandscape) 8.dp else 18.dp))
                                 Text(
                                     when (pageFilter) {
                                         DownloadFilter.ALL -> "暂时没有下载"

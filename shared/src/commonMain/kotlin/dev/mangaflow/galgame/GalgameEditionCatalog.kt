@@ -1,8 +1,12 @@
 package dev.mangaflow.galgame
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -14,6 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.motion.MotionButton
@@ -113,7 +119,8 @@ internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalo
 @Composable
 private fun GalEditionFilters(label: String, options: List<String>, selected: String?, onSelect: (String?) -> Unit) {
     if (options.size < 2 && selected == null) return
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    @Composable
+    fun Fields() {
         Text(label, style = MaterialTheme.typography.labelMedium)
         if (selected != null) MotionTextButton(onClick = { onSelect(null) }) { Text("全部") }
         options.forEach { option ->
@@ -121,4 +128,8 @@ private fun GalEditionFilters(label: String, options: List<String>, selected: St
             else MotionTextButton(onClick = { onSelect(option) }) { Text(option) }
         }
     }
+    if (LocalGalCompactDetail.current) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) { Fields() }
+    } else FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) { Fields() }
 }

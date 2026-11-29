@@ -811,7 +811,13 @@ internal fun DiscoverArtworkStage(
     val stacked = shape == DiscoverStageShape.PhonePortrait || shape == DiscoverStageShape.TabletPortrait ||
         window.width - gridInset * 2 < 390.dp * window.fontScale
     val railAbove = !stacked && landscape
-    val desiredHeight = if (embedded) when {
+    val compactPhone = platformKind == PlatformKind.ANDROID && short && !stacked &&
+        isCompactLandscapeViewport(window.width, window.height)
+    val tightPhone = compactPhone && window.height < 325.dp && window.fontScale <= 1.18f
+    val desiredHeight = if (compactPhone) {
+        val cataloguePreview = if (tightPhone) 64.dp else 82.dp
+        (window.height - surroundingChrome - cataloguePreview).coerceAtLeast(0.dp)
+    } else if (embedded) when {
         short -> (window.height - surroundingChrome - 12.dp).coerceIn(176.dp, 292.dp)
         stacked -> (window.height * .50f).coerceIn(290.dp, 404.dp)
         else -> (window.height * .50f).coerceIn(298.dp, 448.dp)
@@ -823,7 +829,7 @@ internal fun DiscoverArtworkStage(
         DiscoverStageShape.Desktop -> (window.height * .74f).coerceIn(422.dp, 660.dp)
     }
     val posterStripHeight = (when (shape) {
-        DiscoverStageShape.PhoneLandscape -> 62.dp
+        DiscoverStageShape.PhoneLandscape -> if (compactPhone) 50.dp else 62.dp
         DiscoverStageShape.PhonePortrait -> 86.dp
         DiscoverStageShape.TabletPortrait, DiscoverStageShape.TabletLandscape -> 104.dp
         DiscoverStageShape.Desktop -> 112.dp
@@ -832,11 +838,14 @@ internal fun DiscoverArtworkStage(
     // for enlarged type. A short viewport may scroll rather than clip the title and action.
     val captionRoom = when {
         stacked -> 185.dp
+        tightPhone -> 92.dp
+        compactPhone -> 116.dp
         short -> 132.dp
         else -> 108.dp
     }
-    val sourceRoom = if (showSource) 25.dp else 0.dp
-    val stageHeight = maxOf(desiredHeight, chromeClearance + posterStripHeight +
+    val sourceRoom = if (showSource && !compactPhone) 25.dp else 0.dp
+    val compactStripSpacing = if (compactPhone) 7.dp else 0.dp
+    val stageHeight = maxOf(desiredHeight, chromeClearance + posterStripHeight + compactStripSpacing +
         (captionRoom + sourceRoom) * window.fontScale)
     if (selected == null) {
         Box(Modifier.fillMaxWidth().height(stageHeight).padding(top = chromeClearance), contentAlignment = Alignment.Center) {
@@ -899,28 +908,29 @@ internal fun DiscoverArtworkStage(
     val sceneShade = lerp(Color(0xFF12151B), pigment, .08f).copy(alpha = .88f)
     val showMeta = !short && window.fontScale <= 1.35f
     val titleSize = when (shape) {
-        DiscoverStageShape.PhoneLandscape -> 24.sp
+        DiscoverStageShape.PhoneLandscape -> if (tightPhone) 19.sp else if (compactPhone) 21.sp else 24.sp
         DiscoverStageShape.PhonePortrait -> 30.sp
         DiscoverStageShape.TabletPortrait, DiscoverStageShape.TabletLandscape -> 38.sp
         DiscoverStageShape.Desktop -> 46.sp
     }
     val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.15f).sp)
+    val actionSpacing = if (compactPhone) 4.dp else if (short) 5.dp else 8.dp
+    val subtitleInk = if (fullScene) sceneInk.copy(alpha = .84f) else colors.onSurfaceVariant
     val chapter = selected.latestChapter.trim()
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
     val titleBlock: @Composable (Modifier) -> Unit = { modifier ->
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(if (short) 5.dp else 8.dp)) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
             Column(if (fullScene) Modifier
                 .background(sceneShade, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 6.dp) else Modifier,
-                verticalArrangement = Arrangement.spacedBy(if (short) 5.dp else 8.dp)) {
+                verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
                 Text(selected.title, Modifier.semantics { heading() },
                     color = if (fullScene) sceneInk else colors.onSurface,
-                    style = titleStyle, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (showSource) MangaBrowseSource(selected,
-                    foreground = if (fullScene) sceneInk.copy(alpha = .84f) else colors.onSurfaceVariant)
+                    style = titleStyle, maxLines = if (tightPhone) 1 else 2, overflow = TextOverflow.Ellipsis)
+                if (showSource && !compactPhone) MangaBrowseSource(selected, foreground = subtitleInk)
                 if (showMeta && (supporting.isNotEmpty() || chapter.isNotEmpty())) {
                     Text(listOf(supporting, chapter).filter(String::isNotBlank).joinToString(" · "),
-                        color = if (fullScene) sceneInk.copy(alpha = .84f) else colors.onSurfaceVariant,
+                        color = subtitleInk,
                         style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -931,17 +941,23 @@ internal fun DiscoverArtworkStage(
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                         containerColor = if (fullScene) sceneInk else colors.onSurface,
                         contentColor = if (fullScene) Color(0xFF181B21) else colors.surface),
-                    contentPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
-                    Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    contentPadding = if (compactPhone) PaddingValues(horizontal = 12.dp, vertical = 5.dp)
+                        else PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
+                    Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) },
                     enabled = visibleAction, modifier = Modifier.size(48.dp)) {
                     Box(if (fullScene) Modifier.size(30.dp).background(sceneShade, RoundedCornerShape(15.dp))
                         else Modifier, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Outlined.StarOutline, "各站评分",
+                        Icon(Icons.Outlined.StarOutline, "各站评分", modifier = Modifier.size(if (compactPhone) 18.dp else 24.dp),
                             tint = if (fullScene) sceneInk else colors.onSurfaceVariant)
                     }
                 }
+                if (showSource && compactPhone) MangaBrowseSource(selected,
+                    modifier = Modifier.weight(1f).then(if (fullScene) Modifier
+                        .background(sceneShade, RoundedCornerShape(6.dp)).padding(horizontal = 5.dp) else Modifier),
+                    foreground = subtitleInk)
             }
         }
     }
@@ -961,7 +977,7 @@ internal fun DiscoverArtworkStage(
     }
     val strip: @Composable () -> Unit = {
         DiscoverArtworkStrip(works, selected.id, repository, posterStripHeight, visibleAction,
-            onSelect, openWork, desktopActions, onArtwork = fullScene)
+            onSelect, openWork, desktopActions, onArtwork = fullScene, compact = compactPhone)
     }
 
     Box(Modifier.fillMaxWidth().height(stageHeight)) {
@@ -997,7 +1013,7 @@ internal fun DiscoverArtworkStage(
             }
         }
         Column(Modifier.fillMaxSize().padding(top = chromeClearance),
-            verticalArrangement = Arrangement.spacedBy(if (short) 6.dp else 12.dp)) {
+            verticalArrangement = Arrangement.spacedBy(if (compactPhone) 4.dp else if (short) 6.dp else 12.dp)) {
             if (railAbove) strip()
             if (stacked) {
                 artwork(Modifier.weight(1f).fillMaxWidth())
@@ -1028,6 +1044,7 @@ private fun DiscoverArtworkStrip(
     onOpen: (Manga) -> Unit,
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     onArtwork: Boolean,
+    compact: Boolean,
 ) {
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
@@ -1077,7 +1094,7 @@ private fun DiscoverArtworkStrip(
             }.focusGroup(),
         state = state,
         userScrollEnabled = active,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 9.dp),
         contentPadding = PaddingValues(bottom = 5.dp),
     ) {
         items(works, key = Manga::id) { work ->

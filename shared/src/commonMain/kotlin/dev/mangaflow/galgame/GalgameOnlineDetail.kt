@@ -4,9 +4,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Edit
@@ -138,25 +140,30 @@ internal fun GalOnlinePanel(
     ) {
         GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, acceptsDetailInput, detailLoading, state,
             actions = {
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                val compact = LocalGalCompactDetail.current
+                val glyph = if (compact) 17.dp else 24.dp
+                Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
                     if (primary != null || game.browserPlayable) {
                         MotionButton(onClick = { if (primary != null) onPlayInstalled(primary) else onOpen(game) },
                             enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25))) {
+                                containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
+                            contentPadding = if (compact) PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                                else ButtonDefaults.ContentPadding) {
                             Text(if (primary != null) "开始游戏" else "网页版游玩")
                         }
                     }
                     if (!game.browserPlayable || primary != null) {
                         val label = if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页"
                         MotionIconButton(onClick = { onOpen(game) }, enabled = acceptsDetailInput, tooltip = label) {
-                            Icon(Icons.Outlined.OpenInNew, contentDescription = label)
+                            Icon(Icons.Outlined.OpenInNew, contentDescription = label, modifier = Modifier.size(glyph))
                         }
                     }
                     val libraryAction = if (stored == null) "加入游戏库" else "编辑库记录"
                     MotionIconButton(onClick = { if (stored == null) onSave(game) else onEdit(stored) },
                         enabled = acceptsDetailInput && canSave, tooltip = libraryAction) {
                         Icon(if (stored == null) Icons.Outlined.BookmarkAdd else Icons.Outlined.Edit,
-                            contentDescription = libraryAction)
+                            contentDescription = libraryAction, modifier = Modifier.size(glyph))
                     }
                 }
             }) {

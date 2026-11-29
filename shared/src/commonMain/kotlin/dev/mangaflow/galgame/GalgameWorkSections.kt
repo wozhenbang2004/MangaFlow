@@ -65,7 +65,7 @@ internal fun GalProfileOverview(game: GalOnlineGame) {
     val tags = profile.tags.filter { it.name.isNotBlank() }.ifEmpty { game.info.tags.filter(String::isNotBlank).map { GalWorkTag(it) } }
     val warnings = profile.warnings.filter(String::isNotBlank).distinct()
 
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
         if (descriptions.isNotEmpty()) GalProfileGroup("简介") {
             GalProfileDescriptions(game.stageId, descriptions)
         }
@@ -186,7 +186,7 @@ internal fun GalProfilePeople(game: GalOnlineGame) {
     val hiddenNames = remember(spoilers, revealCast) {
         if (revealCast) emptySet() else spoilers.flatMap { listOfNotNull(it.name, it.original) }.mapTo(hashSetOf()) { it.trim().lowercase() }
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
         if (companies.isNotEmpty()) GalProfileGroup("开发与发行") {
             companies.forEach { company ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -306,7 +306,7 @@ internal fun GalProfileScores(game: GalOnlineGame) {
         it.value.isFinite() && it.scale > 0 && it.value in 0.0..it.scale.toDouble() && (it.value > 0 || it.votes > 0) }
         .map { GalWorkScore(it.source, it.value, it.scale, it.votes.takeIf { votes -> votes >= 0 }) }.distinct()
     val playtimes = game.profile.playtimes.filter { it.source.isNotBlank() && it.minutes > 0 }.distinct()
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
         if (scores.isNotEmpty()) GalProfileGroup("来源评分") {
             scores.forEachIndexed { index, score ->
                 if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -372,10 +372,12 @@ private fun GalProfileScore(score: GalWorkScore) {
 
 @Composable
 internal fun GalProfileEditions(editions: List<GalWorkEdition>) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val compact = LocalGalCompactDetail.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
         editions.forEachIndexed { index, edition ->
             if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Column(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.fillMaxWidth().padding(vertical = if (compact) 2.dp else 3.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
                 Text(edition.title, style = MaterialTheme.typography.titleMedium)
                 val heading = listOfNotNull(edition.kind, edition.released).filter(String::isNotBlank).distinct()
                 if (heading.isNotEmpty()) GalProfileNote(heading.joinToString(" · "))
@@ -393,7 +395,7 @@ internal fun GalProfileEditions(editions: List<GalWorkEdition>) {
 
 @Composable
 private fun GalProfileGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 6.dp else 9.dp)) {
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         content()
     }

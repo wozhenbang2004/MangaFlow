@@ -98,6 +98,7 @@ import dev.mangaflow.anime.AnimeDiscoveryItem
 import dev.mangaflow.anime.discoveryProvider
 import dev.mangaflow.platform.*
 import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
@@ -154,14 +155,22 @@ internal fun AnimeFeaturedCarousel(
         val desktop = platformKind == PlatformKind.DESKTOP
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
-        val compactStrip = bodyHeight < 365.dp * fontScale
+        val compactLandscape = platformKind == PlatformKind.ANDROID && wide &&
+            isCompactLandscapeViewport(maxWidth, bodyHeight)
+        // Keep a visible return to the catalogue below the artwork on a phone-sized fold.
+        val captionReserve = if (compactLandscape) 80.dp + 24.dp * (fontScale - 1f) else 88.dp * fontScale
+        val compactNavigationReserve = if (entries.size > 1) 48.dp else 0.dp
+        val foldReveal = if (compactLandscape) (viewportHeight * .13f).coerceIn(34.dp, 46.dp)
+            .coerceAtMost((bodyHeight - captionReserve - compactNavigationReserve - 4.dp).coerceAtLeast(0.dp)) else 0.dp
+        val showcaseBody = (bodyHeight - foldReveal).coerceAtLeast(1.dp)
+        val compactStrip = showcaseBody < 365.dp * fontScale
         val tileWidth = if (compactStrip) 48.dp else 56.dp
         val tileHeight = if (compactStrip) 48.dp else 75.dp
-        val stripHeight = tileHeight + 16.dp
+        val stripHeight = tileHeight + if (compactLandscape) 10.dp else 16.dp
         val stripWidth = tileWidth * entries.size + 7.dp * entries.lastIndex +
             if (desktop && motion) 51.dp else 0.dp
         val upperStrip = wide && entries.size > 1 && maxWidth >= stripWidth + 44.dp &&
-            bodyHeight >= stripHeight + 88.dp * fontScale
+            showcaseBody >= stripHeight + captionReserve
         val stageControls = if (entries.size > 1 && !upperStrip) 48.dp else 0.dp
         val fullStage = if (wide) bodyHeight >= 242.dp * fontScale + stageControls
             else maxWidth >= 300.dp * fontScale && bodyHeight >= 418.dp * fontScale + stageControls
@@ -178,6 +187,7 @@ internal fun AnimeFeaturedCarousel(
             else -> 10.dp
         }
         val itemHeight = when {
+            compactLandscape -> navigationInset + (showcaseBody - footerHeight - 4.dp).coerceAtLeast(1.dp)
             shortWideStage -> navigationInset + (bodyHeight - footerHeight - 6.dp).coerceAtLeast(1.dp)
             stage -> navigationInset + minOf(bodyHeight - footerHeight - 22.dp, preferredWidth * 1.65f)
             compactLayout -> 110.dp + 82.dp * fontScale
@@ -343,7 +353,8 @@ internal fun AnimeFeaturedCarousel(
                 tileWidth = tileWidth, tileHeight = tileHeight,
                 onSelect = { selectPage(it) }, onPreviewFocus = ::previewFocusedPage, rotationButton = rotationButton,
                 modifier = Modifier.align(Alignment.TopStart).zIndex(1f)
-                    .padding(start = 24.dp, top = navigationInset + 8.dp)
+                    .padding(start = if (compactLandscape) 14.dp else 24.dp,
+                        top = navigationInset + if (compactLandscape) 4.dp else 8.dp)
                     .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup())
             HorizontalPager(state = state, pageSize = PageSize.Fixed(preferredWidth),
                 contentPadding = PaddingValues(start = galleryInset, end = galleryInset + peek,
@@ -358,7 +369,7 @@ internal fun AnimeFeaturedCarousel(
                 val settled = state.settledPage == index
                 val acceptTap = active && !state.isScrollInProgress
                 val key = artworkKeys[index]
-                AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage,
+                AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage, compactLandscape,
                     navigationInset, if (upperStrip) stripHeight else 0.dp,
                     imageWidthPx, imageHeightPx, readyCovers[key],
                     onReady = { readyCovers[key] = it }, onTint = { coverTints[key] = it },
@@ -537,6 +548,7 @@ private fun AnimeFeaturedCard(
     wide: Boolean,
     stage: Boolean,
     shortWideStage: Boolean,
+    compactLandscape: Boolean,
     navigationInset: Dp,
     stripInset: Dp,
     imageWidthPx: Int,
@@ -626,8 +638,8 @@ private fun AnimeFeaturedCard(
             val bodyHeight = (maxHeight - navigationInset - stripInset).coerceAtLeast(1.dp)
             val roomy = bodyHeight >= 335.dp * textScale
             val condensed = sideBySide && bodyHeight < 138.dp * textScale
-            val gutter = if (spacious && !shortWideStage) 32.dp else 20.dp
-            val stageMargin = if (shortWideStage) 8.dp else if (sideBySide && !roomy) 12.dp else 20.dp
+            val gutter = if (compactLandscape) 14.dp else if (spacious && !shortWideStage) 32.dp else 20.dp
+            val stageMargin = if (compactLandscape) 5.dp else if (shortWideStage) 8.dp else if (sideBySide && !roomy) 12.dp else 20.dp
             val titleWidth = minOf(maxWidth * (if (condensed) .55f else .48f), 530.dp * textScale)
             val artworkSlot: @Composable (Modifier) -> Unit = { area ->
                 Box(area.clipToBounds(), contentAlignment = Alignment.Center) {
@@ -645,12 +657,42 @@ private fun AnimeFeaturedCard(
                         contentScale = if (fullArtwork) ContentScale.Crop else ContentScale.Fit)
                 }
             }
+            val facts: @Composable (Modifier) -> Unit = { area ->
+                Row(area, verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 6.dp else 10.dp)) {
+                    if (entry.caption.isNotBlank()) Text(entry.caption,
+                        Modifier.weight(1f, fill = false)
+                            .then(if (wide) Modifier else Modifier.clearAndSetSemantics { }),
+                        style = (if (compactLandscape) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium)
+                            .copy(fontFeatureSettings = "tnum"),
+                        color = if (compactLandscape) colors.onSurfaceVariant else colors.onSurface,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface,
+                        onScores = ({ onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores))) }).takeIf { scoresEnabled })
+                }
+            }
+            val openAction: @Composable () -> Unit = {
+                MotionButton(onClick = { onOpen(entry) }, enabled = enabled,
+                    modifier = Modifier.semantics { onClick(label = "查看${entry.title}的详情", action = null) },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface,
+                        contentColor = colors.inverseOnSurface),
+                    contentPadding = PaddingValues(horizontal = if (condensed || compactLandscape) 12.dp else 16.dp,
+                        vertical = if (compactLandscape) 4.dp else 6.dp)) {
+                    Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = if (compactLandscape) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge)
+                    if (!compactLandscape) {
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp))
+                    }
+                }
+            }
             val stageCaption: @Composable (Modifier) -> Unit = { area ->
-                Column(area.padding(start = gutter, top = if (shortWideStage) 8.dp else 12.dp,
-                    end = if (fullArtwork) 44.dp else gutter,
+                Column(area.padding(start = gutter, top = if (compactLandscape) 2.dp else if (shortWideStage) 8.dp else 12.dp,
+                    end = if (fullArtwork && !compactLandscape) 44.dp else gutter,
                     bottom = stageMargin),
-                    verticalArrangement = Arrangement.spacedBy(if (roomy) 9.dp else 5.dp)) {
+                    verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 2.dp else if (roomy) 9.dp else 5.dp)) {
                     val titleSize = when {
+                        compactLandscape -> if (bodyHeight < 115.dp * textScale) 19.sp else 22.sp
                         roomy && spacious -> 52.sp
                         roomy -> 39.sp
                         condensed -> 22.sp
@@ -660,37 +702,26 @@ private fun AnimeFeaturedCard(
                     val titleSemantics = if (wide) Modifier.semantics { heading() } else Modifier.clearAndSetSemantics { }
                     Text(entry.title, titleSemantics, color = colors.onSurface,
                         style = animeWorkTitleStyle(large = true).copy(fontSize = titleSize, lineHeight = titleSize * 1.15f),
-                        maxLines = if (!sideBySide || bodyHeight >= 150.dp * textScale) 2 else 1,
+                        maxLines = if (!sideBySide || bodyHeight >= (if (compactLandscape) 112.dp else 150.dp) * textScale) 2 else 1,
                         overflow = TextOverflow.Ellipsis)
-                    if ((!condensed || bodyHeight >= 102.dp * textScale) &&
-                        (entry.caption.isNotBlank() || primaryScore != null)) Row(
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (entry.caption.isNotBlank()) Text(entry.caption,
-                            Modifier.weight(1f, fill = false)
-                                .then(if (wide) Modifier else Modifier.clearAndSetSemantics { }),
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface,
-                            onScores = ({ onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores))) }).takeIf { scoresEnabled })
-                    }
-                    if (wide) {
-                        MotionButton(onClick = { onOpen(entry) }, enabled = enabled,
-                            modifier = Modifier.semantics { onClick(label = "查看${entry.title}的详情", action = null) },
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface,
-                                contentColor = colors.inverseOnSurface),
-                            contentPadding = PaddingValues(horizontal = if (condensed) 12.dp else 16.dp, vertical = 6.dp)) {
-                            Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.width(6.dp))
-                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp))
+                    val hasFacts = entry.caption.isNotBlank() || primaryScore != null
+                    if (compactLandscape) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            openAction()
+                            if (hasFacts) facts(Modifier.weight(1f))
                         }
                     } else {
-                        // The compact page already exposes this action: avoid a second focus stop.
-                        Row(Modifier.clearAndSetSemantics { }.background(colors.primary, RoundedCornerShape(50))
-                            .defaultMinSize(minHeight = 38.dp).padding(horizontal = 13.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(actionLabel, style = MaterialTheme.typography.labelLarge, color = colors.onPrimary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp), tint = colors.onPrimary)
+                        if ((!condensed || bodyHeight >= 102.dp * textScale) && hasFacts) facts(Modifier)
+                        if (wide) openAction() else {
+                            // The page itself owns this action and its focus target.
+                            Row(Modifier.clearAndSetSemantics { }.background(colors.primary, RoundedCornerShape(50))
+                                .defaultMinSize(minHeight = 38.dp).padding(horizontal = 13.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(actionLabel, style = MaterialTheme.typography.labelLarge, color = colors.onPrimary,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp), tint = colors.onPrimary)
+                            }
                         }
                     }
                 }

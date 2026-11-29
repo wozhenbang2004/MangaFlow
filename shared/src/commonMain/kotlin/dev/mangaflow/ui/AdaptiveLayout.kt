@@ -22,6 +22,9 @@ data class MangaWindowSize(val width: Dp, val height: Dp, val fontScale: Float) 
     val panelHeight: Dp get() = (height - 48.dp).coerceAtLeast(1.dp)
 }
 
+internal fun isCompactLandscapeViewport(width: Dp, usableHeight: Dp): Boolean =
+    usableHeight > 0.dp && usableHeight < 420.dp && width >= usableHeight * 1.25f
+
 // Window resizing and the desktop sidebar spring update this value every layout frame.
 // Track readers so those changes do not invalidate the entire application subtree.
 val LocalMangaWindow = compositionLocalOf {

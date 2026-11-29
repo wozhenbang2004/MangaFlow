@@ -110,6 +110,7 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
+import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.ui.GlassSurfaceRole
@@ -342,15 +343,22 @@ internal fun AnimeDetailPane(
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop, zIndex = -.5f)
             .background(colors.surface.copy(alpha = .94f)))
         val fontScale = density.fontScale.coerceAtLeast(1f)
-        val roomHeight = (maxHeight - contentTopPadding).coerceAtLeast(0.dp)
+        val contentInsets = screenFitContentInsets()
+        val bottomInset = contentInsets.asPaddingValues().calculateBottomPadding()
+        val safeHeight = (maxHeight - contentTopPadding - bottomInset).coerceAtLeast(0.dp)
+        val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, safeHeight)
+        val roomHeight = if (compactLandscape) safeHeight else (maxHeight - contentTopPadding).coerceAtLeast(0.dp)
         val compactHero = roomHeight < 450.dp
         val toolbarPixels = with(density) { contentTopPadding.roundToPx() }
         val desktop = platformKind == PlatformKind.DESKTOP
-        val compactWorkMinimum = 182.dp
+        val compactWorkMinimum = if (compactLandscape) 168.dp else 182.dp
         val catalogueMinimum = 316.dp + 60.dp * (fontScale - 1f).coerceAtMost(1f)
-        val splitGutters = 68.dp
+        val splitPadding = if (compactLandscape) 14.dp else 24.dp
+        val splitGap = if (compactLandscape) 12.dp else 20.dp
+        val splitGutters = splitPadding * 2 + splitGap
+        val minimumSplitHeight = if (compactLandscape) 152.dp + 20.dp * fontScale else 174.dp + 18.dp * fontScale
         val wide = if (compactHero) {
-            roomHeight >= 174.dp + 18.dp * fontScale && maxWidth >= compactWorkMinimum + catalogueMinimum + splitGutters &&
+            roomHeight >= minimumSplitHeight && maxWidth >= compactWorkMinimum + catalogueMinimum + splitGutters &&
                 maxWidth >= roomHeight * 1.30f
         } else maxWidth >= (if (desktop) 780.dp else 840.dp) * fontScale
         val width = minOf(maxWidth, if (wide) 1400.dp else 1080.dp)
@@ -363,6 +371,8 @@ internal fun AnimeDetailPane(
         val roomForPortraitCover = !wide && !compactHero && roomHeight >= 510.dp * fontScale
         // Preserve the full tab targets on phones instead of letting the comments actions shrink them.
         val workWidth = when {
+            compactCatalogue && compactLandscape -> (width * .29f).coerceIn(compactWorkMinimum, 238.dp)
+                .coerceAtMost(width - catalogueMinimum - splitGutters)
             compactCatalogue -> (width * .34f).coerceIn(compactWorkMinimum, if (desktop) 342.dp else 300.dp)
                 .coerceAtMost(width - catalogueMinimum - splitGutters)
             desktop -> (width * .32f).coerceIn(244.dp * fontScale, 382.dp * fontScale)
@@ -374,9 +384,7 @@ internal fun AnimeDetailPane(
         val stageCollapsed by remember(header, landscapeStage) { derivedStateOf {
             landscapeStage && header.heightOffsetLimit < 0f && header.heightOffset <= header.heightOffsetLimit + 1f
         } }
-        val horizontal = if (wide) 24.dp else 16.dp
-        val contentInsets = screenFitContentInsets()
-        val bottomInset = contentInsets.asPaddingValues().calculateBottomPadding()
+        val horizontal = if (compactLandscape) 12.dp else if (wide) 24.dp else 16.dp
         val showDock = playControl != null && WindowInsets.ime.getBottom(density) == 0
         val dockTransfer = remember(subject.id, landscapeStage, showDock) { AnimeDetailDockTransfer() }
         val dockTransferFraction = remember(dockTransfer, toolbarPixels, header) {
@@ -424,7 +432,8 @@ internal fun AnimeDetailPane(
                 val dockActive = active && !statusPresent && !discussionChecksPresent && !discussionFilter && episodeMenuOwner == null
                 val opensSources = control.mode == AnimeDetailPlayMode.SOURCES || control.mode == AnimeDetailPlayMode.UPCOMING
                 AnimeDetailPlayAction(subject.id, control, backdrop = backdrop, active = dockActive,
-                    persistent = wide, collapseProgress = { dockCollapse }, modifier = dockModifier,
+                    persistent = wide, compactLandscape = compactLandscape,
+                    collapseProgress = { dockCollapse }, modifier = dockModifier,
                     onHeightChanged = { measuredDock = maxOf(measuredDock, it) },
                     onWorkSources = if (opensSources && first == null) null else ({
                         if (dockActive && controller.state.value.detail?.subject?.id == subject.id) onSources(null)
@@ -534,7 +543,8 @@ internal fun AnimeDetailPane(
                     stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
                     stageCollapsed, primary, follow)
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
-                contentTopPadding = contentTopPadding + if (wide) 8.dp else 0.dp,
+                contentTopPadding = contentTopPadding + if (wide && !compactLandscape) 8.dp else 0.dp,
+                compactLandscape = compactLandscape,
                 roomForCover = roomForPortraitCover, followAction = follow)
         }
         val commentControls: @Composable () -> Unit = {
@@ -558,11 +568,15 @@ internal fun AnimeDetailPane(
         }
         val sectionPane: @Composable (Modifier) -> Unit = { paneModifier ->
             Column(paneModifier) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp).heightIn(min = 48.dp)
+                Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (compactLandscape) 0.dp else 4.dp)
+                    .heightIn(min = if (compactLandscape) 44.dp else 48.dp)
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
-                        if (desktop && wide) DesktopSectionTabs(detailTab, detailTabs, ::selectDetailTab,
+                        if (compactLandscape) MotionTabs(detailTab, detailTabs, ::selectDetailTab,
+                            modifier = Modifier.widthIn(max = 292.dp * fontScale).fillMaxWidth(), compact = true,
+                            controlHeight = 44.dp, fontSize = 12.sp, treatment = MotionTabTreatment.Underline)
+                        else if (desktop && wide) DesktopSectionTabs(detailTab, detailTabs, ::selectDetailTab,
                             Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth())
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
                             cornerRadius = 24.dp, role = GlassSurfaceRole.NAVIGATION, elevation = 1.dp) {
@@ -577,7 +591,8 @@ internal fun AnimeDetailPane(
                 if (separateCommentTools && detailTab == 2 && observedWork != null) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal).heightIn(min = 44.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Text("作品评论", Modifier.weight(1f).semantics { heading() },
+                        if (compactLandscape) Spacer(Modifier.weight(1f))
+                        else Text("作品评论", Modifier.weight(1f).semantics { heading() },
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         commentControls()
                     }
@@ -817,7 +832,8 @@ internal fun AnimeDetailPane(
                                     if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedTab,
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
                                         onSelect = { episodeTab = it }, modifier = Modifier.weight(1f), compact = true,
-                                        controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
+                                        controlHeight = 44.dp, fontSize = if (compactLandscape) 12.sp else 13.sp,
+                                        treatment = MotionTabTreatment.Soft)
                                     else Text(if (selectedEpisodes.isEmpty()) "全部剧集" else if (desktop && wide) "共 ${selectedEpisodes.size} 集"
                                         else "${selectedEpisodes.size} 集",
                                         style = if (desktop && wide) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
@@ -899,7 +915,7 @@ internal fun AnimeDetailPane(
                                                 LazyColumn(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive),
                                                     state = position, userScrollEnabled = paneActive,
                                                     contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp, bottom = listEnd),
-                                                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 8.dp)) {
                                                     if (hasStandaloneSource && compactCatalogue)
                                                         item(key = "playback-sources") { sourceRow(Modifier) }
                                                     if (state.libraryReadUnavailable) item(key = "library-read-warning") {
@@ -928,7 +944,7 @@ internal fun AnimeDetailPane(
                                                             detail = "当前目录尚未找到对应剧集，不会用其他集替代。")
                                                     }
                                                     items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
-                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 5.dp else 8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
                                                                     episode.id == savedEpisode?.id,
@@ -967,13 +983,15 @@ internal fun AnimeDetailPane(
                 }
             }
         }
-        if (wide && !landscapeStage) Row(Modifier.width(width).fillMaxHeight().padding(start = 24.dp, end = 24.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        if (wide && !landscapeStage) Row(Modifier.width(width).fillMaxHeight()
+            .padding(start = splitPadding, end = splitPadding, bottom = if (compactLandscape) 4.dp else 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(splitGap)) {
+            val workEndPadding = if (compactLandscape) 4.dp else 12.dp
             Column(Modifier.width(workWidth).fillMaxHeight()) {
                 val summaryPosition = rememberScrollState()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     Column(Modifier.fillMaxSize().verticalScroll(summaryPosition)
-                        .padding(end = 12.dp, bottom = if (showDock) 8.dp else listEnd)) {
+                        .padding(end = workEndPadding, bottom = if (showDock) 8.dp else listEnd)) {
                         hero()
                         val summary = subject.description.ifBlank { canonicalInfo?.description.orEmpty() }
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
@@ -990,9 +1008,10 @@ internal fun AnimeDetailPane(
                     DesktopVerticalScrollbar(summaryPosition, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                 }
                 if (showDock)
-                    placePlayDock(Modifier.fillMaxWidth().padding(top = 6.dp, end = 12.dp, bottom = bottomInset + 4.dp))
+                    placePlayDock(Modifier.fillMaxWidth().padding(top = if (compactLandscape) 2.dp else 6.dp,
+                        end = workEndPadding, bottom = bottomInset + 4.dp))
             }
-            Column(Modifier.weight(1f).fillMaxHeight().padding(top = contentTopPadding + 8.dp)) {
+            Column(Modifier.weight(1f).fillMaxHeight().padding(top = contentTopPadding + if (compactLandscape) 2.dp else 8.dp)) {
                 sectionPane(Modifier.fillMaxSize())
             }
         } else Box(Modifier.widthIn(max = if (landscapeStage) 1400.dp else 1080.dp).fillMaxSize()
@@ -1182,6 +1201,7 @@ private fun AnimeDetailHero(
     active: Boolean,
     backdrop: HazeState,
     contentTopPadding: Dp,
+    compactLandscape: Boolean,
     roomForCover: Boolean,
     followAction: @Composable () -> Unit,
 ) {
@@ -1199,11 +1219,12 @@ private fun AnimeDetailHero(
     val desktop = platformKind == PlatformKind.DESKTOP
     val posterPanel = desktop && wide && !compact
     BoxWithConstraints(Modifier.fillMaxWidth().clip(if (wide) RoundedCornerShape(20.dp) else RoundedCornerShape(0.dp))) {
-        val gutter = if (compact) 12.dp else 18.dp
+        val gutter = if (compactLandscape) 8.dp else if (compact) 12.dp else 18.dp
         val bottomGutter = if (compact) 6.dp else 14.dp
         val innerWidth = (maxWidth - gutter * 2).coerceAtLeast(1.dp)
-        val stacked = wide && !compact || innerWidth < 245.dp * density.fontScale.coerceAtLeast(1f)
+        val stacked = !compactLandscape && (wide && !compact || innerWidth < 245.dp * density.fontScale.coerceAtLeast(1f))
         val posterWidth = when {
+            compactLandscape -> minOf(innerWidth * .33f, if (density.fontScale >= 1.5f) 52.dp else 64.dp)
             posterPanel -> minOf(innerWidth * .64f, 184.dp)
             stacked -> minOf(innerWidth * .58f, if (wide) 200.dp else 120.dp)
             compact -> minOf(innerWidth * .28f, 82.dp)
@@ -1245,29 +1266,32 @@ private fun AnimeDetailHero(
         }
         val information: @Composable (Modifier) -> Unit = { infoModifier ->
             Column(infoModifier, verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
-                if (!desktop && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                if (!desktop && !compactLandscape && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.onSurfaceVariant)
                 Text(subject.title, Modifier.semantics { heading() },
-                    style = animeWorkTitleStyle(large = true).copy(fontSize = if (posterPanel) 30.sp else if (compact) 20.sp else 25.sp,
-                        lineHeight = if (posterPanel) 37.sp else if (compact) 25.sp else 31.sp),
+                    style = animeWorkTitleStyle(large = true).copy(
+                        fontSize = if (compactLandscape) 17.sp else if (posterPanel) 30.sp else if (compact) 20.sp else 25.sp,
+                        lineHeight = if (compactLandscape) 21.sp else if (posterPanel) 37.sp else if (compact) 25.sp else 31.sp),
                     maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
                 if (alternateTitle != null && !compact) Text(alternateTitle, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (desktop && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.onSurfaceVariant)
+                if (compactLandscape && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active,
                     if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth())
             }
         }
         Column(Modifier.fillMaxWidth().padding(start = gutter, end = gutter,
-            top = contentTopPadding + if (compact) 6.dp else 18.dp, bottom = bottomGutter),
-            verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 14.dp)) {
+            top = contentTopPadding + if (compactLandscape) 3.dp else if (compact) 6.dp else 18.dp, bottom = bottomGutter),
+            verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 3.dp else if (compact) 7.dp else 14.dp)) {
             if (stacked) {
                 if (posterPanel) Box(Modifier.fillMaxWidth().padding(vertical = 10.dp),
                     contentAlignment = Alignment.Center) { poster() }
                 else Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { poster() }
                 information(Modifier.fillMaxWidth())
-            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp),
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 8.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically) { poster(); information(Modifier.weight(1f)) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) { followAction() }
         }
