@@ -20,6 +20,7 @@ internal data class MangaTrackingAuthorization(
     val callbackUrl: String?,
     val state: String,
     val createdAt: Long,
+    val registering: Boolean = false,
 )
 
 internal sealed interface MangaTrackingNavigation {
@@ -37,6 +38,29 @@ internal const val AUTHORIZATION_LIFETIME_MILLIS = 10 * 60 * 1000L
 internal fun mangaTrackingAuthorizationNonce(): String =
     randomUuid().replace("-", "") + randomUuid().replace("-", "")
 
+internal fun createTrackingWebsiteAuthorization(
+    provider: MangaTrackingProvider,
+    aniListClientId: String,
+    registering: Boolean = false,
+): MangaTrackingAuthorization? {
+    val state = mangaTrackingAuthorizationNonce()
+    val callback = MANGA_TRACKING_ANILIST_CALLBACK.takeIf { !registering && provider == MangaTrackingProvider.ANILIST }
+    val startUrl = when {
+        registering && provider == MangaTrackingProvider.BANGUMI -> "https://bgm.tv/signup"
+        registering -> "https://anilist.co/signup"
+        provider == MangaTrackingProvider.BANGUMI -> MANGA_TRACKING_BANGUMI_CREATE
+        else -> {
+            val clientId = aniListClientId.trim().takeIf { it.matches(Regex("[1-9][0-9]*")) } ?: return null
+            "https://anilist.co/api/v2/oauth/authorize".toHttpUrlOrNull()!!.newBuilder()
+                .addQueryParameter("client_id", clientId)
+                .addQueryParameter("response_type", "token")
+                .addQueryParameter("redirect_uri", callback)
+                .addQueryParameter("state", state).build().toString()
+        }
+    }
+    return MangaTrackingAuthorization(randomUuid(), provider, startUrl, callback, state, wallTimeMillis(), registering)
+}
+
 internal fun MangaTrackingAuthorization.isCurrent(): Boolean =
     (wallTimeMillis() - createdAt) in 0..AUTHORIZATION_LIFETIME_MILLIS
 
@@ -52,8 +76,8 @@ internal class MangaTrackingWebsiteReceipt(
 ) {
     val nonce: String = mangaTrackingAuthorizationNonce()
     val initialUrl: String = authorization.startUrl
-    val observerOrigins: Set<String> = if (authorization.provider == MangaTrackingProvider.BANGUMI)
-        setOf("https://next.bgm.tv") else emptySet()
+    val observerOrigins: Set<String> = if (!authorization.registering &&
+        authorization.provider == MangaTrackingProvider.BANGUMI) setOf("https://next.bgm.tv") else emptySet()
 
     private val lock = StorageLock()
     private var document = mangaTrackingAuthorizationNonce()
@@ -77,20 +101,20 @@ internal class MangaTrackingWebsiteReceipt(
         if (!authorization.isCurrent()) return@synchronized navigationError("本次授权已过期，请重新登录。")
         if (url.length > 32_768 || url.any { it.code < 0x20 || it.code == 0x7f })
             return@synchronized MangaTrackingNavigation.Block
-        if (authorization.provider == MangaTrackingProvider.ANILIST &&
+        if (!authorization.registering && authorization.provider == MangaTrackingProvider.ANILIST &&
             url.startsWith("mangaflow:", ignoreCase = true)) {
             return@synchronized aniListCallback(url)
         }
         val parsed = url.toHttpUrlOrNull() ?: return@synchronized MangaTrackingNavigation.Block
         val expectedHost = when (authorization.provider) {
-            MangaTrackingProvider.BANGUMI -> "next.bgm.tv"
+            MangaTrackingProvider.BANGUMI -> if (authorization.registering) "bgm.tv" else "next.bgm.tv"
             MangaTrackingProvider.ANILIST -> "anilist.co"
         }
         if (parsed.isOfficialHost(expectedHost)) MangaTrackingNavigation.Allow else MangaTrackingNavigation.Block
     }
 
     fun receive(raw: String, url: String, mainFrame: Boolean): String? = synchronized(lock) {
-        if (terminal || !authorization.isCurrent() || authorization.provider != MangaTrackingProvider.BANGUMI ||
+        if (terminal || !authorization.isCurrent() || observerOrigins.isEmpty() ||
             !mainFrame || !isBangumiCreationPage(url) || raw.length > 4096) return@synchronized null
         val data = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@synchronized null
         fun text(key: String): String? = (data[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -121,8 +145,7 @@ internal class MangaTrackingWebsiteReceipt(
      * twice. The early wrapper cannot accept a response using an old document challenge.
      */
     fun observerScript(bridgeExpression: String): String? = synchronized(lock) {
-        if (terminal || !authorization.isCurrent() || authorization.provider != MangaTrackingProvider.BANGUMI)
-            return@synchronized null
+        if (terminal || !authorization.isCurrent() || observerOrigins.isEmpty()) return@synchronized null
         bangumiTokenObserver(nonce, document, bridgeExpression)
     }
 

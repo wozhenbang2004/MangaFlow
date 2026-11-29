@@ -161,6 +161,24 @@ class ScriptBodySource(bundle: ScriptSourcePackage, private val runtime: Javascr
         finally { clearSessionImages() }
     }
 
+    internal suspend fun loginFromOfficialWebsite(account: SourceBrowserAccount, values: List<String>,
+        ownsAttempt: () -> Boolean) {
+        require(reviewedBrowserAccount() == account) { "该来源的官网登录信息已变化。" }
+        val method = when (bundle.metadata.optString("key")) {
+            "ehentai" -> "loginCookies"
+            "nhentai" -> "loginWebsite"
+            else -> unsupportedSourceFeature()
+        }
+        val expectedFields = if (method == "loginWebsite") 1 else 4
+        require(values.size == expectedFields && values.take(if (method == "loginWebsite") 1 else 2).all(String::isNotBlank) &&
+            values.all { it.length <= 8_192 && it.none { char -> char in '\u0000'..'\u0020' || char == ';' || char == '\u007f' } }) {
+            "官网登录凭据无效。"
+        }
+        clearSessionImages()
+        try { runtime.call(bundle, method, JSONArray().put(JSONArray(values)), ownsAttempt) }
+        finally { clearSessionImages() }
+    }
+
     override suspend fun favoriteFolders(): List<SourceFavoriteFolder> {
         require(venera) { "此脚本源未提供站点收藏。" }
         val values = call("favoriteFolders", JSONArray()).getJSONArray("result")

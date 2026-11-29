@@ -23,7 +23,6 @@ import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.combinedClickable
@@ -137,6 +136,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabContent
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlinx.coroutines.CancellationException
@@ -256,7 +256,7 @@ internal fun DetailCatalog(
     }
     // Each book observes only its own cover state; completing one image does not invalidate its siblings.
     val volumeCovers = remember(mangaId) { linkedMapOf<String, MutableState<VolumeCoverState>>() }
-    val coverPermits = remember(mangaId) { Semaphore(2) }
+    val coverPermits = remember(mangaId) { if (desktop) null else Semaphore(2) }
 
     val motion = LocalMotionEnabled.current
     val showBusy = rememberDelayedBusy(loading)
@@ -569,9 +569,8 @@ internal fun DetailCatalog(
                                         val pending = cover.copy(loading = true)
                                         coverState.value = pending
                                         try {
-                                            val page = coverPermits.withPermit {
-                                                loadVolumeCover(chapter, cover.attempt > 0)
-                                            }
+                                            val page = if (coverPermits == null) loadVolumeCover(chapter, cover.attempt > 0)
+                                            else coverPermits.withPermit { loadVolumeCover(chapter, cover.attempt > 0) }
                                             currentCoroutineContext().ensureActive()
                                             if (coverState.value === pending)
                                                 coverState.value = pending.copy(page = page, loading = false)
@@ -932,7 +931,7 @@ private fun ChapterTile(
     val markSize = 10.dp * fontScale
     if (desktop) {
         val hovered by interaction.collectIsHoveredAsState()
-        val focused by interaction.collectIsFocusedAsState()
+        val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
         val colors = MaterialTheme.colorScheme
         val fill = animateColorAsState(when {
             current -> readingColor.copy(alpha = if (hovered || focused) .14f else .085f)
@@ -948,7 +947,6 @@ private fun ChapterTile(
         }
         DesktopContextMenuArea(desktopActions) {
             Row(modifier.fillMaxWidth().padding(vertical = 2.dp).heightIn(min = height)
-                .then(if (focused) Modifier.border(1.5.dp, readingColor, RoundedCornerShape(9.dp)) else Modifier)
                 .clip(RoundedCornerShape(9.dp)).drawBehind {
                     drawRect(fill.value)
                     if (current) {

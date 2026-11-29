@@ -4,6 +4,7 @@ package dev.mangaflow.ui.motion
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,9 @@ private fun readAccessibilityPreferences() = PlatformAccessibilityPreferences(
     reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled(),
     increaseContrast = UIAccessibilityDarkerSystemColorsEnabled(),
 )
+
+@Composable
+internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? = null
 
 @Composable
 internal actual fun rememberPlatformAccessibilityPreferences(): PlatformAccessibilityPreferences {

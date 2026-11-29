@@ -34,7 +34,9 @@ import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.net.RelayLinkController
 import dev.mangaflow.net.NetworkAutoCheckController
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.applicationContext
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.storage.BodySourceRegistry
 import dev.mangaflow.storage.BrowseCache
@@ -172,7 +174,7 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
     init {
         scope.launch {
             ExperiencePolicyStore.get(application).state.map { it.foreground }.distinctUntilChanged().collect { active ->
-                lanReadingSync.setForeground(active)
+                if (platformKind != PlatformKind.DESKTOP) lanReadingSync.setForeground(active)
                 mangaTracking.setActive(active)
             }
         }

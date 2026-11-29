@@ -11,8 +11,11 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -24,11 +27,14 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -36,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -45,6 +52,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -55,7 +63,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -67,6 +77,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import coil3.compose.AsyncImagePainter
 import coil3.compose.rememberAsyncImagePainter
 import coil3.Image as CoilImage
@@ -83,15 +96,18 @@ import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.*
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 internal data class AnimeFeaturedEntry(
@@ -105,7 +121,9 @@ internal data class AnimeFeaturedEntry(
 
 private data class FeaturedPosterInfo(val aspect: Float, val cacheKey: MemoryCache.Key?)
 
-/** Adjacent artwork peeks in without competing with the selected work's title. */
+private const val DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS = 6_000L
+
+/** Keep the selected work prominent while its neighbors prepare. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun AnimeFeaturedCarousel(
@@ -137,6 +155,11 @@ internal fun AnimeFeaturedCarousel(
             else -> 10.dp
         }
         val itemHeight = when {
+            wide && desktop -> {
+                val body = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
+                val preferred = (body * .40f).coerceIn(154.dp * fontScale, 312.dp * fontScale)
+                navigationInset + minOf(preferred, (body - footerHeight).coerceAtLeast(1.dp))
+            }
             wide -> navigationInset + ((viewportHeight - navigationInset) * .45f)
                 .coerceIn(156.dp * fontScale, 360.dp * fontScale)
             compactLayout -> 110.dp + 82.dp * fontScale
@@ -231,14 +254,45 @@ internal fun AnimeFeaturedCarousel(
             coverTints.keys.filterNot { it in current }.forEach { coverTints.remove(it) }
         }
         val currentCoverReady = artworkKeys[state.currentPage.coerceIn(artworkKeys.indices)] in readyCovers
+        val carouselInteraction = remember { MutableInteractionSource() }
+        val hovered by carouselInteraction.collectIsHoveredAsState()
+        val dragged by state.interactionSource.collectIsDraggedAsState()
+        var hasFocus by remember { mutableStateOf(false) }
+        val keyboardFocus = hasFocus && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+        val allowRotation = desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
+        var rotationRequested by rememberSaveable { mutableStateOf(true) }
+        LaunchedEffect(keyboardFocus) { if (keyboardFocus) rotationRequested = false }
+        val autoAdvance = allowRotation && rotationRequested && active && visible && resumed &&
+            LocalWindowInfo.current.isWindowFocused && !hovered && !dragged && !keyboardFocus
+        val settledPage = state.settledPage.coerceIn(entries.indices)
+        LaunchedEffect(autoAdvance, state, pageKeys, artworkKeys, settledPage, requestedKey) {
+            if (!autoAdvance || requestedKey != null) return@LaunchedEffect
+            snapshotFlow { !state.isScrollInProgress }.first { it }
+            delay(DESKTOP_ANIME_FEATURED_INTERVAL_MILLIS)
+            val next = (settledPage + 1) % pageKeys.size
+            // Let the adjacent decode finish briefly, then continue even on a failed image.
+            if (artworkKeys[next] !in readyCovers) withTimeoutOrNull(1_500L) {
+                snapshotFlow { artworkKeys[next] in readyCovers }.first { it }
+            }
+            if (state.isScrollInProgress || requestedKey != null || state.settledPage != settledPage) return@LaunchedEffect
+            val target = if (artworkKeys[next] in readyCovers) next else
+                (2 until pageKeys.size).asSequence().map { (settledPage + it) % pageKeys.size }
+                    .firstOrNull { artworkKeys[it] in readyCovers } ?: next
+            if (target == settledPage + 1) state.animateScrollToPage(target, animationSpec =
+                tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
+            else state.scrollToPage(target)
+        }
         val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
         fun decodePixels(size: Dp): Int = with(density) {
             val step = if (wide) 128 else 64
             ((size.roundToPx().coerceAtLeast(1) + step - 1) / step) * step
         }
-        val imageWidthPx = decodePixels(preferredWidth)
+        val imageWidthPx = decodePixels(preferredWidth).let { if (desktop) it.coerceAtMost(2048) else it }
         val imageHeightPx = decodePixels(if (wide) itemHeight * 1.7f else itemHeight)
         Column(Modifier.fillMaxWidth().height(galleryHeight)
+            .then(if (desktop) Modifier.hoverable(carouselInteraction, enabled = active)
+                .onFocusChanged { hasFocus = it.hasFocus } else Modifier)
             .onPreviewKeyEvent { event ->
                 if (!active || entries.size <= 1 || event.type != KeyEventType.KeyDown ||
                     event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) false
@@ -252,7 +306,7 @@ internal fun AnimeFeaturedCarousel(
                 contentPadding = PaddingValues(start = galleryInset, end = galleryInset + peek,
                     top = if (wide) 0.dp else 2.dp, bottom = if (wide) 0.dp else 6.dp),
                 pageSpacing = if (wide) 0.dp else 6.dp,
-                beyondViewportPageCount = if (visible && currentCoverReady) 1 else 0,
+                beyondViewportPageCount = if (visible && (desktop || currentCoverReady)) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = active,
                 key = { entries[it].key },
                 modifier = Modifier.fillMaxWidth().height(itemHeight + if (wide) 0.dp else 8.dp)
@@ -281,6 +335,14 @@ internal fun AnimeFeaturedCarousel(
             }
             if (entries.size > 1) Row(Modifier.fillMaxWidth().padding(end = peek).height(footerHeight),
                 verticalAlignment = Alignment.CenterVertically) {
+                if (allowRotation) {
+                    val rotationAction = if (rotationRequested) "暂停自动轮换" else "继续自动轮换"
+                    MotionIconButton(onClick = { rotationRequested = !rotationRequested },
+                        modifier = Modifier.size(44.dp), enabled = active, tooltip = rotationAction) {
+                        Icon(if (rotationRequested) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                            rotationAction, Modifier.size(17.dp))
+                    }
+                }
                 if (desktop && !wide) MotionIconButton(onClick = { selectPage(navigationIndex() - 1) },
                     enabled = active && navigationIndex() > 0, modifier = Modifier.size(44.dp),
                     tooltip = "上一部番剧") {
@@ -290,14 +352,23 @@ internal fun AnimeFeaturedCarousel(
                     contentAlignment = if (wide) Alignment.CenterStart else Alignment.Center) {
                     val color = MaterialTheme.colorScheme.onSurface
                     val contrast = LocalGlassAccessibilitySettings.current.increaseContrast
-                    val slotWidth = if (wide) 48.dp else 14.dp
+                    val slotWidth = when {
+                        desktop -> 44.dp
+                        wide -> 48.dp
+                        else -> 14.dp
+                    }
                     Box(Modifier.width(slotWidth * entries.size).fillMaxHeight(), contentAlignment = Alignment.Center) {
                         Canvas(Modifier.fillMaxWidth().height(3.dp).clearAndSetSemantics { }) {
                             val slot = size.width / entries.size
                             fun x(index: Float) = (if (rtl) entries.lastIndex - index else index) * slot + slot / 2f
                             repeat(entries.size) { i ->
-                                drawCircle(color.copy(alpha = if (contrast) .56f else .28f),
-                                    size.height / 2f, Offset(x(i.toFloat()), size.height / 2f))
+                                val center = x(i.toFloat())
+                                val half = if (desktop) minOf(slot * .25f, 7.dp.toPx()) else size.height / 2f
+                                val alpha = if (desktop) { if (contrast) .65f else .34f }
+                                    else if (contrast) .56f else .28f
+                                drawRoundRect(color.copy(alpha = alpha),
+                                    Offset(center - half, 0f), Size(half * 2f, size.height),
+                                    CornerRadius(size.height / 2f))
                             }
                             // Both ends are driven by this drag's exact distance. Reversing the drag
                             // retracts the leading end before extending back toward the previous stop.
@@ -307,18 +378,26 @@ internal fun AnimeFeaturedCarousel(
                             val t = page - start
                             val rear = x(start + t * t)
                             val front = x(start + t * (2f - t))
-                            val half = minOf(slot * .32f, 8.dp.toPx())
+                            val half = minOf(slot * .32f, (if (desktop) 11.dp else 8.dp).toPx())
                             val firstColor = coverTints[artworkKeys[start]] ?: color
                             val nextColor = coverTints[artworkKeys[next]] ?: color
                             val marker = if (contrast) color else lerp(color, lerp(firstColor, nextColor, t), .24f)
                             drawRoundRect(marker, Offset(minOf(rear, front) - half, 0f),
                                 Size(abs(front - rear) + 2f * half, size.height), CornerRadius(size.height / 2f))
                         }
-                        if (wide) Row(Modifier.fillMaxSize().selectableGroup()) {
+                        if (wide || desktop) Row(Modifier.fillMaxSize().selectableGroup()) {
                             entries.forEachIndexed { index, entry ->
-                                Box(Modifier.weight(1f).fillMaxHeight().selectable(selected = index == state.settledPage,
-                                    enabled = active, role = Role.Tab, onClick = { selectPage(index) })
-                                    .semantics { contentDescription = entry.title })
+                                key(entry.key) {
+                                    val markerInteraction = remember { MutableInteractionSource() }
+                                    val marker = Modifier.weight(1f).fillMaxHeight()
+                                    val selection = if (desktop) marker.selectable(selected = index == state.settledPage,
+                                        interactionSource = markerInteraction, indication = null,
+                                        enabled = active, role = Role.Tab, onClick = { selectPage(index) })
+                                        .motionPress(markerInteraction, enabled = active, pressedScale = .97f)
+                                    else marker.selectable(selected = index == state.settledPage,
+                                        enabled = active, role = Role.Tab, onClick = { selectPage(index) })
+                                    Box(selection.semantics { contentDescription = entry.title })
+                                }
                             }
                         }
                     }
@@ -361,6 +440,10 @@ private fun AnimeFeaturedCard(
     val scores = observedAnimeRatingSnapshot(item.subject, item.sourceScores, enabled = false).scores
     val primaryScore = scores.firstOrNull { it.provider == item.discoveryProvider } ?: scores.firstOrNull()
     val motion = LocalMotionEnabled.current
+    val accessibility = LocalGlassAccessibilitySettings.current
+    val solidCaption = accessibility.reduceTransparency || accessibility.increaseContrast
+    val desktopSpread = platformKind == PlatformKind.DESKTOP && !stacked
+    val decodeScale = if (desktopSpread && !solidCaption) ContentScale.Crop else ContentScale.Fit
     val interaction = remember(entry.key) { MutableInteractionSource() }
     val latestOnReady by rememberUpdatedState(onReady)
     var decoded by remember(entry.sourceId, entry.coverUrl) { mutableStateOf<CoilImage?>(null) }
@@ -373,7 +456,7 @@ private fun AnimeFeaturedCard(
             .placeholderMemoryCacheKey(previousPoster?.cacheKey).crossfade(false).build()
     }
     val painter = key(entry.sourceId, entry.coverUrl) {
-        rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = {
+        rememberAsyncImagePainter(request, contentScale = decodeScale, onSuccess = {
             val image = it.result.image
             if (deliveredPainter == null) fadeFirstDelivery = it.result.dataSource != DataSource.MEMORY_CACHE && previousPoster == null
             deliveredPainter = it.painter
@@ -387,8 +470,6 @@ private fun AnimeFeaturedCard(
     val showPlaceholder = deliveredPainter == null && imageState.painter == null &&
         (previousPoster == null || imageState != AsyncImagePainter.State.Empty)
     val colors = MaterialTheme.colorScheme
-    val accessibility = LocalGlassAccessibilitySettings.current
-    val solidCaption = accessibility.reduceTransparency || accessibility.increaseContrast
     val artworkAlpha = key(entry.sourceId, entry.coverUrl) {
         animateFloatAsState(if (deliveredPainter != null || previousPoster != null) 1f else 0f,
             if (fadeFirstDelivery && motion && !solidCaption) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
@@ -400,7 +481,6 @@ private fun AnimeFeaturedCard(
     val lightPaper = colors.surface.luminance() > .5f
     val paperTarget = hue?.let { lerp(colors.surface, it, if (wide) .27f else if (lightPaper) .085f else .12f) }
         ?: colors.surface
-    val desktopSpread = platformKind == PlatformKind.DESKTOP && !stacked
     val paletteMotion = motion && !solidCaption
     val paper = animateColorAsState(paperTarget, if (paletteMotion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)
         else snap(), label = "featured-paper")
@@ -421,12 +501,11 @@ private fun AnimeFeaturedCard(
             val bodyHeight = maxHeight - navigationInset
             val roomy = bodyHeight >= 200.dp * textScale
             val largeTitle = roomy && maxWidth >= 840.dp * textScale
-            val titleWidth = minOf(maxWidth * .49f, 520.dp * textScale)
-            // Portrait-only catalogues keep one sharp piece of art, anchored near its upper third.
-            // Keep the text ground continuous with the art's sampled color on either theme.
+            val titleWidth = minOf(maxWidth * (if (desktopSpread) .45f else .49f), 520.dp * textScale)
             val artWidth = when {
                 solidCaption -> maxWidth - titleWidth
                 landscape -> maxWidth
+                desktopSpread -> maxWidth * .76f
                 else -> minOf(maxWidth * .63f, maxHeight * aspect * 1.7f)
             }
             Box(Modifier.align(Alignment.CenterEnd).width(artWidth).fillMaxHeight().clipToBounds(),
@@ -443,11 +522,26 @@ private fun AnimeFeaturedCard(
                     }
                 }, alignment = BiasAlignment(0f, if (landscape) -.28f else -.58f),
                     contentScale = if (solidCaption && !landscape) ContentScale.Fit else ContentScale.Crop)
-                if (!solidCaption && !landscape) Spacer(Modifier.align(Alignment.CenterStart)
+                if (!desktopSpread && !solidCaption && !landscape) Spacer(Modifier.align(Alignment.CenterStart)
                     .fillMaxHeight().fillMaxWidth(.26f).featuredTitleFade(paper))
             }
-            if (landscape && !solidCaption) Spacer(Modifier.align(Alignment.CenterStart)
-                .width(minOf(maxWidth, titleWidth * 1.42f)).fillMaxHeight().featuredTitleFade(paper))
+            if (!solidCaption) {
+                if (desktopSpread) Spacer(Modifier.matchParentSize().drawWithCache {
+                    val edge = (titleWidth.toPx() / size.width.coerceAtLeast(1f)).coerceIn(.18f, .48f)
+                    val tone = paper.value
+                    val veil = Brush.horizontalGradient(
+                        0f to tone.copy(alpha = .98f),
+                        edge * .62f to tone.copy(alpha = .94f),
+                        edge to tone.copy(alpha = .84f),
+                        (edge + .15f) to tone.copy(alpha = .29f),
+                        (edge + .29f) to tone.copy(alpha = 0f),
+                        startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width,
+                    )
+                    onDrawBehind { drawRect(veil) }
+                })
+                else if (landscape) Spacer(Modifier.align(Alignment.CenterStart)
+                    .width(minOf(maxWidth, titleWidth * 1.42f)).fillMaxHeight().featuredTitleFade(paper))
+            }
             Box(Modifier.fillMaxSize().padding(top = navigationInset)) {
                 Column(Modifier.align(Alignment.BottomStart).width(titleWidth).graphicsLayer {
                     if (motion) {
@@ -489,9 +583,10 @@ private fun AnimeFeaturedCard(
             Box(area.clipToBounds().drawBehind { drawRect(imageGround.value) }, contentAlignment = Alignment.Center) {
                 if (showPlaceholder) Icon(Icons.Outlined.Tv, null,
                     Modifier.size(26.dp), tint = colors.onSurfaceVariant)
-                Image(artwork, contentDescription = null, contentScale = if (landscape) ContentScale.Crop else ContentScale.Fit,
-                    alignment = if (landscape) BiasAlignment(0f, -.35f) else Alignment.Center,
-                    modifier = (if (desktopSpread && !landscape) Modifier.fillMaxHeight(.86f)
+                val fillArtwork = landscape || desktopSpread && !solidCaption
+                Image(artwork, contentDescription = null, contentScale = if (fillArtwork) ContentScale.Crop else ContentScale.Fit,
+                    alignment = if (fillArtwork) BiasAlignment(0f, if (landscape) -.35f else -.58f) else Alignment.Center,
+                    modifier = (if (desktopSpread && !fillArtwork) Modifier.fillMaxHeight(.86f)
                         .aspectRatio(2f / 3f).mangaCoverCard(6.dp, shadowRadius = 4.dp) else Modifier.matchParentSize())
                         .graphicsLayer {
                             alpha = artworkAlpha.value
@@ -560,7 +655,7 @@ private fun AnimeFeaturedCard(
             information(Modifier.fillMaxWidth())
         } else if (desktopSpread) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-                art(Modifier.weight(if (landscape) 1.12f else .83f).fillMaxHeight())
+                art(Modifier.weight(if (landscape) 1.19f else .96f).fillMaxHeight())
                 information(Modifier.weight(1f).fillMaxHeight())
             }
         } else if (solidCaption) {

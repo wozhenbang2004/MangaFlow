@@ -1158,7 +1158,8 @@ private fun DiscoveryPane(
         if (showFeatured) FeaturedCarousel(featured, repository,
             active && heroVisible && canAutoAdvance && !layoutPresent,
             onOpen = onOpen, onRatings = onRatings.takeUnless { adultProfile }, loading = state.loading,
-            showSource = adultProfile, desktopActions = desktopActions)
+            showSource = adultProfile, desktopActions = desktopActions,
+            viewportStill = !grid.isScrollInProgress)
     }
     val loadingLabel = if (ranking) "正在加载${state.period.label}" else "正在加载漫画"
     LazyVerticalGrid(

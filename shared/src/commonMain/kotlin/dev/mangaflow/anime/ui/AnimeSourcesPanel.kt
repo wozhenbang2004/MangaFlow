@@ -160,6 +160,10 @@ internal fun AnimeSourcesPanel(
     }
     val focusId = focusEpisode?.id
     val detailVisit = controller.lineLookupDetailVisit
+    val fixedSourceId = subjectId?.let(controller::explicitPlaybackSource)
+    val fixedSourceLabel = fixedSourceId?.let { "本剧固定 · " + animeSourceName(it, state) }
+    fun useAutomaticSource(): Boolean =
+        visible && subjectId != null && controller.useAutomaticPlaybackSource(subjectId, detailVisit)
     val lookupVisit = remember(controller, visible, subjectId, focusId, detailVisit) {
         if (visible && subjectId != null && focusId != null && focusEpisode?.subjectId == subjectId)
             controller.lineLookupVisit(subjectId, focusId) else null
@@ -186,7 +190,7 @@ internal fun AnimeSourcesPanel(
     val matchedSources = linesBySource.keys
     val rankedSources = remember(rankedLines) { rankedLines.mapTo(mutableSetOf()) { it.sourceId } }
     val pinnedSources = listOfNotNull(activeLine?.sourceId?.takeUnless { recovering },
-        openingSourceId, recommendedLine?.sourceId).distinct()
+        openingSourceId, fixedSourceId, recommendedLine?.sourceId).distinct()
     // Keep the remaining providers in catalogue order as individual line measurements arrive.
     val orderedBindings = remember(bindings, focusId, pinnedSources, rankedSources, matchedSources, state.preferredSourceId) {
         if (focusId == null) bindings.sortedBy { it.catalog.sourceId != state.preferredSourceId }
@@ -426,6 +430,16 @@ internal fun AnimeSourcesPanel(
                         state.sourceAggregationTotal > 0 || state.sourceError != null || state.detailFirstConfirmedLineMs != null
                     val entries: LazyListScope.(Boolean) -> Unit = { wide ->
                         val overview = !wide || tools == null
+                        if (overview && fixedSourceLabel != null) item(key = "fixed-playback-source") {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                AnimeQuietLabel(fixedSourceLabel, Modifier.weight(1f))
+                                MotionTextButton(onClick = { useAutomaticSource() },
+                                    enabled = visible, modifier = Modifier.heightIn(min = 44.dp)) {
+                                    Text("恢复自动选源")
+                                }
+                            }
+                        }
                         if (overview && focusEpisode != null) {
                             item(key = "episode-auto") {
                                 val availability = if (canAutoPlay) AnimeEpisodeAvailability.MATCHED
@@ -457,7 +471,10 @@ internal fun AnimeSourcesPanel(
                                     busy = attemptingAutomaticPlayback,
                                     enabled = !attemptingAutomaticPlayback && availability != AnimeEpisodeAvailability.UPCOMING,
                                     onClick = {
-                                        if (currentSourceIsRecommended()) closeChooser() else onAutomaticPlay(focusEpisode)
+                                        val current = currentSourceIsRecommended()
+                                        if (useAutomaticSource()) {
+                                            if (current) closeChooser() else onAutomaticPlay(focusEpisode)
+                                        }
                                     },
                                 )
                             }
@@ -516,8 +533,9 @@ internal fun AnimeSourcesPanel(
                                 else controller.episodeAvailability(automaticEpisode.id, state)
                             when {
                                 availability == AnimeEpisodeAvailability.UPCOMING -> AnimeQuietLabel("本集尚未放送", Modifier.padding(8.dp))
-                                else -> MotionTextButton(onClick = { onAutomaticPlay(automaticEpisode) }, enabled = !attemptingAutomaticPlayback,
-                                    modifier = Modifier.heightIn(min = 44.dp)) {
+                                else -> MotionTextButton(
+                                    onClick = { if (useAutomaticSource()) onAutomaticPlay(automaticEpisode) },
+                                    enabled = !attemptingAutomaticPlayback, modifier = Modifier.heightIn(min = 44.dp)) {
                                     if (attemptingAutomaticPlayback) MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
                                     else Icon(if (availability == AnimeEpisodeAvailability.RECENTLY_FAILED)
                                         Icons.Outlined.Refresh else Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
@@ -656,7 +674,8 @@ internal fun AnimeSourcesPanel(
                                                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                                                 if (focusEpisode == null) matchesBySource[sourceId]?.let { AnimeQuietLabel("已对应 $it 集") }
                                             }
-                                            AnimeSourceMenu(sourceId, state, controller, backdrop, onWebsite = { openWebsite(sourceId) })
+                                            AnimeSourceMenu(sourceId, binding.subjectId, detailVisit, state, controller,
+                                                backdrop, onWebsite = { openWebsite(sourceId) })
                                         }
                                         if (focusEpisode == null) {
                                             sample?.option?.episode?.let { sampledLine ->
@@ -1285,8 +1304,8 @@ private fun sourceEpisodeKindLabel(kind: AnimeEpisodeKind) = when (kind) {
 }
 
 @Composable
-private fun AnimeSourceMenu(sourceId: String, state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
-    onWebsite: () -> Unit) {
+private fun AnimeSourceMenu(sourceId: String, subjectId: String, visit: Pair<Long, Long>,
+    state: AnimeScreenState, controller: AnimeController, backdrop: HazeState, onWebsite: () -> Unit) {
     var expanded by remember(sourceId) { mutableStateOf(false) }
     val route = when (state.sourceRoutes[sourceId]) {
         DownloadRouteMode.DIRECT -> "直连"
@@ -1299,9 +1318,11 @@ private fun AnimeSourceMenu(sourceId: String, state: AnimeScreenState, controlle
         }
         CompactGlassPopover(expanded, backdrop, onDismiss = { expanded = false }) {
             AnimeQuietLabel("后续请求 · " + route, Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-            CompactMenuAction(Icons.Outlined.StarOutline, "设为优先来源", onClick = {
-                expanded = false; controller.setPreferredSource(sourceId)
-            })
+            if (controller.explicitPlaybackSource(subjectId) != sourceId)
+                CompactMenuAction(Icons.Outlined.StarOutline, "设为本剧固定来源", onClick = {
+                    expanded = false
+                    controller.setPreferredSource(sourceId, subjectId, visit)
+                })
             CompactMenuAction(Icons.Outlined.Language, "使用直连", onClick = {
                 expanded = false; controller.setSourceRoute(sourceId, DownloadRouteMode.DIRECT)
             })

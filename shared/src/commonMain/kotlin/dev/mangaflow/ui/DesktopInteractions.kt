@@ -83,6 +83,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.anchoredMenuReveal
 import dev.mangaflow.ui.motion.surfaceReveal
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.awaitCancellation
@@ -390,7 +391,7 @@ internal fun DesktopIconTooltip(label: String?, interaction: MutableInteractionS
     val session = LocalDesktopTooltipSession.current ?: remember { DesktopTooltipSession() }
     val owner = remember(interaction) { Any() }
     var ready by remember(owner) { mutableStateOf(false) }
-    val interested = hovered || (focused && showOnFocus)
+    val interested = hovered || (showOnFocus && motionFocusVisible(focused))
     LaunchedEffect(session, owner, label, enabled, interested, pressed, windowFocused) {
         if (!enabled || !windowFocused || pressed || !interested) return@LaunchedEffect
         try {

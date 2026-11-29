@@ -68,29 +68,33 @@ class AnimeTrackingRepository(context: PlatformContext) {
         credentialProblems[providerId]
     }
 
-    suspend fun connect(providerId: String, token: String): AnimeTrackingAccount {
+    suspend fun connect(
+        providerId: String,
+        token: String,
+        commitGuard: ((() -> AnimeTrackingAccount) -> AnimeTrackingAccount) = { commit -> commit() },
+    ): AnimeTrackingAccount {
         requireProvider(providerId)
         val clean = token.trim().removePrefix("Bearer ").trim()
-        require(clean.isNotEmpty() && clean.none { it.isWhitespace() || it.code < 0x20 }) { "请输入完整的访问令牌。" }
+        require(clean.length in 1..16_384 && clean.none { it.isWhitespace() || it.code < 0x20 }) { "请输入完整的访问令牌。" }
         val generation = synchronized(lock) { generations[providerId] ?: 0L }
         val http = AnimeHttp(providerId)
         val verified = try { identify(http, clean) } finally { http.close() }
         return withContext(Dispatchers.IO) { synchronized(lock) {
             if ((generations[providerId] ?: 0L) != generation)
                 throw changedAccount()
-            val next = generation + 1
-            val record = JSONObject().put("token", clean).put("ownerId", verified.account.ownerId)
-                .put("displayName", verified.account.displayName)
-            // The token and its verified owner are one atomic platform-secret value.
-            writeSecret(context, secretKey(providerId), record.toString())
-            active[providerId]?.toList()?.forEach(AnimeHttp::close)
-            active.remove(providerId)
-            val credential = Credential(verified.account, clean, next)
-            credentials[providerId] = credential
-            generations[providerId] = next
-            loaded += providerId
-            credentialProblems.remove(providerId)
-            verified.account
+            commitGuard {
+                val next = generation + 1
+                val record = JSONObject().put("token", clean).put("ownerId", verified.account.ownerId)
+                    .put("displayName", verified.account.displayName)
+                // The token and its verified owner are one atomic platform-secret value.
+                writeSecret(context, secretKey(providerId), record.toString())
+                active.remove(providerId)?.toList()?.forEach(AnimeHttp::close)
+                credentials[providerId] = Credential(verified.account, clean, next)
+                generations[providerId] = next
+                loaded += providerId
+                credentialProblems.remove(providerId)
+                verified.account
+            }
         } }
     }
 

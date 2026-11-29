@@ -11,7 +11,9 @@ import dev.mangaflow.data.bodySourceSearchTerms
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.platform.platformKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -110,9 +112,9 @@ internal class AnimeUnifiedSearch(
 
     private val mutableState = MutableStateFlow(AnimeUnifiedSearchState())
     val state = mutableState.asStateFlow()
-    private val permits = Semaphore(6)
-    // Keep queued script searches from consuming the native search permits.
-    private val scriptPermits = Semaphore(2)
+    private val permits = if (platformKind == PlatformKind.DESKTOP) null else Semaphore(6)
+    // On mobile, keep queued script searches from consuming the native search permits.
+    private val scriptPermits = permits?.let { Semaphore(2) }
     private val sourceJobs = mutableMapOf<String, Job>()
     private val sourceTerms = mutableMapOf<String, String>()
     private val firstPageAttempts = mutableMapOf<String, Set<String>>()
@@ -347,7 +349,7 @@ internal class AnimeUnifiedSearch(
         if (page == 1 && !lateRetry) firstPageAttempts.remove(provider.id)
         val term = sourceTerms[provider.id] ?: state.query
         val expected = firstPageIndexSubject.takeIf { lateRetry }
-        val waiting = previous.copy(loading = page == 1, loadingMore = page > 1, error = null, queued = true)
+        val waiting = previous.copy(loading = page == 1, loadingMore = page > 1, error = null, queued = permits != null)
         publishSource(waiting)
         // Register the exact job before it can start on the immediate main dispatcher.
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -366,14 +368,14 @@ internal class AnimeUnifiedSearch(
                 suspend fun read(candidate: String, limit: Long): List<AnimeSourceTitle>? {
                     val budget = minOf(remainingMillis, limit)
                     if (budget <= 0L) return null
-                    suspend fun admitted(): List<AnimeSourceTitle> = permits.withPermit {
+                    suspend fun fetch(): List<AnimeSourceTitle> {
                         if (!current()) throw CancellationException("来源搜索已变化。")
                         if (!reading) {
                             reading = true
                             publishSource(waiting.copy(queued = false))
                         }
                         val started = monotonicTimeMillis()
-                        try {
+                        return try {
                             withTimeoutOrNull(budget) {
                                 attempted += candidate
                                 repository.search(provider, candidate, page, forceRefresh)
@@ -384,8 +386,11 @@ internal class AnimeUnifiedSearch(
                             remainingMillis = (remainingMillis - elapsed).coerceAtLeast(0L)
                         }
                     }
-                    // Queue only actual reads, so aliases cannot hold slots ahead of waiting literal queries.
-                    return if (provider is LanercProvider) scriptPermits.withPermit { admitted() } else admitted()
+                    if (permits == null) return fetch()
+                    // Queue only actual reads on mobile, so aliases do not hold a slot ahead of literal queries.
+                    return if (provider is LanercProvider && scriptPermits != null) {
+                        scriptPermits.withPermit { permits.withPermit { fetch() } }
+                    } else permits.withPermit { fetch() }
                 }
                 val (matchedTerm, found) = searchPage(term, page, newTerms, expected, attempted, ::read)
                 if (!current()) return@launch

@@ -23,7 +23,13 @@ val mangaVersion = providers.gradleProperty("mangaVersionName").orElse("0.1.0")
 compose.desktop {
     application {
         mainClass = "dev.mangaflow.desktop.MainKt"
-        jvmArgs += listOf("-Dmangaflow.version=${mangaVersion.get()}", "-Dcompose.interop.blending=true", "-Djava.net.useSystemProxies=true")
+        jvmArgs += listOf(
+            "-Dmangaflow.version=${mangaVersion.get()}",
+            "-Dcompose.interop.blending=true",
+            "-Djava.net.useSystemProxies=true",
+            // JavaFX's HTTP/2 loader captures the first CookieHandler for the life of its client.
+            "-Dcom.sun.webkit.useHTTP2Loader=false",
+        )
         buildTypes.release.proguard {
             optimize.set(false)
             obfuscate.set(false)

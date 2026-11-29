@@ -11,6 +11,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +25,9 @@ import androidx.core.view.ViewCompat
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import java.util.WeakHashMap
+
+@Composable
+internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? = null
 
 @Composable
 internal actual fun rememberPlatformAccessibilityPreferences(): PlatformAccessibilityPreferences {

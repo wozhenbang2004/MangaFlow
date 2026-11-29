@@ -53,6 +53,7 @@ import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.platform.sourceWebsiteLoginSupported
 import kotlinx.coroutines.CancellationException
 
 /** Credentials are managed here; source collections stay in the bookshelf. */
@@ -126,7 +127,10 @@ internal fun ContentProfileAccountScreen(
                 var retryCapabilities by remember { mutableIntStateOf(0) }
                 val uriHandler = LocalUriHandler.current
                 val website = repository.reviewedProfileBrowserAccount(source)
+                val embeddedWebsite = website != null && sourceWebsiteLoginSupported()
                 var websiteError by remember { mutableStateOf<String?>(null) }
+                var account by remember { mutableStateOf<SourceAccountState?>(null) }
+                var refreshAccount by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(active, retryCapabilities) {
                     if (!active) return@LaunchedEffect
@@ -144,11 +148,17 @@ internal fun ContentProfileAccountScreen(
                         Icon(Icons.Outlined.Tune, "${source.name}设置", Modifier.size(19.dp))
                     }
                 }
+                if (website != null && embeddedWebsite) {
+                    SourceWebsiteAccount(source, website, repository, enabled, active) { verified ->
+                        account = verified
+                        if (capabilities == null) retryCapabilities++ else refreshAccount++
+                        onSessionChange(source.id)
+                    }
+                }
+
                 val offered = capabilities
                 var accountReadError by remember { mutableStateOf(false) }
                 if (offered != null && offered.supports(SourceFeature.ACCOUNT)) {
-                    var account by remember { mutableStateOf<SourceAccountState?>(null) }
-                    var refreshAccount by remember { mutableIntStateOf(0) }
                     LaunchedEffect(active, refreshAccount) {
                         if (!active) return@LaunchedEffect
                         accountReadError = false
@@ -172,16 +182,18 @@ internal fun ContentProfileAccountScreen(
                             } else null, initiallyShowLogin = initialSourceId == source.id, active = active)
                     }
                 } else if (offered != null) {
-                    Text("此来源未提供 $APP_DISPLAY_NAME 内账号登录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!embeddedWebsite) Text("此来源未提供 $APP_DISPLAY_NAME 内账号登录。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else if (capabilityUnavailable) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("暂时无法核对这个来源的账号能力", Modifier.weight(1f),
+                        Text(if (embeddedWebsite) "本机账号选项暂未读取" else "暂时无法核对这个来源的账号能力",
+                            Modifier.weight(1f),
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         MotionTextButton(onClick = { retryCapabilities++ }, enabled = enabled) { Text("重试") }
                     }
                 } else SourceAccountLoading("正在核对来源账号…")
 
-                if (website != null && (offered?.supports(SourceFeature.ACCOUNT) != true || accountReadError)) {
+                if (website != null && !embeddedWebsite && (offered?.supports(SourceFeature.ACCOUNT) != true || accountReadError)) {
                     Column(Modifier.fillMaxWidth().padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("网页登录不会把账号或登录状态带回 $APP_DISPLAY_NAME。", style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)

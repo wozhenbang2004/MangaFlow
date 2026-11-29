@@ -3,7 +3,6 @@ package dev.mangaflow.tracking
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.Manga
-import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.randomUuid
@@ -100,25 +99,11 @@ class MangaTrackingController(
 
     internal fun beginWebsiteAuthorization(provider: MangaTrackingProvider): MangaTrackingAuthorization? {
         if (!mutable.value.ready) { fail("漫画同步资料尚未就绪，请稍后重试。"); return null }
-        val state = mangaTrackingAuthorizationNonce()
-        val startUrl = when (provider) {
-            MangaTrackingProvider.BANGUMI -> MANGA_TRACKING_BANGUMI_CREATE
-            MangaTrackingProvider.ANILIST -> {
-                val clientId = mutable.value.aniListClientId.takeIf(String::isNotBlank)
-                if (clientId == null) {
-                    fail("此安装包尚未配置 $APP_DISPLAY_NAME 的 AniList 应用 ID，可先使用备用令牌连接，或更新到已配置的版本。")
-                    return null
-                }
-                "https://anilist.co/api/v2/oauth/authorize".toHttpUrlOrNull()!!.newBuilder()
-                    .addQueryParameter("client_id", clientId)
-                    .addQueryParameter("response_type", "token")
-                    .addQueryParameter("redirect_uri", MANGA_TRACKING_ANILIST_CALLBACK)
-                    .addQueryParameter("state", state).build().toString()
-            }
+        val authorization = createTrackingWebsiteAuthorization(provider, mutable.value.aniListClientId)
+        if (authorization == null) {
+            fail("此安装包尚未配置 $APP_DISPLAY_NAME 的 AniList 应用 ID，可先使用备用令牌连接，或更新到已配置的版本。")
+            return null
         }
-        val authorization = MangaTrackingAuthorization(randomUuid(), provider, startUrl,
-            if (provider == MangaTrackingProvider.ANILIST) MANGA_TRACKING_ANILIST_CALLBACK else null,
-            state, wallTimeMillis())
         val previous = synchronized(authorizationLock) {
             val old = websiteAuthorization
             websiteAuthorization = WebsiteAuthorizationTicket(authorization)

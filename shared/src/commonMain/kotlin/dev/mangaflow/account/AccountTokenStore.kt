@@ -15,5 +15,5 @@ internal expect class AccountTokenStore(context: PlatformContext) {
 
 object CopyWebsiteEndpoints {
     const val ORIGIN = "https://www.copy4000.com"
-    const val LOGIN_PAGE = "$ORIGIN/web/login/loginByAccount?url=person%2Fhome"
+    const val LOGIN_PAGE = "$ORIGIN/web/login/?url=person%2Fhome"
 }

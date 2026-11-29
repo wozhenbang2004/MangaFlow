@@ -24,6 +24,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -147,7 +149,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     private val feedSelections = mutableMapOf<Pair<String, DiscoveryMode>, String>()
     private val suspendedSearches = mutableMapOf<String, BrowseState>()
     private val backgrounds = mutableMapOf<String, BrowseState>()
-    private val requestSlots = Semaphore(3)
+    private val requestSlots = if (platformKind == PlatformKind.DESKTOP) null else Semaphore(3)
     // A cancelled generation must settle before another merge uses Default capacity.
     private val resultMergeMutex = Mutex()
 
@@ -615,7 +617,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                 if (debounce) delay(450)
                 supervisorScope {
                     requested.map { (id, page) -> async {
-                        requestSlots.withPermit {
+                        suspend fun loadSource() {
                             var coverage = lanes[id]?.coverage
                             try {
                                 val result = withTimeout(25_000L) {
@@ -682,12 +684,12 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                                     }
                                 }
                                 currentCoroutineContext().ensureActive()
-                                if (expected != generation || !active || owner != scopeKey()) return@withPermit
+                                if (expected != generation || !active || owner != scopeKey()) return
                                 if (result == null) {
                                     lanes.remove(id)
                                     rows.removeAll { it.sourceId == id }
                                     publish()
-                                    return@withPermit
+                                    return
                                 }
                                 val next = result.nextPage ?: page + 1
                                 require(!result.hasMore || next > page) { "来源返回的下一页无效。" }
@@ -697,7 +699,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                                     nextPage = next.takeIf { result.hasMore }, coverage = coverage)
                             } catch (failure: Exception) {
                                 if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
-                                if (expected != generation || !active || owner != scopeKey()) return@withPermit
+                                if (expected != generation || !active || owner != scopeKey()) return
                                 val stage = if (value.isSearch) SourceStage.SEARCH else SourceStage.CATALOGUE
                                 val message = sourceFailureSummary(stage, failure).message
                                 lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, error = message, failedPage = page,
@@ -705,6 +707,8 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                             }
                             publish()
                         }
+                        if (requestSlots == null) loadSource()
+                        else requestSlots.withPermit { loadSource() }
                     } }.awaitAll()
                 }
                 if (expected == generation && owner == scopeKey()) { snapshots[selectedKey] = state.value; retainCurrent() }

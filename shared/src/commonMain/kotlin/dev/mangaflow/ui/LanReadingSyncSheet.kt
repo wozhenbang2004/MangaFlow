@@ -149,7 +149,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                         Text(when {
                             !state.supported -> "当前支持 Android 与 Windows 之间同步。"
                             !state.enabled -> "开启后，配对设备在同一局域网中会自动重连。"
-                            !state.active -> "等待 $APP_DISPLAY_NAME 在前台启动局域网连接。"
+                            !state.active && state.error != null -> "局域网连接启动失败。"
+                            !state.foreground -> "等待 $APP_DISPLAY_NAME 的窗口恢复。"
+                            !state.active -> "正在启动局域网连接。"
                             state.conflicts.isNotEmpty() -> "已采用默认结果，${state.conflicts.size} 处差异仍待你确认。"
                             state.lastSyncAt > 0L -> "已完成同步，后续阅读变化会自动合并。"
                             paired.isEmpty() -> "先添加一台设备，在两端核对校验码。"

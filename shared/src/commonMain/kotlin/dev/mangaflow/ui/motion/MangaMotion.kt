@@ -84,7 +84,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -135,6 +134,7 @@ fun MangaMotionProvider(content: @Composable () -> Unit) {
     val tooltips = if (platformKind == PlatformKind.DESKTOP) remember { DesktopTooltipSession() } else null
     CompositionLocalProvider(
         LocalDesktopTooltipSession provides tooltips,
+        LocalDesktopKeyboardFocus provides rememberDesktopKeyboardFocus(),
         LocalMotionEnabled provides preferences.motionEnabled,
         LocalTouchExplorationEnabled provides preferences.touchExploration,
         LocalPlatformAccessibilityPreferences provides preferences,
@@ -163,29 +163,8 @@ internal fun Modifier.motionPress(
     enabled: Boolean = true,
     pressedScale: Float = MangaMotion.SurfacePressScale,
     showKeyboardFocus: Boolean = true,
-): Modifier = motionPressFeedback(interaction, enabled, pressedScale, icon = false, desktopIcon = null,
+): Modifier = motionPressFeedback(interaction, enabled, pressedScale, icon = false,
     showKeyboardFocus = showKeyboardFocus)
-
-/** Mouse-origin focus affects drawing only. Real focus and the click action stay with Foundation. */
-private class DesktopIconFocus {
-    private var focused = false
-    private var mouseDown = false
-    var pointerFocus by mutableStateOf(false)
-        private set
-
-    fun mousePressed(value: Boolean) {
-        mouseDown = value
-        if (value && focused) pointerFocus = true
-    }
-
-    fun focusChanged(value: Boolean) {
-        if (focused == value) return
-        focused = value
-        pointerFocus = value && mouseDown
-    }
-
-    fun keyboardPressed() { pointerFocus = false }
-}
 
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */
@@ -238,7 +217,6 @@ private fun Modifier.motionPressFeedback(
     enabled: Boolean,
     pressedScale: Float,
     icon: Boolean,
-    desktopIcon: DesktopIconFocus?,
     showKeyboardFocus: Boolean = true,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -247,8 +225,8 @@ private fun Modifier.motionPressFeedback(
     val interactionPressed by if (desktop) desktopPressState(interaction, feedbackEnabled) else interaction.collectIsPressedAsState()
     val accessibility = if (desktop) LocalPlatformAccessibilityPreferences.current else null
     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
-    val focused = if (desktop) interaction.collectIsFocusedAsState().value && windowActive &&
-        (showKeyboardFocus || accessibility?.increaseContrast == true || accessibility?.touchExploration == true) else false
+    val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
+        (showKeyboardFocus || accessibility?.increaseContrast == true || accessibility?.touchExploration == true)
     val feedbackColor = MaterialTheme.colorScheme.onSurface
     var down by remember(interaction) { mutableStateOf(false) }
     var directPress by remember(interaction) { mutableStateOf(false) }
@@ -286,7 +264,7 @@ private fun Modifier.motionPressFeedback(
             mouseContact = false
         }
         false
-    }.pointerInput(interaction, desktopIcon) {
+    }.pointerInput(interaction) {
         awaitEachGesture {
             val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val mousePress = first.type == PointerType.Mouse
@@ -294,7 +272,6 @@ private fun Modifier.motionPressFeedback(
             // Inner actions see Main first. Do not compress their enclosing card too.
             val ownDown = awaitPointerEvent(PointerEventPass.Main).changes.firstOrNull { it.id == first.id }
             if (ownDown == null || ownDown.isConsumed) return@awaitEachGesture
-            if (mousePress) desktopIcon?.mousePressed(true)
             release?.cancel()
             release = null
             mouseContact = mousePress
@@ -323,7 +300,6 @@ private fun Modifier.motionPressFeedback(
                     }
                 } while (true)
             } finally {
-                if (mousePress) desktopIcon?.mousePressed(false)
                 if (!released) cancelledContact = true
                 down = false
                 // A quick valid UP can precede the next draw. Keep only its visual attack
@@ -357,9 +333,7 @@ private fun Modifier.motionPressFeedback(
         }
         val hover = hoverAmount?.value ?: 0f
         val contrast = accessibility?.increaseContrast == true
-        val glyph = desktopIcon != null
-        val focusVisible = focused && (desktopIcon == null || contrast ||
-            accessibility?.touchExploration == true || !desktopIcon.pointerFocus)
+        val glyph = icon
         val corner = CornerRadius(minOf(12.dp.toPx(), size.minDimension / 2f))
         if (glyph && hover > 0f) {
             drawCircle(feedbackColor.copy(alpha = hover * if (contrast) .14f else .055f),
@@ -372,7 +346,7 @@ private fun Modifier.motionPressFeedback(
         val amount = if (motion) maxOf(if (pressed) .45f else 0f, pressure.value.coerceIn(0f, 1f))
             else if (pressed) 1f else 0f
         drawContactLight(contactBrush, contact, if (glyph) 16.dp else 38.dp, amount, motion)
-        if (focusVisible) {
+        if (focused) {
             val stroke = (if (contrast) 2.dp else if (glyph) 1.dp else 1.25.dp).toPx()
             val width = if (glyph && !contrast) minOf(34.dp.toPx(), size.minDimension - stroke) else size.width - stroke
             val height = if (glyph && !contrast) width else size.height - stroke
@@ -431,22 +405,14 @@ internal fun MotionIconButton(
     content: @Composable () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val desktopIcon = if (platformKind == PlatformKind.DESKTOP) remember { DesktopIconFocus() } else null
-    val focusOrigin = if (desktopIcon == null) Modifier else Modifier
-        .onFocusChanged { desktopIcon.focusChanged(it.isFocused) }
-        .onPreviewKeyEvent { event ->
-            // Tab/arrow can leave focus on the same control. A real key still restores its cue.
-            if (event.type == KeyEventType.KeyDown) desktopIcon.keyboardPressed()
-            false
-        }
-    Box(modifier.size(48.dp).then(focusOrigin)
+    Box(modifier.size(48.dp)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.Button, onClick = onClick)
-        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true, desktopIcon = desktopIcon),
+        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true),
         contentAlignment = Alignment.Center) {
         Box(Modifier.graphicsLayer { alpha = if (enabled) 1f else .38f },
             contentAlignment = Alignment.Center) { content() }
-        DesktopIconTooltip(tooltip, interaction, enabled, showOnFocus = desktopIcon?.pointerFocus != true)
+        DesktopIconTooltip(tooltip, interaction, enabled)
     }
 }
 

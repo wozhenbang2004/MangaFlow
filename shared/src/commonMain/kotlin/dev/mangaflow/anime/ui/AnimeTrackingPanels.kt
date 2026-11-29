@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -20,12 +21,19 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.tracking.MangaTrackingAuthorization
+import dev.mangaflow.tracking.MangaTrackingProvider
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.NativeTrackingWebsiteLogin
+import dev.mangaflow.ui.platform.trackingWebsiteLoginSupported
 
 @Composable
 internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, controller: AnimeController,
@@ -34,11 +42,56 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
     val provider = if (providerIndex == 0) "anime-bangumi" else "anime-anilist"
     val account = state.accounts.firstOrNull { it.providerId == provider }
     var token by remember(provider) { mutableStateOf("") }
+    var manualCredential by remember(provider) { mutableStateOf(false) }
+    var websiteError by remember(provider) { mutableStateOf<String?>(null) }
+    var authorization by remember(controller) { mutableStateOf<MangaTrackingAuthorization?>(null) }
+    val loginVisible by rememberUpdatedState(visible)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val websiteSupported = trackingWebsiteLoginSupported()
+    val websiteConfigured = controller.trackingWebsiteConfigured(provider)
+    fun closeWebsite(id: String) {
+        controller.cancelTrackingWebsite(id)
+        if (authorization?.id == id) authorization = null
+    }
+    fun openWebsite(registering: Boolean) {
+        authorization?.let { closeWebsite(it.id) }
+        websiteError = null
+        manualCredential = false
+        token = ""
+        authorization = controller.beginTrackingWebsite(provider, registering)
+    }
+    val dismiss: () -> Unit = {
+        authorization?.let { closeWebsite(it.id) }
+        token = ""
+        manualCredential = false
+        websiteError = null
+        onDismiss()
+    }
     var remoteId by remember(provider, state.detail?.subject?.id) { mutableStateOf("") }
     var requestedReview by remember { mutableStateOf(false) }
     var previousReviewIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val accountName = animeProviderName(provider)
-    LaunchedEffect(visible) { if (!visible) { token = ""; requestedReview = false } }
+    LaunchedEffect(visible) {
+        if (!visible) {
+            authorization?.let { closeWebsite(it.id) }
+            token = ""
+            manualCredential = false
+            websiteError = null
+            requestedReview = false
+        }
+    }
+    DisposableEffect(controller, lifecycle, authorization?.id) {
+        val opened = authorization
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && opened != null && authorization?.id == opened.id)
+                closeWebsite(opened.id)
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            opened?.let { controller.cancelTrackingWebsite(it.id) }
+        }
+    }
     LaunchedEffect(state.syncing, state.reviews) {
         if (requestedReview && !state.syncing) {
             requestedReview = false
@@ -49,18 +102,65 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
             }
         }
     }
-    MotionDialog(visible, onDismissRequest = onDismiss, maximumWidth = animePanelWidth(816.dp, 540.dp), properties = animePanelDialogProperties) {
+    val website = authorization.takeIf { visible }
+    MotionDialog(visible, onDismissRequest = dismiss, maximumWidth = animePanelWidth(if (website == null) 816.dp else 920.dp, 540.dp),
+        properties = animePanelDialogProperties) {
         val detail = state.detail
         val reviewBlock = detail?.let { trackingReviewBlock(it, state, provider) }
         AnimePanelSurface(backdrop) {
-            Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)) {
+            val availableHeight = LocalMangaWindow.current.panelHeight
+            Column(Modifier.fillMaxWidth().then(if (website != null) Modifier.height(availableHeight.coerceAtMost(720.dp))
+                else Modifier.heightIn(max = availableHeight))) {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 6.dp, top = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (detail == null) "追番账号" else "追番同步", Modifier.weight(1f).semantics { heading() },
-                        style = MaterialTheme.typography.titleLarge)
-                    MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "关闭追番账号") {
+                    if (website != null) MotionIconButton(onClick = { closeWebsite(website.id) },
+                        modifier = Modifier.size(44.dp), tooltip = "返回追番账号") {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
+                    }
+                    val title = when {
+                        website != null -> (if (website.registering) "注册 " else "登录 ") + website.provider.label
+                        detail == null -> "追番账号"
+                        else -> "追番同步"
+                    }
+                    Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp), tooltip = "关闭追番账号") {
                         Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                     }
+                }
+                if (website != null) {
+                    key(website.id) {
+                        var loading by remember { mutableStateOf(true) }
+                        val domain = when (website.provider) {
+                            MangaTrackingProvider.BANGUMI -> if (website.registering) "bgm.tv" else "next.bgm.tv"
+                            MangaTrackingProvider.ANILIST -> "anilist.co"
+                        }
+                        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (loading) MotionBusyIndicator(Modifier.size(16.dp))
+                            AnimeQuietLabel(if (loading) "正在打开 $domain" else "官方页面 · $domain", Modifier.weight(1f))
+                            if (website.registering && websiteConfigured) {
+                                MotionTextButton(onClick = { openWebsite(false) }, modifier = Modifier.heightIn(min = 44.dp)) {
+                                    Text("注册后登录")
+                                }
+                            }
+                        }
+                        NativeTrackingWebsiteLogin(authorization = website,
+                            onCancel = ::closeWebsite,
+                            onCredential = { id, credential ->
+                                if (loginVisible && authorization?.id == id) {
+                                    controller.completeTrackingWebsite(id, credential)
+                                    authorization = null
+                                } else controller.cancelTrackingWebsite(id)
+                            },
+                            onLoading = { if (authorization?.id == website.id) loading = it },
+                            onError = { message ->
+                                if (loginVisible && authorization?.id == website.id) {
+                                    websiteError = message
+                                    closeWebsite(website.id)
+                                }
+                            }, modifier = Modifier.fillMaxWidth().weight(1f).padding(12.dp))
+                    }
+                    return@Column
                 }
                 val services = listOf("Bangumi", "AniList")
                 val selectService: (Int) -> Unit = { providerIndex = it; requestedReview = false }
@@ -94,23 +194,48 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                             if (reviewBlock != null && account == null) item {
                                 AnimeSectionTitle(reviewBlock.first, reviewBlock.second)
                             }
+                            websiteError?.let { message -> item(key = "website-login-error") {
+                                Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            } }
                             if (account == null) {
                                 item {
                                     AnimeSectionTitle("连接 $accountName", if (detail == null)
                                         "连接后，可从支持的番剧详情核对进度" else null)
                                 }
-                                item {
-                                    AnimeTextField(token, { token = it }, accountName + " 访问令牌", secret = true,
-                                        enabled = !state.syncing)
+                                if (websiteSupported && websiteConfigured) item {
+                                    MotionButton(onClick = { openWebsite(false) }, enabled = !state.syncing,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                        Text(if (state.syncing) "正在核对账号" else "登录 $accountName")
+                                    }
+                                    AnimeQuietLabel(if (providerIndex == 0) "在官方页面登录并确认创建授权后，会返回这里核对账号。"
+                                        else "在官方页面授权后，会返回这里核对账号。", Modifier.padding(top = 6.dp))
+                                } else item {
+                                    AnimeQuietLabel(if (websiteSupported) "当前安装包的 AniList 登录尚未配置。"
+                                        else "当前设备的网页授权窗口不可用，可使用已有访问令牌连接。")
                                 }
                                 item {
-                                    AnimeQuietLabel("在 $accountName 生成访问令牌后，粘贴到这里。")
-                                    MotionButton(onClick = {
-                                        controller.connectTracking(provider, token.trim())
+                                    if (websiteSupported) MotionTextButton(onClick = { openWebsite(true) }, enabled = !state.syncing,
+                                        modifier = Modifier.heightIn(min = 44.dp)) { Text("注册 $accountName") }
+                                    MotionTextButton(onClick = {
+                                        manualCredential = !manualCredential
                                         token = ""
+                                    }, enabled = !state.syncing, modifier = Modifier.heightIn(min = 44.dp)) {
+                                        Text("使用已有访问令牌")
+                                        Icon(if (manualCredential) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                            if (manualCredential) "收起" else "展开", Modifier.size(17.dp))
+                                    }
+                                }
+                                if (manualCredential) item {
+                                    AnimeTextField(token, { token = it }, "$accountName 访问令牌", secret = true,
+                                        enabled = !state.syncing)
+                                    MotionButton(onClick = {
+                                        controller.connectTracking(provider, token)
+                                        token = ""
+                                        websiteError = null
                                     }, enabled = token.isNotBlank() && !state.syncing,
-                                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp).heightIn(min = 48.dp)) {
-                                        Text(if (state.syncing) "正在连接" else "连接 " + accountName)
+                                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 48.dp)) {
+                                        Text(if (state.syncing) "正在核对账号" else "连接并核对账号")
                                     }
                                 }
                             } else {
@@ -131,6 +256,10 @@ internal fun AnimeTrackingPanel(visible: Boolean, state: AnimeScreenState, contr
                                         MotionTextButton(onClick = { controller.disconnectTracking(provider) },
                                             enabled = !state.syncing, modifier = Modifier.heightIn(min = 44.dp)) { Text("断开") }
                                     }
+                                }
+                                if (websiteSupported && websiteConfigured) item(key = "website-reauthorize") {
+                                    MotionTextButton(onClick = { openWebsite(false) }, enabled = !state.syncing,
+                                        modifier = Modifier.heightIn(min = 44.dp)) { Text("重新登录 $accountName") }
                                 }
                                 if (detail == null) item {
                                     AnimeSectionTitle("同步在番剧详情中进行", "打开一部番剧，再选择核对进度。")

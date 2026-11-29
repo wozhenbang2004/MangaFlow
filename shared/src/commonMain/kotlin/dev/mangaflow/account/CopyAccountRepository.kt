@@ -93,6 +93,9 @@ class CopyAccountRepository(context: Context) {
     private var sessionCredential: StoredAccountCredential? = null
     private var pendingLogin: PendingLogin? = null
     val hasPendingLogin: Boolean get() = synchronized(sessionLock) { pendingLogin?.lease?.version == version }
+    internal val hasPendingWebsiteLogin: Boolean get() = synchronized(sessionLock) {
+        pendingLogin?.lease?.let { it.version == version && it.channel == AccountChannel.WEBSITE } == true
+    }
     val canRetryLogin: Boolean get() = synchronized(sessionLock) {
         pendingLogin?.let { it.lease.version == version && monotonicTimeMillis() < it.expiresAt } == true
     }
@@ -118,8 +121,8 @@ class CopyAccountRepository(context: Context) {
                 ensureVersion(expected)
                 val pending = synchronized(sessionLock) { pendingLogin?.takeIf { it.lease.version == expected } }
                 if (pending != null) {
-                    // Legacy manual-import attempts cannot resume a profile GET
-                    // through the password-only login/restoration entry point.
+                    // Restoration remains local-only. Manual website retries use their own
+                    // verification entry point and preserve the session generation.
                     clearPending(pending)
                 }
                 if (restorationControl.getBoolean("logout_pending", false)) {
@@ -270,6 +273,24 @@ class CopyAccountRepository(context: Context) {
             else ""
         return SourceException("$detail\n登录站点 · ${url.host}\n请求线路 · $routeLabel$routeHint",
             retryAfterSeconds = retryAfter, httpStatus = sourceError?.httpStatus ?: status)
+    }
+
+    /** Retry only the profile check for this website attempt, without submitting another form. */
+    internal suspend fun retryWebsiteLogin(): AccountProfile {
+        val expected = sessionVersion
+        return withContext(Dispatchers.IO) {
+            requests.withLock {
+                ensureVersion(expected)
+                val pending = synchronized(sessionLock) {
+                    pendingLogin?.takeIf { it.lease.version == expected && it.lease.channel == AccountChannel.WEBSITE }
+                } ?: throw SourceException("本次官网登录已结束，请重新打开登录。")
+                if (monotonicTimeMillis() >= pending.expiresAt) {
+                    clearPending(pending)
+                    throw SourceException("本次登录凭据已过期，请重新打开官网登录。")
+                }
+                finishLogin(pending)
+            }
+        }
     }
 
     /** The actual official form owns password entry, encoding and submission. */
@@ -705,8 +726,12 @@ class CopyAccountRepository(context: Context) {
         }
         beforeSend()
         ensureLease(lease)
-        val response = try { accountHttp.request(request, operation, readAccountErrors = true) }
-            catch (error: Exception) { ensureLease(lease); throw error }
+        // Verify the isolated official form over the same system network used by its browser.
+        val verificationRoute = if (lease.channel == AccountChannel.WEBSITE && websiteProfile)
+            DownloadRouteSnapshot(DownloadRouteMode.SYSTEM) else null
+        val response = try {
+            accountHttp.request(request, operation, readAccountErrors = true, pinnedRoute = verificationRoute)
+        } catch (error: Exception) { ensureLease(lease); throw error }
         ensureLease(lease)
         val result = envelope(response, request.url, accountHttp, operation, maxChars, listOf(lease.token))
         if (lease.channel == AccountChannel.RELAY_WEB && response.statusCode != 200) {

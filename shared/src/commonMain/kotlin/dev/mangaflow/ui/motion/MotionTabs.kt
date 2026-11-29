@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopIconTooltip
 import kotlinx.coroutines.launch
 
@@ -331,7 +333,8 @@ internal fun MotionTabs(
                 val emphasized = selectionVisible && i == (preview ?: index)
                 val interaction = selectionInteractions[i]
                 val pressed = if (movingGroupFill) groupPresses[i].value else interaction.collectIsPressedAsState().value
-                val focused = inGlassGroup && interaction.collectIsFocusedAsState().value
+                val focused = inGlassGroup && (movingGroupFill || platformKind != PlatformKind.DESKTOP) &&
+                    motionFocusVisible(interaction.collectIsFocusedAsState().value)
                 val hovered = inGlassGroup && interaction.collectIsHoveredAsState().value
                 val pressAlpha = animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
                     if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")

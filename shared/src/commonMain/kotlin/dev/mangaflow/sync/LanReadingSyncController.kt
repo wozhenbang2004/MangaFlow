@@ -183,10 +183,11 @@ internal class LanReadingSyncController(
             transport.stop()
             _state.update { it.copy(active = false, busy = false, pairing = null, pairingOpen = false) }
         } else if (!_state.value.active) {
+            _state.update { it.copy(error = null) }
             transport.start()
             // A foreground or enabled change may arrive while platform discovery is starting.
             if (_state.value.enabled && _state.value.foreground) {
-                _state.update { it.copy(active = true, error = null) }
+                _state.update { it.copy(active = true) }
                 transport.synchronize()
             } else {
                 transport.stop()

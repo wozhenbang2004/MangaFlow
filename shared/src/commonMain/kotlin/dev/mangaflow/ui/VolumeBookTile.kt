@@ -10,7 +10,6 @@ import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -70,6 +69,7 @@ import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 
@@ -116,11 +116,11 @@ internal fun VolumeBookTile(
     val interaction = remember(mangaId, chapter.id) { MutableInteractionSource() }
     val desktopPaper = if (desktop) {
         val hovered by interaction.collectIsHoveredAsState()
-        val focused by interaction.collectIsFocusedAsState()
+        val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
         val colors = MaterialTheme.colorScheme
         val ink = if (current) colors.primary else colors.onSurface
         val shape = RoundedCornerShape(10.dp)
-        Modifier.then(if (focused) Modifier.border(1.5.dp, colors.primary, shape) else Modifier).background(ink.copy(alpha = when {
+        Modifier.background(ink.copy(alpha = when {
             focused || hovered -> .085f
             current -> .07f
             else -> 0f

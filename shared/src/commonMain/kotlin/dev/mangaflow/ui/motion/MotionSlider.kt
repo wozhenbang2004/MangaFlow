@@ -128,6 +128,7 @@ internal fun MotionSlider(
     val pressed by interaction.collectIsPressedAsState()
     val dragged by interaction.collectIsDraggedAsState()
     val focused by interaction.collectIsFocusedAsState()
+    val focusVisible = motionFocusVisible(focused)
     val tracking = available && (pressed || dragged)
     val desktop = platformKind == PlatformKind.DESKTOP
     var adjustmentKeyDown by remember(interaction) { mutableStateOf(false) }
@@ -219,7 +220,7 @@ internal fun MotionSlider(
                     val thumbWidth = (16f + pressure * 2f).dp.toPx() + abs(bend) * .22f
                     val thumbHeight = (16f - pressure).dp.toPx()
                     val thumbTop = Offset(center.x - thumbWidth / 2f, center.y - thumbHeight / 2f)
-                    if (available && focused) {
+                    if (available && focusVisible) {
                         val focusTop = thumbTop - Offset(4.dp.toPx(), 4.dp.toPx())
                         val focusSize = Size(thumbWidth + 8.dp.toPx(), thumbHeight + 8.dp.toPx())
                         val radius = CornerRadius(12.dp.toPx())

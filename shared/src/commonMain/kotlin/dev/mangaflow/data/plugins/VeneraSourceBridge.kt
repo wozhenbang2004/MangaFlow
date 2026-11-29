@@ -271,7 +271,7 @@ internal val VENERA_SOURCE_BRIDGE: String = """
     validate(provider);
     const page=Number(args[0] || 1);
     let result,headers={};
-    if(!['capabilities','accountState','settings','saveSetting','searchFilters','logout','login','loginCookies'].includes(method)) await provider.init?.();
+    if(!['capabilities','accountState','settings','saveSetting','searchFilters','logout','login','loginCookies','loginWebsite'].includes(method)) await provider.init?.();
     switch(method) {
       case 'capabilities': {
         const features=[];
@@ -371,7 +371,7 @@ internal val VENERA_SOURCE_BRIDGE: String = """
         break;
       }
       case 'accountState': result={signedIn:provider.isLogged,displayName:pref('get','session:username') || '',hasCredentials:provider.isLogged || hasManagedApiKey()}; break;
-      case 'login': case 'loginCookies': {
+      case 'login': case 'loginCookies': case 'loginWebsite': {
         stagedPreferences=new Map();
         try {
           await provider.init?.();
@@ -379,6 +379,25 @@ internal val VENERA_SOURCE_BRIDGE: String = """
           if(method==='login') {
             if(typeof provider.account?.login!=='function') fail('account login');
             value=await provider.account.login(String(args[0]),String(args[1]));
+          } else if(method==='loginWebsite') {
+            if(!nativeApiAccount(provider)) fail('website login');
+            const values=args[0],token=Array.isArray(values) && values.length===1?String(values[0]):'';
+            if(!token || token.length>8192 || /[\u0000-\u0020\u007f;]/.test(token)) throw new Error('Invalid website credential');
+            const response=dec(await __mfHttp(enc({method:'GET',url:'https://nhentai.net/api/v2/favorites?page=1',
+              headers:{'Accept':'application/json','Authorization':'User '+token},body:null})));
+            if(response.statusCode!==200) throw new Error('Account verification HTTP '+response.statusCode);
+            const payload=dec(response.body);
+            if(!payload || !Array.isArray(payload.result) || (payload.num_pages!=null && (!Number.isFinite(payload.num_pages) || payload.num_pages<0)))
+              throw new Error('Account verification returned an invalid response');
+            // The pinned provider tries its first-party token cookies before its stored token.
+            // Retire every cookie its access-token lookup could select in this same verified commit.
+            const cookieKey='cookie:nhentai.net',previousCookies=cookieJar(cookieKey);
+            const remainingCookies=previousCookies.filter(cookie=>!String(cookie?.name || '').toLowerCase().includes('token'));
+            if(remainingCookies.length!==previousCookies.length) {
+              if(remainingCookies.length) pref('set',cookieKey,remainingCookies); else pref('remove',cookieKey);
+              cookieCache.set(cookieKey,remainingCookies);
+            }
+            pref('remove','setting:apiKey'); pref('set','data:accessToken',token); value=true;
           } else if(nativeApiAccount(provider)) {
             const values=args[0],key=Array.isArray(values) && values.length===1?String(values[0]).trim():'';
             if(!key || key.length>4096 || /[\u0000-\u0020\u007f;]/.test(key)) throw new Error('Invalid API key');

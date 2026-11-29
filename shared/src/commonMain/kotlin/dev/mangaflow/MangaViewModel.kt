@@ -136,7 +136,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import dev.mangaflow.platform.ConcurrentSet
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.applicationContext
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.preferences
 import kotlin.concurrent.Volatile
@@ -1584,15 +1586,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 rankedSourcesError = "请先在设置中启用阅读来源。") }
             return
         }
-        val slots = Semaphore(2)
+        val slots = if (platformKind == PlatformKind.DESKTOP) null else Semaphore(2)
         val failures = mutableListOf<String>()
         val failureLock = Mutex()
         withContext(Dispatchers.IO) {
             supervisorScope {
                 sources.map { source -> async {
-                    slots.withPermit {
+                    suspend fun loadSource() {
                         if (!rankedWorkCurrent(token, work) || source.source.id !in bodySources.enabledSourceIds)
-                            return@withPermit
+                            return
                         // Keep successful earlier attempts even when a later alias times out.
                         val collected = mutableListOf<Manga>()
                         try {
@@ -1617,7 +1619,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             failureLock.withLock { failures.add(source.source.name + "：" + reason) }
                         }
                         if (!rankedWorkCurrent(token, work) || source.source.id !in bodySources.enabledSourceIds)
-                            return@withPermit
+                            return
                         val candidates = collected.distinctBy(Manga::id)
                             .filter { it.sourceId == source.source.id && siteRankingsRepository.acceptsSource(work, it) }
                             .sortedByDescending {
@@ -1636,6 +1638,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             else current.copy(rankedSources = (current.rankedSources + rows).distinctBy { it.manga.id })
                         }
                     }
+                    if (slots == null) loadSource() else slots.withPermit { loadSource() }
                 } }.forEach { it.await() }
             }
         }
@@ -3986,6 +3989,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     fun refreshAccount() {
         if (_account.value.busy) return
         if (accountCleanupFailed) logout()
+        else if (accountRepository.hasPendingWebsiteLogin) authenticate { accountRepository.retryWebsiteLogin() }
         else if (accountRepository.hasPendingLogin || _account.value.profile == null) restoreAccount()
         else {
             _account.update { it.copy(error = null) }

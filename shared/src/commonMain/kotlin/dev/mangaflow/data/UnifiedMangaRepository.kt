@@ -15,6 +15,7 @@ import dev.mangaflow.data.sources.KomiicBodySource
 import dev.mangaflow.data.sources.MangaDexBodySource
 import dev.mangaflow.data.sources.createJmDownloadSession
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.NetworkClient
@@ -446,6 +447,21 @@ class UnifiedMangaRepository(
     suspend fun sourceLoginCookies(id: String, values: List<String>) = diagnostics.track(id, SourceStage.ACCOUNT) {
         commitSourceAccountChange(id) { adapter(id).loginWithCookies(values) }
     }
+    internal suspend fun sourceWebsiteLogin(source: BodySourceInfo, account: SourceBrowserAccount,
+        routeRevision: String, values: List<String>): SourceAccountState = diagnostics.track(source.id, SourceStage.ACCOUNT) {
+        val signedInSource = adapter(source.id) as? ScriptBodySource
+            ?: throw SourceException("该来源已变化，请重新打开官网登录。")
+        fun ownsAttempt() = sourceSnapshot.adapters[source.id] === signedInSource &&
+            reviewedProfileBrowserAccount(source) == account &&
+            DownloadRoutingStore.sourceRevision(source.id) == routeRevision &&
+            runCatching { DownloadRoutingStore.activeSourceSnapshot(source.id).mode == DownloadRouteMode.SYSTEM }
+                .getOrDefault(false)
+        if (!ownsAttempt()) throw SourceException("来源或网络设置已变化，请重新打开官网登录。")
+        commitSourceAccountChange(source.id) { signedInSource.loginFromOfficialWebsite(account, values, ::ownsAttempt) }
+        if (!ownsAttempt()) throw CancellationException("来源或登录网络已变化。")
+        SourceAccountState(signedIn = true)
+    }
+
     suspend fun sourceLogout(id: String) = diagnostics.track(id, SourceStage.ACCOUNT) {
         commitSourceAccountChange(id) { adapter(id).logout() }
     }

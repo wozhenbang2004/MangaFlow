@@ -603,6 +603,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     internal suspend fun <T> withImageAdmission(
         reader: Boolean, source: String? = null, onWaiting: (AdmissionWait?) -> Unit = {}, block: suspend () -> T,
     ): T {
+        val desktop = platformKind == PlatformKind.DESKTOP
         if (reader && source != null) synchronized(lock) {
             sourceReaderWaiters[source] = (sourceReaderWaiters[source] ?: 0) + 1
             revision.value++
@@ -610,8 +611,12 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         try {
             return admit(
                 ready = {
-                    (if (reader) activeReaderImages < mutableState.value.readerRequests
-                        else activeVisibleImages < mutableState.value.visibleImageRequests) &&
+                    val budget = mutableState.value
+                    val hasCapacity = if (reader) {
+                        desktop && mutableOverrides.value.readerRequests == null ||
+                            activeReaderImages < budget.readerRequests
+                    } else budget.visibleImageRequests?.let { activeVisibleImages < it } != false
+                    hasCapacity && (!desktop || resources.networkAvailable != false) &&
                         (source == null || sourceAvailable(source, reader, visibleImage = !reader))
                 },
                 enter = {
@@ -623,6 +628,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                     if (source != null) releaseSource(source)
                 },
                 source = source,
+                wakeForVisibleRecovery = desktop,
                 waiting = { if (source == null) AdmissionWait(AdmissionWaitReason.GLOBAL_LIMIT) else backgroundWait(source) },
                 onWaiting = onWaiting, block = block,
             )
@@ -647,8 +653,11 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                 ready = {
                     val cap = mutableState.value.resolveRequests
                     val optionalCap = if (readerUsers > 0 && cap > 1 && mutableOverrides.value.resolveRequests == null) cap - 1 else cap
-                    activeResolves < cap && (promoted() || foregroundResolveWaiters == 0 &&
-                        activeOptionalResolves < optionalCap && !readerWaiting && canResolveOptional())
+                    if (promoted()) {
+                        platformKind == PlatformKind.DESKTOP && mutableOverrides.value.resolveRequests == null ||
+                            activeResolves < cap
+                    } else activeResolves < cap && foregroundResolveWaiters == 0 &&
+                        activeOptionalResolves < optionalCap && !readerWaiting && canResolveOptional()
                 },
                 enter = { activeResolves++; enteredOptional = !promoted(); if (enteredOptional) activeOptionalResolves++ },
                 leave = { activeResolves--; if (enteredOptional) activeOptionalResolves-- },
@@ -832,7 +841,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     private suspend fun <T> admit(
         ready: () -> Boolean, enter: () -> Unit, leave: () -> Unit,
         source: String? = null, abandon: () -> Boolean = { false }, fairPages: Boolean = false,
-        chapter: String? = null, maxWaitMillis: Long? = null,
+        chapter: String? = null, maxWaitMillis: Long? = null, wakeForVisibleRecovery: Boolean = false,
         waiting: () -> AdmissionWait = { AdmissionWait(AdmissionWaitReason.GLOBAL_LIMIT) },
         onWaiting: (AdmissionWait?) -> Unit = {}, block: suspend () -> T,
     ): T {
@@ -863,7 +872,11 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                         enter(); admitted = true; queued--; updateUsage()
                     } else {
                         currentWait = if (capacity && !fair) AdmissionWait(AdmissionWaitReason.FAIR_QUEUE) else waiting()
-                        wakeAt = source?.let { sources[it]?.blockedUntil }?.takeIf { it > monotonicTimeMillis() }
+                        val now = monotonicTimeMillis()
+                        wakeAt = source?.let(sources::get)?.let { observed ->
+                            observed.blockedUntil.takeIf { it > now }
+                                ?: observed.visibleRecoverAfter.takeIf { wakeForVisibleRecovery && it > now }
+                        }
                     }
                     revision.value
                 }
@@ -902,6 +915,11 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         if ((observed?.blockedUntil ?: 0L) > now) return false
         val budget = mutableState.value
         val manualSourceLimit = mutableOverrides.value.sourcePages != null
+        if (!reader && (sourceReaderWaiters[source] ?: 0) > 0) return false
+        // The optional throughput trial has its own cooldown and does not throttle visible desktop loads.
+        val visibleHealthy = now >= (observed?.visibleRecoverAfter ?: 0L)
+        if (platformKind == PlatformKind.DESKTOP && (reader || visibleImage) && !manualSourceLimit && visibleHealthy)
+            return true
         val ceiling = budget.sourceParallelism.coerceAtLeast(1)
         val learned = if (manualSourceLimit) ceiling else minOf(observed?.parallelism ?: 1, ceiling)
         val active = sourceActive[source] ?: 0
@@ -910,11 +928,10 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             // the user's/effective source ceiling or an advertised 429/503 cooldown.
             return active.toLong() < minOf(ceiling.toLong(), learned.toLong() + 1L)
         }
-        if ((sourceReaderWaiters[source] ?: 0) > 0) return false
         val reserve = if (foregroundUsers > 0 && readerUsers > 0 && ceiling > 1 && !manualSourceLimit) 1 else 0
-        if (visibleImage && !manualSourceLimit && now >= (observed?.recoverAfter ?: 0L)) {
-            // Leave room in the artwork budget for other visible providers.
-            val visibleSourceLimit = (budget.visibleImageRequests * 2 / 3 - reserve).coerceAtLeast(1)
+        val visibleLimit = budget.visibleImageRequests
+        if (visibleImage && visibleLimit != null && !manualSourceLimit && now >= (observed?.recoverAfter ?: 0L)) {
+            val visibleSourceLimit = (visibleLimit * 2 / 3 - reserve).coerceAtLeast(1)
             return active < visibleSourceLimit
         }
         return active < minOf(learned, ceiling - reserve)
@@ -960,8 +977,16 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     internal fun recordTransfer(source: String, code: Int?, bytes: Long, elapsed: Long, retryAfter: String? = null, failed: Boolean = false) =
         synchronized(lock) {
             val now = monotonicTimeMillis()
-            if (sources.size >= 64 && source !in sources) {
-                sources.keys.firstOrNull { (sourceActive[it] ?: 0) == 0 }?.let(sources::remove)
+            val retainedLimit = if (source in sources) 64 else 63
+            if (sources.size > retainedLimit) {
+                val idle = sources.entries.iterator()
+                while (sources.size > retainedLimit && idle.hasNext()) {
+                    val (id, observation) = idle.next()
+                    if (id != source && (sourceActive[id] ?: 0) == 0 &&
+                        observation.blockedUntil <= now && observation.visibleRecoverAfter <= now) {
+                        idle.remove()
+                    }
+                }
             }
             val observed = sources.getOrPut(source) { SourceObservation() }
             val slow = bytes >= 64L * 1024L && elapsed > 0L &&
@@ -969,12 +994,14 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             if (code == 429 || code == 503) {
                 // Server backoff wins over throughput learning; concurrent replies never shorten it.
                 observed.blockedUntil = maxOf(observed.blockedUntil, now + experienceRetryDelay(retryAfter))
-                observed.recoverAfter = maxOf(observed.recoverAfter, observed.blockedUntil + 30_000L)
+                observed.visibleRecoverAfter = maxOf(observed.visibleRecoverAfter, observed.blockedUntil + 30_000L)
+                observed.recoverAfter = maxOf(observed.recoverAfter, observed.visibleRecoverAfter)
                 observed.parallelism = 1
                 observed.resetWindow()
                 observed.clearTrial()
             } else if (failed || code != null && code >= 500 || slow) {
-                observed.recoverAfter = maxOf(observed.recoverAfter, now + 30_000L)
+                observed.visibleRecoverAfter = maxOf(observed.visibleRecoverAfter, now + 30_000L)
+                observed.recoverAfter = maxOf(observed.recoverAfter, observed.visibleRecoverAfter)
                 observed.parallelism = (observed.parallelism - 1).coerceAtLeast(1)
                 observed.resetWindow()
                 observed.clearTrial()
@@ -1216,13 +1243,11 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             it <= reserve + o.runtime.diskRecoveryMiB.toLong() * EXPERIENCE_MIB } ?: storageLow
         val foreground = foregroundUsers > 0
         val reading = foreground && readerUsers > 0 && o.yieldToReading
-        // Keep visible artwork schedulable when the background transfer budget is zero.
         val visibleImageRequests = when {
             resources.networkAvailable == false -> 0
-            !foreground || severe || reading && readerWaiting -> if (desktop) 4 else 2
-            mode == ExperienceMode.ECO || power || lowRam || cpuBusy || frameBusy || decodeBusy ->
-                if (desktop) 6 else 3
-            desktop -> 12
+            desktop -> null
+            !foreground || severe || reading && readerWaiting -> 2
+            mode == ExperienceMode.ECO || power || lowRam || cpuBusy || frameBusy || decodeBusy -> 3
             else -> 6
         }
         var networkCap = when (tier) { 0 -> 2; 1 -> 6; 2 -> 8; else -> 12 }
@@ -1514,7 +1539,8 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     }
 
     private class SourceObservation(
-        var blockedUntil: Long = 0L, var recoverAfter: Long = 0L, var parallelism: Int = 1,
+        var blockedUntil: Long = 0L, var recoverAfter: Long = 0L, var visibleRecoverAfter: Long = 0L,
+        var parallelism: Int = 1,
         var nextIncreaseAt: Long = 0L,
     ) {
         var windowStartedAt = 0L

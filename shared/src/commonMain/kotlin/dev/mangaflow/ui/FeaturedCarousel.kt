@@ -13,11 +13,15 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -26,6 +30,9 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -56,6 +63,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -98,6 +107,11 @@ import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -118,16 +132,24 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.blur.HazeBlurStyle
+import dev.chrisbanes.haze.blur.hazeBlur
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
+import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -142,10 +164,13 @@ import kotlin.math.roundToInt
 internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, visible: Boolean,
     onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)? = null, loading: Boolean = false,
     showSource: Boolean = false,
-    desktopActions: ((Manga) -> List<DesktopMenuAction>)? = null) {
+    desktopActions: ((Manga) -> List<DesktopMenuAction>)? = null,
+    viewportStill: Boolean = true,
+) {
     if (manga.isEmpty() && !loading) return
     if (platformKind == PlatformKind.DESKTOP) {
-        DesktopFeaturedRecommendations(manga, repository, visible, onOpen, onRatings, loading, showSource, desktopActions)
+        DesktopFeaturedRecommendations(manga, repository, visible, viewportStill, onOpen, onRatings, loading,
+            showSource, desktopActions)
         return
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -301,12 +326,13 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
     }
 }
 
-/** The main cover and the adjacent books are independent, directly openable targets. */
+/** The main work and adjacent book previews retain their own independently openable artwork. */
 @Composable
 private fun DesktopFeaturedRecommendations(
     manga: List<Manga>,
     repository: MangaRepository,
     visible: Boolean,
+    viewportStill: Boolean,
     onOpen: (Manga) -> Unit,
     onRatings: ((Manga) -> Unit)?,
     loading: Boolean,
@@ -314,30 +340,87 @@ private fun DesktopFeaturedRecommendations(
     desktopActions: ((Manga) -> List<DesktopMenuAction>)?,
 ) {
     val window = LocalMangaWindow.current
-    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val density = LocalDensity.current
+    val scale = density.fontScale.coerceAtLeast(1f)
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val motion = LocalMotionEnabled.current
+    val touchExploration = LocalTouchExplorationEnabled.current
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val feedback = rememberFeelFeedback()
+    var focused by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    var inViewport by remember { mutableStateOf(false) }
+    var paused by rememberSaveable { mutableStateOf(false) }
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     val index = manga.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
     val lead = manga.getOrNull(index)
+    val canPause = manga.size > 1 && motion && !touchExploration
+    val mayRotate = visible && inViewport && canPause && !paused && windowFocused &&
+        lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val rotating = mayRotate && viewportStill && !hovered && !dragging && !(focused && keyboard)
+    val coverKeys = manga.map { entry -> key(entry.id) { mangaCoverIdentity(entry, repository).cacheKey } }
+    val readyCovers = remember(coverKeys) { mutableStateMapOf<String, Boolean>() }
+    var warmOffset by remember(index, coverKeys) { mutableStateOf(1) }
     val move: (Int) -> Boolean = { step ->
-        manga.getOrNull(index + step)?.let { selectedId = it.id; true } ?: false
+        if (manga.size < 2) false else {
+            selectedId = manga[(index + step + manga.size) % manga.size].id
+            feedback.perform(FeelEvent.Selection)
+            true
+        }
+    }
+    val latestMove by rememberUpdatedState(move)
+    LaunchedEffect(rotating, index, coverKeys) {
+        if (!rotating) return@LaunchedEffect
+        while (true) {
+            delay(6_000L)
+            val next = (index + warmOffset) % manga.size
+            val ready = readyCovers[coverKeys[next]] == true || withTimeoutOrNull(1_500L) {
+                snapshotFlow { readyCovers[coverKeys[next]] == true }.first { it }
+            } == true
+            val target = if (ready) next else (1..manga.lastIndex)
+                .map { (index + it) % manga.size }
+                .firstOrNull { readyCovers[coverKeys[it]] == true }
+            if (target != null) {
+                selectedId = manga[target].id
+                break
+            }
+            // A missing or slow jacket must leave other recommendations eligible.
+            warmOffset = warmOffset % manga.lastIndex + 1
+        }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val short = window.shortHeight
-        val split = manga.size > 1 && maxWidth >= 868.dp * scale
-        val narrow = maxWidth < 470.dp * scale
-        val height = (if (short) 172.dp else (window.height * .34f).coerceIn(230.dp, 308.dp)) +
-            68.dp * (scale - 1f).coerceAtMost(2f)
+        val split = manga.size > 1 && maxWidth >= 940.dp * scale
+        val height = (if (short) 176.dp else (window.height * .40f).coerceIn(254.dp, 370.dp)) +
+            66.dp * (scale - 1f).coerceAtMost(2f)
         val previewCount = when {
-            split && !short && maxWidth >= 1240.dp * scale -> 3
-            split || !narrow -> 2
-            short || maxWidth < 310.dp * scale -> 0
-            else -> 1
+            split || maxWidth >= 590.dp * scale -> 2
+            maxWidth >= 330.dp * scale -> 1
+            else -> 0
         }.coerceAtMost((manga.size - 1).coerceAtLeast(0))
-        val railWidth = if (short) (maxWidth * .26f).coerceAtMost(300.dp * scale)
-            else minOf(maxWidth * .36f, (148.dp * scale + 16.dp) * previewCount)
-        val previews = List(previewCount) { manga[(index + it + 1) % manga.size] }
-        Column(Modifier.fillMaxWidth().semantics { paneTitle = "精选推荐" }
+        val railWidth = minOf(maxWidth * .27f, (144.dp * scale + 12.dp) * previewCount)
+        val previews = List(previewCount) { (index + it + 1) % manga.size }
+        val decode = with(density) { (height.roundToPx().coerceAtLeast(1) + 127) / 128 * 128 }
+        if (mayRotate) {
+            val next = (index + warmOffset) % manga.size
+            if (readyCovers[coverKeys[next]] != true)
+                key(coverKeys[next]) {
+                    rememberFeaturedArtwork(manga[next], repository, decode, decode, onColor = {},
+                        onReady = { readyCovers[coverKeys[next]] = true })
+                }
+        }
+        Column(Modifier.fillMaxWidth().semantics {
+                paneTitle = "精选推荐"
+                if (manga.isNotEmpty()) stateDescription = "推荐 ${index + 1} / ${manga.size}"
+            }.onGloballyPositioned { coordinates ->
+                inViewport = coordinates.size.height > 0 &&
+                    coordinates.boundsInWindow().height >= coordinates.size.height * .5f
+            }.hoverable(interaction, enabled = visible)
+            .onFocusChanged { focused = it.hasFocus }
             .onPreviewKeyEvent { event ->
                 if (!visible || event.type != KeyEventType.KeyDown || event.isAltPressed ||
                     event.isCtrlPressed || event.isMetaPressed) false
@@ -347,62 +430,85 @@ private fun DesktopFeaturedRecommendations(
                     else -> false
                 }
             }.focusGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("精选推荐", modifier = Modifier.weight(1f).semantics { heading() },
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (manga.size > 1) {
                     Text("${index + 1} / ${manga.size}", color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = mangaMetricValueStyle(12.sp, 16.sp), modifier = Modifier.padding(end = 6.dp))
-                    MotionIconButton(onClick = { move(-1) }, enabled = visible && index > 0,
-                        modifier = Modifier.size(36.dp), tooltip = "上一部推荐") {
+                    if (canPause) {
+                        val action = if (paused) "继续自动轮换" else "暂停自动轮换"
+                        MotionIconButton(onClick = { paused = !paused }, enabled = visible,
+                            modifier = Modifier.size(44.dp), tooltip = action) {
+                            Icon(if (paused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause, action, Modifier.size(17.dp))
+                        }
+                    }
+                    MotionIconButton(onClick = { move(-1) }, enabled = visible,
+                        modifier = Modifier.size(44.dp), tooltip = "上一部推荐") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一部推荐", Modifier.size(18.dp))
                     }
-                    MotionIconButton(onClick = { move(1) }, enabled = visible && index < manga.lastIndex,
-                        modifier = Modifier.size(36.dp), tooltip = "下一部推荐") {
+                    MotionIconButton(onClick = { move(1) }, enabled = visible,
+                        modifier = Modifier.size(44.dp), tooltip = "下一部推荐") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一部推荐", Modifier.size(18.dp))
                     }
                 }
             }
             if (lead == null) {
                 if (loading) Box(Modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
-                    QuietLoading("正在翻开书页…")
+                    QuietLoading("正在加载推荐")
                 }
             } else {
                 val spotlight: @Composable (Modifier) -> Unit = { bounds ->
-                    MotionTabContent(lead, modifier = bounds, contentKey = Manga::id,
-                        order = { item -> manga.indexOfFirst { it.id == item.id } }) { entry ->
-                        val enabled = visible && entry.id == lead.id
+                    val gesture = if (manga.size < 2 || touchExploration) Modifier else Modifier.pointerInput(visible, rtl) {
+                        if (!visible) return@pointerInput
+                        var distance = 0f
+                        try {
+                            detectHorizontalDragGestures(
+                                onDragStart = { distance = 0f; dragging = true },
+                                onDragCancel = { dragging = false },
+                                onDragEnd = {
+                                    dragging = false
+                                    if (abs(distance) >= 32.dp.toPx())
+                                        latestMove(if ((distance < 0f) != rtl) 1 else -1)
+                                },
+                            ) { change, amount -> change.consume(); distance += amount }
+                        } finally { dragging = false }
+                    }
+                    MotionTabContent(lead, modifier = bounds.then(gesture), contentKey = Manga::id,
+                        order = { item -> manga.indexOfFirst { it.id == item.id } }, soft = true) { entry ->
+                        val enabled = visible && !dragging && entry.id == lead.id
+                        val key = mangaCoverIdentity(entry, repository).cacheKey
                         DesktopBrowseActions(desktopActions?.invoke(entry).orEmpty(), enabled) {
-                            DesktopFeaturedSpread(entry, repository, enabled, showSource, short,
-                                onOpen = onOpen, onRatings = onRatings)
+                            DesktopFeaturedSpread(entry, repository, enabled, showSource, short, decode,
+                                onReady = { readyCovers[key] = true }, onOpen = onOpen, onRatings = onRatings)
                         }
                     }
                 }
+                val preview: @Composable (Int, Boolean) -> Unit = { page, portrait ->
+                    val entry = manga[page]
+                    val cacheKey = coverKeys[page]
+                    DesktopFeaturedPreview(entry, repository, visible, showSource, portrait, onOpen, desktopActions,
+                        onReady = { readyCovers[cacheKey] = true })
+                }
                 if (split) Row(Modifier.fillMaxWidth().height(height),
-                    horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     spotlight(Modifier.weight(1f).fillMaxHeight())
-                    if (short) Column(Modifier.width(railWidth).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        previews.forEach { entry -> key(entry.id) {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                DesktopFeaturedPreview(entry, repository, visible, showSource, false, onOpen, desktopActions)
-                            }
+                    if (short) Column(Modifier.width(railWidth).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        previews.forEach { page -> key(manga[page].id) {
+                            Box(Modifier.weight(1f).fillMaxWidth()) { preview(page, false) }
                         } }
-                    } else Row(Modifier.width(railWidth).fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        previews.forEach { entry -> key(entry.id) {
-                            Box(Modifier.weight(1f).fillMaxHeight()) {
-                                DesktopFeaturedPreview(entry, repository, visible, showSource, true, onOpen, desktopActions)
-                            }
+                    } else Row(Modifier.width(railWidth).fillMaxHeight(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        previews.forEach { page -> key(manga[page].id) {
+                            Box(Modifier.weight(1f).fillMaxHeight()) { preview(page, true) }
                         } }
                     }
                 } else {
                     spotlight(Modifier.fillMaxWidth().height(height))
                     if (previews.isNotEmpty()) Row(Modifier.fillMaxWidth()
-                        .height(64.dp + 32.dp * (scale - 1f)), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        previews.forEach { entry -> key(entry.id) {
-                            Box(Modifier.weight(1f).fillMaxHeight()) {
-                                DesktopFeaturedPreview(entry, repository, visible, showSource, false, onOpen, desktopActions)
-                            }
+                        .height(64.dp + 26.dp * (scale - 1f)), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        previews.forEach { page -> key(manga[page].id) {
+                            Box(Modifier.weight(1f).fillMaxHeight()) { preview(page, false) }
                         } }
                     }
                 }
@@ -414,65 +520,83 @@ private fun DesktopFeaturedRecommendations(
 @Composable
 private fun DesktopFeaturedSpread(
     manga: Manga, repository: MangaRepository, enabled: Boolean, showSource: Boolean, short: Boolean,
-    onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)?,
+    decode: Int, onReady: () -> Unit, onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val scale = density.fontScale.coerceAtLeast(1f)
     val motion = LocalMotionEnabled.current
-    val contrast = LocalGlassAccessibilitySettings.current.increaseContrast
+    val access = LocalGlassAccessibilitySettings.current
+    val solid = access.increaseContrast || access.reduceTransparency
     val host = LocalMangaCoverTransition.current
     val interaction = remember(manga.id) { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val focused by interaction.collectIsFocusedAsState()
     var swatch by remember(manga.coverUrl) { mutableStateOf(FeaturedCoverColors.get(manga.coverUrl)) }
     val paper = colors.surface
     val pigment by animateColorAsState(swatch ?: colors.primary,
         if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(), label = "featured-paper")
-    val field = lerp(paper, pigment, if (paper.luminance() > .5f) .17f else .22f)
-    val ground = if (hovered || focused) lerp(paper, colors.onSurface, .025f) else paper
+    val field = lerp(paper, pigment, if (paper.luminance() > .5f) .19f else .24f)
+    val artwork = rememberFeaturedArtwork(manga, repository, decode, decode, onColor = { swatch = it }, onReady = onReady)
+    val blur = remember { HazeBlurStyle { blurRadius(32.dp); backgroundColor(Color.Transparent) } }
     val placement = "discovery-featured"
-    BoxWithConstraints(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
-        .background(ground).browseIntentWarmup(manga, repository, interaction, enabled)
+    BoxWithConstraints(Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp))
+        .background(if (solid) paper else field).browseIntentWarmup(manga, repository, interaction, enabled)
         .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = enabled,
             onClickLabel = "查看作品详情") {
             host?.select?.invoke(MangaCoverKey(manga.id, placement))
             onOpen(manga)
         }.motionPress(interaction, enabled = enabled, pressedScale = .993f)) {
-        val artWidth = minOf(maxWidth * .38f, maxHeight * 1.12f, 340.dp)
+        val artWidth = minOf(maxWidth * .57f, (maxWidth - 124.dp * scale).coerceAtLeast(maxWidth * .34f))
         val copyWidth = maxWidth - artWidth
-        val compact = copyWidth < 270.dp * scale || short
-        val inset = if (copyWidth < 156.dp * scale) 10.dp else if (compact) 16.dp else 28.dp
+        val compact = copyWidth < 260.dp * scale || short
+        val inset = if (copyWidth < 156.dp * scale) 10.dp else if (compact) 16.dp else 24.dp
         val titleSize = when {
             compact -> 22.sp
-            copyWidth < 360.dp * scale -> 29.sp
-            copyWidth < 480.dp * scale -> 35.sp
-            else -> 42.sp
+            copyWidth < 330.dp * scale -> 28.sp
+            copyWidth < 465.dp * scale -> 34.sp
+            else -> 38.sp
         }
         val byline = remember(manga.authors, manga.status) {
             (manga.authors.filter(String::isNotBlank).distinct().take(2) +
                 listOf(manga.status).filter(String::isNotBlank)).joinToString(" · ")
         }
-        val padY = if (short) 8.dp else 14.dp
+        val summary = manga.description.trim().takeUnless { it.equals(manga.title.trim(), ignoreCase = true) }.orEmpty()
+        val padY = if (short) 8.dp else 16.dp
         val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.19f).sp, FontWeight.Bold)
         val creditGap = if (compact) 4.dp else 8.dp
         val bylineHeight = if (byline.isEmpty()) 0.dp else 20.dp * scale + creditGap
         val sourceHeight = if (showSource) 18.dp * scale + 3.dp else 0.dp
-        val copyHeight = maxHeight - padY * 2 - 26.dp * scale - bylineHeight - sourceHeight
+        val copyHeight = maxHeight - padY * 2 - 28.dp * scale - bylineHeight - sourceHeight
         val leading = with(density) { titleStyle.lineHeight.toDp() }
         val titleLines = (copyHeight / leading).toInt().coerceIn(1, if (compact) 2 else 3)
-        val descriptionLines = if (compact || manga.description.isBlank()) 0 else {
+        val descriptionLines = if (compact || summary.isBlank()) 0 else {
             val measurer = rememberTextMeasurer()
             val textWidth = with(density) { (copyWidth - inset * 2).roundToPx().coerceAtLeast(1) }
             val titleHeight = remember(manga.title, titleStyle, titleLines, textWidth, measurer) {
                 measurer.measure(manga.title, titleStyle, maxLines = titleLines,
                     constraints = Constraints(maxWidth = textWidth)).size.height
             }
-            ((copyHeight - with(density) { titleHeight.toDp() } - 9.dp) / (20.dp * scale)).toInt().coerceIn(0, 2)
+            ((copyHeight - with(density) { titleHeight.toDp() } - 9.dp) / (20.dp * scale)).toInt().coerceIn(0, 3)
         }
-        val posterHeight = (maxHeight - if (short) 12.dp else 22.dp).coerceAtLeast(1.dp)
-        val decode = with(density) { (posterHeight.roundToPx().coerceAtLeast(1) + 127) / 128 * 128 }
-        val artwork = rememberFeaturedArtwork(manga, repository, decode, decode, onColor = { swatch = it }, onReady = {})
+
+        if (!solid && artwork.ready) {
+            // The background and full jacket use the same already decoded source painter.
+            Image(artwork.painter, null,
+                Modifier.align(Alignment.CenterEnd).width(minOf(maxWidth, artWidth * 1.4f)).fillMaxHeight()
+                    .graphicsLayer { alpha = .72f }
+                    .then(if (MangaHazeRuntime.isLowRamDevice) Modifier else Modifier.hazeBlur(input = HazeInput.Content, style = blur)),
+                contentScale = ContentScale.Crop)
+        }
+        if (!solid) Box(Modifier.matchParentSize().drawWithCache {
+            val stop = (copyWidth.toPx() / size.width.coerceAtLeast(1f)).coerceIn(0f, .85f)
+            val right = Offset(size.width, 0f)
+            val rtl = layoutDirection == LayoutDirection.Rtl
+            val gradient = Brush.linearGradient(
+                0f to paper, (stop * .72f) to paper, stop to paper.copy(alpha = .91f),
+                .88f to field.copy(alpha = .20f), 1f to field.copy(alpha = .38f),
+                start = if (rtl) right else Offset.Zero, end = if (rtl) Offset.Zero else right,
+            )
+            onDrawBehind { drawRect(gradient) }
+        })
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = inset, vertical = padY)) {
                 Column(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.Center) {
@@ -483,11 +607,11 @@ private fun DesktopFeaturedSpread(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (showSource) MangaBrowseSource(manga, Modifier.padding(top = 3.dp), foreground = colors.onSurfaceVariant)
                     if (descriptionLines > 0)
-                        Text(manga.description, Modifier.widthIn(max = 480.dp).padding(top = 9.dp),
+                        Text(summary, Modifier.widthIn(max = 460.dp).padding(top = 9.dp),
                             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
                             maxLines = descriptionLines, overflow = TextOverflow.Ellipsis)
                 }
-                Row(Modifier.fillMaxWidth().heightIn(min = 26.dp),
+                Row(Modifier.fillMaxWidth().heightIn(min = 28.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("查看详情", style = MaterialTheme.typography.labelLarge, color = colors.primary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -501,16 +625,13 @@ private fun DesktopFeaturedSpread(
                 }
             }
             Box(Modifier.width(artWidth).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                // A single complete jacket stands on a flat swatch from the actual cover.
-                // Its printed title and art never compete with a second enlarged copy.
-                Spacer(Modifier.fillMaxSize().padding(top = if (short) 10.dp else 16.dp)
-                    .background(if (contrast) colors.surfaceVariant else field, RoundedCornerShape(topStart = 14.dp)))
                 val intrinsic = artwork.painter.intrinsicSize
                 val ratio = if (intrinsic.isSpecified && intrinsic.width.isFinite() && intrinsic.height.isFinite() &&
                     intrinsic.height > 0f) (intrinsic.width / intrinsic.height).coerceIn(.45f, 1.5f) else 2f / 3f
+                val posterHeight = (maxHeight - if (short) 12.dp else 20.dp).coerceAtLeast(1.dp)
                 val w = minOf((artWidth - if (compact) 12.dp else 28.dp).coerceAtLeast(1.dp), posterHeight * ratio)
                 Box(Modifier.size(w, w / ratio).mangaSharedCover(manga.id, placement)
-                    .mangaCoverCard(5.dp, shadowRadius = 7.dp).background(colors.surfaceVariant),
+                    .mangaCoverCard(9.dp, shadowRadius = 12.dp).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
                     if (!artwork.ready) Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp),
                         tint = colors.onSurfaceVariant)
@@ -526,6 +647,7 @@ private fun DesktopFeaturedPreview(
     manga: Manga, repository: MangaRepository, enabled: Boolean, showSource: Boolean, portrait: Boolean,
     onOpen: (Manga) -> Unit,
     desktopActions: ((Manga) -> List<DesktopMenuAction>)?,
+    onReady: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val host = LocalMangaCoverTransition.current
@@ -546,7 +668,7 @@ private fun DesktopFeaturedPreview(
             }.motionPress(interaction, enabled = enabled, pressedScale = .986f)
         val cover: @Composable (Modifier) -> Unit = { bounds ->
             MangaCover(manga, repository, bounds.mangaSharedCover(manga.id, placement)
-                .mangaCoverCard(4.dp, shadowRadius = 3.dp), scale = ContentScale.Fit)
+                .mangaCoverCard(6.dp, shadowRadius = 3.dp), scale = ContentScale.Fit, onReady = onReady)
         }
         val caption: @Composable () -> Unit = {
             Text(manga.title, color = colors.onSurface, style = browseTitleStyle(15.sp, 20.sp),
@@ -579,7 +701,8 @@ private fun rememberFeaturedArtwork(
 ): FeaturedArtwork {
     val context = LocalContext.current
     val motion = LocalMotionEnabled.current
-    var decoded by remember(manga.coverUrl) { mutableStateOf<Image?>(null) }
+    val identity = mangaCoverIdentity(manga, repository)
+    var decoded by remember(manga.id, identity) { mutableStateOf<Image?>(null) }
     val latestOnColor by rememberUpdatedState(onColor)
     val latestOnReady by rememberUpdatedState(onReady)
     LaunchedEffect(manga.coverUrl, decoded) {
@@ -589,7 +712,6 @@ private fun rememberFeaturedArtwork(
                 ?.let { latestOnColor(it) }
         }
     }
-    val identity = mangaCoverIdentity(manga, repository)
     val request = remember(context, manga.id, manga.coverUrl, manga.sourceUrl, repository, identity, imageWidthPx, imageHeightPx, motion) {
         ImageRequest.Builder(imagePlatformContext(context)).data(identity.url)
             .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeManga(manga.id).sourceId).softwareBitmap()

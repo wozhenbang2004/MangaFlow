@@ -65,6 +65,9 @@ fun AccountScreen(
     state: AccountUiState,
     repository: MangaRepository,
     onLoginWithPassword: (String, String, CopyLoginRoute) -> Unit,
+    onBeginWebsiteLogin: () -> Long,
+    onCancelWebsiteLogin: (Long) -> Unit,
+    onWebsiteCredential: (Long, String) -> Unit,
     active: Boolean,
     onLogout: () -> Unit,
     onCancelLogin: () -> Unit,
@@ -105,6 +108,8 @@ fun AccountScreen(
     var password by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
+    var showWebsiteLogin by remember { mutableStateOf(false) }
+    var showDirectLogin by remember { mutableStateOf(false) }
     var loginRoute by remember { mutableStateOf(CopyLoginRoute.COPY_SETTINGS) }
     val clearSecrets = {
         password = ""
@@ -118,6 +123,8 @@ fun AccountScreen(
     LaunchedEffect(state.busy) { if (!state.busy) submitting = false }
     LaunchedEffect(active, profile?.username) {
         if (!active || profile != null) {
+            showWebsiteLogin = false
+            showDirectLogin = false
             loginRoute = CopyLoginRoute.COPY_SETTINGS
             clearInputs()
         }
@@ -141,6 +148,7 @@ fun AccountScreen(
         }
     }
 
+    val websiteLoginVisible = desktop && active && profile == null && showWebsiteLogin
     val contentTopPadding = HeaderContentGap
     // Measure the actual, font-aware header and collection in one pass, without a one-frame inset jump.
     Layout(modifier = Modifier.fillMaxSize().background(colors.background.copy(alpha = .98f)), content = {
@@ -156,7 +164,28 @@ fun AccountScreen(
         onOpenSync = onOpenSync,
     )
     CopyShelfArrival(profile?.username, active) {
-    if (profile == null) {
+    if (websiteLoginVisible) {
+        Column(Modifier.fillMaxSize().mangaHazeSource(backdrop)
+            .padding(start = 24.dp, end = 24.dp, top = contentTopPadding + 12.dp, bottom = 16.dp + bottomInset),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("拷贝官网登录与注册", modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = { showWebsiteLogin = false }) { Text("关闭") }
+            }
+            Text("官网登录与账号验证使用系统网络。", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+            WebsiteAccountLogin(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                onBegin = onBeginWebsiteLogin,
+                onCancel = onCancelWebsiteLogin,
+                onCredential = { attempt, token ->
+                    onWebsiteCredential(attempt, token)
+                    showWebsiteLogin = false
+                },
+            )
+        }
+    } else if (profile == null) {
         AccountWorkspace(Modifier.fillMaxSize().mangaHazeSource(backdrop).imePadding(), mobileWidth = Dp.Infinity,
             top = contentTopPadding + 18.dp, bottom = 16.dp + bottomInset, sideInset = 24.dp,
             overview = { wide ->
@@ -167,7 +196,7 @@ fun AccountScreen(
                 if (desktop) PreferenceSectionLabel("连接状态", Modifier.padding(bottom = 10.dp))
                 Text(if (state.autoRestorePending)
                     "账号凭据已安全保留，客户端会自动重试恢复连接，无需重复登录。"
-                    else "旧凭据仍安全保留，请用密码登录确认身份；不会自动验证或同步。",
+                    else "旧凭据仍安全保留，请重新登录确认身份。",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 12.dp))
                 if (state.autoRestorePending) Button(onClick = onRefresh, enabled = active && !busy,
@@ -177,7 +206,28 @@ fun AccountScreen(
                     Text("退出并切换账号", style = MaterialTheme.typography.bodySmall)
                 }
             }
-            if (!state.savedCredentialPresent || !state.autoRestorePending) Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val showLoginChoices = !state.savedCredentialPresent || !state.autoRestorePending
+            if (desktop && showLoginChoices) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = {
+                        clearInputs()
+                        showWebsiteLogin = true
+                    }, enabled = active && !busy, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text("在应用内登录或注册")
+                    }
+                    TextButton(onClick = {
+                        clearInputs()
+                        showDirectLogin = !showDirectLogin
+                    }, enabled = active && !busy) {
+                        Text(if (showDirectLogin) "收起密码表单" else "使用密码表单")
+                    }
+                }
+            }
+            if (showLoginChoices && (!desktop || showDirectLogin)) Column(
+                Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 val formActive = active
                 if (desktop) PreferenceSectionLabel("密码登录")
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {

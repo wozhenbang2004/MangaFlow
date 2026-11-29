@@ -43,11 +43,13 @@ class JavascriptSourceRuntime(context: PlatformContext) {
         }
     }
 
-    suspend fun call(bundle: ScriptSourcePackage, method: String, args: JSONArray = JSONArray()): String {
+    suspend fun call(bundle: ScriptSourcePackage, method: String, args: JSONArray = JSONArray(),
+        ownsAttempt: () -> Boolean = { true }): String {
         require(method in METHODS) { "不支持的漫画源操作。" }
         require(args.toString().length <= MAX_ARGUMENT_CHARS) { "漫画源操作参数过大。" }
         return execute(bundle, reading = method == "getPageList" || method == "resolveImage", allowNetwork = true,
-            allowRedirects = method !in setOf("login", "loginCookies"), requireInstalled = true) { js ->
+            allowRedirects = method !in setOf("login", "loginCookies", "loginWebsite"),
+            requireInstalled = true, ownsAttempt = ownsAttempt) { js ->
             val invoke = if (bundle.isVenera) "__mfVeneraInvoke" else "__mfInvoke"
             val result = js.evaluate<String>("$invoke(globalThis.__mfProvider, ${JSONObject.quote(method)}, $args)", "operation.js")
             require(result.length <= MAX_RESPONSE_BYTES) { "漫画源返回内容过大。" }
@@ -58,7 +60,8 @@ class JavascriptSourceRuntime(context: PlatformContext) {
     }
 
     private suspend fun <T> execute(bundle: ScriptSourcePackage, reading: Boolean, allowNetwork: Boolean,
-        allowRedirects: Boolean = true, requireInstalled: Boolean = false, block: suspend (QuickJs) -> T): T = withContext(Dispatchers.Default) {
+        allowRedirects: Boolean = true, requireInstalled: Boolean = false, ownsAttempt: () -> Boolean = { true },
+        block: suspend (QuickJs) -> T): T = withContext(Dispatchers.Default) {
         require(bundle.code.length in 1..MAX_SCRIPT_CHARS) { "漫画源脚本大小无效。" }
         val store = if (requireInstalled) SourcePluginStore.get(application).also { it.ready.await() } else null
         fun currentPackage(): Boolean = store == null || store.installed.value.any { it.sourceId == bundle.sourceId && it.digest == bundle.digest }
@@ -74,6 +77,7 @@ class JavascriptSourceRuntime(context: PlatformContext) {
                 val sourceEpoch = scriptSourceImageEpoch(application, bundle.sourceId)
                 var packageChanged = false
                 fun checkPackage() {
+                    if (!ownsAttempt()) throw CancellationException("来源或登录网络已变化。")
                     if (!currentPackage()) {
                         packageChanged = true
                         throw SourceException("来源脚本已更新或移除，请刷新后重试。")
@@ -216,7 +220,7 @@ class JavascriptSourceRuntime(context: PlatformContext) {
         const val MAX_ARGUMENT_CHARS = 2 * 1024 * 1024
         const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
         val METHODS = setOf("search", "getDetail", "getPageList", "getPopular", "getLatestUpdates", "getFilterList", "getSourcePreferences", "getHeaders",
-            "capabilities", "feeds", "browse", "searchFilters", "accountState", "login", "loginCookies", "logout", "favoriteFolders", "favorites", "setFavorite", "comments", "settings", "saveSetting", "resolveImage", "feedFilters")
+            "capabilities", "feeds", "browse", "searchFilters", "accountState", "login", "loginCookies", "loginWebsite", "logout", "favoriteFolders", "favorites", "setFavorite", "comments", "settings", "saveSetting", "resolveImage", "feedFilters")
         val readingContexts = Semaphore(1)
         val otherContexts = Semaphore(1)
         val preferenceLock = SynchronizedObject()

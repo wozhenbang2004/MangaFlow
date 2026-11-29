@@ -3,15 +3,46 @@ package dev.mangaflow.ui.motion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import java.awt.AWTEvent
+import java.awt.KeyEventDispatcher
+import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
+import java.awt.event.AWTEventListener
+import java.awt.event.KeyEvent
+import java.awt.event.MouseEvent
 import java.beans.PropertyChangeListener
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+@Composable
+internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? {
+    val keyboardFocus = remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        val toolkit = Toolkit.getDefaultToolkit()
+        val manager = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+        // Observe key-down before focus traversal, and pointer-down before the Compose click.
+        val keys = KeyEventDispatcher { event ->
+            if (event.id == KeyEvent.KEY_PRESSED) keyboardFocus.value = true
+            false
+        }
+        val pointer = AWTEventListener { event ->
+            if (event.id == MouseEvent.MOUSE_PRESSED) keyboardFocus.value = false
+        }
+        manager.addKeyEventDispatcher(keys)
+        toolkit.addAWTEventListener(pointer, AWTEvent.MOUSE_EVENT_MASK)
+        onDispose {
+            manager.removeKeyEventDispatcher(keys)
+            toolkit.removeAWTEventListener(pointer)
+        }
+    }
+    return keyboardFocus
+}
 
 private fun readToolkitPreferences(toolkit: Toolkit): PlatformAccessibilityPreferences {
     val highContrast = toolkit.getDesktopProperty("win.highContrast.on") == true ||

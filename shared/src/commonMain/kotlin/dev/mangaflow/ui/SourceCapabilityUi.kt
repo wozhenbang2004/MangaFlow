@@ -64,6 +64,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.sourceWebsiteLoginSupported
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -649,10 +650,20 @@ internal fun SourceCapabilityDetailsSheet(
     }
     val offered = capabilities
     val accountReceipt = account
-    val hasAccount = accountReadFailed || offered == null || offered.supports(SourceFeature.ACCOUNT) ||
+    val embeddedAccount = if (sourceWebsiteLoginSupported()) repository.reviewedProfileBrowserAccount(source) else null
+    val hasAccount = embeddedAccount != null || accountReadFailed || offered == null || offered.supports(SourceFeature.ACCOUNT) ||
         offered.browserAccount != null || offered.websiteLoginDeclared
     val hasSettings = settings.isNotEmpty() || settingsReadFailed || (source.id.startsWith("js_") && plugins != null)
     val accountSection: @Composable () -> Unit = {
+        embeddedAccount?.let { website ->
+            SourceWebsiteAccount(source, website, repository, enabled = !busy) {
+                account = it
+                folders = emptyList()
+                accountRevision++
+                accountRead++
+                onSourceChanged()
+            }
+        }
         if (accountReadFailed) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("账号能力或状态暂未读取", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
             MotionTextButton(onClick = { accountRead++ }, enabled = !busy) { Text("重试", fontSize = 12.sp) }
@@ -663,7 +674,7 @@ internal fun SourceCapabilityDetailsSheet(
                 onBusy = { busy = it }, onAccountChanged = {
                     account = it; folders = emptyList(); accountRevision++; onSourceChanged()
                 }, initiallyShowLogin = initiallyShowLogin || accountFailure != null || offered.loginRequired)
-        } else if (offered.websiteLoginDeclared) {
+        } else if (offered.websiteLoginDeclared && embeddedAccount == null) {
             Text("此来源的网页登录暂未接入。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }

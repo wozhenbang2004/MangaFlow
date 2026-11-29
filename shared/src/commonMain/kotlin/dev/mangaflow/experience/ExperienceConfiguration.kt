@@ -102,7 +102,7 @@ data class ExperienceBudget(
     val runtime: ExperienceRuntimePreferences = ExperienceRuntimePreferences(),
     val recovery: ReaderRecoveryPreferences = ReaderRecoveryPreferences(),
     val diskReserveBytes: Long = 0L,
-    val visibleImageRequests: Int = 2,
+    val visibleImageRequests: Int? = 2,
 ) {
     val standbyPrefetchBytes: Long get() = if (standbySources > 0)
         standbyBytes ?: (prefetchBytes / 4L) else 0L

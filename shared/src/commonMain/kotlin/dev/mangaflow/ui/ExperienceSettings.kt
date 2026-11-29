@@ -887,11 +887,17 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
 
         if (expanded == "parallel") ExperienceCategorySection("并行", Icons.Outlined.AccountTree,
             modified = experienceParallelCustom(custom)) {
+            val desktopForeground = platformKind == PlatformKind.DESKTOP
+            val foregroundAutomaticLabel = if (desktopForeground) "桌面默认策略" else "模式目标"
+            val foregroundAutomaticDisplay = "不限".takeIf { desktopForeground }
             ExperienceHint("同时处理的任务上限，不是提前准备的页数。")
-            ExperienceLiveNumber("当前页请求", custom.readerRequests, budget.goal.readerRequests, 1..4, "任务",
-                editor, active && expanded == "parallel", effective = appliedBudget.readerRequests) { change(custom.copy(readerRequests = it)) }
-            ExperienceLiveNumber("图址解析", custom.resolveRequests, budget.goal.resolveRequests, 1..8, "任务",
-                editor, active && expanded == "parallel", effective = appliedBudget.resolveRequests) { change(custom.copy(resolveRequests = it)) }
+            ExperienceLiveNumber("当前页请求", custom.readerRequests, budget.goal.readerRequests.takeUnless { desktopForeground }, 1..4, "任务",
+                editor, active && expanded == "parallel", effective = appliedBudget.readerRequests.takeUnless { desktopForeground },
+                automaticLabel = foregroundAutomaticLabel, automaticDisplay = foregroundAutomaticDisplay) { change(custom.copy(readerRequests = it)) }
+            ExperienceLiveNumber(if (desktopForeground) "当前图址解析" else "图址解析", custom.resolveRequests,
+                budget.goal.resolveRequests.takeUnless { desktopForeground }, 1..8, "任务", editor, active && expanded == "parallel",
+                effective = appliedBudget.resolveRequests.takeUnless { desktopForeground },
+                automaticLabel = foregroundAutomaticLabel, automaticDisplay = foregroundAutomaticDisplay) { change(custom.copy(resolveRequests = it)) }
             ExperienceLiveNumber("原图预取", custom.prefetchRequests, budget.goal.prefetchRequests, 1..12, "任务",
                 editor, active && expanded == "parallel", effective = appliedBudget.prefetchRequests) { change(custom.copy(prefetchRequests = it)) }
             ExperienceLiveNumber("图片解码", custom.decodeRequests, budget.goal.decodeRequests, 1..4, "任务",
@@ -913,6 +919,7 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
                 }) {
                 ExperienceHint("数字是各阶段允许同时执行的任务数。一个请求不等于一条系统线程，也不保证占满一个CPU核心。")
                 ExperienceHint("自动项按设备与来源反馈调整；手动值保留。限流、系统暂停和存储故障会显示真实等待原因。")
+                if (desktopForeground) ExperienceHint("桌面可见加载默认不限，手动上限仍有效。自动每源并发用于预取和下载。")
             }
         }
 
@@ -1348,6 +1355,7 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
     val selected = value ?: effective ?: automatic
     // An automatic byte budget can be fractional; do not truncate 30.7 MB into a competing 30 MB label.
     val displayed = if (value == null) automaticDisplay ?: selected?.toString() else value.toString()
+    val displayedWithUnit = if (selected == null) displayed else displayed?.let { "$it $unit" }
     val current = (selected ?: range.first).coerceAtLeast(range.first)
     val editing = active && editor.field == title
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -1406,14 +1414,14 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
                 }, enabled = active, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                     modifier = Modifier.widthIn(max = availableWidth).heightIn(min = 44.dp).focusRequester(valueFocus)
                         .semantics(mergeDescendants = true) {
-                        contentDescription = title + "，" + (displayed?.plus(" " + unit) ?: "自动值尚未知") +
+                        contentDescription = title + "，" + (displayedWithUnit ?: "自动值尚未知") +
                             (if (value == null) "，跟随" + automaticLabel else "，手动值") +
                             (if (editing) "，点击收起编辑" else "，点击编辑")
                     }) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text((displayed ?: "—") + " " + unit, Modifier.weight(1f, fill = false),
+                            Text(displayedWithUnit ?: "—", Modifier.weight(1f, fill = false),
                                 style = MaterialTheme.typography.bodyMedium, color = if (editing || value != null) colors.primary else colors.onSurface)
                             Icon(if (editing) Icons.Outlined.Close else if (value == null) (if (liveSlider) Icons.Outlined.AutoMode else Icons.Outlined.Sync) else Icons.Outlined.ChevronRight,
                                 null, Modifier.size(14.dp), tint = if (editing || value != null) colors.primary else colors.onSurfaceVariant)

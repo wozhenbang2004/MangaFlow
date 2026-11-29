@@ -57,6 +57,8 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.platform.reviewedWebsite
+import dev.mangaflow.ui.platform.sourceWebsiteLoginSupported
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -124,7 +126,9 @@ internal fun SourceAccountControls(
     val currentAccountChanged by rememberUpdatedState(onAccountChanged)
     val currentBusy by rememberUpdatedState(onBusy)
     val canLogin = capabilities.passwordLogin || capabilities.cookieFields.isNotEmpty()
-    val web = capabilities.browserAccount
+    val web = capabilities.browserAccount?.takeUnless {
+        sourceWebsiteLoginSupported() && it.reviewedWebsite() != null
+    }
     fun clearInput() {
         password = ""; values = emptyList()
         registerValues = emptyMap()

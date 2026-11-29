@@ -474,10 +474,16 @@ private fun MangaFlowContent(
         initialValue = experience.state.value.let { it.preferHighRefresh && it.refreshHz == null },
     )
     val experienceLifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(experience, experienceLifecycle) {
+    val desktopReadingSync = model.services.lanReadingSync.takeIf { platformKind == PlatformKind.DESKTOP }
+    LaunchedEffect(experience, experienceLifecycle, desktopReadingSync) {
         experienceLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val release = experience.startObserving()
-            try { awaitCancellation() } finally { release() }
+            // Desktop dialogs take focus from the main window while both windows remain visible.
+            desktopReadingSync?.setForeground(true)
+            try { awaitCancellation() } finally {
+                desktopReadingSync?.setForeground(false)
+                release()
+            }
         }
     }
     LaunchedEffect(experience, experienceLifecycle) {
@@ -2145,6 +2151,9 @@ private fun MangaFlowContent(
                                         onOpenSync = { openCopyComparison() },
                                         onGoShelf = { changeSection(Section.LIBRARY) },
                                         onLoginWithPassword = model::loginWithPassword,
+                                        onBeginWebsiteLogin = model::beginWebsiteLogin,
+                                        onCancelWebsiteLogin = model::cancelWebsiteLogin,
+                                        onWebsiteCredential = model::loginWithWebsiteToken,
                                         onCancelLogin = model::cancelAccountLogin,
                                         onLogout = model::logout,
                                         onRefresh = model::refreshAccount,
