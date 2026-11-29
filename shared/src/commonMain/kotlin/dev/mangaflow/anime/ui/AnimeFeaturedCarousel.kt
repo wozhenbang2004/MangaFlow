@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -70,6 +71,8 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +100,7 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
@@ -150,20 +154,20 @@ internal fun AnimeFeaturedCarousel(
         val desktop = platformKind == PlatformKind.DESKTOP
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
-        val stageControls = if (entries.size > 1) 48.dp else 0.dp
+        val compactStrip = bodyHeight < 365.dp * fontScale
+        val tileWidth = if (compactStrip) 48.dp else 56.dp
+        val tileHeight = if (compactStrip) 48.dp else 75.dp
+        val stripHeight = tileHeight + 16.dp
+        val stripWidth = tileWidth * entries.size + 7.dp * entries.lastIndex +
+            if (desktop && motion) 51.dp else 0.dp
+        val upperStrip = wide && entries.size > 1 && maxWidth >= stripWidth + 44.dp &&
+            bodyHeight >= stripHeight + 88.dp * fontScale
+        val stageControls = if (entries.size > 1 && !upperStrip) 48.dp else 0.dp
         val fullStage = if (wide) bodyHeight >= 242.dp * fontScale + stageControls
             else maxWidth >= 300.dp * fontScale && bodyHeight >= 418.dp * fontScale + stageControls
-        // A short landscape has space for a complete work and its controls side by side.
-        // Budget the controls before picking the stage, rather than making it as tall as a portrait poster.
-        val shortWideStage = wide && !fullStage && bodyHeight >= 156.dp * fontScale + stageControls
-        val stage = fullStage || shortWideStage
-        val edgeToEdge = wide || stage
-        val accessibility = LocalGlassAccessibilitySettings.current
-        val upperStripHeight = 106.dp
-        val upperStrip = wide && fullStage && entries.size in 2..6 &&
-            !accessibility.increaseContrast && !accessibility.reduceTransparency &&
-            maxWidth >= 700.dp * fontScale && bodyHeight >= 390.dp * fontScale + upperStripHeight &&
-            maxWidth >= (navigationInset + minOf(bodyHeight - 22.dp, maxWidth * 1.65f)) * .95f
+        val shortWideStage = wide && !fullStage
+        val stage = wide || fullStage
+        val edgeToEdge = stage
         val galleryInset = if (edgeToEdge) 0.dp else ((maxWidth - 700.dp) / 2f).coerceAtLeast(0.dp)
         val peek = if (!edgeToEdge && !desktop && entries.size > 1) 18.dp else 0.dp
         val preferredWidth = (maxWidth - galleryInset * 2 - peek).coerceAtLeast(1.dp)
@@ -174,14 +178,8 @@ internal fun AnimeFeaturedCarousel(
             else -> 10.dp
         }
         val itemHeight = when {
-            shortWideStage -> navigationInset + bodyHeight - footerHeight - 8.dp
+            shortWideStage -> navigationInset + (bodyHeight - footerHeight - 6.dp).coerceAtLeast(1.dp)
             stage -> navigationInset + minOf(bodyHeight - footerHeight - 22.dp, preferredWidth * 1.65f)
-            wide && desktop -> {
-                val preferred = (bodyHeight * .40f).coerceIn(154.dp * fontScale, 312.dp * fontScale)
-                navigationInset + minOf(preferred, (bodyHeight - footerHeight).coerceAtLeast(1.dp))
-            }
-            wide -> navigationInset + (bodyHeight * .45f)
-                .coerceIn(156.dp * fontScale, 360.dp * fontScale)
             compactLayout -> 110.dp + 82.dp * fontScale
             window.shortHeight -> (window.height * .42f).coerceIn(136.dp, 192.dp)
             else -> (preferredWidth * .63f).coerceIn(174.dp, 270.dp)
@@ -277,8 +275,14 @@ internal fun AnimeFeaturedCarousel(
         val carouselInteraction = remember { MutableInteractionSource() }
         val hovered by carouselInteraction.collectIsHoveredAsState()
         val dragged by state.interactionSource.collectIsDraggedAsState()
+        val inputMode = LocalInputModeManager.current
+        val desktopKeyboard = LocalDesktopKeyboardFocus.current
+        fun previewFocusedPage(index: Int) {
+            val directKeyboardInput = if (desktop) desktopKeyboard?.value == true else inputMode.inputMode == InputMode.Keyboard
+            if (directKeyboardInput) selectPage(index)
+        }
         var hasFocus by remember { mutableStateOf(false) }
-        val keyboardFocus = hasFocus && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        val keyboardFocus = hasFocus && inputMode.inputMode == InputMode.Keyboard
         val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
         val allowRotation = desktop && motion && entries.size > 1 && !LocalTouchExplorationEnabled.current
         var rotationRequested by rememberSaveable { mutableStateOf(true) }
@@ -309,9 +313,8 @@ internal fun AnimeFeaturedCarousel(
             ((size.roundToPx().coerceAtLeast(1) + step - 1) / step) * step
         }
         val imageWidthPx = decodePixels(preferredWidth).let { if (desktop || stage) it.coerceAtMost(2048) else it }
-        val imageHeightPx = decodePixels(if (wide && !stage) itemHeight * 1.7f else itemHeight)
-            .let { if (stage) it.coerceAtMost(2048) else it }
-        var stripHasFocus by remember { mutableStateOf(false) }
+        val imageHeightPx = decodePixels(itemHeight).let { if (stage) it.coerceAtMost(2048) else it }
+        var stripHasFocus by remember(upperStrip) { mutableStateOf(false) }
         val rotationButton: @Composable () -> Unit = {
             if (allowRotation) {
                 val rotationAction = if (rotationRequested) "暂停自动轮换" else "继续自动轮换"
@@ -328,16 +331,17 @@ internal fun AnimeFeaturedCarousel(
             .onPreviewKeyEvent { event ->
                 if (!active || entries.size <= 1 || event.type != KeyEventType.KeyDown ||
                     event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) false
-                // Within the poster strip, arrows can move focus and Enter selects without opening.
-                else if (upperStrip && stripHasFocus) false
+                // The poster controls own their directional focus and preview; the work action owns entry.
+                else if (stripHasFocus) false
                 else when (event.key) {
                     Key.DirectionLeft -> selectPage(navigationIndex() + if (rtl) 1 else -1)
                     Key.DirectionRight -> selectPage(navigationIndex() + if (rtl) -1 else 1)
                     else -> false
                 }
             }.focusGroup()) {
-            if (upperStrip) AnimeFeaturedPosterStrip(entries, settledPage, active, visible,
-                onSelect = { selectPage(it) }, rotationButton = rotationButton,
+            if (upperStrip) AnimeFeaturedPosterStrip(entries, settledPage, requestedKey, active, visible,
+                tileWidth = tileWidth, tileHeight = tileHeight,
+                onSelect = { selectPage(it) }, onPreviewFocus = ::previewFocusedPage, rotationButton = rotationButton,
                 modifier = Modifier.align(Alignment.TopStart).zIndex(1f)
                     .padding(start = 24.dp, top = navigationInset + 8.dp)
                     .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup())
@@ -354,8 +358,8 @@ internal fun AnimeFeaturedCarousel(
                 val settled = state.settledPage == index
                 val acceptTap = active && !state.isScrollInProgress
                 val key = artworkKeys[index]
-                AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage, upperStrip,
-                    navigationInset + if (upperStrip) upperStripHeight else 0.dp,
+                AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage,
+                    navigationInset, if (upperStrip) stripHeight else 0.dp,
                     imageWidthPx, imageHeightPx, readyCovers[key],
                     onReady = { readyCovers[key] = it }, onTint = { coverTints[key] = it },
                     modifier = Modifier.fillMaxWidth().height(itemHeight).graphicsLayer {
@@ -364,12 +368,11 @@ internal fun AnimeFeaturedCarousel(
                         scaleY = scale
                     }.then(when {
                         stage -> Modifier.clipToBounds()
-                        wide -> Modifier.clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
                         else -> Modifier.mangaCoverCard(if (desktop) 17.dp else 20.dp, shadowRadius = if (desktop) 4.dp else 11.dp)
                     }),
                     offset = { if (motion) (index - position.value).coerceIn(-1f, 1f) *
                         (if (rtl) -1f else 1f) else 0f },
-                    enabled = acceptTap && (!upperStrip || settled), scoresEnabled = acceptTap && settled,
+                    enabled = acceptTap && (!wide || settled), scoresEnabled = acceptTap && settled,
                     actionLabel = if (settled) "查看详情" else "选中这部推荐番剧",
                     onOpenScores = onOpenScores, onOpen = { entry ->
                         if (active && !state.isScrollInProgress) {
@@ -423,18 +426,24 @@ internal fun AnimeFeaturedCarousel(
                             drawRoundRect(marker, Offset(minOf(rear, front) - half, 0f),
                                 Size(abs(front - rear) + 2f * half, size.height), CornerRadius(size.height / 2f))
                         }
-                        if (edgeToEdge || desktop) Row(Modifier.fillMaxSize().selectableGroup()) {
+                        if (edgeToEdge || desktop) Row(Modifier.fillMaxSize().selectableGroup()
+                            .onFocusChanged { stripHasFocus = it.hasFocus }.focusGroup()) {
                             entries.forEachIndexed { index, entry ->
                                 key(entry.key) {
                                     val markerInteraction = remember { MutableInteractionSource() }
-                                    val marker = Modifier.weight(1f).fillMaxHeight()
+                                    val marker = Modifier.weight(1f).fillMaxHeight().onFocusChanged {
+                                        if (it.isFocused) previewFocusedPage(index)
+                                    }
                                     val selection = if (desktop) marker.selectable(selected = index == state.settledPage,
                                         interactionSource = markerInteraction, indication = null,
                                         enabled = active, role = Role.Tab, onClick = { selectPage(index) })
                                         .motionPress(markerInteraction, enabled = active, pressedScale = .97f)
                                     else marker.selectable(selected = index == state.settledPage,
                                         enabled = active, role = Role.Tab, onClick = { selectPage(index) })
-                                    Box(selection.semantics { contentDescription = entry.title })
+                                    Box(selection.semantics {
+                                        contentDescription = entry.title
+                                        if (requestedKey == entry.key && index != state.settledPage) stateDescription = "切换中"
+                                    })
                                 }
                             }
                         }
@@ -459,31 +468,48 @@ internal fun AnimeFeaturedCarousel(
 private fun AnimeFeaturedPosterStrip(
     entries: List<AnimeFeaturedEntry>,
     selected: Int,
+    requestedKey: String?,
     active: Boolean,
     visible: Boolean,
+    tileWidth: Dp,
+    tileHeight: Dp,
     onSelect: (Int) -> Unit,
+    onPreviewFocus: (Int) -> Unit,
     rotationButton: @Composable () -> Unit,
     modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalMangaContext.current
+    val accessibility = LocalGlassAccessibilitySettings.current
     val outline = RoundedCornerShape(9.dp)
     val tileShape = RoundedCornerShape(7.dp)
-    Row(modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Row(modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically) {
         entries.forEachIndexed { index, entry ->
             key(entry.key) {
                 val interaction = remember { MutableInteractionSource() }
                 var focused by remember { mutableStateOf(false) }
-                val highlighted = index == selected
-                Box(Modifier.size(58.dp, 87.dp).onFocusChanged { focused = it.isFocused }
-                    .selectable(selected = highlighted, interactionSource = interaction, indication = null,
+                val settled = index == selected
+                val pending = requestedKey == entry.key && !settled
+                val highlighted = requestedKey?.let { it == entry.key } ?: settled
+                val ring = when {
+                    focused -> colors.primary
+                    accessibility.increaseContrast || highlighted -> colors.onSurface
+                    else -> colors.onSurface.copy(alpha = .22f)
+                }
+                Box(Modifier.size(tileWidth, tileHeight).onFocusChanged {
+                    focused = it.isFocused
+                    if (focused) onPreviewFocus(index)
+                }
+                    .selectable(selected = settled, interactionSource = interaction, indication = null,
                         enabled = active, role = Role.Tab, onClick = { onSelect(index) })
-                    .semantics { contentDescription = entry.title }
+                    .semantics {
+                        contentDescription = entry.title
+                        if (pending) stateDescription = "切换中"
+                    }
                     .motionPress(interaction, enabled = active, pressedScale = .97f)
-                    .then(if (highlighted || focused) Modifier.border(if (focused) 2.dp else 1.5.dp,
-                        if (focused) colors.primary else colors.onSurface, outline) else Modifier)
-                    .padding(3.dp).clip(tileShape).background(colors.surfaceVariant),
+                    .border(if (focused || highlighted) 2.dp else 1.dp, ring, outline)
+                    .padding(2.dp).clip(tileShape).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
                     var photoReady by remember(entry.sourceId, entry.coverUrl) { mutableStateOf(false) }
                     if (!photoReady) Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
@@ -511,8 +537,8 @@ private fun AnimeFeaturedCard(
     wide: Boolean,
     stage: Boolean,
     shortWideStage: Boolean,
-    explicitOpen: Boolean,
     navigationInset: Dp,
+    stripInset: Dp,
     imageWidthPx: Int,
     imageHeightPx: Int,
     previousPoster: FeaturedPosterInfo?,
@@ -584,7 +610,7 @@ private fun AnimeFeaturedCard(
     val captionInk = if (!stacked && !desktopSpread && !solidCaption)
         lerp(colors.onSurface, colors.onSurfaceVariant, .50f) else colors.onSurfaceVariant
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val cardAction = if (explicitOpen) Modifier else Modifier.clickable(interactionSource = interaction,
+    val cardAction = if (wide) Modifier else Modifier.clickable(interactionSource = interaction,
         indication = null, role = Role.Button, enabled = enabled, onClickLabel = actionLabel, onClick = { onOpen(entry) })
         .semantics(mergeDescendants = true) {
             contentDescription = listOf(entry.title, entry.caption).filter(String::isNotBlank).joinToString("，")
@@ -592,16 +618,17 @@ private fun AnimeFeaturedCard(
     BoxWithConstraints(modifier.drawBehind { drawRect(paper.value) }.then(cardAction)) {
         val textScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         if (stage) {
-            val sideBySide = shortWideStage || wide && maxWidth >= maxHeight * .95f
-            val frameAspect = maxWidth.value / maxHeight.value
-            val fullArtwork = sideBySide && landscape && !solidCaption &&
-                frameAspect in (aspect * .76f)..(aspect * 1.32f)
+            val sideBySide = wide
+            val frameAspect = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+            val fullArtwork = sideBySide && aspect >= 1.40f && !solidCaption &&
+                frameAspect in (aspect * .77f)..(aspect * 1.30f)
             val spacious = maxWidth >= 840.dp * textScale
-            val bodyHeight = maxHeight - navigationInset
-            val roomy = bodyHeight >= 380.dp * textScale
+            val bodyHeight = (maxHeight - navigationInset - stripInset).coerceAtLeast(1.dp)
+            val roomy = bodyHeight >= 335.dp * textScale
+            val condensed = sideBySide && bodyHeight < 138.dp * textScale
             val gutter = if (spacious && !shortWideStage) 32.dp else 20.dp
             val stageMargin = if (shortWideStage) 8.dp else if (sideBySide && !roomy) 12.dp else 20.dp
-            val titleWidth = minOf(maxWidth * .47f, 500.dp * textScale)
+            val titleWidth = minOf(maxWidth * (if (condensed) .55f else .48f), 530.dp * textScale)
             val artworkSlot: @Composable (Modifier) -> Unit = { area ->
                 Box(area.clipToBounds(), contentAlignment = Alignment.Center) {
                     if (showPlaceholder) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
@@ -626,27 +653,33 @@ private fun AnimeFeaturedCard(
                     val titleSize = when {
                         roomy && spacious -> 52.sp
                         roomy -> 39.sp
+                        condensed -> 22.sp
                         shortWideStage -> 28.sp
                         else -> 29.sp
                     }
-                    Text(entry.title, if (explicitOpen) Modifier else Modifier.clearAndSetSemantics { }, color = colors.onSurface,
+                    val titleSemantics = if (wide) Modifier.semantics { heading() } else Modifier.clearAndSetSemantics { }
+                    Text(entry.title, titleSemantics, color = colors.onSurface,
                         style = animeWorkTitleStyle(large = true).copy(fontSize = titleSize, lineHeight = titleSize * 1.15f),
-                        maxLines = if (roomy || !sideBySide || shortWideStage && bodyHeight >= 176.dp * textScale) 2 else 1,
+                        maxLines = if (!sideBySide || bodyHeight >= 150.dp * textScale) 2 else 1,
                         overflow = TextOverflow.Ellipsis)
-                    if (entry.caption.isNotBlank() || primaryScore != null) Row(
+                    if ((!condensed || bodyHeight >= 102.dp * textScale) &&
+                        (entry.caption.isNotBlank() || primaryScore != null)) Row(
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (entry.caption.isNotBlank()) Text(entry.caption,
                             Modifier.weight(1f, fill = false)
-                                .then(if (explicitOpen) Modifier else Modifier.clearAndSetSemantics { }),
+                                .then(if (wide) Modifier else Modifier.clearAndSetSemantics { }),
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface,
                             onScores = ({ onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores))) }).takeIf { scoresEnabled })
                     }
-                    if (explicitOpen) {
+                    if (wide) {
                         MotionButton(onClick = { onOpen(entry) }, enabled = enabled,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
-                            Text("查看详情", maxLines = 1)
+                            modifier = Modifier.semantics { onClick(label = "查看${entry.title}的详情", action = null) },
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface,
+                                contentColor = colors.inverseOnSurface),
+                            contentPadding = PaddingValues(horizontal = if (condensed) 12.dp else 16.dp, vertical = 6.dp)) {
+                            Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.width(6.dp))
                             Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp))
                         }
@@ -665,98 +698,35 @@ private fun AnimeFeaturedCard(
             if (sideBySide) {
                 if (fullArtwork) {
                     artworkSlot(Modifier.matchParentSize())
-                    // Only the lower reading corner needs a ground; leave the upper and far sides of the scene intact.
                     Spacer(Modifier.matchParentSize().drawWithCache {
                         val tone = paper.value
-                        val readingRadius = maxOf(titleWidth.toPx() * 1.27f, 255.dp.toPx())
-                        val shade = Brush.radialGradient(0f to tone, .79f to tone.copy(alpha = .95f),
+                        val readingRadius = maxOf(titleWidth.toPx() * 1.23f, 235.dp.toPx())
+                        val shade = Brush.radialGradient(0f to tone, .73f to tone.copy(alpha = .92f),
                             1f to tone.copy(alpha = 0f), center = Offset(if (rtl) size.width else 0f, size.height),
                             radius = readingRadius)
-                        onDrawBehind { drawRect(shade) }
+                        val chrome = Brush.verticalGradient(0f to tone.copy(alpha = .58f), 1f to tone.copy(alpha = 0f),
+                            endY = (navigationInset + stripInset + 10.dp).toPx().coerceAtLeast(1f))
+                        onDrawBehind {
+                            drawRect(chrome)
+                            drawRect(shade)
+                        }
                     })
-                } else artworkSlot(Modifier.align(Alignment.CenterEnd).width(maxWidth - titleWidth)
-                    .fillMaxHeight().padding(top = navigationInset + 8.dp, end = gutter, bottom = stageMargin))
-                stageCaption(Modifier.align(Alignment.BottomStart).width(titleWidth))
+                } else {
+                    if (!solidCaption && !showPlaceholder) Spacer(Modifier.matchParentSize().drawWithCache {
+                        val tone = paper.value
+                        val glow = Brush.radialGradient(listOf(imageGround.value, tone),
+                            center = Offset(size.width * if (rtl) .22f else .78f, size.height * .53f),
+                            radius = size.width.coerceAtLeast(1f) * .68f)
+                        onDrawBehind { drawRect(glow) }
+                    })
+                    val artClearance = navigationInset + 6.dp + if (maxWidth < 620.dp) stripInset * .5f else 0.dp
+                    artworkSlot(Modifier.align(Alignment.CenterEnd).width(maxWidth - titleWidth)
+                        .fillMaxHeight().padding(top = artClearance, end = gutter, bottom = stageMargin))
+                }
+                stageCaption(Modifier.align(Alignment.BottomStart).width(titleWidth).heightIn(max = bodyHeight))
             } else Column(Modifier.fillMaxSize().padding(top = navigationInset)) {
                 artworkSlot(Modifier.fillMaxWidth().weight(1f).padding(horizontal = gutter))
                 stageCaption(Modifier.fillMaxWidth())
-            }
-            return@BoxWithConstraints
-        }
-        if (wide) {
-            val bodyHeight = maxHeight - navigationInset
-            val roomy = bodyHeight >= 200.dp * textScale
-            val largeTitle = roomy && maxWidth >= 840.dp * textScale
-            val titleWidth = minOf(maxWidth * (if (desktopSpread) .45f else .49f), 520.dp * textScale)
-            val artWidth = when {
-                solidCaption -> maxWidth - titleWidth
-                landscape -> maxWidth
-                else -> maxWidth - titleWidth
-            }
-            Box(Modifier.align(Alignment.CenterEnd).width(artWidth).fillMaxHeight().clipToBounds(),
-                contentAlignment = Alignment.Center) {
-                if (showPlaceholder) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
-                Image(artwork, null, Modifier.matchParentSize().graphicsLayer {
-                    alpha = artworkAlpha.value
-                    if (motion && !solidCaption && landscape) {
-                        val distance = offset()
-                        val scale = 1f + .035f * abs(distance)
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = -distance * minOf(size.width * .013f, (if (landscape) 9.dp else 5.dp).toPx())
-                    }
-                }, alignment = BiasAlignment(0f, if (landscape) -.28f else -.58f),
-                    contentScale = if (landscape) ContentScale.Crop else ContentScale.Fit)
-            }
-            if (!solidCaption && landscape) {
-                if (desktopSpread) Spacer(Modifier.matchParentSize().drawWithCache {
-                    val edge = (titleWidth.toPx() / size.width.coerceAtLeast(1f)).coerceIn(.18f, .48f)
-                    val tone = paper.value
-                    val veil = Brush.horizontalGradient(
-                        0f to tone.copy(alpha = .98f),
-                        edge * .62f to tone.copy(alpha = .94f),
-                        edge to tone.copy(alpha = .84f),
-                        (edge + .15f) to tone.copy(alpha = .29f),
-                        (edge + .29f) to tone.copy(alpha = 0f),
-                        startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width,
-                    )
-                    onDrawBehind { drawRect(veil) }
-                })
-                else Spacer(Modifier.align(Alignment.CenterStart)
-                    .width(minOf(maxWidth, titleWidth * 1.42f)).fillMaxHeight().featuredTitleFade(paper))
-            }
-            Box(Modifier.fillMaxSize().padding(top = navigationInset)) {
-                Column(Modifier.align(Alignment.BottomStart).width(titleWidth).graphicsLayer {
-                    if (motion) {
-                        val distance = offset()
-                        translationX = distance * (if (roomy) 16.dp else 9.dp).toPx()
-                        alpha = if (solidCaption) 1f else 1f - .12f * abs(distance)
-                    }
-                }.padding(start = if (largeTitle) 34.dp else 20.dp, end = 10.dp,
-                        top = 8.dp, bottom = if (roomy) 24.dp else 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (roomy) 8.dp else 4.dp)) {
-                    Text(entry.title, Modifier.clearAndSetSemantics { }, color = colors.onSurface,
-                        style = animeWorkTitleStyle(large = true).copy(
-                            fontSize = if (largeTitle) 41.sp else 30.sp,
-                            lineHeight = if (largeTitle) 48.sp else 36.sp),
-                        maxLines = if (roomy) 2 else 1, overflow = TextOverflow.Ellipsis)
-                    if (entry.caption.isNotBlank() || primaryScore != null) Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (entry.caption.isNotBlank()) Text(entry.caption,
-                            Modifier.weight(1f, fill = false).clearAndSetSemantics { },
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (primaryScore != null) AnimeDiscoveryPrimaryScore(primaryScore, foreground = colors.onSurface,
-                            onScores = ({ onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores))) }).takeIf { scoresEnabled })
-                    }
-                    Row(Modifier.clearAndSetSemantics { }
-                        .background(colors.primary, RoundedCornerShape(50))
-                        .padding(horizontal = 13.dp, vertical = if (roomy) 7.dp else 4.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("查看详情", style = MaterialTheme.typography.labelLarge, color = colors.onPrimary, maxLines = 1)
-                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(15.dp), tint = colors.onPrimary)
-                    }
-                }
             }
             return@BoxWithConstraints
         }
@@ -865,14 +835,4 @@ private fun AnimeFeaturedCard(
             }
         }
     }
-}
-
-/** The far edge stays clear. Only the reading side of the artwork carries the title's ground. */
-private fun Modifier.featuredTitleFade(paper: State<Color>): Modifier = drawWithCache {
-    val color = paper.value
-    val rtl = layoutDirection == LayoutDirection.Rtl
-    val brush = Brush.horizontalGradient(0f to color, .46f to color.copy(alpha = .97f),
-        .72f to color.copy(alpha = .83f), 1f to color.copy(alpha = 0f),
-        startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
-    onDrawBehind { drawRect(brush) }
 }

@@ -116,6 +116,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -234,8 +235,7 @@ fun DiscoverScreen(
     val browseKey = browseContentKey(browse)
     val featuredIds = rememberFeaturedIds(browse, adultProfile)
     var stageSelection by rememberSaveable { mutableStateOf<String?>(null) }
-    var adultStageScope by rememberSaveable { mutableStateOf<String?>(null) }
-    var adultStageSelection by rememberSaveable { mutableStateOf<String?>(null) }
+    var adultStageSelections by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
     var actionsManga by remember { mutableStateOf<Manga?>(null) }
     var ratingsManga by remember { mutableStateOf<Manga?>(null) }
@@ -288,12 +288,13 @@ fun DiscoverScreen(
             // the outgoing ranking's last offset constrain the scroll viewport.
             DiscoveryPane(pane, positions, repository,
                 featuredIds = featuredIds,
-                stageSelection = if (adultProfile) adultStageSelection.takeIf { adultStageScope == paneKey } else stageSelection,
+                stageSelection = if (adultProfile) adultStageSelections.chunked(2)
+                    .firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1) else stageSelection,
                 onSelectFeatured = { id ->
                     if (selectedPane) {
                         if (adultProfile) {
-                            adultStageScope = paneKey
-                            adultStageSelection = id
+                            val retained = adultStageSelections.chunked(2).filterNot { it.firstOrNull() == paneKey }
+                            adultStageSelections = ArrayList(listOf(paneKey, id) + retained.take(11).flatten())
                         } else stageSelection = id
                     }
                 },
@@ -898,7 +899,7 @@ private fun rememberFeaturedIds(state: BrowseState, adultProfile: Boolean): List
     val day = today.year * 366 + today.dayOfYear
     val edition = "${browseContentKey(state)}:$day"
     val picks = remember(state.items, edition, savedEdition, savedIds) {
-        val available = state.items.mapTo(LinkedHashSet(), Manga::id)
+        val available = state.items.asSequence().filter { it.coverUrl.isNotBlank() }.map(Manga::id).toCollection(LinkedHashSet())
         val retained = if (edition == savedEdition) savedIds.filter { it in available } else emptyList()
         if (retained.size == 6) savedIds else {
             val candidates = available.toList()
@@ -947,6 +948,7 @@ private fun DiscoveryPane(
 ) {
     val paneKey = browseContentKey(state)
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
+    var sourceHeaderHeight by remember(paneKey) { mutableStateOf(0) }
     val retainedGrid = remember(paneKey) {
         val saved = positions.remove(paneKey) ?: LazyGridState()
         positions[paneKey] = saved
@@ -987,19 +989,6 @@ private fun DiscoveryPane(
         if (motion) spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness,
             visibilityThreshold = IntOffset(1, 1)) else snap()
     }
-    // Compute the editorial rotation only for the pane that actually renders a carousel.
-    val featured = when {
-        !recommended -> emptyList()
-        adultProfile -> remember(displayedBooks, aggregateAdult) {
-            if (aggregateAdult) displayedBooks.asSequence().filter { it.coverUrl.isNotBlank() }
-                .distinctBy(Manga::id).take(6).toList() else emptyList()
-        }
-        else -> remember(state.items, featuredIds) {
-            featuredIds.mapNotNull { id -> state.items.firstOrNull { it.id == id } }
-        }
-    }
-    val showFeatured = recommended && (!adultProfile || aggregateAdult) &&
-        (featured.isNotEmpty() || state.loading)
     val mixedSources = when {
         !adultProfile -> false
         booksBySource.isNotEmpty() -> booksBySource.size > 1
@@ -1048,13 +1037,33 @@ private fun DiscoveryPane(
     }
     val inset = sidePadding + ((maxWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
     val supportsArtworkStage = platformKind == PlatformKind.ANDROID || desktop
+    val wideStage = supportsArtworkStage && maxWidth >= 540.dp && maxWidth > maxHeight * 1.12f
+    val scopedGallery = adultProfile && (aggregateAdult || wideStage)
+    val featured = remember(recommended, scopedGallery, adultProfile, displayedBooks, featuredIds, stageSelection) {
+        when {
+            !recommended -> emptyList()
+            scopedGallery -> {
+                val candidates = displayedBooks.asSequence().filter { it.coverUrl.isNotBlank() }.distinctBy(Manga::id)
+                val picks = candidates.take(6).toList()
+                // A slow source can insert entries into the combined feed. Keep the selected jacket
+                // visible as long as it still belongs to this exact source/feed query.
+                val selected = if (picks.none { it.id == stageSelection }) candidates.firstOrNull { it.id == stageSelection }
+                    else null
+                if (selected != null) picks.take(5) + selected else picks
+            }
+            adultProfile -> emptyList()
+            else -> featuredIds.mapNotNull { id -> displayedBooks.firstOrNull { it.id == id && it.coverUrl.isNotBlank() } }
+        }
+    }
+    val showFeatured = recommended && (!adultProfile || scopedGallery) && (featured.isNotEmpty() || state.loading)
     val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
-    // Only the combined adult feed already has an editorial selection. Reuse it
-    // in its current section; a single-source feed or loading snapshot is not a gallery.
-    val embeddedArtworkStage = supportsArtworkStage && adultProfile && aggregateAdult &&
-        showFeatured && featured.isNotEmpty()
+    val embeddedArtworkStage = supportsArtworkStage && scopedGallery && showFeatured
     val stageWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
     val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
+    SideEffect {
+        if ((artworkStage || embeddedArtworkStage) && active && stageSelection == null && selectedFeature != null)
+            onSelectFeatured(selectedFeature.id)
+    }
     if (!desktop && !adultProfile && prepareNextPage != null)
         PrepareDiscoveryPage(state, grid, active && !layoutPresent, prepareNextPage)
     val bookTail = if (desktop && !adultProfile) remember(state.items) { browsePageTail(state.items, Manga::id) }
@@ -1183,6 +1192,7 @@ private fun DiscoveryPane(
                 active = active && !layoutPresent, visible = heroVisible,
                 onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null,
                 desktopActions = desktopActions, embedded = true, showSource = true,
+                surroundingChrome = topPadding + with(LocalDensity.current) { sourceHeaderHeight.toDp() } + 6.dp,
             )
         } else if (showFeatured) FeaturedCarousel(featured, repository,
             active && heroVisible && canAutoAdvance && !layoutPresent,
@@ -1206,7 +1216,9 @@ private fun DiscoveryPane(
             .motionInputGate(active),
     ) {
         if (sourceHeader != null) item(span = { GridItemSpan(maxLineSpan) }, key = "source-controls",
-            contentType = "source-controls") { sourceHeader() }
+            contentType = "source-controls") {
+            Box(Modifier.onSizeChanged { sourceHeaderHeight = it.height }) { sourceHeader() }
+        }
         if (showFeatured && !adultProfile) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "hero", contentType = "featured") {
                 if (artworkStage) {

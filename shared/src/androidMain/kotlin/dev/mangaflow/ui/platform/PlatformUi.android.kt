@@ -9,6 +9,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -36,6 +37,8 @@ import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import dev.mangaflow.account.CopyWebsiteLogin
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.LocalMangaWindow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -143,9 +146,10 @@ actual fun imagePixelAt(image: Image, x: Int, y: Int): Int? = runCatching {
 }.getOrNull()
 
 @Composable
-internal actual fun AppOrientation(readingManga: Boolean) {
-    val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return
-    val phoneWidth = LocalConfiguration.current.smallestScreenWidthDp in 1 until 600
+internal actual fun AppOrientation(readingManga: Boolean): Boolean {
+    val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return true
+    val configuration = LocalConfiguration.current
+    val phoneWidth = configuration.smallestScreenWidthDp in 1 until 600
     val orientation = if (readingManga && phoneWidth) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     val windowed = remember(activity) { mutableStateOf(activity.isInMultiWindowMode) }
@@ -161,6 +165,20 @@ internal actual fun AppOrientation(readingManga: Boolean) {
             activity.requestedOrientation = orientation
         }
     }
+
+    val awaitingPortrait = readingManga && phoneWidth && !windowed.value && !activity.isInMultiWindowMode &&
+        (configuration.orientation != Configuration.ORIENTATION_PORTRAIT ||
+            LocalMangaWindow.current.let { it.width > it.height })
+    val readerReady = remember(activity, readingManga) { mutableStateOf(!awaitingPortrait) }
+    LaunchedEffect(activity, readingManga, awaitingPortrait) {
+        if (!readerReady.value) {
+            // Restore saved page pixels in the final viewport. Allow an OEM that ignores
+            // the orientation request to open the chapter after a short bounded wait.
+            if (awaitingPortrait) delay(700L)
+            readerReady.value = true
+        }
+    }
+    return readerReady.value || !awaitingPortrait
 }
 
 @Composable

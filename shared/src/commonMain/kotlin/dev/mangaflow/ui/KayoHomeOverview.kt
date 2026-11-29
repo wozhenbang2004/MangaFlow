@@ -51,7 +51,7 @@ import dev.mangaflow.ui.platform.localToday
 private val HomeOverviewInk = Color(0xFFF9F7F4)
 private val HomeOverviewQuiet = Color(0xFFC5CAD4)
 private val HomeDock = Color(0xFF191D25)
-private val HomeModuleOrder = listOf(KayoHomeModule.MANGA, KayoHomeModule.ADULT, KayoHomeModule.NOVEL,
+internal val KayoHomeModuleOrder = listOf(KayoHomeModule.MANGA, KayoHomeModule.ADULT, KayoHomeModule.NOVEL,
     KayoHomeModule.ANIME, KayoHomeModule.GALGAME)
 
 /** A single navigation row; no second feed or vertical scroll surface. */
@@ -81,26 +81,26 @@ internal fun KayoHomeOverview(
         val widths = if (overArtwork) {
             val measure = rememberTextMeasurer()
             val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
-            HomeModuleOrder.map { module ->
+            KayoHomeModuleOrder.map { module ->
                 val textWidth = measure.measure(module.title, style, maxLines = 1).size.width
                 maxOf(48.dp, with(density) { textWidth.toDp() } + 22.dp)
             }
         } else {
             val minWidth = 62.dp * fontScale
             val maxCellWidth = if (showActivity) 230.dp else 146.dp
-            val available = maxWidth / HomeModuleOrder.size
+            val available = maxWidth / KayoHomeModuleOrder.size
             val width = if (available < minWidth) minWidth else available.coerceAtMost(maxCellWidth)
-            List(HomeModuleOrder.size) { width }
+            List(KayoHomeModuleOrder.size) { width }
         }
         val totalWidth = widths.fold(0.dp) { total, width -> total + width }
-        val gapCount = HomeModuleOrder.lastIndex
+        val gapCount = KayoHomeModuleOrder.lastIndex
         val gap = if (overArtwork) ((maxWidth - totalWidth) / gapCount).coerceIn(4.dp, 8.dp) else 0.dp
         val scrollState = rememberScrollState()
         val row = if (totalWidth + gap * gapCount > maxWidth) Modifier.fillMaxWidth().horizontalScroll(scrollState)
             else Modifier
         Row(row, horizontalArrangement = Arrangement.spacedBy(gap, Alignment.Start),
             verticalAlignment = Alignment.CenterVertically) {
-            HomeModuleOrder.forEachIndexed { index, module ->
+            KayoHomeModuleOrder.forEachIndexed { index, module ->
                 key(module) {
                     val item = latest[module]
                     val time = item?.let { point -> remember(point.updatedAt) { kayoOverviewTime(point.updatedAt) } }
@@ -130,7 +130,8 @@ private fun KayoHomeModuleCell(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val hitArea = Modifier.width(width).heightIn(min = 48.dp).then(kayoHomeFocusTarget("module:${module.name}"))
+    val hitArea = Modifier.width(width).heightIn(min = 48.dp)
+        .then(kayoHomeFocusTarget("module:${module.name}", active, onClick))
         .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "打开${module.title}", onClick = onClick)
         .semantics {

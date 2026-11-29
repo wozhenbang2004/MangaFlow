@@ -163,6 +163,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -194,6 +195,7 @@ import dev.mangaflow.ReadingSession
 import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.reader.ReaderScreen
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -559,9 +561,10 @@ private fun Modifier.drawerTapInput(
     return onGloballyPositioned { coordinates = it }.pointerInput(targets) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            if (down.isConsumed || (down.type != PointerType.Touch && down.type != PointerType.Stylus))
-                return@awaitEachGesture
-            val catchRow = latestCanSelect() && latestCatchAnimatingTap()
+            val touch = down.type == PointerType.Touch || down.type == PointerType.Stylus
+            val primaryMouse = down.type == PointerType.Mouse && currentEvent.buttons.isPrimaryPressed
+            if (down.isConsumed || (!touch && !primaryMouse)) return@awaitEachGesture
+            val catchRow = touch && latestCanSelect() && latestCatchAnimatingTap()
             val catchScrim = latestCatchScrimTap()
             if (!catchRow && !catchScrim) return@awaitEachGesture
             val layout = coordinates?.takeIf { it.isAttached } ?: return@awaitEachGesture
@@ -1175,14 +1178,19 @@ private fun MangaFlowContent(
     }
     val frame: Frame = reading?.let { Frame.Reader(it, profileKey) } ?: detailFrame ?:
         if (copyExploreOpen && !restrictedMode) Frame.CopyExplore else Frame.Root(section, profileKey)
-    AppOrientation(readingManga = frame is Frame.Reader)
+    val readerOrientationReady = AppOrientation(readingManga = frame is Frame.Reader)
     LaunchedEffect(frame.key) {
         if (desktopFindOwner != frame.key) desktopFindOwner = null
     }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val landscapeWindow by remember(window) { derivedStateOf {
+        val viewport = window.value
+        viewport.width > viewport.height * 1.10f
+    } }
     val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
-    val desktopNavigationVisible = desktop && reading == null && canDock && section != Section.GALGAME &&
+    val desktopNavigationVisible = desktop && reading == null && canDock &&
+        section != Section.HOME && section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
     val desktopRoot = desktopNavigationVisible && frame is Frame.Root
@@ -1379,9 +1387,11 @@ private fun MangaFlowContent(
         repository = model.repository,
         starters = model.starterSources,
     )
-    sourceDetailsId?.let { id -> sourceEntries.firstOrNull {
+    val sourceDetailsEntry = sourceDetailsId?.let { id -> sourceEntries.firstOrNull {
         it.source.id == id && it.adult == restrictedMode && it.isInstalled && !it.removed
-    }?.let { entry ->
+    } }
+    sourceDetailsEntry?.let { entry ->
+        val id = entry.source.id
         SourceCapabilityDetailsSheet(entry.source, model.repository, model.sourcePlugins, drawerBackdrop,
             manga = sourceDetailsManga?.takeIf { it.sourceId == id },
             onDismiss = {
@@ -1401,7 +1411,7 @@ private fun MangaFlowContent(
                 }
             },
             onSourceChanged = { profileSourceChanged(id) }, initiallyShowLogin = sourceDetailsLogin)
-    } }
+    }
     val openDesktopSearch: () -> Unit = {
         desktopTrail?.cancelReplay()
         if (galMode) {
@@ -1524,13 +1534,16 @@ private fun MangaFlowContent(
     val forwardSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     CompositionLocalProvider(
         LocalMangaMetrics provides displayedMetrics,
-        LocalWallpaperActive provides (frame is Frame.Root && hasWallpaper && !(section == Section.ANIME && animeImmersive)),
+        LocalWallpaperActive provides (frame is Frame.Root && section != Section.HOME && hasWallpaper &&
+            !(section == Section.ANIME && animeImmersive)),
+        LocalMotionKeyboardFocus provides (platformKind == PlatformKind.ANDROID && landscapeWindow &&
+            frame !is Frame.Reader && !animeImmersive),
     ) {
     var settingsFindRequest by remember(section, frame.key) { mutableIntStateOf(0) }
-    val desktopShortcutsActive = desktop && !drawerVisible && !rootHandoff && sourceManagement == null &&
-        sourceResumeChoice == null && authorWorks == null && !recentReadingOpen && !tagSearchVisible &&
-        !experienceOpen && !profileSourcesOpen && !sourceSettingsOpen && sourceDetailsId == null && !copySyncOpen &&
-        !lanReadingSyncOpen && !mangaTrackingOpen && !adultProgressOpen
+    val shellOverlayOpen = sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
+        recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
+        sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
+    val desktopShortcutsActive = desktop && !drawerVisible && !rootHandoff && !shellOverlayOpen
     val previousSection = desktopTrail?.target(-1)
     val nextSection = desktopTrail?.target(1)
     val animeOwnsBack = section == Section.ANIME && (animeNestedBack || animeImmersive)
@@ -1658,8 +1671,7 @@ private fun MangaFlowContent(
             }
         },
     ) {
-    val landscapeBrowseOwnsSwipes = platformKind == PlatformKind.ANDROID &&
-        window.value.width > window.value.height * 1.10f &&
+    val landscapeBrowseOwnsSwipes = landscapeWindow &&
         (section == Section.HOME || section == Section.DISCOVER)
     val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
         section != Section.ANIME && section != Section.GALGAME && !landscapeBrowseOwnsSwipes
@@ -1883,64 +1895,73 @@ private fun MangaFlowContent(
                             onToggleFavorite = model::toggleFavorite,
                         )
                     }
-                    is Frame.Reader -> ReaderScreen(
-                        manga = current.session.manga, chapters = current.session.chapters,
-                        adultProfile = current.session.manga.sourceId in privateSourceIds,
-                        adultSourceIds = privateSourceIds,
-                        initialChapterId = current.session.chapterId,
-                        initialCollection = current.session.collection,
-                        startAtBeginning = current.session.startAtBeginning,
-                        initialPageIndex = current.session.initialPageIndex,
-                        sourceResumePolicy = sourceResumePolicy,
-                        onSourceResumePolicy = model::setSourceResumePolicy,
-                        repository = model.repository, libraryStore = model.library, downloadStore = model.downloads,
-                        communityRepository = model.community,
-                        reviewRepository = model.reviews,
-                        onBack = model::returnToMangaDetail, onRequestNotificationPermission = onRequestNotifications,
-                        onChapterVisible = model::onChapterVisible,
-                        onReadingProgress = model::onMangaReadingProgress,
-                        onNearChapterEnd = model::prefetchNextChapter,
-                        chaptersLoading = current.session.chaptersLoading,
-                        chaptersError = current.session.chaptersError,
-                        onRetryChapters = model::retryReadingChapters,
-                        active = current.key == frame.key && sourceManagement == null && sourceResumeChoice == null,
-                        onReadVariant = model::readReaderChapterVariant,
-                        onQuickReadVariant = model::quickReadReaderChapterVariant,
-                        onVerifiedSourceSwitch = { chapter, variant, index, fingerprint ->
-                            if (model.reading.value === current.session)
-                                model.verifiedReadReaderChapterVariant(chapter, variant, index, fingerprint)
-                        },
-                        onRescueSourceStandbys = { chapter, enabled ->
-                            if (model.reading.value === current.session) model.rescueReaderSourceStandbys(chapter, enabled)
-                        },
-                        canUndoSourceSwitch = sourceSwitchUndoAvailable,
-                        onUndoSourceSwitch = model::undoReaderSourceSwitch,
-                        sourceStandbys = sourceStandbys,
-                        standbyAvailability = standbyAvailability,
-                        nextChapterPreparation = nextChapterPreparation,
-                        onRetryStandby = { chapter, variantId ->
-                            if (model.reading.value === current.session)
-                                model.retryReaderSourceStandby(current.session.manga, chapter, variantId)
-                        },
-                        onWarmSourceStandbys = { chapter, index, count, direction ->
-                            if (model.reading.value === current.session)
-                                model.warmReaderSourceStandbys(current.session.manga, chapter, index, count, direction)
-                        },
-                        onPrefetchPageFailed = { chapter, page ->
-                            if (model.reading.value === current.session)
-                                model.onPrefetchPageFailed(current.session.manga, chapter, page)
-                        },
-                        onCancelSourceStandbys = {
-                            if (model.reading.value === current.session) model.cancelReaderSourceStandbys()
-                        },
-                        sourceSwitchName = sourceOperation.targetSource,
-                        desktopFindRequest = desktopFindRequest.takeIf { desktopFindOwner == current.key } ?: 0,
-                        onDesktopFindHandled = { finishDesktopFind(current.key, it) },
-                        onSetPreferredSource = model::preferBodySource,
-                        onClearChapterSource = model::clearChapterSource,
-                        onCancelSourceSelection = model::cancelSourceSelection,
-                        sourceLoading = sourceOperation.loading, sourceError = sourceOperation.error,
-                    )
+                    is Frame.Reader -> {
+                        var mounted by remember(current.key) { mutableStateOf(false) }
+                        if (mounted || current.key == frame.key && readerOrientationReady) {
+                            SideEffect { if (!mounted) mounted = true }
+                            ReaderScreen(
+                                manga = current.session.manga, chapters = current.session.chapters,
+                                adultProfile = current.session.manga.sourceId in privateSourceIds,
+                                adultSourceIds = privateSourceIds,
+                                initialChapterId = current.session.chapterId,
+                                initialCollection = current.session.collection,
+                                startAtBeginning = current.session.startAtBeginning,
+                                initialPageIndex = current.session.initialPageIndex,
+                                sourceResumePolicy = sourceResumePolicy,
+                                onSourceResumePolicy = model::setSourceResumePolicy,
+                                repository = model.repository, libraryStore = model.library, downloadStore = model.downloads,
+                                communityRepository = model.community,
+                                reviewRepository = model.reviews,
+                                onBack = model::returnToMangaDetail, onRequestNotificationPermission = onRequestNotifications,
+                                onChapterVisible = model::onChapterVisible,
+                                onReadingProgress = model::onMangaReadingProgress,
+                                onNearChapterEnd = model::prefetchNextChapter,
+                                chaptersLoading = current.session.chaptersLoading,
+                                chaptersError = current.session.chaptersError,
+                                onRetryChapters = model::retryReadingChapters,
+                                active = current.key == frame.key && sourceManagement == null && sourceResumeChoice == null,
+                                onReadVariant = model::readReaderChapterVariant,
+                                onQuickReadVariant = model::quickReadReaderChapterVariant,
+                                onVerifiedSourceSwitch = { chapter, variant, index, fingerprint ->
+                                    if (model.reading.value === current.session)
+                                        model.verifiedReadReaderChapterVariant(chapter, variant, index, fingerprint)
+                                },
+                                onRescueSourceStandbys = { chapter, enabled ->
+                                    if (model.reading.value === current.session) model.rescueReaderSourceStandbys(chapter, enabled)
+                                },
+                                canUndoSourceSwitch = sourceSwitchUndoAvailable,
+                                onUndoSourceSwitch = model::undoReaderSourceSwitch,
+                                sourceStandbys = sourceStandbys,
+                                standbyAvailability = standbyAvailability,
+                                nextChapterPreparation = nextChapterPreparation,
+                                onRetryStandby = { chapter, variantId ->
+                                    if (model.reading.value === current.session)
+                                        model.retryReaderSourceStandby(current.session.manga, chapter, variantId)
+                                },
+                                onWarmSourceStandbys = { chapter, index, count, direction ->
+                                    if (model.reading.value === current.session)
+                                        model.warmReaderSourceStandbys(current.session.manga, chapter, index, count, direction)
+                                },
+                                onPrefetchPageFailed = { chapter, page ->
+                                    if (model.reading.value === current.session)
+                                        model.onPrefetchPageFailed(current.session.manga, chapter, page)
+                                },
+                                onCancelSourceStandbys = {
+                                    if (model.reading.value === current.session) model.cancelReaderSourceStandbys()
+                                },
+                                sourceSwitchName = sourceOperation.targetSource,
+                                desktopFindRequest = desktopFindRequest.takeIf { desktopFindOwner == current.key } ?: 0,
+                                onDesktopFindHandled = { finishDesktopFind(current.key, it) },
+                                onSetPreferredSource = model::preferBodySource,
+                                onClearChapterSource = model::clearChapterSource,
+                                onCancelSourceSelection = model::cancelSourceSelection,
+                                sourceLoading = sourceOperation.loading, sourceError = sourceOperation.error,
+                            )
+                        } else Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                            contentAlignment = Alignment.Center) {
+                            QuietLoading("正在打开漫画")
+                        }
+                    }
                     is Frame.Detail -> savedState.SaveableStateProvider(current.key) {
                         if (current.state.rankedWork != null) {
                             RankedWorkDetailScreen(current.state, repository = model.repository, onBack = model::closeDetail,
@@ -2141,7 +2162,8 @@ private fun MangaFlowContent(
                         // sources and headers sample it without owning the player lifecycle.
                         if (!desktopRoot) Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop, zIndex = -1f)
                             .background(MaterialTheme.colorScheme.background)) {
-                            if (!playerOwnsScreen && hasWallpaper && current.section != Section.GALGAME) {
+                            if (!playerOwnsScreen && hasWallpaper &&
+                                current.section != Section.HOME && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
                             }
@@ -2217,6 +2239,7 @@ private fun MangaFlowContent(
                                 savedState.SaveableStateProvider(current.key) {
                                 when (current.section) {
                                     Section.HOME -> {
+                                        val homeActive = rootActive && !shellOverlayOpen && libraryOpening == null
                                         val scopedHomeState by scopedBrowse.state.collectAsStateWithLifecycle()
                                         val homeRecords = kayoHomeRecords(galContext, galLibrary.value, model, history,
                                             historyReady, privateSourceIds, discoveryBackground, scopedBrowse.browseBackground(scopedHomeState))
@@ -2226,9 +2249,9 @@ private fun MangaFlowContent(
                                                 .distinctBy { it.module to it.targetId }
                                         }
                                         KayoHomeScreen(items = homeWorks, loading = homeRecords.loading, mangaRepository = model.repository,
-                                            active = rootActive, returnRequest = homeReturnRequest,
-                                            onOpen = { item -> if (rootActive) openHomeModule(item.module, item) },
-                                            modifier = Modifier.fillMaxSize().motionInputGate(rootActive),
+                                            active = homeActive, returnRequest = homeReturnRequest,
+                                            onOpen = { item -> if (homeActive) openHomeModule(item.module, item) },
+                                            modifier = Modifier.fillMaxSize().motionInputGate(homeActive),
                                             artworkRequest = { item ->
                                                 remember(galContext, item.key, item.artworkUrl, item.artworkSource) {
                                                     val art = item.artworkUrl
@@ -2246,10 +2269,10 @@ private fun MangaFlowContent(
                                                 }
                                             },
                                             moduleBar = { overArtwork, selectedModule ->
-                                                KayoHomeOverview(homeRecords.recent, active = rootActive, loading = homeRecords.loading,
+                                                KayoHomeOverview(homeRecords.recent, active = homeActive, loading = homeRecords.loading,
                                                     unavailable = homeRecords.unavailable,
                                                     overArtwork = overArtwork, selectedModule = selectedModule,
-                                                    onOpenModule = { module -> if (rootActive) openHomeModule(module) })
+                                                    onOpenModule = { module -> if (homeActive) openHomeModule(module) })
                                             },
                                             navigation = if (desktopNavigationVisible) null else navigation)
                                     }

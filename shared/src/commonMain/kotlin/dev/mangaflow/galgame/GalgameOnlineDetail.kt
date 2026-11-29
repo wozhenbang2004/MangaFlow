@@ -1,14 +1,19 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -18,12 +23,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -90,28 +99,36 @@ internal fun GalOnlinePanel(
     val relatedEditions = prelinked.filter { origin -> game.sameGalWork(origin) ||
         (chosen.stageId == initial.stageId && origin.stageId != initial.stageId) }
 
-    GalPanel(initial.title, onDismiss) {
+    val sources by rememberUpdatedState<@Composable () -> Unit> {
         GalSourceChoices(anchor, game, prelinked, enabledSources) { choice = it.takeUnless { row -> row.stageId == anchor.stageId } }
         if (game.title != initial.title) Text(game.title, style = MaterialTheme.typography.titleMedium)
-        GalWorkInformation(game)
+    }
+    val summary by rememberUpdatedState<@Composable () -> Unit> {
         if (detailError) MotionTextButton(onClick = { detailAttempt++ }) { Text("作品资料暂不可用 · 重试") }
+        GalWorkInformation(game)
+    }
+    val sourceActions by rememberUpdatedState<@Composable () -> Unit> {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!game.browserPlayable) MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
+            if (stored == null) MotionTextButton(onClick = { onSave(game) }, enabled = canSave) { Text("加入游戏库") }
+            else MotionTextButton(onClick = { onEdit(stored) }, enabled = canSave) { Text("编辑库记录") }
+        }
+    }
+    val playAndDownloads by rememberUpdatedState<@Composable () -> Unit> {
         val installed = (listOfNotNull(stored) + relatedEditions.mapNotNull(library::onlineEntry))
             .distinctBy(GalGame::id).filter { !it.hidden && it.hasGalLaunchTarget() }
         for (version in installed) {
             if (galGameReadyToOpen(version)) MotionButton(onClick = { onPlayInstalled(version) }) { Text("启动 · ${version.title}") }
         }
+        if (game.browserPlayable) MotionButton(onClick = { onOpen(game) }) { Text("网页版游玩") }
         key(game.stageId) {
             GalVersionList(game, library, canSave, onDownload = { onDownload(game, it) },
                 onPrepare = { downloadKey, password -> onPrepare(game, downloadKey, password) },
                 onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
                 onPlay = onPlayInstalled, onBind = { onBind(game) })
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (game.browserPlayable) MotionButton(onClick = { onOpen(game) }) { Text("网页版游玩") }
-            else MotionTextButton(onClick = { onOpen(game) }) { Text("打开${game.source.title}作品页") }
-            if (stored == null) MotionTextButton(onClick = { onSave(game) }, enabled = canSave) { Text("加入游戏库") }
-            else MotionTextButton(onClick = { onEdit(stored) }, enabled = canSave) { Text("编辑库记录") }
-        }
+    }
+    val utilities by rememberUpdatedState<@Composable () -> Unit> {
         GalPatchControls(game.title, game.vndbId, game.aliases, game.bangumiId,
             game.pageUrl.takeIf { game.source == GalSource.TWO_D_FAN })
         val guide = game.takeIf { it.source == GalSource.KUNGAL }
@@ -120,6 +137,49 @@ internal fun GalOnlinePanel(
         if (stored != null) {
             GalLibraryRecordControls(stored, library, canSave)
             GalTrackingControls(stored, library, canSave)
+        }
+    }
+    // Keep provider search, release content, and disclosed information attached when the panel reflows.
+    val placeSources = remember(initial.stageId) { movableContentOf { sources() } }
+    val placeSummary = remember(initial.stageId) { movableContentOf { summary() } }
+    val placeSourceActions = remember(initial.stageId) { movableContentOf { sourceActions() } }
+    val placePlayAndDownloads = remember(initial.stageId) { movableContentOf { playAndDownloads() } }
+    val placeUtilities = remember(initial.stageId) { movableContentOf { utilities() } }
+    val overviewScroll = key(initial.stageId) { rememberScrollState() }
+    val versionsScroll = key(game.stageId) { rememberScrollState() }
+    val compactScroll = key(initial.stageId) { rememberScrollState() }
+
+    GalPanel(initial.title, onDismiss, maximumWidth = 900.dp, scrollContent = false) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val split = maxWidth >= 540.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val artHeight = (maxHeight * .47f).coerceIn(76.dp, 208.dp)
+            if (split) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                    Column(Modifier.weight(.42f).verticalScroll(overviewScroll),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        placeSources()
+                        placeSourceActions()
+                        val art = game.cover?.takeUnless(String::isBlank) ?: game.artwork?.takeUnless(String::isBlank)
+                        if (art != null) AsyncImage(model = art, contentDescription = null, contentScale = ContentScale.Fit,
+                            alignment = Alignment.CenterStart, modifier = Modifier.fillMaxWidth().height(artHeight))
+                        placeSummary()
+                    }
+                    Column(Modifier.weight(.58f).verticalScroll(versionsScroll),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        placePlayAndDownloads()
+                        placeUtilities()
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth().verticalScroll(compactScroll),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    placeSources()
+                    placePlayAndDownloads()
+                    placeSourceActions()
+                    placeSummary()
+                    placeUtilities()
+                }
+            }
         }
     }
 }

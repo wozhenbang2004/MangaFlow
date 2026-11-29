@@ -557,8 +557,9 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
         val readableWidth = gridWidth - inset * 2
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val viewportHeight = maxHeight
-        val wideFeature = featured.isNotEmpty() && readableWidth >= 600.dp * fontScale &&
-            viewportHeight - contentTopPadding >= 190.dp * fontScale
+        val showcaseHeight = (viewportHeight - contentTopPadding - contentBottomPadding).coerceAtLeast(1.dp)
+        val wideFeature = featured.isNotEmpty() && readableWidth >= 500.dp &&
+            readableWidth >= showcaseHeight * 1.16f && showcaseHeight >= 112.dp + 36.dp * fontScale
         val trailingKeys = remember(works, columns) { works.takeLast(columns * 2).map { it.key }.toSet() }
         AnimeBrowsePagination(key = key to feed?.query, refreshKey = feed?.fetchedAt,
             itemCount = feed?.items?.size ?: 0, enabled = active && pagingAvailable,

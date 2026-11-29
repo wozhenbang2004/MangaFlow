@@ -46,7 +46,7 @@ expect fun ImageRequest.Builder.softwareBitmap(): ImageRequest.Builder
 /** Reads only the requested pixel; it never creates a second full-size bitmap. */
 expect fun imagePixelAt(image: Image, x: Int, y: Int): Int?
 @Composable
-internal expect fun AppOrientation(readingManga: Boolean)
+internal expect fun AppOrientation(readingManga: Boolean): Boolean
 @Composable
 expect fun SystemBarAppearance(lightStatus: Boolean, lightNavigation: Boolean, active: Boolean = true)
 @Composable

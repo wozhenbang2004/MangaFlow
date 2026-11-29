@@ -94,6 +94,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -105,6 +106,7 @@ import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -127,6 +129,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 internal val LocalTabVisibilityScope = staticCompositionLocalOf<AnimatedVisibilityScope?> { null }
+internal val LocalMotionKeyboardFocus = staticCompositionLocalOf { false }
 
 @Composable
 fun MangaMotionProvider(content: @Composable () -> Unit) {
@@ -227,6 +230,9 @@ private fun Modifier.motionPressFeedback(
     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
     val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
         (showKeyboardFocus || accessibility?.increaseContrast == true || accessibility?.touchExploration == true)
+    val keyboardFocused = !desktop && feedbackEnabled && showKeyboardFocus && LocalMotionKeyboardFocus.current &&
+        LocalInputModeManager.current.inputMode == InputMode.Keyboard && LocalWindowInfo.current.isWindowFocused &&
+        interaction.collectIsFocusedAsState().value
     val feedbackColor = MaterialTheme.colorScheme.onSurface
     var down by remember(interaction) { mutableStateOf(false) }
     var directPress by remember(interaction) { mutableStateOf(false) }
@@ -375,6 +381,23 @@ private fun Modifier.motionPressFeedback(
             else if (pressed) 1f else 0f
         drawContactLight(contactBrush, contact, 42.dp, amount, motion)
     } else Modifier
+    val keyboardOutline = if (keyboardFocused) {
+        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+        Modifier.drawWithContent {
+            drawContent()
+            val edge = (if (highContrast) 2.dp else 1.5.dp).toPx()
+            val silhouette = edge + 2.dp.toPx()
+            val bounds = Size(size.width - silhouette, size.height - silhouette)
+            if (bounds.width > 0f && bounds.height > 0f) {
+                val centerInset = Offset(silhouette / 2f, silhouette / 2f)
+                val corners = CornerRadius(minOf((if (icon) 14.dp else 12.dp).toPx(), bounds.minDimension / 2f))
+                drawRoundRect(Color.Black.copy(alpha = .74f), topLeft = centerInset, size = bounds,
+                    cornerRadius = corners, style = Stroke(silhouette))
+                drawRoundRect(Color.White.copy(alpha = .96f), topLeft = centerInset, size = bounds,
+                    cornerRadius = corners, style = Stroke(edge))
+            }
+        }
+    } else Modifier
     val cursor = if (desktop && enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier
     return then(input).then(cursor).then(desktopFeedback).graphicsLayer {
         val extent = maxOf(size.width, size.height).coerceAtLeast(1f)
@@ -385,7 +408,7 @@ private fun Modifier.motionPressFeedback(
         scaleX = scale
         scaleY = scale
         alpha = if (icon && !desktop && !motion && pressed) .72f else 1f
-    }.then(iconContact).then(touchSurface)
+    }.then(iconContact).then(touchSurface).then(keyboardOutline)
 }
 
 /** beUI PresenceGate: outgoing visuals do not expose controls or handle new input. */

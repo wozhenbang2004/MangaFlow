@@ -300,7 +300,7 @@ internal fun AnimePlayerPane(
     val requiredControls = essentialControls || !desktop && (!playback.playWhenReady || state.notice != null)
     val chromeHasFocus = headerFocused || transportFocused || centerFocused || readingsFocused
     val latestChromeFocus by rememberUpdatedState(chromeHasFocus)
-    val focusKeepsControls = !desktop && chromeHasFocus
+    val focusKeepsControls = chromeHasFocus && (!desktop || LocalDesktopKeyboardFocus.current?.value == true)
     val forceControls = requiredControls || chromeContacts > 0 || focusKeepsControls || readingsHeld || effectsHeld
     val latestForceControls by rememberUpdatedState(forceControls)
     val showChrome = !playback.inPictureInPicture && !panelPresent && !(obscured && headerOverVideo) && (!locked || touchExploration) &&
@@ -592,23 +592,29 @@ internal fun AnimePlayerPane(
             }
             .onPreviewKeyEvent { event ->
                 val ownsDesktopKeys = desktopMouseActivity && (browseVisit == null || videoWorkspaceFocused || chromeHasFocus)
-                val transportKey = ownsDesktopKeys && canControl && !event.isCtrlPressed && !event.isAltPressed &&
-                    !event.isMetaPressed && !event.isShiftPressed
+                val transportKey = videoWorkspaceFocused && (if (desktop) ownsDesktopKeys else hoverEnabled) &&
+                    canControl && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isShiftPressed
                 if (transportKey) when (event.key) {
                     Key.Spacebar -> {
                         if (event.type == KeyEventType.KeyUp) toggle(showCue = true)
                         return@onPreviewKeyEvent true
                     }
                     Key.DirectionLeft, Key.DirectionRight -> {
-                        if (playback.hasTimeline) return@onPreviewKeyEvent stepDesktopArrow(event, seekArrow = true)
+                        if (playback.hasTimeline) {
+                            if (desktop) return@onPreviewKeyEvent stepDesktopArrow(event, seekArrow = true)
+                            if (event.type == KeyEventType.KeyUp)
+                                seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L)
+                            return@onPreviewKeyEvent true
+                        }
                     }
                 }
                 if (ownsDesktopKeys && !touchExploration && !event.isCtrlPressed &&
                     !event.isAltPressed && !event.isMetaPressed && event.key == Key.H) {
                     if (event.type == KeyEventType.KeyUp) toggleDesktopControls()
                     true
-                } else if (hoverEnabled && (!desktop || ownsDesktopKeys) &&
-                    event.key == Key.Tab && event.type == KeyEventType.KeyDown) {
+                } else if (hoverEnabled && (!desktop || ownsDesktopKeys) && event.type == KeyEventType.KeyDown &&
+                    (event.key == Key.Tab || !desktop && videoWorkspaceFocused && !showChrome &&
+                        (event.key == Key.DirectionUp || event.key == Key.DirectionDown))) {
                     if (desktop && showChrome) interactionEpoch++
                     if (showChrome) false else {
                         focusChromeOnReveal = chromeFocus
@@ -629,10 +635,6 @@ internal fun AnimePlayerPane(
                 else if (event.type != KeyEventType.KeyUp) false
                 else if (locked) { if (event.key == Key.Escape) { locked = false; true } else false }
                 else when (event.key) {
-                    Key.Spacebar -> if (desktop) false else toggle(showCue = true)
-                    Key.DirectionLeft, Key.DirectionRight -> if (!desktop) {
-                        seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L); true
-                    } else false
                     Key.M -> {
                         if (desktop && changeVolume(null, showReceipt = true)) { interact(); true } else false
                     }
@@ -688,11 +690,11 @@ internal fun AnimePlayerPane(
                 else (maxWidth * .29f).coerceIn(234.dp, 340.dp)
             val videoWidth = if (fillVideo || !sideBySide) maxWidth else maxWidth - railWidth
             val inlineWatching = !browsing && !fillVideo && episodesVisible && (sideBySide || !desktop && room >= 380.dp)
-            LaunchedEffect(active, showChrome, focusChromeOnReveal, chromeMounted, panelPresent, obscured,
+            LaunchedEffect(active, showChrome, focusChromeOnReveal, chromeMounted, panelPresent, obscured, windowInfo.isWindowFocused,
                 playback.inPictureInPicture, inlineWatching, detail == null) {
                 val destination = focusChromeOnReveal ?: return@LaunchedEffect
                 if (!active || obscured || playback.inPictureInPicture) focusChromeOnReveal = null
-                else if (showChrome && chromeMounted && !panelPresent) {
+                else if (showChrome && chromeMounted && !panelPresent && windowInfo.isWindowFocused) {
                     withFrameNanos { }
                     val targetFocus = when {
                         destination == watchingFocus && (inlineWatching || detail == null) -> chromeFocus
@@ -700,7 +702,8 @@ internal fun AnimePlayerPane(
                             !showingCurrentPlayback || !canControl || showStage) -> chromeFocus
                         else -> destination
                     }
-                    targetFocus.requestFocus()
+                    if (!runCatching { targetFocus.requestFocus() }.getOrDefault(false))
+                        runCatching { focus.requestFocus() }
                     focusChromeOnReveal = null
                 }
             }

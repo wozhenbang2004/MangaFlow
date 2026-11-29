@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.text.KeyboardOptions
@@ -911,9 +912,11 @@ internal fun GalPanel(
     onDismiss: () -> Unit,
     dismissEnabled: Boolean = true,
     footer: (@Composable () -> Unit)? = null,
+    maximumWidth: Dp = 620.dp,
+    scrollContent: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    MotionDialog(visible = true, onDismissRequest = { if (dismissEnabled) onDismiss() }, maximumWidth = 620.dp,
+    MotionDialog(visible = true, onDismissRequest = { if (dismissEnabled) onDismiss() }, maximumWidth = maximumWidth,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
@@ -927,7 +930,8 @@ internal fun GalPanel(
                         Icon(Icons.Outlined.Close, contentDescription = "关闭")
                     }
                 }
-                Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                val scroll = if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(scroll),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
                 if (footer != null) footer()
             }

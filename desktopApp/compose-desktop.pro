@@ -38,3 +38,12 @@
 -dontwarn org.apache.pdfbox.pdmodel.encryption.PublicKeySecurityHandler
 -dontwarn org.apache.pdfbox.pdmodel.encryption.SecurityProvider
 -dontwarn org.apache.pdfbox.io.IOUtils
+
+# Galgame import uses Commons Compress for SevenZFile. Zip4j handles ZIP and
+# installed 7-Zip handles RAR. The unused Brotli, Zstandard and ASM-backed
+# Pack200 implementations still get analyzed because release keeps their classes.
+-dontwarn org.apache.commons.compress.compressors.brotli.BrotliCompressorInputStream
+-dontwarn org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream
+-dontwarn org.apache.commons.compress.compressors.zstandard.ZstdCompressorOutputStream
+-dontwarn org.apache.commons.compress.compressors.zstandard.ZstdConstants
+-dontwarn org.apache.commons.compress.harmony.pack200.**

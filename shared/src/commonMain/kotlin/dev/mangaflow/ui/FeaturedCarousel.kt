@@ -13,6 +13,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.hoverable
@@ -21,6 +22,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
@@ -28,6 +32,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -72,7 +77,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -98,6 +105,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.painter.Painter
@@ -135,6 +143,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.rememberAsyncImagePainter
+import coil3.decode.DataSource
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
@@ -702,7 +711,12 @@ private fun DesktopFeaturedPreview(
     }
 }
 
-internal data class FeaturedArtwork(val painter: Painter, val ready: Boolean)
+internal data class FeaturedArtwork(
+    val painter: Painter,
+    val ready: Boolean,
+    val hasPreview: Boolean = false,
+    val immediateArrival: Boolean = false,
+)
 
 @Composable
 internal fun rememberFeaturedArtwork(
@@ -710,17 +724,21 @@ internal fun rememberFeaturedArtwork(
     onColor: (Color) -> Unit, onReady: () -> Unit,
     sourceIdentity: MangaCoverIdentity? = null,
     animateDecode: Boolean = true,
+    paletteKey: String = manga.coverUrl,
 ): FeaturedArtwork {
     val context = LocalContext.current
     val motion = LocalMotionEnabled.current && animateDecode
     val identity = sourceIdentity ?: mangaCoverIdentity(manga, repository)
     var decoded by remember(manga.id, identity) { mutableStateOf<Image?>(null) }
+    var deliveredPainter by remember(manga.id, identity) { mutableStateOf<Painter?>(null) }
+    var previewShown by remember(manga.id, identity) { mutableStateOf(false) }
+    var immediateArrival by remember(manga.id, identity) { mutableStateOf(false) }
     val latestOnColor by rememberUpdatedState(onColor)
     val latestOnReady by rememberUpdatedState(onReady)
-    LaunchedEffect(manga.coverUrl, decoded) {
+    LaunchedEffect(paletteKey, decoded) {
         decoded?.let { bitmap ->
-            FeaturedCoverColors.get(manga.coverUrl)?.let { latestOnColor(it); return@LaunchedEffect }
-            withContext(Dispatchers.Default) { FeaturedCoverColors.extract(manga.coverUrl, bitmap) }
+            FeaturedCoverColors.get(paletteKey)?.let { latestOnColor(it); return@LaunchedEffect }
+            withContext(Dispatchers.Default) { FeaturedCoverColors.extract(paletteKey, bitmap) }
                 ?.let { latestOnColor(it) }
         }
     }
@@ -736,9 +754,22 @@ internal fun rememberFeaturedArtwork(
             }.build()).crossfade(if (motion) MangaMotion.Quick else 0).build()
     }
     // The peek and fitted poster share one bounded Coil decode and the original request headers.
-    val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
-        onSuccess = { decoded = it.result.image; latestOnReady() })
-    return FeaturedArtwork(painter, decoded != null)
+    val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = {
+        if (!animateDecode) {
+            if (deliveredPainter == null) immediateArrival = previewShown || it.result.dataSource == DataSource.MEMORY_CACHE
+            deliveredPainter = it.painter
+        }
+        decoded = it.result.image
+        latestOnReady()
+    })
+    if (animateDecode) return FeaturedArtwork(painter, decoded != null)
+    val imageState by painter.state.collectAsState()
+    val preview = imageState.painter != null
+    SideEffect { if (!previewShown && decoded == null && preview) previewShown = true }
+    // Keep the delivered jacket during same-identity resize. A cache placeholder can bridge
+    // the first decode, but belongs to this exact routed artwork and never to the previous work.
+    return FeaturedArtwork(deliveredPainter ?: painter, decoded != null,
+        hasPreview = preview, immediateArrival = immediateArrival)
 }
 
 private fun featuredCaptionHeight(cardHeight: Dp, titleLines: Int, fontScale: Float): Dp =
@@ -763,6 +794,7 @@ internal fun DiscoverArtworkStage(
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     embedded: Boolean = false,
     showSource: Boolean = false,
+    surroundingChrome: Dp = 0.dp,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
@@ -778,8 +810,9 @@ internal fun DiscoverArtworkStage(
     val short = shape == DiscoverStageShape.PhoneLandscape
     val stacked = shape == DiscoverStageShape.PhonePortrait || shape == DiscoverStageShape.TabletPortrait ||
         window.width - gridInset * 2 < 390.dp * window.fontScale
+    val railAbove = !stacked && landscape
     val desiredHeight = if (embedded) when {
-        short -> (window.height * .64f).coerceIn(218.dp, 292.dp)
+        short -> (window.height - surroundingChrome - 12.dp).coerceIn(176.dp, 292.dp)
         stacked -> (window.height * .50f).coerceIn(290.dp, 404.dp)
         else -> (window.height * .50f).coerceIn(298.dp, 448.dp)
     } else when (shape) {
@@ -826,18 +859,19 @@ internal fun DiscoverArtworkStage(
     }
     val artworkIdentity = mangaCoverIdentity(selected, repository)
     var color by remember(selected.id, artworkIdentity) {
-        mutableStateOf(FeaturedCoverColors.get(selected.coverUrl))
+        mutableStateOf(FeaturedCoverColors.get(artworkIdentity.cacheKey))
     }
     val (decoded, artworkArrival) = key(selected.id, artworkIdentity) {
         val current = rememberFeaturedArtwork(selected, repository, artworkWidth, artworkHeight,
-            onColor = { color = it }, onReady = {}, sourceIdentity = artworkIdentity, animateDecode = false)
+            onColor = { color = it }, onReady = {}, sourceIdentity = artworkIdentity, animateDecode = false,
+            paletteKey = artworkIdentity.cacheKey)
         // A new authenticated image identity replaces the old painter immediately. Only
         // the newly delivered image may animate in under the current title and action.
         val arrival = remember { Animatable(0f) }
-        LaunchedEffect(current.ready, motion, visible) {
+        LaunchedEffect(current.ready, current.immediateArrival, motion, visible) {
             when {
                 !current.ready -> arrival.snapTo(0f)
-                !motion || !visible -> arrival.snapTo(1f)
+                current.immediateArrival || !motion || !visible -> arrival.snapTo(1f)
                 else -> arrival.animateTo(1f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
             }
         }
@@ -912,9 +946,11 @@ internal fun DiscoverArtworkStage(
         }
     }
     val artwork: @Composable (Modifier) -> Unit = { modifier ->
-        if (decoded.ready && !fullScene) {
+        if ((decoded.ready || decoded.hasPreview) && !fullScene) {
             Image(decoded.painter, null, modifier.mangaSharedCover(selected.id, placement)
-                .graphicsLayer { alpha = if (motion) artworkArrival.value else 1f },
+                .graphicsLayer {
+                    alpha = if (motion && decoded.ready && !decoded.immediateArrival) artworkArrival.value else 1f
+                },
                 contentScale = ContentScale.Fit)
         } else if (!fullScene) {
             Box(modifier, contentAlignment = Alignment.Center) {
@@ -922,6 +958,10 @@ internal fun DiscoverArtworkStage(
                     tint = colors.onSurfaceVariant.copy(alpha = .45f))
             }
         }
+    }
+    val strip: @Composable () -> Unit = {
+        DiscoverArtworkStrip(works, selected.id, repository, posterStripHeight, visibleAction,
+            onSelect, openWork, desktopActions, onArtwork = fullScene)
     }
 
     Box(Modifier.fillMaxWidth().height(stageHeight)) {
@@ -936,12 +976,13 @@ internal fun DiscoverArtworkStage(
         ))) {
             if (fullScene) {
                 Image(decoded.painter, null, Modifier.fillMaxSize().mangaSharedCover(selected.id, placement)
-                    .graphicsLayer { alpha = if (motion) artworkArrival.value else 1f },
+                    .graphicsLayer { alpha = if (motion && !decoded.immediateArrival) artworkArrival.value else 1f },
                     contentScale = ContentScale.Crop)
             }
         }
         Column(Modifier.fillMaxSize().padding(top = chromeClearance),
             verticalArrangement = Arrangement.spacedBy(if (short) 6.dp else 12.dp)) {
+            if (railAbove) strip()
             if (stacked) {
                 artwork(Modifier.weight(1f).fillMaxWidth())
                 titleBlock(Modifier.fillMaxWidth())
@@ -954,8 +995,7 @@ internal fun DiscoverArtworkStage(
                     else artwork(Modifier.weight(.59f).fillMaxHeight())
                 }
             }
-            DiscoverArtworkStrip(works, selected.id, repository, posterStripHeight, visibleAction,
-                onSelect, openWork, desktopActions, onArtwork = fullScene)
+            if (!railAbove) strip()
         }
     }
 }
@@ -978,6 +1018,10 @@ private fun DiscoverArtworkStrip(
     val state = rememberLazyListState()
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
+    val restoreTarget = remember { FocusRequester() }
+    var returnFocusId by rememberSaveable { mutableStateOf<String?>(null) }
+    var heldConfirmKey by remember(active) { mutableStateOf<Key?>(null) }
+    var focusedTileId by remember { mutableStateOf<String?>(null) }
     // A touch may also move focus before the parent publishes its selected ID.
     // Both paths share one immediate receipt; placement and resize emit nothing.
     var intendedSelection by remember(selectedId) { mutableStateOf(selectedId) }
@@ -989,15 +1033,32 @@ private fun DiscoverArtworkStrip(
         }
     }
     val keyOrder = remember(works) { works.map(Manga::id) }
-    LaunchedEffect(selectedId, keyOrder) {
-        val index = keyOrder.indexOf(selectedId)
-        if (index >= 0 && state.layoutInfo.visibleItemsInfo.none { it.key == selectedId }) {
-            if (motion && state.layoutInfo.visibleItemsInfo.isNotEmpty()) state.animateScrollToItem(index)
+    LaunchedEffect(selectedId, keyOrder, active) {
+        if (!active) return@LaunchedEffect
+        val restoreId = returnFocusId?.takeIf { it in keyOrder && input.inputMode == InputMode.Keyboard }
+        val targetId = restoreId ?: selectedId
+        val index = keyOrder.indexOf(targetId)
+        if (index < 0) return@LaunchedEffect
+        snapshotFlow { state.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+        if (state.layoutInfo.visibleItemsInfo.none { it.key == targetId }) {
+            if (motion && restoreId == null) state.animateScrollToItem(index)
             else state.scrollToItem(index)
+        }
+        if (restoreId != null) {
+            withFrameNanos { }
+            if (returnFocusId == restoreId && runCatching { restoreTarget.requestFocus() }.getOrDefault(false))
+                returnFocusId = null
         }
     }
     LazyRow(
-        modifier = Modifier.fillMaxWidth().height(height + 3.dp),
+        modifier = Modifier.fillMaxWidth().height(height + 3.dp).selectableGroup()
+            .onFocusChanged { if (!it.hasFocus) heldConfirmKey = null }
+            .onPreviewKeyEvent { event ->
+                // A desktop card's secondary action can own focus inside the rail.
+                if (focusedTileId == null && event.type == KeyEventType.KeyUp && heldConfirmKey == event.key)
+                    heldConfirmKey = null
+                false
+            }.focusGroup(),
         state = state,
         userScrollEnabled = active,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -1006,26 +1067,66 @@ private fun DiscoverArtworkStrip(
         items(works, key = Manga::id) { work ->
             val chosen = selectedId == work.id
             val interaction = remember { MutableInteractionSource() }
+            var tileHasFocus by remember { mutableStateOf(false) }
+            var armedKey by remember(work.id, active) { mutableStateOf<Key?>(null) }
+            val focused = active && tileHasFocus && input.inputMode == InputMode.Keyboard
             Box(Modifier.width((height * (2f / 3f)).coerceAtLeast(48.dp))) {
                 DesktopBrowseActions(if (active) desktopActions(work) else emptyList(), active) {
-                    val keyboard = if (platformKind == PlatformKind.DESKTOP) Modifier
+                    val keyboard = Modifier
+                        .then(if (returnFocusId == work.id) Modifier.focusRequester(restoreTarget) else Modifier)
                         .onFocusChanged {
-                            if (it.isFocused && input.inputMode == InputMode.Keyboard) selectWork(work.id)
+                            tileHasFocus = it.isFocused
+                            if (tileHasFocus) {
+                                focusedTileId = work.id
+                                if (input.inputMode == InputMode.Keyboard) selectWork(work.id)
+                            } else {
+                                if (focusedTileId == work.id) focusedTileId = null
+                                armedKey = null
+                            }
                         }
                         .onPreviewKeyEvent { event ->
-                            if (!active || event.key != Key.Enter || event.isAltPressed ||
-                                event.isCtrlPressed || event.isMetaPressed) false
-                            else {
-                                if (event.type == KeyEventType.KeyUp) onOpen(work)
-                                true
+                            if (!active || event.isAltPressed || event.isCtrlPressed ||
+                                event.isMetaPressed || event.isShiftPressed) {
+                                armedKey = null
+                                if (event.type == KeyEventType.KeyUp && heldConfirmKey == event.key) heldConfirmKey = null
+                                return@onPreviewKeyEvent false
                             }
-                        } else Modifier
+                            when (event.key) {
+                                Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown -> {
+                                    if (event.type == KeyEventType.KeyDown) armedKey = null
+                                    false
+                                }
+                                Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> {
+                                    if (event.type == KeyEventType.KeyDown && tileHasFocus && heldConfirmKey == null) {
+                                        heldConfirmKey = event.key
+                                        armedKey = event.key
+                                    }
+                                    if (event.type == KeyEventType.KeyUp && heldConfirmKey == event.key) {
+                                        heldConfirmKey = null
+                                        // An incoming tile may receive a held key's repeats and release.
+                                        // Only the still-focused tile from the initial press can open.
+                                        if (tileHasFocus && armedKey == event.key) {
+                                            returnFocusId = work.id
+                                            onOpen(work)
+                                        }
+                                        armedKey = null
+                                    }
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
                     Box(Modifier.fillMaxWidth().height(height).then(keyboard)
                         .selectable(selected = chosen, enabled = active, interactionSource = interaction, indication = null,
-                            role = Role.Button, onClick = { selectWork(work.id) })
-                        .motionPress(interaction, enabled = active)
+                            role = Role.Tab, onClick = { selectWork(work.id) })
+                        .motionPress(interaction, enabled = active, showKeyboardFocus = false)
                         .semantics { contentDescription = work.title }) {
-                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp).clip(RoundedCornerShape(5.dp))
+                        val shape = RoundedCornerShape(6.dp)
+                        val ring = if (onArtwork) Color.White else colors.onSurface
+                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp)
+                            .then(if (chosen || focused) Modifier.border(if (focused) 2.dp else 1.dp,
+                                ring.copy(alpha = if (focused) 1f else .78f), shape) else Modifier)
+                            .padding(2.dp).clip(shape)
                         MangaCover(work, repository, artwork, scale = ContentScale.Fit)
                         if (chosen) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
                             .height(if (onArtwork) 4.dp else 2.dp)

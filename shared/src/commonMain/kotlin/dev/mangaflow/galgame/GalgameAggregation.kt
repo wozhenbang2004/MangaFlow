@@ -106,7 +106,7 @@ private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnli
         val useful = result.games.filter { other ->
             game.sameGalWork(other) || (!game.hasIdentityConflict(other) && other.titleKeys().any(titleKeys::contains))
         }
-        useful.forEach { other -> matches.putIfAbsent(other.stageId, other) }
+        useful.forEach { other -> matches.getOrPut(other.stageId) { other } }
         if (matches.values.any(game::sameGalWork)) break
     }
 
