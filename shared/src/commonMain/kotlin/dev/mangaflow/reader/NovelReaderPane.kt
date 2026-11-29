@@ -717,9 +717,11 @@ private fun rememberNovelIllustrationRequest(
         val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") } ?: return@remember null
         val source = sourceId.takeIf { it.isNotBlank() }?.let(::novelRouteId).orEmpty()
         val referrer = if (address != null) novelMediaUrl(image.referer, "")?.toHttpUrlOrNull()?.let {
-            if (it.host == address.host && it.port == address.port)
-                it.newBuilder().removeAllQueryParameters(it.queryParameterNames).build().toString()
-            else "https://${it.host}${if (it.port == 443) "" else ":${it.port}"}/"
+            if (it.host == address.host && it.port == address.port) {
+                val builder = it.newBuilder()
+                it.queryParameterNames.forEach { name -> builder.removeAllQueryParameters(name) }
+                builder.build().toString()
+            } else "https://${it.host}${if (it.port == 443) "" else ":${it.port}"}/"
         } else null
         val headers = referrer?.let { mapOf("Referer" to it) }.orEmpty()
         readerPageRequest(context, Page(0, model, headers = headers, sourceRouteId = source), emptyMap())

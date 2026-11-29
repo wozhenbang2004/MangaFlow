@@ -157,7 +157,26 @@ internal class DesktopAnimeJaNai(private val root: File) {
         else -> processIssue ?: "重新打开应用后可启用支持在线增强窗口的 AnimeJaNai 内核"
     }
 
-    fun session(model: EngineModel?, frame: EngineModel?, fraction: Pair<Int, Int>?): FilterSession? {
+    // Reuse the matching CUDA inference stack already installed by VideoJaNai.
+    // The optional Windows launcher enables it only with the WGL MediaMP adapter.
+    private val cudaInference by lazy {
+        if (!isWindows() || !java.lang.Boolean.getBoolean("mangaflow.cudaRife")) return@lazy null
+        val video = DesktopEngineRuntime(root).folder(DesktopEnginePackages.video)
+        val candidate = video.resolve("animejanai")
+        val verified = cudaPackFiles.all { (path, digest) ->
+            val file = candidate.resolve(path)
+            file.isFile && owned(file) && engineSha256(file) == digest
+        } && cudaRuntimeSizes.all { (path, size) ->
+            val file = candidate.resolve(path)
+            file.isFile && owned(file) && file.length() == size
+        }
+        candidate.takeIf { verified }
+    }
+
+    fun canUseCudaRife() = usesNativeRuntime() && cudaInference != null
+
+    fun session(model: EngineModel?, frame: EngineModel?, fraction: Pair<Int, Int>?,
+        cuda: Boolean = false): FilterSession? {
         val host = selectedNative?.takeIf { usesNativeRuntime() } ?: return null
         if (model == null && frame == null) return null
         val weight = model?.let { value -> videoWeights.entries.find { "animejanai-live:${it.key}" == value.id }?.value }
@@ -167,13 +186,18 @@ internal class DesktopAnimeJaNai(private val root: File) {
             rifeWeights[requested.id]?.takeIf { it.sha256 == requested.sha256 && fraction != null } ?: return null
         }
         val frameHost = motion?.let { installedRife(it) ?: return null }
+        val inference = if (cuda) {
+            if (model != null || frame?.id != DesktopRealtimeRifeModels.LITE_ID) return null
+            cudaInference ?: return null
+        } else host.resolve("animejanai")
         val temporary = Files.createTempDirectory("mangaflow-animejanai-").toFile()
         return try {
             val conf = File(temporary, "animejanai.conf")
             conf.writeText(buildString {
                 appendLine("[global]")
                 appendLine("config_version=3")
-                appendLine("backend=DirectML")
+                appendLine(if (cuda) "backend=TensorRT" else "backend=DirectML")
+                if (cuda) appendLine("native=on")
                 appendLine("logging=yes")
                 appendLine("default_slot=1")
                 appendLine("[slot_1]")
@@ -203,8 +227,8 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 val value = file.absolutePath.replace('\\', '/')
                 return "%${value.toByteArray(Charsets.UTF_8).size}%$value"
             }
-            val filter = "@mangaflow-aji:animejanai:slot=1:lib=${path(host.resolve("animejanai/inference/aji.dll"))}" +
-                ":conf=${path(conf)}:model-dir=${path(host.resolve("animejanai/onnx"))}" +
+            val filter = "@mangaflow-aji:animejanai:slot=1:lib=${path(inference.resolve("inference/aji.dll"))}" +
+                ":conf=${path(conf)}:model-dir=${path(inference.resolve("onnx"))}" +
                 (frameHost?.let { ":rife-model-dir=${path(it.resolve("animejanai/rife"))}" } ?: "") + ":stats=${path(stats)}"
             FilterSession(temporary, filter, stats, weight?.let { File(it.path).nameWithoutExtension },
                 weight?.scale ?: 1, weight?.temporal == true, motion?.code)
@@ -388,6 +412,23 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 "77700a2395ac91d88bf1b886fb144e14cfbca9daf9312f2a460ddd2e7e0d0f8e"),
             DesktopRealtimeRifeModels.LITE_ID to RifeWeight(4221, "animejanai/rife/rife_v4.22_lite.onnx", "RIFE v4.22 Lite",
                 "a1e22fb7e6efdfdbdf1179c7f203428a1d808083479f0b23fb923ed6467b3995"),
+        )
+        private val cudaPackFiles = mapOf(
+            "inference/aji.dll" to "8f980e8aead754040331d8a0d13ca02f954b8033f2a811831079baf48e653a34",
+            "inference/aji_trt.dll" to "21b1d17ae47e85e7aba904fb026706f43e942ac060ada8adfcdbc5c876dc0a53",
+            "inference/aji-runtime.json" to "781e535d09b3a58c128ef2ecfdba6c21df91bfd5e8b51fb2aec3bee35bd43bfe",
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/.pack.json" to
+                "b07d23ff04efc5a8815004a4cb191851e50118d372a635522432ddbc1b42e507",
+            "runtime/packs/trt-sm120/11.4.0.106/.pack.json" to
+                "7c7a72432782834b5ca0944ca8efa01f343d5a15ae4193d0f9b7c954bf910855",
+        )
+        private val cudaRuntimeSizes = mapOf(
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/cudart64_13.dll" to 551024L,
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/nvinfer_11.dll" to 394814576L,
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/nvinfer_plugin_11.dll" to 45633136L,
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/nvonnxparser_11.dll" to 2241648L,
+            "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/trtexec.exe" to 981104L,
+            "runtime/packs/trt-sm120/11.4.0.106/nvinfer_builder_resource_sm120_11.dll" to 269390448L,
         )
         private val runtimeFiles = mapOf(
             "libmpv-2.dll" to "e4cecd94750a9eb23a8686fdd9e4a8dfcc8b63fbdcd6cfdcb03698193e9c9c58",

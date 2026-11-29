@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.enhancement.engine.DesktopAnimeJaNai
+import dev.mangaflow.enhancement.engine.DesktopRealtimeRifeModels
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -158,7 +159,7 @@ private class DesktopAnimePlayer(
     override suspend fun createDecoderStartup(byteLimit: Long): MediampPlayer = createMpv(byteLimit)
 
     private fun hardwareDecoder(configuration: AnimePlayerOptions): String = when {
-        configuration.preparedVideoModel != null && configuration.realtimeFrames == null &&
+        animeJaNai.usesNativeRuntime() && configuration.preparedVideoModel != null && configuration.realtimeFrames == null &&
             configuration.enhancementModel?.engineId != EnhancementEngineIds.DESKTOP_REALTIME -> "auto-copy"
         animeJaNai.usesNativeRuntime() -> "d3d11va"
         else -> "auto"
@@ -172,8 +173,17 @@ private class DesktopAnimePlayer(
             withContext(Dispatchers.IO) {
                 // The shipped platform runtime loads off the Swing UI thread.
                 animeJaNai.configureProcess()
+                val cudaRife = configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID &&
+                    configuration.enhancementModel?.engineId != EnhancementEngineIds.DESKTOP_REALTIME &&
+                    animeJaNai.canUseCudaRife()
                 MpvMediampPlayerFactory().create(context, playerScope.coroutineContext) { handle ->
-                    handle.option("hwdec", hardwareDecoder(configuration))
+                    handle.option("hwdec", if (cudaRife) "nvdec" else hardwareDecoder(configuration))
+                    if (windows) {
+                        // Mediamp opens with config=no. Give mpv a stable path for the
+                        // compiled D3D11 bytecode so changing models can reuse it.
+                        handle.option("gpu-shader-cache", "yes")
+                        handle.option("gpu-shader-cache-dir", File(context.cacheRoot, "mpv-shaders").absolutePath)
+                    }
                     handle.option("cache", "yes")
                     check(handle.option("rebase-start-time", "yes")) { "播放器无法统一视频时间轴" }
                     // Start with a short current-media window; expand only after actual
@@ -381,17 +391,22 @@ private class DesktopAnimePlayer(
             previous.videoEnhancement != next.videoEnhancement || previous.realtimeFrames != next.realtimeFrames)
             onlinePreparation.clear(retainReusable = true)
         if (hardwareDecoder(previous) != hardwareDecoder(next)) applyHardwareDecoder()
-        if (previous.preparedVideoModel != next.preparedVideoModel && next.preparedVideoModel != null &&
-            hardwareDecoder(next) != "auto-copy")
-            mutableState.value = state.value.copy(preparedVideoIssue = "DirectML 实时增强与在线增强窗口暂不能同时启用")
+        if (previous.preparedVideoModel != next.preparedVideoModel && next.preparedVideoModel != null) {
+            val issue = animeJaNai.onlineWindowUnavailableReason()
+                ?: "DirectML 实时增强与在线增强窗口暂不能同时启用".takeIf { hardwareDecoder(next) != "auto-copy" }
+            if (issue != null) mutableState.value = state.value.copy(preparedVideoIssue = issue)
+        }
         applyBufferPolicy()
         applyVideoEnhancement()
     }
 
     private fun applyHardwareDecoder() {
         val handle = engine.value?.impl as? MPVHandle ?: return
+        val currentDecoder = handle.getPropertyString("hwdec")
+        // The CUDA producer is an OpenGL instance; changing it to D3D11 would break the current surface.
+        if (currentDecoder == "nvdec") return
         val decoder = hardwareDecoder(options)
-        if (handle.getPropertyString("hwdec") == decoder) return
+        if (currentDecoder == decoder) return
         nativeEnhancement.release()
         if (!handle.setPropertyString("hwdec", decoder) && decoder == "auto-copy")
             mutableState.value = state.value.copy(preparedVideoIssue = "当前内核未接受预处理解码方式，请重新打开当前视频")

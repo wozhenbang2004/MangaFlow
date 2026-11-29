@@ -214,7 +214,14 @@ kotlin {
         desktopMain.dependencies {
             implementation("com.github.oshi:oshi-core:6.12.0")
             implementation("net.java.dev.jna:jna-platform:5.18.1")
-            implementation("org.openani.mediamp:mediamp-mpv:$mediampVersion")
+            val cudaAdapter = providers.gradleProperty("mangaWindowsCudaMpvDesktop").orNull
+            if (cudaAdapter == null) {
+                implementation("org.openani.mediamp:mediamp-mpv:$mediampVersion")
+            } else {
+                implementation(project.files(cudaAdapter))
+                implementation("org.openani.mediamp:mediamp-native-loader:$mediampVersion")
+                implementation("org.openani.mediamp:mediamp-internal-utils:$mediampVersion")
+            }
             implementation(project.dependencies.platform("com.squareup.okhttp3:okhttp-bom:$okHttpVersion"))
             implementation(compose.desktop.currentOs)
             implementation("org.update4j:update4j:1.5.9")

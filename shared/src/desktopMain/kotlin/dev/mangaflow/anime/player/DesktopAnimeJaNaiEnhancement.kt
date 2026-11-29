@@ -112,6 +112,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                 var precedingSpatialPosition: Pair<Pair<Long, Long>, Double>? = null
                 var precedingActivationPosition: Pair<Pair<Long, Long>, Double>? = null
                 var liteSizeSupportedAtAttach: Boolean? = null
+                var cudaSettleUntil = 0L
                 suspend fun waitForInput(phase: AnimeVideoEnhancementPhase, detail: String) {
                     clearFilter()
                     targetFps = null
@@ -140,6 +141,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                     val height = inputHeight
                     val format = observation.hardwareDecoder
                     val paused = observation.paused
+                    val cuda = lite && next.model == null && format == "nvdec"
                     when {
                         width == null || height == null || color.isNullOrBlank() || color in setOf("auto", "unknown") -> {
                             waitForInput(AnimeVideoEnhancementPhase.WAITING, "等待解码画面与色彩信息")
@@ -153,7 +155,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                             waitForInput(AnimeVideoEnhancementPhase.UNAVAILABLE, "当前片源不在 SDR 1080p 与 12–61 FPS 的试用范围")
                             continue
                         }
-                        format != "d3d11va" && !(lite && next.model == null && format == "no") -> {
+                        !cuda && format != "d3d11va" && !(lite && next.model == null && format == "no") -> {
                             // Lite alone can let the pinned native filter auto-upload software-decoded frames.
                             // Other graphs keep the existing hardware decoder requirement.
                             waitForInput(AnimeVideoEnhancementPhase.UNAVAILABLE,
@@ -162,8 +164,11 @@ internal class DesktopAnimeJaNaiEnhancement(
                             continue
                         }
                     }
-                    val liteSizeSupported = !lite || (maxOf(width, height) <= 1280 && minOf(width, height) <= 720)
-                    val sizeIssue = "轻量补帧支持 1280×720 以内的片源，当前为 ${width}×${height}"
+                    val liteSizeSupported = !lite || if (cuda) {
+                        maxOf(width, height) <= 1920 && minOf(width, height) <= 1080
+                    } else maxOf(width, height) <= 1280 && minOf(width, height) <= 720
+                    val sizeIssue = if (cuda) "NVIDIA 轻量补帧支持 1920×1080 以内的片源"
+                    else "DirectML 轻量补帧支持 720p 以内，1080p 需使用 NVIDIA 硬解路径"
                     if (!liteSizeSupported && next.model == null) {
                         waitForInput(AnimeVideoEnhancementPhase.UNAVAILABLE, sizeIssue)
                         continue
@@ -212,7 +217,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                             continue
                         }
                         val current = withContext(Dispatchers.IO) {
-                            val prepared = runtime.session(next.model, frames?.model?.takeIf { ratio != null }, ratio)
+                            val prepared = runtime.session(next.model, frames?.model?.takeIf { ratio != null }, ratio, cuda)
                             var attached = false
                             try {
                                 // Preparation may outlive a new pause, seek or playback target.
@@ -246,7 +251,9 @@ internal class DesktopAnimeJaNaiEnhancement(
                         targetFps = ratio?.let { (numerator, denominator) -> sourceFps * numerator / denominator }
                         initialPts = position
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
-                        state(AnimeVideoEnhancementPhase.CONFIGURED, "DirectML 已配置，等待实际输出")
+                        cudaSettleUntil = if (cuda) monotonicTimeMillis() + 6_000L else 0L
+                        state(AnimeVideoEnhancementPhase.CONFIGURED,
+                            if (cuda) "NVIDIA 补帧正在预热，等待实际输出" else "DirectML 已配置，等待实际输出")
                     }
                     val native = checkNotNull(filter)
                     val receipt = withContext(Dispatchers.IO) {
@@ -280,7 +287,8 @@ internal class DesktopAnimeJaNaiEnhancement(
                     if (pictureObserved || motionObserved) {
                         val dropped = observation.droppedFrames
                         val previousDrops = lastDropCount
-                        if (!paused && dropped != null && previousDrops != null && dropped - previousDrops >= 4) overloadSamples++
+                        if (!paused && monotonicTimeMillis() >= cudaSettleUntil &&
+                            dropped != null && previousDrops != null && dropped - previousDrops >= 4) overloadSamples++
                         else overloadSamples = 0
                         lastDropCount = dropped
                         if (overloadSamples >= 3) {
@@ -291,6 +299,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                         val nativePasses = receipt?.lineSequence()?.any { "Native kernels:" in it } == true
                         val directMlPasses = receipt?.contains("; using DirectML") == true
                         val executedBackend = when {
+                            cuda -> "NVIDIA CUDA 补帧已输出"
                             nativePasses && directMlPasses -> "原生 GPU Kernel / DirectML 已输出"
                             nativePasses -> "原生 GPU Kernel 已输出"
                             else -> "DirectML 已输出"
