@@ -7,15 +7,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -29,18 +33,25 @@ internal fun GalDownloadQueue(
     onDismiss: () -> Unit,
     onViewWork: (GalOnlineGame) -> Unit,
     onPlay: (GalGame) -> Unit,
-    onInstallApk: suspend (GalOnlineGame, String, GalDownloadedFile) -> Unit,
+    onEdit: (GalGame) -> Unit,
+    onPrepare: (GalOnlineGame?, String, String?) -> Unit,
+    onInstallApk: suspend (GalOnlineGame?, String, GalDownloadedFile) -> Unit,
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     val downloads = library.downloads
-    val states = downloads.states.entries.toList().asReversed()
-    GalPanel("Galgame 下载", onDismiss) {
+    val device = currentGalDownloadPlatform
+    val states = downloads.gameStates().entries.toList().asReversed()
+    GalPanel(device?.let { "${it.title} 游戏下载" } ?: "游戏下载", onDismiss) {
         if (states.isEmpty()) Text("暂无下载记录。")
         for ((id, state) in states.take(80)) key(id) {
             val file = state.file
             val owner = state.work
             val game = state.installedGameId?.let { wanted -> library.items.orEmpty().firstOrNull { it.id == wanted && !it.hidden } }
+            val playable = game != null && game.hasGalLaunchTarget() && galGameReadyToOpen(game)
+            val prepare = file?.isArchive == true && game?.folderUri == null && state.phase == GalDownloadPhase.READY
+            var enterPassword by remember(file?.location) { mutableStateOf(false) }
+            var password by remember(file?.location) { mutableStateOf("") }
             val active = state.phase in setOf(GalDownloadPhase.WAITING, GalDownloadPhase.TRANSFERRING, GalDownloadPhase.PREPARING)
             val title = owner?.title ?: state.label ?: file?.fileName ?: "游戏文件"
             Text(title, style = MaterialTheme.typography.titleSmall)
@@ -61,33 +72,50 @@ internal fun GalDownloadQueue(
                     modifier = Modifier.fillMaxWidth())
             }
             state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (prepare && enterPassword) {
+                OutlinedTextField(password, { password = it.take(200) }, label = { Text("解压密码") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (active) MotionTextButton(onClick = { downloads.cancel(id) }) { Text("取消") }
-                if (game != null && game.hasGalLaunchTarget() && galGameReadyToOpen(game)) {
+                if (game != null && playable) {
                     MotionButton(onClick = { onPlay(game) }) { Text("开始游戏") }
+                } else if (device == GalDownloadPlatform.WINDOWS && game?.folderUri != null) {
+                    MotionTextButton(onClick = { onEdit(game) }) { Text("选择启动文件") }
+                }
+                if (prepare) {
+                    MotionButton(onClick = {
+                        onPrepare(owner, id, password.takeIf(String::isNotEmpty))
+                        password = ""
+                        enterPassword = false
+                    }, enabled = library.loaded && !library.unreadable) { Text("解压并入库") }
+                    if (!enterPassword) MotionTextButton(onClick = { enterPassword = true }) { Text("输入解压密码") }
                 }
                 if (owner != null) MotionTextButton(onClick = { onViewWork(owner) }) {
                     Text(if (state.phase == GalDownloadPhase.FAILED) "回版本页重试" else "查看作品版本")
                 }
-                if (file != null && !active) {
-                    val apk = platformKind == PlatformKind.ANDROID && file.fileName.endsWith(".apk", ignoreCase = true)
-                    MotionTextButton(onClick = {
+                if (file != null && !active && !playable && device != null && galBinaryPlatform(file.fileName) == device) {
+                    val apk = device == GalDownloadPlatform.ANDROID
+                    MotionButton(onClick = {
                         scope.launch {
                             try {
+                                if (downloads.gameState(id)?.file != file) return@launch
                                 if (!galDownloadedFileAvailable(context, file)) {
                                     downloads.forget(id)
                                     PlatformNotices.show("文件已移动或删除。")
                                     return@launch
                                 }
-                                if (apk && owner != null) onInstallApk(owner, id, file)
-                                else if (!openGalDownloadedFile(context, file)) PlatformNotices.show("系统无法打开这个文件。")
+                                if (apk) onInstallApk(owner, id, file)
+                                else if (!openGalDownloadedFile(context, file)) PlatformNotices.show("系统无法启动这个安装包。")
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                PlatformNotices.show(failure.message?.take(140) ?: "无法打开这个下载文件。")
+                                PlatformNotices.show(failure.message?.take(140) ?: "无法启动这个安装包。")
                             }
                         }
-                    }) { Text(if (apk) "安装 APK" else "打开下载位置") }
+                    }, enabled = library.loaded && !library.unreadable) {
+                        Text(if (apk) "安装 APK" else "运行 ${file.fileName.substringAfterLast('.').uppercase()}")
+                    }
                 }
             }
             HorizontalDivider()

@@ -1,6 +1,5 @@
 package dev.mangaflow.galgame
 
-import android.content.ClipData
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -18,7 +17,6 @@ import java.io.File
 import java.security.MessageDigest
 
 private const val MAX_APK_BYTES = 4L * 1024 * 1024 * 1024
-private const val APK_MIME = "application/vnd.android.package-archive"
 
 @Suppress("DEPRECATION")
 internal actual suspend fun readGalAppShortcuts(context: PlatformContext): List<GalAppShortcut> =
@@ -42,7 +40,9 @@ internal actual suspend fun readGalAppShortcuts(context: PlatformContext): List<
 
 internal actual suspend fun readGalApkShortcut(context: PlatformContext, file: GalDownloadedFile): GalAppShortcut {
     require(file.fileName.endsWith(".apk", ignoreCase = true)) { "请选择 Android APK 游戏包。" }
-    val uri = requireNotNull(storedGameUri(context, file)) { "游戏包的位置已失效。" }
+    val uri = requireNotNull(withContext(Dispatchers.IO) { approvedDownloadedGalApkUri(context, file) }) {
+        "游戏包的位置已失效。"
+    }
     return inspectGalApk(context, uri)
 }
 
@@ -51,11 +51,7 @@ internal actual suspend fun readGalApkShortcut(context: PlatformContext, uri: St
 
 internal actual fun openGalApkInstaller(context: PlatformContext, uri: String): Boolean {
     val document = runCatching { readGalApkDocument(context, uri) }.getOrNull() ?: return false
-    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(document, APK_MIME).apply {
-        clipData = ClipData.newRawUri("APK", document)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    return startRunner(context, intent)
+    return startGalPackageInstaller(context, document, "APK")
 }
 
 private fun readGalApkDocument(context: PlatformContext, raw: String): Uri {

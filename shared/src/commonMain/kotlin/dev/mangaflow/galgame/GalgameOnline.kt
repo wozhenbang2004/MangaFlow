@@ -75,6 +75,7 @@ internal data class GalOnlineRelease(
     val kungalKind: GalKungalKind = GalKungalKind.HOSTED,
     val galzyFile: GalzyFilePointer? = null,
     val edition: GalWorkEdition? = null,
+    val platforms: Set<GalDownloadPlatform> = emptySet(),
 )
 
 internal data class GalzyFilePointer(val workId: String, val path: String, val fileName: String)
@@ -180,6 +181,5 @@ internal val galSourceHighlights get() = listOf(
         browserPlayable = true, platformNote = "作者发布 · 网页版"),
     GalOnlineGame("itch:https://nomnomnami.itch.io/her-tears-were-my-light", GalSource.ITCH, "her tears were my light",
         "https://nomnomnami.itch.io/her-tears-were-my-light", browserPlayable = true, platformNote = "作者发布 · 网页版"),
-    GalOnlineGame("cngal:5140", GalSource.CNGAL, "饿殍：明末千里行", "https://www.cngal.org/entries/index/5140",
-        platformNote = "Windows · Android"),
-) + galDirectCatalog
+    GalOnlineGame("cngal:5140", GalSource.CNGAL, "饿殍：明末千里行", "https://www.cngal.org/entries/index/5140"),
+) + browseGalAuthorReleases("")

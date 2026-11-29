@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -25,11 +26,11 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.normalizeNfkc
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -50,6 +51,7 @@ private data class GalPatchQuery(
     val bangumiId: Int?,
     val fanPage: String?,
     val kungalWorkId: String?,
+    val device: GalDownloadPlatform,
 )
 
 private data class GalPatchWork(
@@ -70,7 +72,12 @@ private data class GalPatchWork(
         (vndbId != null && vndbId == query.vndbId || bangumiId != null && bangumiId == query.bangumiId)
 }
 
-private data class GalPatchResource(val title: String, val url: String, val facts: List<String>)
+private data class GalPatchResource(
+    val title: String,
+    val url: String,
+    val device: GalDownloadPlatform,
+    val facts: List<String>,
+)
 private data class GalLinkedMoyu(val resources: List<GalPatchResource>, val workPages: List<String>)
 
 @Composable
@@ -82,13 +89,15 @@ internal fun GalPatchControls(
     fanPage: String? = null,
     kungalPage: String? = null,
 ) {
-    val query = remember(title, vndbId, aliases, bangumiId, fanPage, kungalPage) {
+    val device = currentGalDownloadPlatform ?: return
+    val query = remember(title, vndbId, aliases, bangumiId, fanPage, kungalPage, device) {
         GalPatchQuery(
             (listOf(title) + aliases).map { it.trim().take(100) }.filter(String::isNotEmpty).distinct().take(3),
             normalizedGalVndbId(vndbId),
             bangumiId?.takeIf { it > 0 },
             fanPage?.let(::gal2DFanWorkPage),
             kungalPage?.let(::galKungalWorkPageId),
+            device,
         )
     }
     if (query.terms.isEmpty()) return
@@ -98,19 +107,21 @@ internal fun GalPatchControls(
     }
     if (expanded) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         val workId = query.kungalWorkId
-        if (workId != null) key(workId) { GalKungalLinkedMoyu(workId) }
+        if (workId != null) key(workId, device) { GalKungalLinkedMoyu(workId, device) }
         else key(GalPatchProvider.MOYU) { GalPatchProviderPane(GalPatchProvider.MOYU, query) }
         key(GalPatchProvider.FAN) { GalPatchProviderPane(GalPatchProvider.FAN, query) }
     }
 }
 
 @Composable
-private fun GalKungalLinkedMoyu(workId: String) {
+private fun GalKungalLinkedMoyu(workId: String, device: GalDownloadPlatform) {
     val context = LocalMangaContext.current
-    var result by remember(workId) { mutableStateOf<Result<GalLinkedMoyu>?>(null) }
-    var attempt by remember(workId) { mutableStateOf(0) }
-    LaunchedEffect(context, workId, attempt) {
-        result = runPatchLookup { readKungalLinkedPatches(context, workId) }
+    var result by remember(context, workId, device) { mutableStateOf<Result<GalLinkedMoyu>?>(null) }
+    var attempt by remember(context, workId, device) { mutableStateOf(0) }
+    LaunchedEffect(context, workId, device, attempt) {
+        val loaded = runPatchLookup { readKungalLinkedPatches(context, workId, device) }
+        ensureActive()
+        result = loaded
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(GalPatchProvider.MOYU.label, style = MaterialTheme.typography.titleSmall)
@@ -119,12 +130,17 @@ private fun GalKungalLinkedMoyu(workId: String) {
         when {
             current == null -> Text("正在读取本作补丁…", style = MaterialTheme.typography.bodySmall)
             linked == null -> GalPatchFailure(current.exceptionOrNull()) { result = null; attempt++ }
-            linked.resources.isEmpty() -> Text("原站暂无公开可用的补丁。", style = MaterialTheme.typography.bodySmall)
-            else -> GalPatchResultRows(linked.resources)
+            linked.resources.isEmpty() -> GalPatchNoneForDevice(device)
+            else -> GalPatchResultRows(linked.resources, device) { row -> row in result?.getOrNull()?.resources.orEmpty() }
         }
         val pages = linked?.workPages.orEmpty()
-        if (pages.isNotEmpty()) pages.forEachIndexed { index, url ->
-            GalPatchLink(url, if (pages.size == 1) "打开原站补丁列表" else "原站补丁列表 ${index + 1}")
+        if (pages.isNotEmpty()) {
+            pages.forEachIndexed { index, url ->
+                GalPatchLink(url, if (pages.size == 1) "查看原站补丁资料" else "原站补丁资料 ${index + 1}")
+            }
+        } else if (current != null) {
+            val workPage = galKungalCommunitySite.newBuilder().addPathSegment("galgame").addPathSegment(workId).build()
+            GalPatchLink(workPage.toString(), "查看鲲 Galgame 作品资料")
         }
     }
 }
@@ -132,11 +148,13 @@ private fun GalKungalLinkedMoyu(workId: String) {
 @Composable
 private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuery) {
     val context = LocalMangaContext.current
-    var search by remember(query) { mutableStateOf<Result<List<GalPatchWork>>?>(null) }
-    var selectedId by remember(query) { mutableStateOf<Long?>(null) }
-    var attempt by remember(query) { mutableStateOf(0) }
+    var search by remember(context, provider, query) { mutableStateOf<Result<List<GalPatchWork>>?>(null) }
+    var selectedId by remember(context, provider, query) { mutableStateOf<Long?>(null) }
+    var attempt by remember(context, provider, query) { mutableStateOf(0) }
     LaunchedEffect(context, provider, query, attempt) {
-        search = findPatchWorks(context, provider, query)
+        val found = findPatchWorks(context, provider, query)
+        ensureActive()
+        search = found
     }
     val current = search
     val candidates = current?.getOrNull().orEmpty()
@@ -154,7 +172,7 @@ private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuer
             }
             selected != null -> {
                 Text(selected.title, style = MaterialTheme.typography.bodyMedium)
-                GalPatchWorkResources(provider, selected)
+                GalPatchWorkResources(provider, selected, query.device)
                 if (linked == null) MotionTextButton(onClick = { selectedId = null }) { Text("选择其他作品") }
             }
             candidates.isEmpty() -> {
@@ -165,7 +183,11 @@ private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuer
                 Text("选择要查找补丁的作品", style = MaterialTheme.typography.bodySmall)
                 candidates.take(8).forEach { work ->
                     val details = listOfNotNull(work.date, work.vndbId).joinToString(" · ")
-                    MotionTextButton(onClick = { selectedId = work.id }) {
+                    MotionTextButton(onClick = {
+                        if (query.device == currentGalDownloadPlatform && work in search?.getOrNull().orEmpty()) {
+                            selectedId = work.id
+                        }
+                    }) {
                         Text(listOf(work.title, details).filter(String::isNotBlank).joinToString(" · "))
                     }
                 }
@@ -176,34 +198,50 @@ private fun GalPatchProviderPane(provider: GalPatchProvider, query: GalPatchQuer
 }
 
 @Composable
-private fun GalPatchWorkResources(provider: GalPatchProvider, work: GalPatchWork) {
+private fun GalPatchWorkResources(provider: GalPatchProvider, work: GalPatchWork, device: GalDownloadPlatform) {
     val context = LocalMangaContext.current
-    var resources by remember(provider, work.id) { mutableStateOf<Result<List<GalPatchResource>>?>(null) }
-    var attempt by remember(provider, work.id) { mutableStateOf(0) }
-    LaunchedEffect(context, provider, work.id, attempt) {
-        resources = readGalPatches(context, provider, work)
+    var resources by remember(context, provider, work, device) { mutableStateOf<Result<List<GalPatchResource>>?>(null) }
+    var attempt by remember(context, provider, work, device) { mutableStateOf(0) }
+    LaunchedEffect(context, provider, work, device, attempt) {
+        val loaded = readGalPatches(context, provider, work, device)
+        ensureActive()
+        resources = loaded
     }
     val current = resources
     val rows = current?.getOrNull().orEmpty()
     when {
         current == null -> Text("正在读取补丁版本…", style = MaterialTheme.typography.bodySmall)
         current.isFailure -> GalPatchFailure(current.exceptionOrNull()) { resources = null; attempt++ }
-        rows.isEmpty() -> Text("原站暂无公开可用的补丁。", style = MaterialTheme.typography.bodySmall)
-        else -> GalPatchResultRows(rows)
+        rows.isEmpty() -> GalPatchNoneForDevice(device)
+        else -> GalPatchResultRows(rows, device) { row -> row in resources?.getOrNull().orEmpty() }
     }
-    GalPatchLink(patchWorkPage(provider, work).toString(), "打开原站补丁列表")
+    GalPatchLink(patchWorkPage(provider, work).toString(), "查看原站补丁资料")
 }
 
 @Composable
-private fun GalPatchResultRows(rows: List<GalPatchResource>) {
-    var visible by remember(rows) { mutableStateOf(6) }
-    rows.take(visible).forEach { resource ->
+private fun GalPatchNoneForDevice(device: GalDownloadPlatform) {
+    Text("暂无已确认支持 ${device.title} 的补丁。", style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+private fun GalPatchResultRows(
+    rows: List<GalPatchResource>,
+    device: GalDownloadPlatform,
+    isCurrent: (GalPatchResource) -> Boolean,
+) {
+    val compatible = remember(rows, device) { rows.filter { it.device == device } }
+    val active = remember(compatible, device) { mutableStateOf(true) }
+    DisposableEffect(active) { onDispose { active.value = false } }
+    var visible by remember(compatible) { mutableStateOf(6) }
+    compatible.take(visible).forEach { resource ->
         key(resource.url) {
-            GalPatchLink(resource.url, resource.title)
-            if (resource.facts.isNotEmpty()) Text(resource.facts.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+            GalPatchLink(resource.url, resource.title) {
+                active.value && currentGalDownloadPlatform == resource.device && isCurrent(resource)
+            }
+            Text((listOf(resource.device.title) + resource.facts).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
         }
     }
-    if (visible < rows.size) MotionTextButton(onClick = { visible += 12 }) { Text("更多补丁") }
+    if (visible < compatible.size) MotionTextButton(onClick = { visible += 12 }) { Text("更多补丁") }
 }
 
 @Composable
@@ -220,10 +258,10 @@ private fun GalPatchFailure(error: Throwable?, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun GalPatchLink(url: String, label: String) {
-    val context = LocalMangaContext.current
+private fun GalPatchLink(url: String, label: String, canOpen: () -> Boolean = { true }) {
+    val openWebsite = LocalGalWebsiteOpener.current
     MotionTextButton(onClick = {
-        if (!openPlatformUrl(context, url)) PlatformNotices.show("无法打开补丁原站。")
+        if (canOpen() && !openWebsite(url, label)) PlatformNotices.show("无法打开补丁原站。")
     }) { Text(label) }
 }
 
@@ -304,14 +342,15 @@ private suspend fun readGalPatches(
     context: PlatformContext,
     provider: GalPatchProvider,
     work: GalPatchWork,
+    device: GalDownloadPlatform,
 ): Result<List<GalPatchResource>> = runPatchLookup {
     when (provider) {
-        GalPatchProvider.MOYU -> readMoyu(context) { readMoyuPatches(it, work.id) }
-        GalPatchProvider.FAN -> readFanPatches(context, work)
+        GalPatchProvider.MOYU -> readMoyu(context) { readMoyuPatches(it, work.id, device) }
+        GalPatchProvider.FAN -> readFanPatches(context, work, device)
     }.distinctBy(GalPatchResource::url).take(48)
 }
 
-private suspend fun readMoyuPatches(http: AnimeHttp, workId: Long): List<GalPatchResource> {
+private suspend fun readMoyuPatches(http: AnimeHttp, workId: Long, device: GalDownloadPlatform): List<GalPatchResource> {
     val url = moyuPatchSite.newBuilder().addPathSegments("api/v1/patch").addPathSegment(workId.toString())
         .addPathSegment("resource").addQueryParameter("content_limit", "sfw").build()
     val response = http.json(url, AnimeSourceStage.METADATA, sameOriginRedirects = true)
@@ -320,16 +359,22 @@ private suspend fun readMoyuPatches(http: AnimeHttp, workId: Long): List<GalPatc
         return emptyList()
     } else error("补丁来源未返回资源列表。")
     return rows.objects().mapNotNull { row ->
-        if (row.optLong("galgame_id") != workId || row.optInt("status", -1) != 0) return@mapNotNull null
+        if (row.optLong("galgame_id") != workId || row.optInt("status", -1) != 0 ||
+            !row.patchSupports("platform", device)) return@mapNotNull null
         val id = row.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
         val name = row.optString("name").trim().take(260).ifBlank { "补丁资源 $id" }
         val link = moyuPatchSite.newBuilder().addPathSegment("resource").addPathSegment(id.toString()).build().toString()
-        GalPatchResource(name, link, row.patchLabels("type", moyuPatchTypes) +
-            row.patchLabels("language", moyuPatchLanguages) + row.patchLabels("platform", moyuPatchPlatforms) +
+        GalPatchResource(name, link, device, row.patchLabels("type", moyuPatchTypes) +
+            row.patchLabels("language", moyuPatchLanguages) +
             listOfNotNull(row.optString("localization_group_name").trim().take(60).takeIf(String::isNotEmpty),
                 row.optString("size").trim().take(32).takeIf(String::isNotEmpty),
                 row.optString("update_time").take(10).takeIf(patchDate::matches)))
     }
+}
+
+private fun JSONObject.patchSupports(field: String, device: GalDownloadPlatform): Boolean {
+    val values = optJSONArray(field) ?: return false
+    return device in galDeclaredPlatforms((0 until values.length()).map { values.optString(it) })
 }
 
 private fun JSONObject.patchLabels(key: String, labels: Map<String, String>): List<String> {
@@ -342,7 +387,7 @@ private fun JSONObject.patchLabels(key: String, labels: Map<String, String>): Li
 
 // The forum resolves this association by catalog work ID. Patch page and resource IDs remain in Moyu's namespaces.
 // https://github.com/KunMoe/kun-galgame-forum/blob/27bb9dc834ba21b03b0cc330fb0d6b0dfe5af38b/apps/api/internal/galgame/apiv1/register.go#L143
-private suspend fun readKungalLinkedPatches(context: PlatformContext, workId: String): GalLinkedMoyu {
+private suspend fun readKungalLinkedPatches(context: PlatformContext, workId: String, device: GalDownloadPlatform): GalLinkedMoyu {
     val url = galKungalCommunitySite.newBuilder().addPathSegments("api/v1/works").addPathSegment(workId)
         .addPathSegment("moyu-patches").build()
     return readGalKungal(context, url, AnimeSourceStage.METADATA) { response ->
@@ -354,24 +399,24 @@ private suspend fun readKungalLinkedPatches(context: PlatformContext, workId: St
             val id = patch.optString("id").takeIf(::validKungalCommunityId) ?: continue
             val page = linkedMoyuUrl(patch.optString("web_url"), "galgame", id) ?: continue
             patchPages += page
-            patch.getJSONArray("resources").objects().mapNotNullTo(resources, ::parseLinkedMoyuResource)
+            patch.getJSONArray("resources").objects().mapNotNullTo(resources) { row -> parseLinkedMoyuResource(row, device) }
         }
         GalLinkedMoyu(resources.distinctBy(GalPatchResource::url).take(48), patchPages.distinct())
     }
 }
 
-private fun parseLinkedMoyuResource(resource: JSONObject): GalPatchResource? {
-    if (resource.optString("object") != "moyu_patch_resource") return null
+private fun parseLinkedMoyuResource(resource: JSONObject, device: GalDownloadPlatform): GalPatchResource? {
+    if (resource.optString("object") != "moyu_patch_resource" || !resource.patchSupports("platforms", device)) return null
     val id = resource.optString("id").takeIf(::validKungalCommunityId) ?: return null
     val url = linkedMoyuUrl(resource.optString("web_url"), "resource", id) ?: return null
     val name = resource.optString("name").trim().take(300).ifBlank { "补丁资源 $id" }
     val publisher = resource.optJSONObject("publisher")?.let(::parseKungalCommunityAuthor)?.name
     val facts = resource.patchLabels("types", moyuPatchTypes) + resource.patchLabels("languages", moyuPatchLanguages) +
-        resource.patchLabels("platforms", moyuPatchPlatforms) + listOfNotNull(publisher,
+        listOfNotNull(publisher,
             resource.optString("model_name").trim().take(80).takeIf(String::isNotEmpty),
             resource.optString("size").trim().take(64).takeIf(String::isNotEmpty),
             resource.optString("updated_at").take(10).takeIf(patchDate::matches))
-    return GalPatchResource(name, url, facts)
+    return GalPatchResource(name, url, device, facts)
 }
 
 private fun linkedMoyuUrl(raw: String, section: String, id: String): String? {
@@ -389,17 +434,13 @@ private val moyuPatchTypes = mapOf(
 private val moyuPatchLanguages = mapOf(
     "zh-Hans" to "简体中文", "zh-Hant" to "繁體中文", "ja" to "日本語", "en" to "English", "other" to "其他语言",
 )
-private val moyuPatchPlatforms = mapOf(
-    "windows" to "Windows", "android" to "Android", "macos" to "macOS", "ios" to "iOS", "linux" to "Linux", "other" to "其他平台",
-)
-
 private fun fanPatchWork(page: String, names: List<String>, date: String? = null): GalPatchWork =
     GalPatchWork(page.substringAfterLast('/').toLong(), names, date = date, fanPage = page)
 
 // 2DFan's work and patch queries share the catalog's official mirror and routing handling.
 // GalGear documents the source's resource-card selectors and paths.
 // https://github.com/CbShuiMu/GalGear/blob/e2e7c3b/crates/core/src/providers.rs#L456
-private suspend fun readFanPatches(context: PlatformContext, work: GalPatchWork): List<GalPatchResource> {
+private suspend fun readFanPatches(context: PlatformContext, work: GalPatchWork, device: GalDownloadPlatform): List<GalPatchResource> {
     val (url, body) = readGalFanPage(context, patchWorkPage(GalPatchProvider.FAN, work))
     return withContext(Dispatchers.Default) {
         val document = Ksoup.parse(body, url.toString())
@@ -412,9 +453,11 @@ private suspend fun readFanPatches(context: PlatformContext, work: GalPatchWork)
             val resource = url.resolve(anchor.attr("href"))?.takeIf(::isGalFanUrl) ?: return@mapNotNull null
             val id = fanDownloadPath.matchEntire(resource.encodedPath)?.groupValues?.get(1) ?: return@mapNotNull null
             val name = anchor.text().trim().take(260).takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            // Download cards have a resource title but no verified platform field. A work's platform says nothing about this patch.
+            if (galNamedResourcePlatform(name) != device) return@mapNotNull null
             val page = "https://${url.host}/downloads/$id"
             val fields = listOf(".download-card-kind", ".uploader-name", ".download-card-size", ".download-card-date")
-            GalPatchResource(name, page, fields.mapNotNull { selector ->
+            GalPatchResource(name, page, device, fields.mapNotNull { selector ->
                 card.selectFirst(selector)?.text()?.trim()?.take(60)?.takeIf(String::isNotEmpty)
             })
         }

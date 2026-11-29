@@ -24,7 +24,6 @@ import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
@@ -159,7 +158,7 @@ private fun GalGuideReader(workId: String, id: String) {
         loaded == null -> GalGuideRetry("暂时无法读取这份攻略。") { detail = null; attempt++ }
         else -> {
             GalGuideSource(loaded.summary)
-            loaded.summary.sourceUrl?.let { GalGuideLink(it, "打开原始攻略") }
+            loaded.summary.sourceUrl?.let { GalGuideLink(it, "打开原始攻略", loaded.summary.source) }
             GalGuideChartControls(loaded.chart)
         }
     }
@@ -252,10 +251,10 @@ private fun GalGuideRetry(message: String, retry: () -> Unit) {
 }
 
 @Composable
-private fun GalGuideLink(url: String, label: String) {
-    val context = LocalMangaContext.current
+private fun GalGuideLink(url: String, label: String, title: String = "路线攻略") {
+    val openWebsite = LocalGalWebsiteOpener.current
     MotionTextButton(onClick = {
-        if (!openPlatformUrl(context, url)) PlatformNotices.show("无法打开攻略原站。")
+        if (!openWebsite(url, title)) PlatformNotices.show("无法打开攻略原站。")
     }) { Text(label) }
 }
 

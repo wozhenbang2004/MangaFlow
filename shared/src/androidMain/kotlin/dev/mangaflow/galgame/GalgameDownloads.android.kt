@@ -1,9 +1,9 @@
 package dev.mangaflow.galgame
 
-import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -35,11 +35,13 @@ import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
 private const val APK_MIME = "application/vnd.android.package-archive"
+private val galAndroidDownloadPath = "${Environment.DIRECTORY_DOWNLOADS}/Kayo/Galgame"
 private val downloadHash = Regex("[0-9a-fA-F]{64}")
 private val nonPackageMimeTypes = setOf("html", "xhtml+xml", "json", "problem+json")
 
@@ -159,7 +161,7 @@ private suspend fun saveToAndroidDownloads(
         ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, gameFileMime(name))
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Kayo/Galgame")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, galAndroidDownloadPath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }) ?: error("无法在系统下载目录创建游戏包。")
 
@@ -257,34 +259,32 @@ internal actual suspend fun galDownloadedFileAvailable(
 }
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean {
-    val uri = storedGameUri(context, file) ?: return false
-    val mime = gameFileMime(file.fileName)
-    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).apply {
-        clipData = ClipData.newRawUri(file.fileName, uri)
+    val uri = approvedDownloadedGalApkUri(context, file) ?: return false
+    return startGalPackageInstaller(context, uri, file.fileName)
+}
+
+@Suppress("DEPRECATION")
+internal fun startGalPackageInstaller(context: PlatformContext, uri: Uri, label: String): Boolean = runCatching {
+    if (uri.scheme != "content") return false
+    val install = Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(uri, APK_MIME).apply {
+        clipData = ClipData.newRawUri(label, uri)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    if (runCatching { context.startActivity(view) }.isSuccess) return true
-    if (mime == APK_MIME) return false
-    if (uri.authority == "media" && runCatching {
-        context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }.isSuccess) return true
-    val share = Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, uri).apply {
-        clipData = ClipData.newRawUri(file.fileName, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    return runCatching {
-        context.startActivity(Intent.createChooser(share, "选择打开或保存游戏包的应用")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }.isSuccess
-}
+    val flags = PackageManager.MATCH_SYSTEM_ONLY or PackageManager.MATCH_DEFAULT_ONLY
+    val handler = context.packageManager.queryIntentActivities(install, flags).asSequence()
+        .mapNotNull { it.activityInfo }
+        .firstOrNull { it.exported && it.enabled && it.applicationInfo.enabled }
+        ?: return false
+    context.startActivity(install.setClassName(handler.packageName, handler.name))
+    true
+}.getOrDefault(false)
 
 internal suspend fun verifyAndroidGalRuntimeApk(
     context: PlatformContext,
     file: GalDownloadedFile,
     expectedHash: String,
 ): Boolean = withContext(Dispatchers.IO) {
-    if (!file.fileName.endsWith(".apk", ignoreCase = true)) return@withContext false
-    val uri = storedGameUri(context, file) ?: return@withContext false
+    val uri = approvedDownloadedGalApkUri(context, file) ?: return@withContext false
     val digest = MessageDigest.getInstance("SHA-256")
     try {
         val stream = context.contentResolver.openInputStream(uri) ?: return@withContext false
@@ -306,19 +306,37 @@ internal suspend fun verifyAndroidGalRuntimeApk(
     }
 }
 
-internal fun openAndroidGalRuntimeInstaller(context: PlatformContext, file: GalDownloadedFile): Boolean {
-    val uri = storedGameUri(context, file) ?: return false
-    return try {
-        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, APK_MIME).apply {
-            clipData = ClipData.newRawUri(file.fileName, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
-        true
-    } catch (_: android.content.ActivityNotFoundException) {
-        false
-    } catch (_: SecurityException) {
-        false
+internal fun openAndroidGalRuntimeInstaller(context: PlatformContext, file: GalDownloadedFile): Boolean =
+    openGalDownloadedFile(context, file)
+
+internal fun approvedDownloadedGalApkUri(context: PlatformContext, file: GalDownloadedFile): Uri? = runCatching {
+    val name = file.fileName
+    if (file.nativeId != null || galBinaryPlatform(name) != GalDownloadPlatform.ANDROID ||
+        name.any { it == '/' || it == '\\' || it.isISOControl() }) return null
+    val uri = storedGameUri(context, file) ?: return null
+    if (uri.encodedQuery != null || uri.encodedFragment != null) return null
+    if (uri.authority == "media") {
+        if (Build.VERSION.SDK_INT < 29 || !isPublishedGalMediaApk(context, uri, name)) return null
+    } else {
+        val parts = uri.pathSegments
+        if (parts.size != 3 || parts[2] != name || UUID.fromString(parts[1]).toString() != parts[1]) return null
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.canonicalFile ?: return null
+        val apk = File(File(File(base, "Galgame"), parts[1]), name)
+        if (apk.canonicalFile != apk || !apk.isFile || !apk.canRead() || apk.length() <= 0) return null
+        if (FileProvider.getUriForFile(context, "${context.packageName}.updates", apk) != uri) return null
     }
+    uri
+}.getOrNull()
+
+@android.annotation.TargetApi(Build.VERSION_CODES.Q)
+private fun isPublishedGalMediaApk(context: PlatformContext, uri: Uri, name: String): Boolean {
+    val fields = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH,
+        MediaStore.MediaColumns.OWNER_PACKAGE_NAME, MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.SIZE)
+    return context.contentResolver.query(uri, fields, null, null, null)?.use { row ->
+        row.moveToFirst() && row.getString(0) == name &&
+            row.getString(1)?.trimEnd('/') == galAndroidDownloadPath &&
+            row.getString(2) == context.packageName && !row.isNull(3) && row.getInt(3) == 0 && row.getLong(4) > 0
+    } == true
 }
 
 internal fun storedGameUri(context: PlatformContext, file: GalDownloadedFile): Uri? {

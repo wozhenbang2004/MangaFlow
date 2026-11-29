@@ -9,8 +9,7 @@ import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
+import io.ktor.http.decodeURLPart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -20,6 +19,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val KUNGAL_NETWORK_SOURCE = "galgame-kungal"
 private const val KUNGAL_WORK_KEY = "kungal:"
+private const val KUNGAL_RELEASE_LIMIT = 20
+private const val KUNGAL_FORUM_PAGE_SIZE = 100
+private const val KUNGAL_FORUM_MAX_PAGE = 10_000 / KUNGAL_FORUM_PAGE_SIZE
 private val kungalSite = animePublicUrl("https://www.kungal.com/")
 private val letmoeSite = animePublicUrl("https://www.letmoe.com/")
 
@@ -38,24 +40,36 @@ internal fun galKungalWorkPageId(pageUrl: String): String? {
 internal suspend fun browseGalKungal(context: PlatformContext, query: String): List<GalOnlineGame> {
     val term = query.trim().take(100)
     val searching = term.isNotEmpty()
+    val device = if (searching) null else (currentGalDownloadPlatform ?: return emptyList())
     val url = kungalSite.newBuilder().addPathSegments("api/v1")
         .addPathSegment(if (searching) "library-works" else "works")
         .addQueryParameter("limit", "30")
         .addQueryParameter("include_nsfw", "false")
         .apply {
-            if (searching) {
+            if (device == null) {
                 addQueryParameter("q", term)
                 addQueryParameter("sort", "relevance_desc")
             } else {
                 addQueryParameter("resource_type", "game")
+                addQueryParameter("resource_platforms", device.kungalPlatformKey)
             }
         }.build()
     val stage = if (searching) AnimeSourceStage.SEARCH else AnimeSourceStage.CATALOG
     return readGalKungal(context, url, stage) { response ->
         val rows = response.optJSONArray("items") ?: error("鲲 Galgame 未返回作品列表。")
-        rows.objects().mapNotNull(::kungalOnlineGame).distinctBy(GalOnlineGame::key)
+        rows.objects().asSequence().filter { device == null || it.hasKungalBrowsePlatform(device) }
+            .mapNotNull(::kungalOnlineGame).distinctBy(GalOnlineGame::key).toList()
     }
 }
+
+internal val GalDownloadPlatform.kungalPlatformKey: String
+    get() = when (this) {
+        GalDownloadPlatform.WINDOWS -> "win"
+        GalDownloadPlatform.ANDROID -> "and"
+    }
+
+internal fun JSONObject.hasKungalBrowsePlatform(device: GalDownloadPlatform): Boolean =
+    device.kungalPlatformKey in kungalTokens(this, "resource_platforms")
 
 internal fun kungalOnlineGame(work: JSONObject): GalOnlineGame? {
     val wireId = work.optString("id")
@@ -113,11 +127,10 @@ internal suspend fun loadGalKungalDetail(context: PlatformContext, game: GalOnli
 }
 
 internal suspend fun loadGalKungalReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> = coroutineScope {
-    require(game.source == GalSource.KUNGAL && game.key.startsWith(KUNGAL_WORK_KEY))
-    val workId = game.key.removePrefix(KUNGAL_WORK_KEY).toLongOrNull()?.takeIf { it > 0 }
-        ?: return@coroutineScope emptyList()
-    val hostedRequest = async { readKungalReleaseList { loadKungalHostedReleases(context, workId) } }
-    val forumRequest = async { readKungalReleaseList { loadKungalForumReleases(context, workId) } }
+    val device = currentGalDownloadPlatform ?: return@coroutineScope emptyList()
+    val workId = kungalResourceWorkId(game)
+    val hostedRequest = async { readKungalReleaseList { loadKungalHostedReleases(context, workId, device) } }
+    val forumRequest = async { readKungalReleaseList { loadKungalForumReleases(context, workId, device) } }
     val hosted = hostedRequest.await()
     val forum = forumRequest.await()
     val versions = hosted.getOrDefault(emptyList()) + forum.getOrDefault(emptyList())
@@ -125,6 +138,12 @@ internal suspend fun loadGalKungalReleases(context: PlatformContext, game: GalOn
         (hosted.exceptionOrNull() ?: forum.exceptionOrNull())?.let { throw it }
     }
     versions
+}
+
+private fun kungalResourceWorkId(game: GalOnlineGame): Long {
+    val id = galKungalWorkPageId(game.pageUrl)
+    require(game.source == GalSource.KUNGAL && id != null && game.key == "$KUNGAL_WORK_KEY$id")
+    return id.toLong()
 }
 
 private suspend fun readKungalReleaseList(block: suspend () -> List<GalOnlineRelease>): Result<List<GalOnlineRelease>> =
@@ -136,41 +155,53 @@ private suspend fun readKungalReleaseList(block: suspend () -> List<GalOnlineRel
         Result.failure(failure)
     }
 
-private suspend fun loadKungalHostedReleases(context: PlatformContext, workId: Long): List<GalOnlineRelease> {
+private suspend fun readKungalHostedResources(context: PlatformContext, workId: Long): List<JSONObject> {
     val url = kungalSite.newBuilder().addPathSegments("api/v1/works").addPathSegment(workId.toString())
         .addPathSegment("letmoe-resources").build()
     return readGalKungal(context, url, AnimeSourceStage.METADATA) { response ->
-        val rows = response.optJSONArray("items") ?: error("鲲 Galgame 未返回发行资源。")
-        rows.objects().mapNotNull { row ->
-            val id = row.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
-            if (row.optString("letmoe_type") != "game") return@mapNotNull null
-            val page = kungalResourcePage(row, id)
-            val platform = kungalDownloadPlatform(row)
-            val usable = platform != null && row.optBoolean("has_direct_download") &&
-                "direct" in kungalTokens(row, "providers")
-            val title = row.optString("title").trim().take(100).ifBlank { "一起萌游戏本体" }
-            val size = row.optString("size").trim().take(30).takeIf(String::isNotEmpty)
-            val label = listOfNotNull(title, platform?.let(::kungalPlatformName), size).joinToString(" · ")
-            GalOnlineRelease(label, page, kungalResourceId = id.takeIf { usable })
-        }.distinctBy(GalOnlineRelease::url).take(20)
+        response.optJSONArray("items")?.objects() ?: error("一起萌未返回发行资源。")
     }
 }
 
-private suspend fun loadKungalForumReleases(context: PlatformContext, workId: Long): List<GalOnlineRelease> {
+private suspend fun loadKungalHostedReleases(
+    context: PlatformContext,
+    workId: Long,
+    device: GalDownloadPlatform,
+): List<GalOnlineRelease> = readKungalHostedResources(context, workId).asSequence().mapNotNull { row ->
+    val id = kungalResourceId(row) ?: return@mapNotNull null
+    val target = kungalHostedTarget(row, device) ?: return@mapNotNull null
+    if (!target.exclusive && !canIssueKungalHostedDownload(row)) return@mapNotNull null
+    val title = row.optString("title").trim().take(100).ifBlank { "一起萌游戏本体" }
+    val size = row.optString("size").trim().take(30).takeIf(String::isNotEmpty)
+    GalOnlineRelease(
+        listOfNotNull(title, device.title, size).joinToString(" · "),
+        kungalHostedPage(id),
+        kungalResourceId = id,
+        platforms = setOf(device),
+    )
+}.distinctBy(GalOnlineRelease::url).take(KUNGAL_RELEASE_LIMIT).toList()
+
+private suspend fun loadKungalForumReleases(
+    context: PlatformContext,
+    workId: Long,
+    device: GalDownloadPlatform,
+): List<GalOnlineRelease> {
     val url = kungalSite.newBuilder().addPathSegments("api/v1/works").addPathSegment(workId.toString())
-        .addPathSegment("resources").addQueryParameter("limit", "50").addQueryParameter("state", "valid").build()
-    return readGalKungal(context, url, AnimeSourceStage.METADATA) { response ->
-        val rows = response.optJSONArray("items") ?: error("鲲站未返回发行资源。")
-        rows.objects().mapNotNull { row ->
-            val id = row.optLong("id").takeIf { it > 0 } ?: return@mapNotNull null
-            val work = row.optJSONObject("work") ?: return@mapNotNull null
-            if (work.optLong("id") != workId || work.optBoolean("is_nsfw") ||
-                row.optString("resource_type") != "game" || row.optString("state") != "valid") return@mapNotNull null
+        .addPathSegment("resources").addQueryParameter("limit", KUNGAL_FORUM_PAGE_SIZE.toString())
+        .addQueryParameter("state", "valid").build()
+    val releases = linkedMapOf<Long, GalOnlineRelease>()
+    // This listing supports pagination and state, with platform tags on each resource.
+    for (page in 1..KUNGAL_FORUM_MAX_PAGE) {
+        val request = url.newBuilder().addQueryParameter("page", page.toString()).build()
+        val (rows, total) = readGalKungal(context, request, AnimeSourceStage.METADATA) { response ->
+            val items = response.optJSONArray("items") ?: error("鲲站未返回发行资源。")
+            items.objects() to response.optLong("total", -1)
+        }
+        for (row in rows) {
+            val id = kungalResourceId(row) ?: continue
+            if (kungalForumTarget(row, workId, device) == null || id in releases) continue
             val title = row.optString("title").trim().take(100).ifBlank { "鲲站游戏本体" }
             val size = row.optString("size").trim().take(30).takeIf(String::isNotEmpty)
-            val platforms = kungalTokens(row, "resource_platforms")
-            val platformLabel = listOfNotNull("Windows".takeIf { "win" in platforms },
-                "Android".takeIf { "and" in platforms }).joinToString(" / ").ifEmpty { null }
             val version = when (row.optString("version_label")) {
                 "official_latest" -> "上传者标注为最新版"
                 "stable" -> "稳定版"
@@ -181,14 +212,18 @@ private suspend fun loadKungalForumReleases(context: PlatformContext, workId: Lo
             val providers = kungalTokens(row, "provider_names").mapNotNull { name ->
                 name.trim().take(24).takeIf(String::isNotEmpty)
             }.take(3).joinToString(" / ").ifEmpty { null }
-            GalOnlineRelease(
-                listOfNotNull(title, platformLabel, version, size, providers).joinToString(" · "),
+            releases[id] = GalOnlineRelease(
+                listOfNotNull(title, device.title, version, size, providers).joinToString(" · "),
                 kungalForumPage(id),
                 kungalResourceId = id,
                 kungalKind = GalKungalKind.FORUM,
+                platforms = setOf(device),
             )
-        }.distinctBy(GalOnlineRelease::url).take(20)
+            if (releases.size == KUNGAL_RELEASE_LIMIT) return releases.values.toList()
+        }
+        if (rows.isEmpty() || page.toLong() * KUNGAL_FORUM_PAGE_SIZE >= total) break
     }
+    return releases.values.toList()
 }
 
 internal fun kungalKey(resourceId: Long, kind: GalKungalKind): String = when (kind) {
@@ -198,83 +233,115 @@ internal fun kungalKey(resourceId: Long, kind: GalKungalKind): String = when (ki
 
 internal suspend fun resolveGalKungalDownload(
     context: PlatformContext,
+    game: GalOnlineGame,
     resourceId: Long,
     kind: GalKungalKind = GalKungalKind.HOSTED,
 ): GalKungalResolved {
     require(resourceId > 0)
+    val device = checkNotNull(currentGalDownloadPlatform)
+    val workId = kungalResourceWorkId(game)
     return when (kind) {
-        GalKungalKind.HOSTED -> resolveKungalHostedDownload(context, resourceId)
-        GalKungalKind.FORUM -> resolveKungalForumDownload(context, resourceId)
+        GalKungalKind.HOSTED -> resolveKungalHostedDownload(context, workId, resourceId, device)
+        GalKungalKind.FORUM -> resolveKungalForumDownload(context, workId, resourceId, device)
     }
 }
 
-private suspend fun resolveKungalHostedDownload(context: PlatformContext, resourceId: Long): GalKungalResolved {
+private suspend fun resolveKungalHostedDownload(
+    context: PlatformContext,
+    workId: Long,
+    resourceId: Long,
+    device: GalDownloadPlatform,
+): GalKungalResolved = coroutineScope {
     val resourceUrl = kungalSite.newBuilder().addPathSegments("api/v1/letmoe-resources")
         .addPathSegment(resourceId.toString()).build()
-    val resource = readGalKungal(context, resourceUrl, AnimeSourceStage.METADATA) { it }
-    val page = kungalResourcePage(resource, resourceId)
-    val platform = kungalDownloadPlatform(resource)
-    if (resource.optLong("id") != resourceId || resource.optString("letmoe_type") != "game" ||
-        platform == null || !resource.optBoolean("has_direct_download") ||
-        "direct" !in kungalTokens(resource, "providers")) return GalKungalResolved(pageUrl = page)
+    // The public detail omits work_id; validate membership in the work's listing
+    // and check its revision against the uncached resource before issuing links.
+    val detail = async { readGalKungal(context, resourceUrl, AnimeSourceStage.METADATA) { it } }
+    val listing = readKungalHostedResources(context, workId).singleOrNull { kungalResourceId(it) == resourceId }
+    val resource = detail.await()
+    val revision = resource.optString("updated_at")
+    check(kungalResourceId(resource) == resourceId && listing != null && revision.isNotBlank() &&
+        revision == listing.optString("updated_at") && kungalHostedTarget(listing, device) != null) {
+        "一起萌资源已变更，请重新读取发行版本。"
+    }
+    val target = checkNotNull(kungalHostedTarget(resource, device)) { "一起萌资源未确认支持当前设备。" }
+    val page = kungalHostedPage(resourceId)
+    if (!canIssueKungalHostedDownload(resource)) {
+        return@coroutineScope GalKungalResolved(pageUrl = page.takeIf { target.exclusive })
+    }
 
     // This POST is called only by the explicit download action. The public API counts
     // one download and the resolved URL is not a stable release identifier.
     val downloads = resourceUrl.newBuilder().addPathSegment("downloads").build()
-    return readGalKungal(context, downloads, AnimeSourceStage.RESOLVE, method = "POST") { response ->
-        require(response.optLong("resource_id") == resourceId) { "下载链接与所选版本不一致。" }
-        val file = response.optJSONArray("mirrors")?.objects().orEmpty().firstNotNullOfOrNull { mirror ->
-            if (!mirror.optBoolean("is_hosted") || mirror.optString("archive_password").isNotBlank()) null
-            else kungalHostedFile(mirror.optString("url"))
+    readGalKungal(context, downloads, AnimeSourceStage.RESOLVE, method = "POST") { response ->
+        check(response.optString("object") == "letmoe_resource_download" &&
+            kungalResourceId(response, "resource_id") == resourceId) { "下载链接与所选版本不一致。" }
+        val title = resource.optString("title").trim().take(120).ifBlank { "一起萌游戏本体" }
+        val mirrors = response.optJSONArray("mirrors")?.objects().orEmpty()
+        val file = mirrors.firstNotNullOfOrNull { mirror ->
+            if (mirror.optString("object") != "letmoe_mirror" || !mirror.optBoolean("is_hosted")) return@firstNotNullOfOrNull null
+            val url = publicKungalUrl(mirror.optString("url")) ?: return@firstNotNullOfOrNull null
+            val item = kungalDirectDownload(resourceId, GalKungalKind.HOSTED, title, target, url)
+                ?: return@firstNotNullOfOrNull null
+            GalKungalResolved(download = item, archivePassword = mirror.optString("archive_password").takeIf(String::isNotBlank))
         }
-        if (file == null) GalKungalResolved(pageUrl = page)
-        else {
-            val fileName = file.pathSegments.lastOrNull()?.takeIf {
-                it.endsWith(".zip", ignoreCase = true) && it.length in 5..180 &&
-                    it != "." && it != ".." && it.none { char -> char.isISOControl() || char in "/\\:*?\"<>|" }
-            } ?: "LetMoe-$resourceId.zip"
-            val title = resource.optString("title").trim().take(120).ifBlank { "一起萌游戏本体" }
-            GalKungalResolved(
-                download = GalDirectDownload(title, file.toString(), fileName, platform, keyHint = kungalKey(resourceId, GalKungalKind.HOSTED)),
-                pageUrl = page,
-            )
+        if (file != null) return@readGalKungal file
+        val composites = response.optJSONArray("composites")?.objects().orEmpty()
+        val safePage = target.exclusive && mirrors.isNotEmpty() && mirrors.all { mirror ->
+            publicKungalUrl(mirror.optString("url"))?.let(target::acceptsLink) == true
+        } && composites.all { composite ->
+            target.acceptsName(composite.optString("filename")) &&
+                publicKungalUrl(composite.optString("url"))?.let(target::acceptsLink) == true
         }
+        GalKungalResolved(pageUrl = page.takeIf { safePage })
     }
 }
 
-private suspend fun resolveKungalForumDownload(context: PlatformContext, resourceId: Long): GalKungalResolved {
+private suspend fun resolveKungalForumDownload(
+    context: PlatformContext,
+    workId: Long,
+    resourceId: Long,
+    device: GalDownloadPlatform,
+): GalKungalResolved {
     val detail = kungalSite.newBuilder().addPathSegments("api/v1/galgame-resources")
         .addPathSegment(resourceId.toString()).build()
     val page = kungalForumPage(resourceId)
     val resource = readGalKungal(context, detail, AnimeSourceStage.METADATA) { it }
-    if (resource.optLong("id") != resourceId || resource.optString("resource_type") != "game" ||
-        resource.optString("state") != "valid" || resource.optJSONObject("work")?.optBoolean("is_nsfw") != false) {
-        return GalKungalResolved(pageUrl = page)
+    check(kungalResourceId(resource) == resourceId) { "下载链接与所选版本不一致。" }
+    val target = checkNotNull(kungalForumTarget(resource, workId, device)) {
+        "鲲站资源未确认属于所选作品并支持当前设备。"
     }
 
     val title = resource.optString("title").trim().take(120).ifBlank { "鲲站游戏本体" }
-    val platform = kungalDownloadPlatform(resource, "resource_platforms")
     val downloads = detail.newBuilder().addPathSegment("downloads").build()
     // The forum counts one download when issuing these links. Keep link discovery
     // out of the release listing and keep share and archive codes separate.
     return readGalKungal(context, downloads, AnimeSourceStage.RESOLVE, method = "POST") { response ->
         require(response.optString("object") == "galgame_resource_download") { "鲲站未返回可识别的下载信息。" }
         val expired = kungalTokens(response, "expired_download_urls").map(String::trim).toSet()
-        val files = kungalTokens(response, "download_urls").map(String::trim)
-            .filterNot { it in expired }.mapNotNull(::publicKungalUrl).distinct()
-        val direct = files.firstNotNullOfOrNull { file -> kungalForumFile(resourceId, title, platform, file) }
+        val urls = kungalTokens(response, "download_urls").map(String::trim)
+        val files = urls.filterNot { it in expired }.mapNotNull(::publicKungalUrl).filter(target::acceptsLink).distinct()
+        val direct = files.firstNotNullOfOrNull { kungalDirectDownload(resourceId, GalKungalKind.FORUM, title, target, it) }
+        // Forum codes apply to the entire row. Carry them only if every link
+        // can be attributed to its single supported platform.
+        val safePage = target.exclusive && urls.isNotEmpty() &&
+            urls.all { publicKungalUrl(it)?.let(target::acceptsLink) == true }
+        val safeCodes = safePage && files.isNotEmpty()
         GalKungalResolved(
             download = direct,
-            pageUrl = page,
+            pageUrl = page.takeIf { safePage },
             links = files.map { GalKungalLink(kungalLinkLabel(it.host), it.toString()) },
-            extractionCode = response.optString("extraction_code").takeIf(String::isNotBlank),
-            archivePassword = response.optString("archive_password").takeIf(String::isNotBlank),
+            extractionCode = response.optString("extraction_code").takeIf { safeCodes && it.isNotBlank() },
+            archivePassword = response.optString("archive_password").takeIf { safeCodes && it.isNotBlank() },
         )
     }
 }
 
 private fun kungalForumPage(resourceId: Long): String =
     kungalSite.newBuilder().addPathSegments("galgame/resource").addPathSegment(resourceId.toString()).build().toString()
+
+private fun kungalHostedPage(resourceId: Long): String =
+    letmoeSite.newBuilder().addPathSegment("resource").addPathSegment(resourceId.toString()).build().toString()
 
 private fun kungalLinkLabel(host: String): String = when (host) {
     "pan.baidu.com" -> "百度网盘"
@@ -285,26 +352,33 @@ private fun kungalLinkLabel(host: String): String = when (host) {
     else -> host
 }
 
-private fun kungalForumFile(
+private fun kungalDirectDownload(
     resourceId: Long,
+    kind: GalKungalKind,
     title: String,
-    platform: GalDownloadPlatform?,
+    target: KungalResourceTarget,
     url: HttpUrl,
 ): GalDirectDownload? {
     val path = url.pathSegments
     val trustedFileRoute = url.host == "dl.imoe.uk" ||
-        url.host == "github.com" && path.size == 6 && path.subList(2, 4) == listOf("releases", "download")
-    if (!trustedFileRoute) return null
-    val name = path.lastOrNull()?.takeIf {
-        it.length in 5..160 && it.none { char -> char.isISOControl() || char in "/\\:*?\"<>|" }
-    } ?: return null
-    val target = when (name.substringAfterLast('.').lowercase()) {
-        "apk" -> GalDownloadPlatform.ANDROID
-        "zip", "7z", "rar" -> platform
-        else -> null
-    } ?: return null
-    return GalDirectDownload(title, url.toString(), name, target,
-        keyHint = kungalKey(resourceId, GalKungalKind.FORUM)).takeIf(GalDirectDownload::isUsable)
+        kind == GalKungalKind.FORUM && url.host == "github.com" &&
+        path.size == 6 && path.subList(2, 4) == listOf("releases", "download")
+    if (!trustedFileRoute || !target.acceptsLink(url)) return null
+    val name = kungalUrlName(url) ?: return null
+    return GalDirectDownload(title, url.toString(), name, target.platform, keyHint = kungalKey(resourceId, kind))
+        .takeIf(GalDirectDownload::isUsable)
+}
+
+private fun kungalUrlName(url: HttpUrl): String? = url.pathSegments.lastOrNull()?.let { segment ->
+    runCatching { segment.decodeURLPart() }.getOrNull()
+}?.takeIf { name ->
+    name.length in 1..160 && name != "." && name != ".." &&
+        name.none { char -> char.isISOControl() || char in "/\\:*?\"<>|" }
+}
+
+private fun kungalResourceId(resource: JSONObject, field: String = "id"): Long? {
+    val raw = resource.optString(field)
+    return raw.toLongOrNull()?.takeIf { it > 0 && it.toString() == raw }
 }
 
 private fun kungalTokens(entry: JSONObject, key: String): Set<String> {
@@ -312,33 +386,52 @@ private fun kungalTokens(entry: JSONObject, key: String): Set<String> {
     return (0 until values.length()).map { values.optString(it) }.toSet()
 }
 
-private fun kungalDownloadPlatform(resource: JSONObject, platformField: String = "platforms"): GalDownloadPlatform? {
-    val platforms = kungalTokens(resource, platformField)
-    val windows = "win" in platforms
-    val android = "and" in platforms
-    return when {
-        windows && android -> if (platformKind == PlatformKind.ANDROID) GalDownloadPlatform.ANDROID else GalDownloadPlatform.WINDOWS
-        windows -> GalDownloadPlatform.WINDOWS
-        android -> GalDownloadPlatform.ANDROID
-        else -> null
+private val kungalUrlFileNames = setOf("file", "name", "filename", "response-content-disposition")
+
+private data class KungalResourceTarget(val platform: GalDownloadPlatform, val exclusive: Boolean) {
+    fun acceptsName(name: String): Boolean = platform.acceptsGalResourceName(name) &&
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "ipa", "dmg", "pkg", "deb", "rpm", "appimage" -> false
+            "xapk", "apks", "aab" -> platform == GalDownloadPlatform.ANDROID
+            "msix", "msixbundle", "appx", "appxbundle" -> platform == GalDownloadPlatform.WINDOWS
+            else -> true
+        }
+
+    fun acceptsLink(url: HttpUrl): Boolean {
+        val name = kungalUrlName(url) ?: return false
+        if (!acceptsName(name)) return false
+        if (url.queryParameterNames.any { key ->
+                key.lowercase() in kungalUrlFileNames && !acceptsName(url.queryParameter(key).orEmpty())
+            }) return false
+        return exclusive || (galNamedResourcePlatform(name) == platform && platform.canDownloadGalFile(name))
     }
 }
 
-private fun kungalPlatformName(platform: GalDownloadPlatform): String = when (platform) {
-    GalDownloadPlatform.WINDOWS -> "Windows"
-    GalDownloadPlatform.ANDROID -> "Android"
+private fun kungalResourceTarget(
+    device: GalDownloadPlatform,
+    platforms: Set<String>,
+    runtimes: Set<String>,
+): KungalResourceTarget? {
+    if (device.kungalPlatformKey !in platforms) return null
+    val native = "native-${device.kungalPlatformKey}"
+    if (runtimes.isNotEmpty() && native !in runtimes &&
+        !(device == GalDownloadPlatform.ANDROID && runtimes == setOf("renpy-android"))) return null
+    return KungalResourceTarget(device, exclusive = platforms.size == 1 && runtimes.all { it == native })
 }
 
-private fun kungalResourcePage(resource: JSONObject, id: Long): String {
-    val url = publicKungalUrl(resource.optString("web_url"))
-    return if (url != null && url.host == letmoeSite.host && url.pathSegments.filter(String::isNotEmpty) == listOf("resource", id.toString())) {
-        url.toString()
-    } else letmoeSite.newBuilder().addPathSegment("resource").addPathSegment(id.toString()).build().toString()
+private fun kungalHostedTarget(resource: JSONObject, device: GalDownloadPlatform): KungalResourceTarget? {
+    if (resource.optString("object") != "letmoe_resource" || resource.optString("letmoe_type") != "game") return null
+    return kungalResourceTarget(device, kungalTokens(resource, "platforms"), kungalTokens(resource, "runtimes"))
 }
 
-private fun kungalHostedFile(raw: String): HttpUrl? = publicKungalUrl(raw)?.takeIf {
-    // Domain used by the provider's hosted-file contract, not links uploaded by users.
-    it.host == "dl.imoe.uk" && it.pathSegments.any(String::isNotEmpty)
+private fun canIssueKungalHostedDownload(resource: JSONObject): Boolean =
+    resource.optBoolean("has_direct_download") && "direct" in kungalTokens(resource, "providers")
+
+private fun kungalForumTarget(resource: JSONObject, workId: Long, device: GalDownloadPlatform): KungalResourceTarget? {
+    val work = resource.optJSONObject("work") ?: return null
+    if (resource.optString("object") != "galgame_resource" || resource.optString("resource_type") != "game" ||
+        resource.optString("state") != "valid" || kungalResourceId(work) != workId || work.optBoolean("is_nsfw", true)) return null
+    return kungalResourceTarget(device, kungalTokens(resource, "resource_platforms"), kungalTokens(resource, "resource_runtimes"))
 }
 
 private fun publicKungalUrl(raw: String): HttpUrl? = raw.takeIf { it.length in 1..2048 }?.let {

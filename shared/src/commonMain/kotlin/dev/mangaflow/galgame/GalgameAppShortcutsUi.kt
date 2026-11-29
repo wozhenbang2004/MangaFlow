@@ -12,13 +12,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 
-internal fun GalGame.hasGalLaunchTarget(): Boolean = folderUri != null || steamId != null ||
-    platformKind == PlatformKind.ANDROID && (androidPackageName != null || pspDocumentUri != null)
+internal fun GalGame.hasGalLaunchTarget(): Boolean = galRunnersForGame(this).isNotEmpty()
 
 @Composable
 internal fun GalInstalledAppPicker(onDismiss: () -> Unit, busy: Boolean, onSelect: (GalAppShortcut) -> Unit) {

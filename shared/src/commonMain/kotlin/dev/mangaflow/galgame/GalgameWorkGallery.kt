@@ -44,7 +44,6 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -58,7 +57,6 @@ internal fun GalProfileGallery(
     onUse: (GalWorkImage) -> Unit,
 ) {
     val compact = LocalGalCompactDetail.current
-    val context = LocalMangaContext.current
     val images = remember(game.stageId, game.profile.images, game.artwork, game.cover, game.info.screenshots) {
         buildList {
             addAll(game.profile.images)
@@ -126,7 +124,6 @@ internal fun GalProfileGallery(
                         fun PreviewActions() {
                             MotionTextButton(onClick = { step(-1) }, enabled = index > 0) { Text("上一张") }
                             MotionTextButton(onClick = { step(1) }, enabled = index < images.lastIndex) { Text("下一张") }
-                            MotionTextButton(onClick = { openPlatformUrl(context, image.url) }) { Text("打开原图") }
                             if (image.referer == null && image.kind != GalWorkImageKind.GALLERY) MotionButton(onClick = { onUse(image) }, enabled = canUse) {
                                 Text(if (image.kind == GalWorkImageKind.COVER) "设为库封面" else "设为库横版图")
                             }

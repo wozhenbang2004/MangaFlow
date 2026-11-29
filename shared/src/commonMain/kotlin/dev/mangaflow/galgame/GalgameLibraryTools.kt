@@ -71,7 +71,7 @@ internal fun galLibraryResults(
             GalLibraryVisibility.ALL -> true
         }
         inView && visible && (filter.status == null || game.playStatus == filter.status) &&
-            (filter.engine == null || game.engine == filter.engine) &&
+            (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || filter.engine == null || game.engine == filter.engine) &&
             (filter.tag == null || game.customTags.any { it.equals(filter.tag, ignoreCase = true) }) &&
             game.matchesLibraryTerms(terms)
     }
@@ -139,8 +139,10 @@ internal fun GalLibraryTools(
         GalLibraryMenu(filter.tag, listOf<String?>(null) + tags, { it ?: "所有标签" }, enabled) {
             onFilterChange(filter.copy(tag = it))
         }
-        GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + engines, { it?.title ?: "所有引擎" }, enabled) {
-            onFilterChange(filter.copy(engine = it))
+        if (currentGalDownloadPlatform == GalDownloadPlatform.ANDROID && engines.any { it != GalEngine.UNKNOWN }) {
+            GalLibraryMenu(filter.engine, listOf<GalEngine?>(null) + engines, { it?.title ?: "所有引擎" }, enabled) {
+                onFilterChange(filter.copy(engine = it))
+            }
         }
         GalLibraryMenu(filter.sort, GalLibrarySort.entries, { "排序 · ${it.title}" }, enabled) {
             onFilterChange(filter.copy(sort = it))

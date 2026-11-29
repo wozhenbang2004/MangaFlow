@@ -33,7 +33,6 @@ import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.CancellationException
@@ -250,6 +249,7 @@ private fun parseKungalEntityWork(row: JSONObject, kind: KungalEntityKind): Kung
 internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit) {
     val entity = galKungalEntity(url) ?: return
     val context = LocalMangaContext.current
+    val openWebsite = LocalGalWebsiteOpener.current
     var profile by remember(context, entity) { mutableStateOf<KungalEntityProfile?>(null) }
     var profileError by remember(context, entity) { mutableStateOf(false) }
     var profileAttempt by remember(context, entity) { mutableStateOf(0) }
@@ -294,12 +294,12 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
         }
     }
 
-    fun open(pageUrl: String) {
-        if (!openPlatformUrl(context, pageUrl)) PlatformNotices.show("无法打开网页。")
+    fun open(pageUrl: String, title: String) {
+        if (!openWebsite(pageUrl, title)) PlatformNotices.show("无法打开网页。")
     }
 
     GalPanel(profile?.name ?: entity.kind.title, onDismiss, footer = {
-        MotionTextButton(onClick = { open(entity.page) }) { Text("打开鲲站原页") }
+        MotionTextButton(onClick = { open(entity.page, profile?.name ?: entity.kind.title) }) { Text("打开鲲站原页") }
     }) {
         val current = profile
         when {
@@ -335,7 +335,7 @@ internal fun GalKungalEntityPage(url: String, onWork: (GalOnlineGame) -> Unit, o
 }
 
 @Composable
-private fun KungalEntityProfileContent(profile: KungalEntityProfile, onLink: (String) -> Unit) {
+private fun KungalEntityProfileContent(profile: KungalEntityProfile, onLink: (String, String) -> Unit) {
     if (profile.images.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         profile.images.forEach { image ->
             AsyncImage(model = image, contentDescription = profile.name, contentScale = ContentScale.Fit,
@@ -348,7 +348,7 @@ private fun KungalEntityProfileContent(profile: KungalEntityProfile, onLink: (St
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     profile.links.forEach { link ->
-        link.url?.let { url -> MotionTextButton(onClick = { onLink(url) }) { Text(link.label) } }
+        link.url?.let { url -> MotionTextButton(onClick = { onLink(url, link.label) }) { Text(link.label) } }
     }
 }
 

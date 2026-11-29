@@ -1,5 +1,7 @@
 package dev.mangaflow.galgame
 
+import com.sun.jna.platform.win32.KnownFolders
+import com.sun.jna.platform.win32.Shell32Util
 import dev.mangaflow.data.plugins.publicPluginUrl
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.platformHttpClient
@@ -13,8 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.awt.Desktop
 import java.io.BufferedOutputStream
+import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
@@ -28,6 +30,7 @@ private const val GalDownloadDirectory = "galgame-downloads"
 private val GalRedirects = setOf(301, 302, 303, 307, 308)
 private val GalReservedFilename = Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\\$|CONOUT\\$)")
 private val GalExpectedDigest = Regex("[a-fA-F0-9]{64}")
+private val WindowsInstallerHeader = HexFormat.of().parseHex("d0cf11e0a1b11ae1")
 
 internal actual suspend fun downloadGalPackage(
     context: PlatformContext,
@@ -137,12 +140,45 @@ internal actual suspend fun galDownloadedFileAvailable(context: PlatformContext,
     withContext(Dispatchers.IO) { readableGalPackage(context, file) != null }
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean = runCatching {
+    if (galBinaryPlatform(file.fileName) != GalDownloadPlatform.WINDOWS ||
+        !GalDownloadPlatform.WINDOWS.acceptsGalResourceName(file.fileName)) return false
     val localFile = readableGalPackage(context, file) ?: return false
-    val desktop = Desktop.getDesktop()
-    if (!desktop.isSupported(Desktop.Action.OPEN)) return false
-    desktop.open(localFile.parent.toFile())
+    val command = when (localFile.fileName.toString().substringAfterLast('.', "").lowercase()) {
+        "exe" -> {
+            if (!isWindowsExecutable(localFile)) return false
+            ProcessBuilder(localFile.toString()).directory(localFile.parent.toFile())
+        }
+        "msi" -> {
+            val valid = Files.newInputStream(localFile).use { it.readNBytes(WindowsInstallerHeader.size) }
+                .contentEquals(WindowsInstallerHeader)
+            if (!valid) return false
+            val system = Path.of(Shell32Util.getKnownFolderPath(KnownFolders.FOLDERID_System)).toRealPath()
+            val installer = system.resolve("msiexec.exe")
+            if (!Files.isRegularFile(installer, NOFOLLOW_LINKS) || installer.toRealPath() != installer) return false
+            ProcessBuilder(installer.toString(), "/i", localFile.toString(), "/qf", "/norestart")
+                .directory(system.toFile())
+        }
+        else -> return false
+    }
+    val process = command.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    runCatching { process.outputStream.close() }
     true
 }.getOrDefault(false)
+
+private fun isWindowsExecutable(path: Path): Boolean = RandomAccessFile(path.toFile(), "r").use { binary ->
+    if (binary.length() < 64 || binary.readUnsignedShort() != 0x4D5A) return@use false
+    binary.seek(0x3C)
+    val pe = Integer.toUnsignedLong(Integer.reverseBytes(binary.readInt()))
+    if (pe !in 64L..(binary.length() - 26L)) return@use false
+    binary.seek(pe)
+    if (binary.readInt() != 0x50450000) return@use false
+    binary.skipBytes(18)
+    val characteristics = java.lang.Short.reverseBytes(binary.readShort()).toInt()
+    val format = java.lang.Short.reverseBytes(binary.readShort()).toInt()
+    // A PE executable (32-bit or 64-bit) must have the executable flag and cannot be a DLL.
+    (characteristics and 0x2002) == 0x0002 && (format == 0x10B || format == 0x20B)
+}
 
 private fun galPackageDirectory(context: PlatformContext, create: Boolean): Path {
     val data = Path.of(context.dataRoot)

@@ -1,7 +1,5 @@
 package dev.mangaflow.galgame
 
-import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import org.w3c.dom.Element
 import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
@@ -14,7 +12,6 @@ import java.nio.file.Path
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 
-private const val LocaleRemulatorReleases = "https://github.com/InWILL/Locale_Remulator/releases"
 private const val MaxProfileBytes = 1024 * 1024
 private const val WindowsX86 = 0x014c
 private const val WindowsX64 = 0x8664
@@ -68,25 +65,6 @@ internal fun launchJapaneseGalGame(game: GalGame, executable: Path): GalLaunchRe
     } catch (_: SecurityException) {
         GalLaunchResult(GalLaunchStatus.FAILED, "Windows 未授予转区启动权限。")
     }
-}
-
-internal fun openGalJapaneseLocaleSetup(context: PlatformContext, game: GalGame): Boolean {
-    val selected = localeToolFromUri(game.localeLauncherUri)
-    if (selected != null) {
-        val directory = selected.executable.parent
-        val command = when (selected.tool) {
-            JapaneseLocaleTool.EMULATOR -> listOf(selected.executable.toString(), "-global")
-            JapaneseLocaleTool.REMULATOR -> localToolFile(directory, "LREditor.exe")?.let { listOf(it.toString()) }
-        }
-        if (command != null && runCatching {
-                ProcessBuilder(command).directory(directory.toFile())
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD)
-                    .start()
-                true
-            }.getOrDefault(false)) return true
-    }
-    return openPlatformUrl(context, LocaleRemulatorReleases)
 }
 
 private fun localeToolFromUri(raw: String?): SelectedLocaleTool? = runCatching {

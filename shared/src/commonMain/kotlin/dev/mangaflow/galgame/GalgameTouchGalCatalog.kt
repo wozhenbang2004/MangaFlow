@@ -26,6 +26,7 @@ private val touchGalApi = animePublicUrl("https://developer.touchgal.com/api/v1/
 private val touchGalId = Regex("[A-Za-z0-9]{8}")
 private val touchGalResourceId = Regex("[1-9][0-9]{0,18}")
 private val touchGalDate = Regex("[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?")
+private val touchGalSize = Regex("[0-9]+(?:[.,][0-9]+)?\\s*(?:[kmgt]i?b|b|字节)", RegexOption.IGNORE_CASE)
 private val touchGalTokenPattern = Regex("tgal_live_[-A-Za-z0-9._~+/]{1,480}=*")
 
 internal fun isGalTouchGalToken(value: String): Boolean = value.length in 11..500 && touchGalTokenPattern.matches(value)
@@ -126,23 +127,27 @@ private suspend fun loadTouchGalReleases(
     kind: TouchGalReleaseKind,
 ): List<GalOnlineRelease> {
     val id = touchGalWorkId(game) ?: return emptyList()
+    val device = currentGalDownloadPlatform ?: return emptyList()
     val url = touchGalApi.newBuilder().addPathSegment(id).addPathSegment(kind.endpoint)
         .addQueryParameter("allowNsfw", "false").build()
     val data = readTouchGal(context, url, AnimeSourceStage.METADATA)
     val rows = data.optJSONArray("items") ?: error("TouchGal 没有返回${kind.label}列表。")
     return withContext(Dispatchers.Default) {
         rows.objects().mapNotNull { row ->
+            // Its public resource API only exposes title, description, categories, sizes and the resource page.
+            // A work's supported platforms do not describe the files in a particular resource or patch.
+            val name = row.text("name").takeIf { it.length in 1..512 } ?: return@mapNotNull null
+            if (galNamedResourcePlatform(name) != device) return@mapNotNull null
             val page = touchGalResourcePage(row.text("deepLink"), id, kind.section) ?: return@mapNotNull null
             val resourceId = page.queryParameter("resourceId") ?: return@mapNotNull null
-            val title = row.text("name").take(120).ifBlank { "TouchGal ${kind.label}" }
-            val sizes = row.optJSONArray("sizes").touchGalStrings(30, 3)
-            val categories = row.optJSONArray("categories").touchGalStrings(45, 8)
-            val introduction = touchGalText(row.text("description"), 600)
-            GalOnlineRelease((listOf(title) + sizes).joinToString(" · "), page.toString(), edition = GalWorkEdition(
+            val title = name.take(120)
+            val sizes = row.optJSONArray("sizes").touchGalStrings(30, 3).filter(touchGalSize::matches)
+            GalOnlineRelease((listOf(title) + sizes).joinToString(" · "), page.toString(), platforms = setOf(device), edition = GalWorkEdition(
                 id = "touchgal-${kind.section}:$id:$resourceId", title = title,
                 released = row.text("publishTime").substringBefore('T').takeIf(touchGalDate::matches),
-                kind = categories.joinToString("、").ifBlank { kind.label },
-                notes = sizes + listOfNotNull(introduction.takeIf(String::isNotEmpty)),
+                platforms = listOf(device.title),
+                kind = kind.label,
+                notes = sizes,
             ))
         }.distinctBy(GalOnlineRelease::url).take(24)
     }

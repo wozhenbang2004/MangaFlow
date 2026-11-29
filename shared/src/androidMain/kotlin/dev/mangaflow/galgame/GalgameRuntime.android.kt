@@ -25,14 +25,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal const val ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX = "android-gal-runtime/"
 private const val ENGINEHOST_CAPABILITIES = "dev.enginehost.capabilities"
 
 private data class AndroidGalRuntime(
@@ -46,6 +44,18 @@ private data class AndroidGalRuntime(
 )
 
 private val androidGalRuntimes = listOf(
+    AndroidGalRuntime(
+        GalRunner.PPSSPP, "PPSSPP",
+        "用于启动已添加的本机 PSP 游戏文件。",
+        "1.20.4", 43, setOf("arm64-v8a", "armeabi-v7a", "x86_64"),
+        GalDirectDownload(
+            "PPSSPP",
+            "https://www.ppsspp.org/files/1_20_4/ppsspp.apk",
+            "PPSSPP-1.20.4.apk", GalDownloadPlatform.ANDROID,
+            "dd702a31270ecd68db37afee311d6efe08b1d4da9601d2750ce1a73bbd316c3f",
+            "${ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX}ppsspp/1.20.4",
+        ),
+    ),
     AndroidGalRuntime(
         GalRunner.ENGINEHOST, "Enginehost",
         "吉里吉里、Ren’Py、ONS 等作品使用的核心。所需核心由 Enginehost 按作品配置。",
@@ -70,18 +80,6 @@ private val androidGalRuntimes = listOf(
             "${ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX}winlator-cn/0.4.11.2",
         ),
     ),
-    AndroidGalRuntime(
-        GalRunner.STEAM, "GameNative",
-        "用于启动库中以前关联的 Steam 游戏。",
-        "1.4.1", 549, setOf("arm64-v8a"),
-        GalDirectDownload(
-            "GameNative",
-            "https://github.com/utkarshdalal/GameNative/releases/download/v1.4.1/gamenative-v1.4.1.apk",
-            "GameNative-1.4.1.apk", GalDownloadPlatform.ANDROID,
-            "4bd5ea979a38afd65a2eb076793b3d3435ecbeb301006d7d91580d7334dccad6",
-            "${ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX}gamenative/1.4.1",
-        ),
-    ),
 )
 
 private data class AndroidGalRuntimeSnapshot(
@@ -97,36 +95,36 @@ internal actual fun GalRuntimeManagement(
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
 ) {
-    // The old Steam route remains available only from its existing game entry.
-    val runtimes = remember(runner) {
-        androidGalRuntimes.filter { runtime ->
-            if (runner == null) runtime.runner != GalRunner.STEAM else runtime.runner == runner
-        }
+    val selectedRunner = game?.let { entry ->
+        (runner?.takeUnless { it == GalRunner.AUTO } ?: resolveGalRunner(entry)).takeIf { it in galRunnersForGame(entry) }
     }
-    val showWebCore = runner == null || runner == GalRunner.KIRIKIRI_WEB
-    val showPspRunner = runner == null
-    if (!showWebCore && !showPspRunner && runtimes.isEmpty()) return
+    if (game != null && selectedRunner == null) return
+    val runtimes = remember(game == null, selectedRunner) {
+        androidGalRuntimes.filter { if (game == null) it.runner != GalRunner.WINLATOR else it.runner == selectedRunner }
+    }
+    val showWebCore = game == null || selectedRunner == GalRunner.KIRIKIRI_WEB
+    if (!showWebCore && runtimes.isEmpty()) return
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var snapshots by remember(context, runtimes) {
+    var snapshots by remember(context, runtimes, game?.id, game?.engine) {
         mutableStateOf<Map<GalRunner, AndroidGalRuntimeSnapshot>>(emptyMap())
     }
-    var webCoreInstalled by remember(context) { mutableStateOf<Boolean?>(null) }
-    var pspRunnerInstalled by remember(context) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(context, lifecycle, runtimes, showWebCore, showPspRunner) {
+    var webCoreInstalled by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
+    var webDataAvailable by remember(context, game?.id, game?.folderUri) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(context, lifecycle, runtimes, showWebCore, game?.folderUri, game?.engine) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             snapshots = emptyMap()
             if (showWebCore) {
+                webDataAvailable = game == null || game.folderUri?.let { androidKirikiriWebDataAvailable(context, it) } == true
                 webCoreInstalled = withContext(Dispatchers.IO) { isGalgameWebCoreInstalled(context) }
-            }
-            if (showPspRunner) {
-                pspRunnerInstalled = withContext(Dispatchers.IO) { galPspRunnerIntent(context) != null }
             }
             snapshots = withContext(Dispatchers.IO) {
                 runtimes.associate { runtime ->
-                    val installed = androidGalInstalledRuntime(context, runtime.runner)
+                    val installed = if (runtime.runner == GalRunner.PPSSPP) {
+                        galPspRunnerIntent(context)?.let { AndroidGalInstalledRuntime(version = null, launchAvailable = true) }
+                    } else androidGalInstalledRuntime(context, runtime.runner)
                     val cores = if (installed != null && runtime.runner == GalRunner.ENGINEHOST) {
-                        readEnginehostCores(context)
+                        readEnginehostCores(context, game?.engine)
                     } else null
                     runtime.runner to AndroidGalRuntimeSnapshot(installed, cores)
                 }
@@ -137,10 +135,11 @@ internal actual fun GalRuntimeManagement(
         if (showWebCore) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("吉里吉里网页核心", style = MaterialTheme.typography.titleMedium)
-                Text("按需下载，支持的作品可直接在 Kayo 内打开。", style = MaterialTheme.typography.bodySmall,
+                Text(if (webDataAvailable == false) "此游戏需要兼容的独立 data.xp3。" else "按需下载，支持的作品可直接在 Kayo 内打开。",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
-                MotionButton(
-                    enabled = webCoreInstalled != null,
+                if (webDataAvailable != false) MotionButton(
+                    enabled = webDataAvailable == true && webCoreInstalled != null,
                     onClick = {
                         if (!openGalgameWebSetup(context)) onNotice("无法打开吉里吉里核心管理。")
                     },
@@ -156,28 +155,6 @@ internal actual fun GalRuntimeManagement(
         runtimes.forEachIndexed { index, runtime ->
             if (showWebCore || index > 0) HorizontalDivider()
             GalRuntimeRow(context, game, runtime, snapshots[runtime.runner], downloads, onNotice)
-        }
-        if (showPspRunner) {
-            HorizontalDivider()
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("PPSSPP", style = MaterialTheme.typography.titleMedium)
-                Text("使用你选择的 PSP 游戏文件。首次使用请完成 PPSSPP 的初始设置。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                MotionButton(enabled = pspRunnerInstalled != null, onClick = {
-                    val opened = if (pspRunnerInstalled == true) {
-                        galPspRunnerIntent(context)?.let { startRunner(context, it) } == true
-                    } else {
-                        GalRunner.PPSSPP.releasePage?.let { openPlatformUrl(context, it) } == true
-                    }
-                    if (!opened) onNotice("无法打开 PPSSPP。")
-                }) {
-                    Text(when (pspRunnerInstalled) {
-                        true -> "打开 PPSSPP"
-                        false -> "从官网下载"
-                        null -> "正在检查 PPSSPP…"
-                    })
-                }
-            }
         }
     }
 }
@@ -218,7 +195,7 @@ private fun GalRuntimeRow(
             val cores = snapshot?.coreLabels
             Text(
                 when {
-                    cores == null -> "无法读取已安装核心。可在 Enginehost 中查看。"
+                    cores == null -> "暂时无法读取已安装核心。"
                     cores.isEmpty() -> "还未安装核心"
                     else -> "已安装核心 · ${cores.joinToString("、")}"
                 },
@@ -229,9 +206,7 @@ private fun GalRuntimeRow(
 
         if (installed?.launchAvailable == true) {
             val selectedGameHasFolder = game?.folderUri != null
-            if (runtime.runner == GalRunner.ENGINEHOST && game != null && selectedGameHasFolder &&
-                resolveGalRunner(game) == GalRunner.ENGINEHOST
-            ) {
+            if (runtime.runner == GalRunner.ENGINEHOST && game != null && selectedGameHasFolder) {
                 MotionButton(enabled = !preparingCore, onClick = {
                     if (preparingCore) return@MotionButton
                     preparingCore = true
@@ -243,14 +218,6 @@ private fun GalRuntimeRow(
                         }
                     }
                 }) { Text(if (preparingCore) "正在打开…" else "准备所需核心并启动") }
-                MotionTextButton(onClick = {
-                    if (!openGalRunnerSetup(context, game, runtime.runner)) onNotice("无法打开 Enginehost。")
-                }) { Text("配置这款游戏") }
-            }
-            MotionTextButton(onClick = {
-                if (!openAndroidGalRuntime(context, runtime.runner)) onNotice("无法打开 ${runtime.name}。")
-            }) {
-                Text(if (runtime.runner == GalRunner.WINLATOR) "管理容器" else "打开 ${runtime.name}")
             }
         } else if (snapshot != null && compatibleAbi) {
             when (transfer?.phase) {
@@ -308,7 +275,16 @@ private fun GalRuntimeRow(
 }
 
 @Suppress("DEPRECATION")
-private fun readEnginehostCores(context: PlatformContext): List<String>? {
+private fun readEnginehostCores(context: PlatformContext, engine: GalEngine?): List<String>? {
+    val family = when (engine) {
+        GalEngine.KIRIKIRI -> "kirikiri2"
+        GalEngine.RENPY -> "renpy"
+        GalEngine.NSCRIPTER -> "nscripter"
+        GalEngine.TYRANO -> "html"
+        GalEngine.RPG_MAKER -> "rpgmaker"
+        GalEngine.BGI -> "buriko"
+        else -> null
+    }
     return try {
         val provider = context.packageManager.resolveContentProvider(ENGINEHOST_CAPABILITIES, 0) ?: return null
         if (provider.packageName != "dev.enginehost" || !provider.exported) return null
@@ -319,12 +295,14 @@ private fun readEnginehostCores(context: PlatformContext): List<String>? {
                 while (rows < 48 && cursor.moveToNext()) {
                     rows += 1
                     val id = cursor.getString(0)?.take(32) ?: continue
+                    if (family != null && id != family) continue
                     val name = when (id) {
                         "kirikiri2" -> "吉里吉里"
                         "renpy" -> "Ren’Py"
                         "nscripter" -> "ONS"
                         "rpgmaker" -> "RPG Maker"
                         "buriko" -> "BGI"
+                        "html" -> if (engine == GalEngine.TYRANO) "Tyrano" else "HTML"
                         "cmvs" -> "CMVS"
                         else -> id
                     }

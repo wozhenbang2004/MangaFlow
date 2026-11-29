@@ -21,7 +21,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
@@ -33,6 +32,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
     val context = LocalMangaContext.current
+    val openWebsite = LocalGalWebsiteOpener.current
     val scope = rememberCoroutineScope()
     val notifyChanged by rememberUpdatedState(onChanged)
     var loaded by remember(context) { mutableStateOf(false) }
@@ -109,7 +109,9 @@ internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
             }
             if (configured) MotionTextButton(onClick = { applyToken(null) }, enabled = !busy) { Text("移除 Token") }
             if (!configured) MotionTextButton(onClick = {
-                if (!openPlatformUrl(context, TOUCHGAL_DEVELOPER_PAGE)) error = "无法打开 TouchGal 开发者门户。"
+                if (!openWebsite(TOUCHGAL_DEVELOPER_PAGE, "TouchGal 开发者门户")) {
+                    error = "无法打开 TouchGal 开发者门户。"
+                }
             }) { Text("开发者门户") }
         }
     }

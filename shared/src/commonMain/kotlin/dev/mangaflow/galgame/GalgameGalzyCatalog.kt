@@ -159,15 +159,13 @@ internal fun galzyKey(file: GalzyFilePointer): String = "$GALZY_WORK_KEY${file.w
 
 internal suspend fun loadGalGalzyReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
     val id = galzyEntryId(game) ?: return emptyList()
+    val platform = currentGalDownloadPlatform ?: return emptyList()
     return withGalzyClient(context) { client ->
-        galzyPublishedFiles(client, id).mapNotNull { row ->
+        galzyPublishedFiles(client, id, platform).map { row ->
             val file = row.pointer
-            val platform = galzyFilePlatform(file.fileName)?.takeIf { it.canDownloadGalFile(file.fileName) }
-                ?: return@mapNotNull null
-            val platformName = if (platform == GalDownloadPlatform.ANDROID) "Android" else "Windows"
-            GalOnlineRelease(label = file.fileName, url = galzyPage(id), galzyFile = file,
+            GalOnlineRelease(label = file.fileName, url = galzyPage(id), galzyFile = file, platforms = setOf(platform),
                 edition = GalWorkEdition(
-                    id = galzyKey(file), title = file.fileName, platforms = listOf(platformName), kind = row.format,
+                    id = galzyKey(file), title = file.fileName, platforms = listOf(platform.title), kind = row.format,
                     notes = listOfNotNull(row.size?.let { "$it 字节" }),
                 ),
             )
@@ -177,13 +175,15 @@ internal suspend fun loadGalGalzyReleases(context: PlatformContext, game: GalOnl
 
 internal suspend fun resolveGalGalzyDownload(context: PlatformContext, file: GalzyFilePointer): GalDirectDownload? {
     if (!galzyWorkId.matches(file.workId) || !galzyPathMatchesName(file.path, file.fileName)) return null
-    val targetPlatform = galzyFilePlatform(file.fileName) ?: return null
-    if (!targetPlatform.canDownloadGalFile(file.fileName)) return null
+    val targetPlatform = currentGalDownloadPlatform ?: return null
+    if (!galzyCompatibleFile(file.fileName, targetPlatform)) return null
     return try {
         withGalzyClient(context) { client ->
             // Only sign the exact file still listed under this work. This is the
             // request envelope used by the publisher's own download button.
-            check(galzyPublishedFiles(client, file.workId).any { it.pointer == file }) { "GalZY 的文件列表已经更新。" }
+            check(galzyPublishedFiles(client, file.workId, targetPlatform).any { it.pointer == file }) {
+                "GalZY 的文件列表已经更新。"
+            }
             val url = galzySite.newBuilder().addPathSegments("api/_bff")
                 .addPathSegment("game.dwAcConst").build()
             val body = JSONObject().put("data", JSONObject().put("path", file.path).put("game_id", file.workId))
@@ -219,7 +219,7 @@ private suspend fun galzyGameData(client: NetworkClient, id: String): JSONObject
 
 private data class GalzyPublishedFile(val pointer: GalzyFilePointer, val size: Long?, val format: String?)
 
-private suspend fun galzyPublishedFiles(client: NetworkClient, id: String): List<GalzyPublishedFile> {
+private suspend fun galzyPublishedFiles(client: NetworkClient, id: String, platform: GalDownloadPlatform): List<GalzyPublishedFile> {
     val data = galzyGameData(client, id)
     val tree = data.optJSONArray("filelist") ?: error("GalZY 的文件列表暂不可用。")
     val files = mutableListOf<GalzyPublishedFile>()
@@ -235,7 +235,7 @@ private suspend fun galzyPublishedFiles(client: NetworkClient, id: String): List
                 "file" -> {
                     val path = entry.optString("id")
                     val name = entry.optString("name")
-                    if (galzyPathMatchesName(path, name) && galzyFilePlatform(name) != null) {
+                    if (galzyPathMatchesName(path, name) && galzyCompatibleFile(name, platform)) {
                         files += GalzyPublishedFile(
                             GalzyFilePointer(id, path, name),
                             entry.optLong("size").takeIf { it > 0L },
@@ -257,23 +257,8 @@ private fun galzyPathMatchesName(path: String, name: String): Boolean {
     return path.substringAfterLast('/') == name && path.split('/').none { it.isEmpty() || it == "." || it == ".." }
 }
 
-private fun galzyFilePlatform(name: String): GalDownloadPlatform? {
-    val lower = name.lowercase()
-    return when (lower.substringAfterLast('.', "")) {
-        "apk" -> GalDownloadPlatform.ANDROID
-        "exe", "msi" -> GalDownloadPlatform.WINDOWS
-        "zip", "7z", "rar" -> {
-            val desktop = listOf("windows", "win32", "win64", "pc端", "pc版", "pc电脑", "电脑端").any { it in lower }
-            val android = "android" in lower || "安卓" in lower
-            when {
-                desktop && !android -> GalDownloadPlatform.WINDOWS
-                android && !desktop -> GalDownloadPlatform.ANDROID
-                else -> null
-            }
-        }
-        else -> null
-    }
-}
+private fun galzyCompatibleFile(name: String, platform: GalDownloadPlatform): Boolean =
+    galNamedResourcePlatform(name) == platform && platform.canDownloadGalFile(name)
 
 private suspend fun galzyJson(client: NetworkClient, url: HttpUrl, payload: JSONObject? = null): JSONObject {
     val request = Request.Builder().url(url).header("Accept", "application/json")

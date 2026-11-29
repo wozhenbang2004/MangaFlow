@@ -9,16 +9,17 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import dev.mangaflow.platform.PlatformContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 private const val ENGINEHOST = "dev.enginehost"
 private const val WINLATOR = "com.winlator"
-private const val GAMENATIVE = "app.gamenative"
 private const val LOCAL_STORAGE_PROVIDER = "com.android.externalstorage.documents"
 private const val MAX_FOLDERS = 128
 private const val MAX_ENTRIES = 4_096
@@ -26,10 +27,6 @@ private const val MAX_DEPTH = 3
 private val imageExtensions = setOf("jpg", "jpeg", "png", "webp")
 
 internal actual val galPlatformAvailable: Boolean = true
-
-internal actual fun galPlatformRunners(): List<GalRunner> =
-    listOf(GalRunner.ANDROID_APP, GalRunner.KIRIKIRI_WEB, GalRunner.ENGINEHOST, GalRunner.WINLATOR,
-        GalRunner.PPSSPP, GalRunner.STEAM)
 
 private data class GameDocument(val id: String, val path: String)
 private data class GameDirectory(val id: String, val path: String, val depth: Int)
@@ -49,16 +46,27 @@ internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: Stri
         val documents = collectGameDocuments(context, tree, id)
         retainGameFolder(context, tree)
         val paths = documents.map(GameDocument::path)
+        val engine = detectGalEngine(paths)
         GalFolder(
             uri = tree.toString(),
             title = title,
-            engine = detectGalEngine(paths),
+            engine = engine,
             executables = rankGalExecutables(paths, title),
             cover = findGameImage(tree, documents, listOf("cover", "poster", "folder", "封面", "海报")),
             artwork = findGameImage(tree, documents, listOf("artwork", "banner", "background", "hero", "横幅", "背景")),
             runnerPathAvailable = sharedGamePath(context, tree) != null,
+            kirikiriWebCompatible = engine == GalEngine.KIRIKIRI && androidKirikiriWebDataAvailable(context, tree.toString()),
         )
     }
+
+internal suspend fun androidKirikiriWebDataAvailable(context: PlatformContext, tree: String): Boolean = try {
+    checkGalWebGameData(context, tree)
+    true
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    false
+}
 
 private fun treeId(tree: Uri): String? =
     if (tree.scheme == "content" && DocumentsContract.isTreeUri(tree)) {
@@ -175,12 +183,20 @@ internal actual suspend fun launchGalGame(
     context: PlatformContext,
     game: GalGame,
     runner: GalRunner,
-): GalLaunchResult = when (runner) {
-    GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game)
-    GalRunner.PPSSPP -> launchGalPspGame(context, game)
-    GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game)
-    else -> dispatchAndroidGalGame(context, game, runner)
+): GalLaunchResult {
+    val target = if (runner == GalRunner.AUTO) resolveGalRunner(game) else runner
+    if (target !in galRunnersForGame(game)) return unsupportedAndroidGalEntry()
+    return when (target) {
+        GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game)
+        GalRunner.PPSSPP -> launchGalPspGame(context, game)
+        GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game)
+        GalRunner.ENGINEHOST, GalRunner.WINLATOR -> dispatchAndroidGalGame(context, game, target)
+        else -> unsupportedAndroidGalEntry()
+    }
 }
+
+private fun unsupportedAndroidGalEntry() = GalLaunchResult(GalLaunchStatus.INVALID_ENTRY,
+    "找不到可在此设备运行的入口。请选择安卓版 APK、支持的游戏目录或本机 PSP 游戏文件。")
 
 internal suspend fun prepareAndroidGalEngineCore(context: PlatformContext, game: GalGame): GalLaunchResult =
     dispatchAndroidGalGame(context, game, GalRunner.ENGINEHOST, installCore = true)
@@ -191,46 +207,42 @@ private suspend fun dispatchAndroidGalGame(
     runner: GalRunner,
     installCore: Boolean = false,
 ): GalLaunchResult = withContext(Dispatchers.IO) {
+    if (runner !in galRunnersForGame(game)) return@withContext unsupportedAndroidGalEntry()
     val intent = androidGalDispatchIntent(runner)
-        ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "当前 Android 设备不支持这种运行方式。")
-    when (runner) {
-        GalRunner.STEAM -> {
-            val appId = game.steamId?.takeIf { it > 0 }
-                ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先填写此游戏的 Steam App ID。")
-            intent.putExtra("app_id", appId).putExtra("game_source", "STEAM")
-        }
-        else -> {
-            val tree = game.folderUri?.let(Uri::parse)
-                ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先选择已解压的游戏文件夹。")
-            val path = sharedGamePath(context, tree)
-                ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY,
-                    "运行器需要实际的本地目录。请在系统选择器里从内部存储或 SD 卡选择游戏文件夹。")
-            if (tree.scheme == "content") {
-                val id = treeId(tree)
-                if (id == null || treeFolderName(context, tree, id) == null) {
-                    return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏文件夹已移动或授权失效，请重新选择。")
-                }
-            }
-            if (runner == GalRunner.ENGINEHOST) {
-                intent.putExtra("path", path.path)
-                // Enginehost resolves the game, checks caller access, and verifies the signed core.
-                intent.putExtra("autoinstallPlugin", installCore)
-            } else {
-                val exe = galRelativePath(game.executable)?.takeIf { it.endsWith(".exe", ignoreCase = true) }
-                    ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先选定游戏启动用的 EXE。")
-                if (!executableInTree(context, tree, exe)) {
-                    return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "启动文件已移动或无法读取，请重新选择 EXE。")
-                }
-                // Winlator-CN v0.4.11.2 exposes this component. Its own container and confirmation settings still apply.
-                intent.putExtra("dir_path", path.path).putExtra("exe_path", exe)
-            }
-        }
+        ?: return@withContext unsupportedAndroidGalEntry()
+    val tree = game.folderUri?.let(Uri::parse)
+        ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先选择已解压的游戏文件夹。")
+    val path = sharedGamePath(context, tree)
+        ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY,
+            "运行器需要实际的本地目录。请在系统选择器里从内部存储或 SD 卡选择游戏文件夹。")
+    val documentId = treeId(tree)
+    if (tree.scheme == "content" && (documentId == null || treeFolderName(context, tree, documentId) == null)) {
+        return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏文件夹已移动或授权失效，请重新选择。")
     }
-    val label = when (runner) {
-        GalRunner.ENGINEHOST -> "Enginehost"
-        GalRunner.WINLATOR -> "Winlator-CN"
-        else -> "GameNative"
+    if (runner == GalRunner.ENGINEHOST) {
+        val detected = try {
+            if (documentId != null) detectGalEngine(collectGameDocuments(context, tree, documentId).map(GameDocument::path))
+            else detectManagedGalEngine(path)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (detected != game.engine) {
+            return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏目录缺少已确认的引擎文件，请重新选择目录。")
+        }
+        // Enginehost resolves the game, checks caller access, and verifies the signed core.
+        intent.putExtra("path", path.path).putExtra("autoinstallPlugin", installCore)
+    } else {
+        val exe = galRelativePath(game.executable)?.takeIf { it.endsWith(".exe", ignoreCase = true) }
+            ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先选定游戏启动用的 EXE。")
+        if (!executableInTree(context, tree, exe)) {
+            return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "启动文件已移动或无法读取，请重新选择 EXE。")
+        }
+        // Winlator-CN owns the container and confirmation settings for an existing local record.
+        intent.putExtra("dir_path", path.path).putExtra("exe_path", exe)
     }
+    val label = runner.displayTitle()
     if (!canDispatch(context, intent)) {
         return@withContext if (androidGalInstalledRuntime(context, runner) != null) {
             GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, "当前 $label 版本的外部启动入口不可用，请更新或检查运行器设置。")
@@ -244,21 +256,23 @@ private suspend fun dispatchAndroidGalGame(
     }
 }
 
-internal actual fun openGalRunnerSetup(context: PlatformContext, game: GalGame, runner: GalRunner): Boolean {
-    if (runner == GalRunner.KIRIKIRI_WEB) return openGalgameWebSetup(context)
-    if (runner == GalRunner.PPSSPP) return galPspRunnerIntent(context)?.let { startRunner(context, it) } == true
-    if (runner == GalRunner.ENGINEHOST) {
-        val path = game.folderUri?.let(Uri::parse)?.let { sharedGamePath(context, it) }
-        val configure = path?.let { enginehostIntent("CONFIGURE", it) }
-        if (configure != null && canDispatch(context, configure) && startRunner(context, configure)) return true
+private suspend fun detectManagedGalEngine(folder: File): GalEngine {
+    val root = folder.toPath()
+    val paths = mutableListOf<String>()
+    val directories = ArrayDeque(listOf(root to 0))
+    var inspected = 0
+    while (directories.isNotEmpty() && inspected < 10_000) {
+        val (directory, depth) = directories.removeFirst()
+        Files.newDirectoryStream(directory).use { entries ->
+            for (entry in entries) {
+                currentCoroutineContext().ensureActive()
+                if (inspected++ >= 10_000) break
+                if (depth < 5 && Files.isDirectory(entry, NOFOLLOW_LINKS)) directories.addLast(entry to depth + 1)
+                else if (Files.isRegularFile(entry, NOFOLLOW_LINKS)) paths += root.relativize(entry).joinToString("/")
+            }
+        }
     }
-    return openAndroidGalRuntime(context, runner)
-}
-
-internal fun openAndroidGalRuntime(context: PlatformContext, runner: GalRunner): Boolean {
-    val runnerPackage = androidGalRunnerPackage(runner) ?: return false
-    val activity = context.packageManager.getLaunchIntentForPackage(runnerPackage) ?: return false
-    return startRunner(context, activity)
+    return detectGalEngine(paths)
 }
 
 private fun enginehostIntent(action: String, folder: File): Intent =
@@ -267,14 +281,12 @@ private fun enginehostIntent(action: String, folder: File): Intent =
 private fun androidGalRunnerPackage(runner: GalRunner): String? = when (runner) {
     GalRunner.ENGINEHOST -> ENGINEHOST
     GalRunner.WINLATOR -> WINLATOR
-    GalRunner.STEAM -> GAMENATIVE
     else -> null
 }
 
 private fun androidGalDispatchIntent(runner: GalRunner): Intent? = when (runner) {
     GalRunner.ENGINEHOST -> Intent("$ENGINEHOST.LAUNCH").setPackage(ENGINEHOST)
     GalRunner.WINLATOR -> Intent().setClassName(WINLATOR, "$WINLATOR.ExternalLaunchActivity")
-    GalRunner.STEAM -> Intent("$GAMENATIVE.LAUNCH_GAME").setPackage(GAMENATIVE)
     else -> null
 }
 

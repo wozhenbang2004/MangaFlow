@@ -60,7 +60,8 @@ internal fun rememberGalEditionCatalog(game: GalOnlineGame, visible: Boolean): G
                 if (page == null) {
                     failed = true
                 } else {
-                    entries = (if (cursor == null) page.editions else entries + page.editions).distinctBy(GalWorkEdition::id)
+                    val compatible = page.editions.mapNotNull(GalWorkEdition::forGalDevice)
+                    entries = (if (cursor == null) compatible else entries + compatible).distinctBy(GalWorkEdition::id)
                     cursor?.let { seenCursors = seenCursors + it }
                     nextCursor = page.nextCursor?.takeIf { it.isNotBlank() && it !in seenCursors }
                     initialized = true
@@ -79,7 +80,7 @@ internal fun rememberGalEditionCatalog(game: GalOnlineGame, visible: Boolean): G
         if (visible && !initialized && !failed) load(null)
     }
     return GalEditionCatalog(
-        editions = if (remote) entries else game.profile.editions,
+        editions = if (remote) entries else game.profile.editions.mapNotNull(GalWorkEdition::forGalDevice),
         remote = remote, pending = pending || (remote && visible && !initialized && !failed), failed = failed,
         loadMore = nextCursor?.takeIf { !failed && !pending }?.let { cursor -> { load(cursor) } },
         retry = { load(if (initialized) nextCursor else null) },
@@ -89,25 +90,22 @@ internal fun rememberGalEditionCatalog(game: GalOnlineGame, visible: Boolean): G
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalog) {
+    val device = currentGalDownloadPlatform ?: return
     if (!catalog.remote && catalog.editions.isEmpty()) return
-    Text(if (catalog.remote) "NextMoe 发行目录" else "${game.source.title} 发行目录", style = MaterialTheme.typography.titleLarge)
+    val provider = if (catalog.remote) GalSource.NEXTMOE.title else game.source.title
+    Text("${device.title} 发行记录 · $provider", style = MaterialTheme.typography.titleLarge)
     if (catalog.editions.isNotEmpty()) {
         var language by rememberSaveable(game.stageId) { mutableStateOf<String?>(null) }
-        var platform by rememberSaveable(game.stageId) { mutableStateOf<String?>(null) }
-        val platforms = catalog.editions.flatMap(GalWorkEdition::platforms).distinct().sorted()
         val languages = catalog.editions.flatMap(GalWorkEdition::languages).distinct().sorted()
-        GalEditionFilters("平台", platforms, platform) { platform = it }
         GalEditionFilters("语言", languages, language) { language = it }
         val selectedLanguage = language
-        val selectedPlatform = platform
-        val matches = remember(catalog.editions, selectedLanguage, selectedPlatform) {
-            catalog.editions.filter { (selectedLanguage == null || selectedLanguage in it.languages) &&
-                (selectedPlatform == null || selectedPlatform in it.platforms) }
+        val matches = remember(catalog.editions, selectedLanguage) {
+            catalog.editions.filter { selectedLanguage == null || selectedLanguage in it.languages }
         }
         if (matches.isEmpty()) Text("已加载的版本中没有符合筛选的条目。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         GalProfileEditions(matches)
     } else if (!catalog.pending && !catalog.failed) {
-        Text("暂无发行记录。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("已加载的记录里暂无 ${device.title} 发行版。", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (catalog.pending) Text("正在读取发行版本…", color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (catalog.failed) MotionTextButton(onClick = catalog.retry) { Text("发行目录暂时无法读取 · 重试") }

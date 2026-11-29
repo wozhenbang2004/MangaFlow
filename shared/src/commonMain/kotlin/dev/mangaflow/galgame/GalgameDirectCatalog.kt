@@ -8,9 +8,7 @@ private fun releaseGame(
     artwork: String? = null,
     synopsis: String = "",
     vararg files: GalDirectDownload,
-) = GalOnlineGame("creator:$key", GalSource.AUTHOR, title, page, cover, artwork, synopsis,
-    platformNote = files.map { if (it.platform == GalDownloadPlatform.WINDOWS) "Windows" else "Android" }
-        .distinct().joinToString(" · "), directFiles = files.toList())
+) = GalOnlineGame("creator:$key", GalSource.AUTHOR, title, page, cover, artwork, synopsis, directFiles = files.toList())
 
 /** Public game files from the actual authors' pinned releases; assets are fetched from their origin on demand. */
 internal val galDirectCatalog = listOf(
@@ -18,7 +16,7 @@ internal val galDirectCatalog = listOf(
         "zanka", "残夏 -The Last Tide-", "https://github.com/chucinigerenji/zanka/releases/tag/v0.1.0",
         "https://raw.githubusercontent.com/chucinigerenji/zanka/main/docs/img/hero.png",
         "https://raw.githubusercontent.com/chucinigerenji/zanka/main/docs/img/cg_moon_sea.png",
-        "作者发行的中文视觉小说，提供 Windows 便携版与 Android ARM64 版。",
+        "作者发行的中文视觉小说。",
         GalDirectDownload("Windows 便携版 · ZIP", "https://github.com/chucinigerenji/zanka/releases/download/v0.1.0/Zanka-Windows-x86_64-v0.1.0.zip",
             "Zanka-Windows-x86_64-v0.1.0.zip", GalDownloadPlatform.WINDOWS, "bb6b8dc06e050e49c7f0d7ad6bc9c34f5332c972c5283957d4c00b220abea50b"),
         GalDirectDownload("Android ARM64 · APK", "https://github.com/chucinigerenji/zanka/releases/download/v0.1.0/Zanka-Android-arm64-v0.1.0.apk",
@@ -52,7 +50,7 @@ internal val galDirectCatalog = listOf(
     ),
     releaseGame(
         "narcissu2", "Narcissu 2", "https://www.neechin.net/narcissu2/140/narcissu-2-download-page",
-        null, null, "英文本地化团队公开发布的 Windows 安装版。",
+        null, null, "英文本地化团队公开发布的视觉小说。",
         GalDirectDownload("Windows 安装版 · EXE", "https://www.neechin.net/file_download/25/%5BDenpa%5D_Narcissu_2_Eng_%5Bwin32%5D.exe",
             "Narcissu-2-English-Windows.exe", GalDownloadPlatform.WINDOWS),
     ),
@@ -64,6 +62,11 @@ internal val galDirectCatalog = listOf(
     ),
 )
 
-internal fun browseGalAuthorReleases(query: String): List<GalOnlineGame> = galDirectCatalog.filter { game ->
-    query.isBlank() || game.title.contains(query, ignoreCase = true) || game.key.contains(query, ignoreCase = true)
+internal fun galAuthorGameForDevice(game: GalOnlineGame): GalOnlineGame {
+    val files = game.directFiles.filter(GalDirectDownload::isUsable)
+    return game.copy(directFiles = files, platformNote = files.firstOrNull()?.platform?.title)
 }
+
+internal fun browseGalAuthorReleases(query: String): List<GalOnlineGame> = galDirectCatalog.asSequence().filter { game ->
+    query.isBlank() || game.title.contains(query, ignoreCase = true) || game.key.contains(query, ignoreCase = true)
+}.map(::galAuthorGameForDevice).filter { it.directFiles.isNotEmpty() }.toList()

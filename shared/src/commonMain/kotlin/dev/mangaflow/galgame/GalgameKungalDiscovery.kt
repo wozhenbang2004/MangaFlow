@@ -53,8 +53,7 @@ private val kungalDiscoveryApi = animePublicUrl("https://www.kungal.com/api/v1/w
 private val kungalDiscoveryDate = Regex("[0-9]{4}(-(0[1-9]|1[0-2]))?")
 
 private enum class KungalBrowseAxis(val parameter: String, val title: String, val multiple: Boolean = true) {
-    TYPE("resource_type", "资源类别", false), PLATFORM("resource_platforms", "平台"),
-    LANGUAGE("resource_languages", "语言"), RUNTIME("resource_runtimes", "运行方式"),
+    TYPE("resource_type", "资源类别", false), LANGUAGE("resource_languages", "语言"),
     HOST("resource_providers", "包含网盘"), EXCLUDED_HOST("excluded_sole_providers", "排除仅由这些网盘托管"),
     GAME_TYPE("game_type", "作品风格", false), RELEASE_MONTH("released_months", "发售月份"),
     COLLECTED_MONTH("collected_months", "收录月份"),
@@ -76,25 +75,8 @@ private val kungalBrowseValues = mapOf(
         "tool" to "工具", "walkthrough" to "攻略", "ost" to "原声带", "voice" to "语音", "cg" to "鉴赏 CG",
         "wallpaper" to "壁纸", "artbook" to "设定资料", "video" to "视频", "other" to "其他资源",
     ),
-    KungalBrowseAxis.PLATFORM to linkedMapOf(
-        "win" to "Windows", "and" to "Android", "ios" to "iOS", "mac" to "macOS", "lin" to "Linux", "web" to "网页",
-        "mob" to "功能机", "swi" to "Nintendo Switch", "sw2" to "Nintendo Switch 2", "n3d" to "Nintendo 3DS",
-        "nds" to "Nintendo DS", "wii" to "Wii", "wiu" to "Wii U", "gba" to "Game Boy Advance", "gbc" to "Game Boy Color",
-        "nes" to "Famicom", "sfc" to "Super Famicom", "ps1" to "PlayStation", "ps2" to "PlayStation 2", "ps3" to "PlayStation 3",
-        "ps4" to "PlayStation 4", "ps5" to "PlayStation 5", "psp" to "PSP", "psv" to "PlayStation Vita", "xb1" to "Xbox",
-        "xb3" to "Xbox 360", "xbo" to "Xbox One", "xxs" to "Xbox Series", "sat" to "Saturn", "smd" to "Mega Drive",
-        "scd" to "Mega-CD", "drc" to "Dreamcast", "pce" to "PC Engine", "pcf" to "PC-FX", "tdo" to "3DO", "p88" to "PC-88",
-        "p98" to "PC-98", "x1s" to "Sharp X1", "x68" to "Sharp X68000", "fm7" to "FM-7", "fm8" to "FM-8", "fmt" to "FM Towns",
-        "msx" to "MSX", "dos" to "DOS", "dvd" to "DVD 播放机", "bdp" to "蓝光播放机", "vnd" to "VNDS", "oth" to "其他平台",
-    ),
     KungalBrowseAxis.LANGUAGE to linkedMapOf("zh-cn" to "简体中文", "zh-tw" to "繁体中文", "ja-jp" to "日语",
         "en-us" to "英语", "other" to "其他语言"),
-    KungalBrowseAxis.RUNTIME to linkedMapOf(
-        "native-win" to "Windows 原生", "native-and" to "Android 原生", "native-ios" to "iOS 原生",
-        "tyranor-next" to "Tyranor Next", "yukihub" to "YukiHub", "winlator" to "Winlator", "gamehub" to "GameHub",
-        "kirikiroid2" to "Kirikiroid2", "krkrsdl2" to "Kirikiri SDL2", "onscripter" to "ONScripter", "joiplay" to "JoiPlay",
-        "easyrpg" to "EasyRPG", "renpy-android" to "Ren'Py Android", "tyranor" to "Tyranor", "emulator" to "任意模拟器", "other" to "其他运行方式",
-    ),
     KungalBrowseAxis.HOST to kungalBrowseHosts, KungalBrowseAxis.EXCLUDED_HOST to kungalBrowseHosts,
     KungalBrowseAxis.GAME_TYPE to linkedMapOf("plot" to "剧情作", "moe" to "萌系", "daily" to "日常系",
         "ba_saku" to "拔作", "uncategorized" to "未分类"),
@@ -111,7 +93,6 @@ private data class KungalBrowseFilters(
     val collectedTo: String = "",
     val rating: String = "",
     val ratingCount: String = "",
-    val resourceless: Boolean = false,
     val allOriginalLanguages: Boolean = false,
 ) {
     fun toggle(axis: KungalBrowseAxis, value: String?): KungalBrowseFilters {
@@ -147,7 +128,6 @@ private data class KungalBrowseFilters(
         if (collectedFrom.isNotEmpty() || collectedTo.isNotEmpty()) add("收录 ${collectedFrom.ifEmpty { "不限" }}–${collectedTo.ifEmpty { "不限" }}")
         rating.toDoubleOrNull()?.takeIf { it > 0 }?.let { add("$it 分起") }
         ratingCount.toIntOrNull()?.takeIf { it > 0 }?.let { add("$it 人评价起") }
-        if (resourceless) add("含无资源作品")
         if (allOriginalLanguages) add("全部原始语言")
     }.joinToString(" · ")
 
@@ -161,7 +141,7 @@ private val kungalBrowseSaver = Saver<KungalBrowseFilters, String>(
             .put("rf", filters.releasedFrom).put("rt", filters.releasedTo)
             .put("cf", filters.collectedFrom).put("ct", filters.collectedTo)
             .put("rating", filters.rating).put("votes", filters.ratingCount)
-            .put("resourceless", filters.resourceless).put("allLanguages", filters.allOriginalLanguages)
+            .put("allLanguages", filters.allOriginalLanguages)
             .apply { filters.axes.forEach { (axis, values) -> put(axis.parameter, values.joinToString(",")) } }.toString()
     },
     restore = { saved ->
@@ -179,7 +159,7 @@ private val kungalBrowseSaver = Saver<KungalBrowseFilters, String>(
                 releasedFrom = row.optString("rf").take(7), releasedTo = row.optString("rt").take(7),
                 collectedFrom = row.optString("cf").take(7), collectedTo = row.optString("ct").take(7),
                 rating = row.optString("rating").take(6), ratingCount = row.optString("votes").take(10),
-                resourceless = row.optBoolean("resourceless"), allOriginalLanguages = row.optBoolean("allLanguages"),
+                allOriginalLanguages = row.optBoolean("allLanguages"),
             )
         }.getOrNull()
     },
@@ -189,12 +169,19 @@ private data class KungalBrowsePage(val works: List<GalOnlineGame>, val total: L
 
 // Forum browse and Catalog keyword search are distinct API populations. Only the
 // published server filters are used here; the total is independent of row hydration.
-private suspend fun readKungalBrowsePage(context: PlatformContext, filters: KungalBrowseFilters, page: Int): KungalBrowsePage {
+private suspend fun readKungalBrowsePage(
+    context: PlatformContext,
+    device: GalDownloadPlatform,
+    filters: KungalBrowseFilters,
+    page: Int,
+): KungalBrowsePage {
     require(page in 1..KUNGAL_DISCOVERY_MAX_PAGE && filters.error() == null)
     val url = kungalDiscoveryApi.newBuilder().addQueryParameter("page", page.toString())
         .addQueryParameter("limit", KUNGAL_DISCOVERY_LIMIT.toString())
         .addQueryParameter("sort", filters.sort + (if (filters.descending) "_desc" else "_asc"))
         .addQueryParameter("include_nsfw", "false")
+        // The API ORs resource_runtimes with resource_platforms, so leave it unset.
+        .addQueryParameter("resource_platforms", device.kungalPlatformKey)
         .apply {
             filters.axes.forEach { (axis, values) -> addQueryParameter(axis.parameter, values.joinToString(",")) }
             for ((name, value) in listOf("released_from" to filters.releasedFrom, "released_to" to filters.releasedTo,
@@ -203,7 +190,6 @@ private suspend fun readKungalBrowsePage(context: PlatformContext, filters: Kung
             }
             filters.rating.toDoubleOrNull()?.takeIf { it > 0 }?.let { addQueryParameter("min_rating", it.toString()) }
             filters.ratingCount.toIntOrNull()?.takeIf { it > 0 }?.let { addQueryParameter("min_rating_count", it.toString()) }
-            if (filters.resourceless) addQueryParameter("include_resourceless", "true")
             if (filters.allOriginalLanguages) addQueryParameter("include_all_original_languages", "true")
         }.build()
     return readGalKungal(context, url, AnimeSourceStage.CATALOG) { response ->
@@ -214,7 +200,8 @@ private suspend fun readKungalBrowsePage(context: PlatformContext, filters: Kung
         }
         val rows = response.optJSONArray("items") ?: error("鲲站没有返回作品列表。")
         val games = rows.objects().asSequence().take(KUNGAL_DISCOVERY_LIMIT)
-            .filter { it.optString("object") == "work" }.mapNotNull(::kungalOnlineGame)
+            .filter { it.optString("object") == "work" && it.hasKungalBrowsePlatform(device) }
+            .mapNotNull(::kungalOnlineGame)
             .filter { galKungalWorkPageId(it.pageUrl) != null }.distinctBy { it.stageId }.toList()
         KungalBrowsePage(games, total, relation == "eq")
     }
@@ -223,6 +210,11 @@ private suspend fun readKungalBrowsePage(context: PlatformContext, filters: Kung
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -> Unit) {
+    val device = currentGalDownloadPlatform
+    if (device == null) {
+        GalPanel("鲲 Galgame 资源筛选", onDismiss) { Text("当前系统没有可浏览的发行平台。") }
+        return
+    }
     val context = LocalMangaContext.current
     var filters by rememberSaveable(stateSaver = kungalBrowseSaver) { mutableStateOf(KungalBrowseFilters()) }
     var draft by rememberSaveable(stateSaver = kungalBrowseSaver) { mutableStateOf(filters) }
@@ -230,12 +222,12 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     var more by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf(1) }
     var retry by remember { mutableStateOf(0) }
-    var result by remember(context, filters, page, retry) { mutableStateOf<KungalBrowsePage?>(null) }
-    var failure by remember(context, filters, page, retry) { mutableStateOf<String?>(null) }
+    var result by remember(context, device, filters, page, retry) { mutableStateOf<KungalBrowsePage?>(null) }
+    var failure by remember(context, device, filters, page, retry) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(context, filters, page, retry) {
+    LaunchedEffect(context, device, filters, page, retry) {
         try {
-            result = readKungalBrowsePage(context, filters, page)
+            result = readKungalBrowsePage(context, device, filters, page)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -251,7 +243,7 @@ internal fun GalKungalDiscovery(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
     val shown = result
     val next = shown != null && page < KUNGAL_DISCOVERY_MAX_PAGE &&
         (page.toLong() * KUNGAL_DISCOVERY_LIMIT < shown.total || (!shown.exact && shown.works.size == KUNGAL_DISCOVERY_LIMIT))
-    GalPanel("鲲 Galgame 资源筛选", onDismiss, footer = {
+    GalPanel("鲲 Galgame · ${device.title} 资源筛选", onDismiss, footer = {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (editing) {
                 MotionButton(onClick = { filters = draft; page = 1; editing = false }, enabled = validation == null) { Text("应用筛选") }
@@ -304,7 +296,7 @@ private fun KungalBrowseEditor(
         }
         FilterChip(selected = !draft.descending, onClick = { onChange(draft.copy(descending = !draft.descending)) },
             label = { Text(if (draft.descending) "降序" else "升序") })
-        for (axis in listOf(KungalBrowseAxis.TYPE, KungalBrowseAxis.PLATFORM, KungalBrowseAxis.LANGUAGE, KungalBrowseAxis.HOST)) {
+        for (axis in listOf(KungalBrowseAxis.TYPE, KungalBrowseAxis.LANGUAGE, KungalBrowseAxis.HOST)) {
             KungalBrowseAxisPicker(draft, axis, onChange)
         }
     }
@@ -313,17 +305,12 @@ private fun KungalBrowseEditor(
     MotionTextButton(onClick = onMore) { Text(if (more) "收起更多筛选" else "更多筛选") }
     if (!more) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (axis in listOf(KungalBrowseAxis.RUNTIME, KungalBrowseAxis.EXCLUDED_HOST, KungalBrowseAxis.GAME_TYPE,
+        for (axis in listOf(KungalBrowseAxis.EXCLUDED_HOST, KungalBrowseAxis.GAME_TYPE,
             KungalBrowseAxis.RELEASE_MONTH, KungalBrowseAxis.COLLECTED_MONTH)) {
             KungalBrowseAxisPicker(draft, axis, onChange)
         }
-        FilterChip(selected = draft.resourceless, onClick = { onChange(draft.copy(resourceless = !draft.resourceless)) },
-            label = { Text("含尚无本站资源的作品") })
         FilterChip(selected = draft.allOriginalLanguages,
             onClick = { onChange(draft.copy(allOriginalLanguages = !draft.allOriginalLanguages)) }, label = { Text("全部原始语言") })
-    }
-    if (draft.axes.containsKey(KungalBrowseAxis.PLATFORM) && draft.axes.containsKey(KungalBrowseAxis.RUNTIME)) {
-        Text("同时选择平台和运行方式时，鲲站会列出满足任一项的作品。", style = MaterialTheme.typography.bodySmall)
     }
     KungalBrowseDateRange("收录", draft.collectedFrom, draft.collectedTo,
         { onChange(draft.copy(collectedFrom = it)) }, { onChange(draft.copy(collectedTo = it)) })

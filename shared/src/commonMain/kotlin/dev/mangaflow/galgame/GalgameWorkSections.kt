@@ -38,8 +38,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.animeMediaUrl
-import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 
@@ -54,8 +52,18 @@ internal fun GalProfileOverview(game: GalOnlineGame) {
     val titles = (profile.titles + game.aliases.map { GalWorkTitle(it) })
         .filter { it.name.isNotBlank() && !it.name.trim().equals(game.title.trim(), ignoreCase = true) }
         .distinctBy { it.name.trim().lowercase() }
+    val device = currentGalDownloadPlatform
+    val links = profile.links.filter(GalWorkLink::visibleOnGalDevice)
     val facts = buildList {
-        addAll(profile.facts.filter { it.label.isNotBlank() && it.value.isNotBlank() }.distinct())
+        addAll(profile.facts.mapNotNull { fact ->
+            when {
+                fact.label.isBlank() || fact.value.isBlank() -> null
+                fact.label in setOf("平台", "发行平台", "资源平台", "支持平台") ->
+                    device?.takeIf { it in galDeclaredPlatforms(listOf(fact.value)) }?.let { fact.copy(value = it.title) }
+                fact.label in setOf("引擎", "游戏引擎", "运行环境") -> null
+                else -> fact
+            }
+        }.distinct())
         game.released?.takeIf(String::isNotBlank)?.takeIf { release -> none { it.value == release } }
             ?.let { add(GalWorkFact("发行日期", it)) }
         game.info.developer?.takeIf(String::isNotBlank)?.takeIf { developer ->
@@ -96,10 +104,9 @@ internal fun GalProfileOverview(game: GalOnlineGame) {
         if (warnings.isNotEmpty()) GalProfileGroup("补充资料") {
             warnings.forEach { warning -> Text(warning, style = MaterialTheme.typography.bodyMedium) }
         }
-        if (profile.engines.isNotEmpty()) GalProfileGroup("游戏引擎") { GalProfileLinkList(profile.engines) }
-        if (profile.links.isNotEmpty()) GalProfileGroup("相关链接") { GalProfileLinkList(profile.links) }
+        if (links.isNotEmpty()) GalProfileGroup("相关链接") { GalProfileLinkList(links) }
         if (descriptions.isEmpty() && titles.isEmpty() && facts.isEmpty() && tags.isEmpty() && warnings.isEmpty() &&
-            profile.engines.isEmpty() && profile.links.isEmpty()) GalProfileNote("暂无作品简介或资料。")
+            links.isEmpty()) GalProfileNote("暂无作品简介或资料。")
     }
 }
 
@@ -425,10 +432,10 @@ private fun GalProfileLink(label: String, url: String?, title: Boolean = false) 
     val style = if (title) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium
     if (destination == null) Text(label, style = style)
     else {
-        val context = LocalMangaContext.current
+        val openWebsite = LocalGalWebsiteOpener.current
         val drillDown = LocalGalProfileLinkHandler.current
         MotionTextButton(onClick = {
-            if (drillDown?.invoke(destination) != true && !openPlatformUrl(context, destination)) {
+            if (drillDown?.invoke(destination) != true && !openWebsite(destination, label)) {
                 PlatformNotices.show("无法打开这个资料页。")
             }
         }) { Text(label, style = style) }

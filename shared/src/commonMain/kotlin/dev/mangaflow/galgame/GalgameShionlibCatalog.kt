@@ -169,6 +169,7 @@ internal fun galShionlibPageId(url: String): String? {
 internal suspend fun loadGalShionlibReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
     val id = galShionlibPageId(game.pageUrl) ?: return emptyList()
     if (game.source != GalSource.SHIONLIB || game.key != "shionlib:$id") return emptyList()
+    val device = currentGalDownloadPlatform ?: return emptyList()
     val url = shionlibSite.newBuilder().addPathSegments("api/game").addPathSegment(id)
         .addPathSegment("download-source").build()
     return withGalCatalogHttp(context, SHIONLIB_SOURCE) { http ->
@@ -176,7 +177,7 @@ internal suspend fun loadGalShionlibReleases(context: PlatformContext, game: Gal
         withContext(Dispatchers.Default) {
             check(response.optInt("code", -1) == 0) { "书音没有返回发行资源。" }
             val rows = response.optJSONArray("data") ?: error("书音没有返回版本列表。")
-            rows.objects().mapNotNull(::parseShionlibRelease).distinctBy(GalOnlineRelease::url).take(24)
+            rows.objects().mapNotNull { parseShionlibRelease(it, device) }.distinctBy(GalOnlineRelease::url).take(24)
         }
     }
 }
@@ -370,18 +371,26 @@ private fun shionlibImageUrl(raw: String): String? {
     return url.newBuilder().fragment(null).build().toString()
 }
 
-private fun parseShionlibRelease(row: JSONObject): GalOnlineRelease? {
+private fun parseShionlibRelease(row: JSONObject, device: GalDownloadPlatform): GalOnlineRelease? {
     val id = row.optString("id").takeIf(::shionlibPositiveId) ?: return null
     if (row.has("published_at") && row.isNull("published_at")) return null
+    val platformField = row.optJSONArray("platform") ?: return null
+    val platformCodes = (0 until platformField.length()).map { platformField.optString(it).trim().lowercase() }
+    // The release contract uses individual platform codes. A browser-only resource with mixed
+    // platform files cannot be split into independent release rows before authorization.
+    if (platformCodes.any { it != "win" && it != "and" } || galDeclaredPlatforms(platformCodes) != setOf(device)) return null
     val files = row.optJSONArray("files")?.objects().orEmpty()
     val available = files.filter { file ->
         if (file.has("stage")) file.text("stage") == "stored" else file.optInt("file_status") == 3
     }
     if (available.isEmpty()) return null
-    val name = row.text("edition_name").take(96).ifBlank { available.first().text("file_name").take(120) }
-        .ifBlank { "书音发行资源 $id" }
-    val platforms = row.optJSONArray("platform").strings().take(8)
-    val languages = row.optJSONArray("language").strings().take(8)
+    val fileNames = available.flatMap { listOf(it.text("file_name"), it.text("original_name")) }
+    if (fileNames.any { name ->
+            galBinaryPlatform(name)?.let { it != device } == true || galNamedResourcePlatform(name)?.let { it != device } == true
+        }) return null
+    val name = (listOf(row.text("edition_name")) + fileNames).firstOrNull { galNamedResourcePlatform(it) == device }?.take(120)
+        ?: "书音发行资源 $id"
+    val languages = row.optJSONArray("language").strings().filter { it in setOf("en", "zh", "zh-hant", "jp") }.distinct()
     val form = when (row.text("form")) {
         "disc" -> "光盘镜像"
         "installer" -> "安装包"
@@ -394,23 +403,23 @@ private fun parseShionlibRelease(row: JSONObject): GalOnlineRelease? {
         "machine" -> "机器翻译"
         else -> ""
     }
-    val label = listOf(name, platforms.take(3).joinToString(" / "), languages.take(3).joinToString(" / "), form, translation)
+    val label = listOf(name, device.title, languages.joinToString(" / "), form, translation)
         .filter(String::isNotEmpty).joinToString(" · ")
     val page = shionlibSite.newBuilder().addPathSegments("zh/resource").addPathSegment(id).build().toString()
     val translators = row.optJSONArray("translators")?.objects().orEmpty().mapNotNull { translator ->
         translator.text("name").take(80).takeIf(String::isNotEmpty)
     }.distinct().take(8)
+    val simulator = row.text("simulator").takeIf { device == GalDownloadPlatform.ANDROID && it in setOf("KRKR", "ONS", "ARTEMIS") }
     val notes = listOfNotNull(
         translation.takeIf(String::isNotEmpty),
-        row.text("patch_version").take(45).takeIf(String::isNotEmpty)?.let { "补丁 $it" },
-        row.text("simulator").take(60).takeIf(String::isNotEmpty)?.let { "运行环境 $it" },
+        simulator?.let { "运行环境 $it" },
         "文件 ${available.size} 项",
-    ) + available.take(5).mapNotNull { file -> file.text("file_name").take(120).takeIf(String::isNotEmpty) }
-    return GalOnlineRelease(label, page, edition = GalWorkEdition(
+    )
+    return GalOnlineRelease(label, page, platforms = setOf(device), edition = GalWorkEdition(
         id = "shionlib-resource:$id", title = name,
         released = row.text("published_at").substringBefore('T').takeIf(shionlibDate::matches),
-        platforms = platforms, languages = languages, kind = form.takeIf(String::isNotEmpty), companies = translators,
-        links = listOfNotNull(galPublicWorkUrl(row.text("release_url"))?.let { GalWorkLink("翻译发布页", it) }), notes = notes,
+        platforms = listOf(device.title), languages = languages, kind = form.takeIf(String::isNotEmpty), companies = translators,
+        notes = notes,
     ))
 }
 

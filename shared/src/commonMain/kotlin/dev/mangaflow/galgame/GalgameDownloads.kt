@@ -7,9 +7,7 @@ import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.applicationContext
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -25,13 +23,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-internal enum class GalDownloadPlatform { WINDOWS, ANDROID }
-
-internal fun GalDownloadPlatform.canDownloadGalFile(fileName: String): Boolean = when (this) {
-    GalDownloadPlatform.WINDOWS -> platformKind == PlatformKind.DESKTOP || (platformKind == PlatformKind.ANDROID &&
-        fileName.substringAfterLast('.', "").lowercase() in setOf("zip", "7z", "rar"))
-    GalDownloadPlatform.ANDROID -> platformKind == PlatformKind.ANDROID
-}
+internal const val ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX = "android-gal-runtime/"
+private const val RETIRED_GAL_RECEIPT_PREFIX = "legacy-gal-receipt/"
 
 internal data class GalDirectDownload(
     val label: String,
@@ -43,13 +36,13 @@ internal data class GalDirectDownload(
     val archivePassword: String? = null,
 ) {
     val key: String get() = keyHint ?: url.substringBefore('?')
-    val availableHere: Boolean get() = platform.canDownloadGalFile(fileName)
+    val availableHere: Boolean get() = platform.canDownloadGalFile(fileName) &&
+        (key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) || platform.acceptsGalResourceName(fileName))
 
     fun isUsable(): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
         return availableHere && parsed.isHttps && parsed.username.isEmpty() && parsed.password.isEmpty() &&
             fileName.length in 1..160 && fileName.none { it.isISOControl() || it in "\\/:*?\"<>|" } &&
-            fileName.substringAfterLast('.', "").lowercase() in setOf("apk", "zip", "7z", "rar", "exe", "msi") &&
             (sha256 == null || sha256.length == 64 && sha256.all { it.lowercaseChar() in "0123456789abcdef" })
     }
 }
@@ -81,7 +74,18 @@ internal data class GalDownloadState(
     val label: String? = null,
     val work: GalOnlineGame? = null,
     val platform: GalDownloadPlatform? = null,
-)
+) {
+    val filePlatform: GalDownloadPlatform? get() = platform ?: file?.fileName?.let(::galNamedResourcePlatform)
+
+    fun isForCurrentDevice(key: String): Boolean {
+        val target = filePlatform ?: return false
+        if (target != currentGalDownloadPlatform) return false
+        return file?.let {
+            target.canDownloadGalFile(it.fileName) && (key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) ||
+                target.acceptsGalResourceName(it.fileName))
+        } ?: true
+    }
+}
 
 internal expect suspend fun downloadGalPackage(
     context: PlatformContext,
@@ -105,6 +109,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
 
     var states by mutableStateOf<Map<String, GalDownloadState>>(emptyMap())
         private set
+
+    fun gameState(key: String): GalDownloadState? = states[key]?.takeIf { isGameState(key, it) }
+
+    fun gameStates(): Map<String, GalDownloadState> = states.filter { (key, state) -> isGameState(key, state) }
+
+    private fun isGameState(key: String, state: GalDownloadState): Boolean =
+        !key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) && !key.startsWith(RETIRED_GAL_RECEIPT_PREFIX) &&
+            state.isForCurrentDevice(key)
 
     suspend fun restore() = disk.withLock {
         if (restored) return@withLock
@@ -140,8 +152,8 @@ internal class GalDownloadCenter(context: PlatformContext) {
     fun start(item: GalDirectDownload, onFinished: suspend () -> Unit) =
         enqueue(item, null, null, onFinished)
 
-    fun startGame(item: GalDirectDownload, work: GalOnlineGame, register: suspend (GalPreparedPackage) -> String) =
-        enqueue(item, work.copy(directFiles = emptyList()), register, {})
+    fun startGame(item: GalDirectDownload, work: GalOnlineGame?, register: suspend (GalPreparedPackage) -> String) =
+        enqueue(item, work?.copy(directFiles = emptyList()), register, {})
 
     private fun enqueue(
         item: GalDirectDownload,
@@ -151,17 +163,23 @@ internal class GalDownloadCenter(context: PlatformContext) {
     ) {
         val key = item.key
         if (!item.isUsable() || jobs[key]?.isActive == true) return
-        val existing = states[key]
-        if (existing?.file != null) {
-            if (register != null && existing.file.isArchive && existing.installedGameId == null) {
-                prepare(key, item.archivePassword, register)
-            }
-            return
-        }
-        set(key, GalDownloadState(GalDownloadPhase.WAITING, label = item.label, work = work, platform = item.platform))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 restore()
+                val existing = states[key]
+                val existingFile = existing?.file
+                if (existing != null && existingFile != null) {
+                    if (existing.isForCurrentDevice(key)) {
+                        if (register != null && existingFile.isArchive && existing.installedGameId == null) {
+                            unpack(key, existingFile, item.archivePassword, register)
+                        }
+                        return@launch
+                    }
+                    val base = "$RETIRED_GAL_RECEIPT_PREFIX${existing.filePlatform?.name ?: "unknown"}/$key"
+                    val retained = generateSequence(base) { "$it/previous" }.first { it !in states }
+                    states = states - key + (retained to existing)
+                }
+                set(key, GalDownloadState(GalDownloadPhase.WAITING, label = item.label, work = work, platform = item.platform))
                 val file = permits.withPermit {
                     set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING))
                     downloadGalPackage(application, item) { received, total ->
@@ -169,6 +187,9 @@ internal class GalDownloadCenter(context: PlatformContext) {
                             set(key, GalDownloadState(GalDownloadPhase.TRANSFERRING, received, total))
                         }
                     }
+                }
+                check(item.copy(fileName = file.fileName).availableHere) {
+                    "收到的文件与当前设备的下载平台不符。"
                 }
                 set(key, GalDownloadState(GalDownloadPhase.READY, file = file))
                 storeReceipts()
@@ -179,7 +200,8 @@ internal class GalDownloadCenter(context: PlatformContext) {
                 throw cancelled
             } catch (failure: Exception) {
                 if (states[key]?.phase != GalDownloadPhase.READY) set(key, GalDownloadState(GalDownloadPhase.FAILED,
-                    message = failure.message?.take(130) ?: "文件下载失败，请重试。"))
+                    message = failure.message?.take(130) ?: "文件下载失败，请重试。", label = item.label,
+                    work = work, platform = item.platform))
             } finally {
                 jobs.remove(key)
             }
@@ -189,7 +211,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
     }
 
     fun prepare(key: String, password: String?, register: suspend (GalPreparedPackage) -> String) {
-        val state = states[key] ?: return
+        val state = gameState(key) ?: return
         val file = state.file?.takeIf(GalDownloadedFile::isArchive) ?: return
         if (state.phase != GalDownloadPhase.READY || jobs[key]?.isActive == true) return
         set(key, state.copy(phase = GalDownloadPhase.PREPARING, message = null))
@@ -246,7 +268,8 @@ internal class GalDownloadCenter(context: PlatformContext) {
     fun cancel(key: String) { jobs[key]?.cancel() }
 
     suspend fun noteAndroidGame(key: String, file: GalDownloadedFile, gameId: String) {
-        val state = states[key]?.takeIf { it.phase == GalDownloadPhase.READY && it.file == file } ?: return
+        if (currentGalDownloadPlatform != GalDownloadPlatform.ANDROID || galBinaryPlatform(file.fileName) != GalDownloadPlatform.ANDROID) return
+        val state = gameState(key)?.takeIf { it.phase == GalDownloadPhase.READY && it.file == file } ?: return
         set(key, state.copy(installedGameId = gameId))
         storeReceipts()
     }

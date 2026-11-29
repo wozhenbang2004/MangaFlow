@@ -17,14 +17,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.platform.PlatformNotices
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnlineGame) -> Unit) {
     val context = LocalMangaContext.current
+    val openWebsite = LocalGalWebsiteOpener.current
     var open by remember(gameId) { mutableStateOf(false) }
     var query by remember(gameId) { mutableStateOf(title) }
     var source by remember(gameId) { mutableStateOf(GalSource.BANGUMI) }
@@ -65,7 +66,8 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MotionButton(onClick = { onSelect(candidate); open = false }) { Text("使用这部作品的资料") }
             MotionTextButton(onClick = {
-                galProviderPage(candidate.source, candidate.pageUrl)?.let { openPlatformUrl(context, it) }
+                val url = galProviderPage(candidate.source, candidate.pageUrl)
+                if (url != null && !openWebsite(url, candidate.title)) PlatformNotices.show("无法打开作品原页。")
             }) { Text("核对原条目") }
         }
     }

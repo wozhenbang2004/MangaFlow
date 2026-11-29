@@ -1,12 +1,10 @@
 package dev.mangaflow.galgame
 
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.awt.Desktop
 import java.io.IOException
 import java.net.URI
 import java.nio.file.DirectoryIteratorException
@@ -16,9 +14,6 @@ import java.nio.file.Path
 
 internal actual val galPlatformAvailable: Boolean =
     System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
-
-internal actual fun galPlatformRunners(): List<GalRunner> =
-    if (galPlatformAvailable) listOf(GalRunner.WINDOWS, GalRunner.WINDOWS_JAPANESE, GalRunner.STEAM) else emptyList()
 
 internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: String): GalFolder =
     withContext(Dispatchers.IO) {
@@ -81,25 +76,17 @@ internal actual suspend fun launchGalGame(
     if (!galPlatformAvailable) {
         return@withContext GalLaunchResult(GalLaunchStatus.FAILED, "当前桌面系统暂不支持 Galgame")
     }
-    when (runner) {
-        GalRunner.AUTO -> if (game.folderUri == null && game.steamId != null) launchSteamGame(game.steamId)
-            else launchWindowsGame(game)
+    val target = if (runner == GalRunner.AUTO) resolveGalRunner(game) else runner
+    if (target !in galRunnersForGame(game)) {
+        return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请选择游戏目录内的 Windows EXE 启动文件。")
+    }
+    when (target) {
         GalRunner.WINDOWS -> launchWindowsGame(game)
         GalRunner.WINDOWS_JAPANESE -> launchWindowsGame(game, japaneseLocale = true)
-        GalRunner.STEAM -> launchSteamGame(game.steamId)
-        GalRunner.ENGINEHOST, GalRunner.WINLATOR, GalRunner.KIRIKIRI_WEB, GalRunner.ANDROID_APP, GalRunner.PPSSPP ->
-            GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请为此作品选择 Windows 本地、日语转区或 Steam 启动方式")
+        else -> GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请选择游戏目录内的 Windows EXE 启动文件。")
     }
 }
 
-internal actual fun openGalRunnerSetup(context: PlatformContext, game: GalGame, runner: GalRunner): Boolean =
-    galPlatformAvailable && when (runner) {
-        GalRunner.WINDOWS_JAPANESE -> openGalJapaneseLocaleSetup(context, game)
-        GalRunner.STEAM -> openPlatformUrl(context, SteamSetupUrl)
-        else -> false
-    }
-
-private const val SteamSetupUrl = "https://store.steampowered.com/about/"
 private const val ScanDepth = 3
 private const val ScanEntryLimit = 4_096
 private val ArtworkExtensions = setOf("png", "jpg", "jpeg", "webp")
@@ -192,23 +179,6 @@ private fun launchWindowsGame(game: GalGame, japaneseLocale: Boolean = false): G
         GalLaunchResult(GalLaunchStatus.FAILED, "Windows 无法启动这个 EXE。请检查可执行文件和游戏依赖")
     } catch (_: SecurityException) {
         GalLaunchResult(GalLaunchStatus.FAILED, "Windows 未授予启动权限，请检查文件权限")
-    }
-}
-
-private fun launchSteamGame(appId: Int?): GalLaunchResult {
-    if (appId == null || appId <= 0) {
-        return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请在作品详情里填写有效的 Steam App ID")
-    }
-    val dispatched = runCatching {
-        val desktop = Desktop.getDesktop()
-        if (!desktop.isSupported(Desktop.Action.BROWSE)) return@runCatching false
-        desktop.browse(URI("steam://rungameid/$appId"))
-        true
-    }.getOrDefault(false)
-    return if (dispatched) {
-        GalLaunchResult(GalLaunchStatus.HANDED_OFF, "已向 Windows 提交 Steam 启动请求")
-    } else {
-        GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, "无法打开 Steam，请先安装客户端并确认 steam:// 协议可用")
     }
 }
 

@@ -34,7 +34,6 @@ import dev.mangaflow.data.reviewPlainText
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionOutlinedButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -154,7 +153,7 @@ private fun GalKungalReviewRow(review: GalKungalReview) {
         if (review.replies != null && review.replies > 0) MotionTextButton(onClick = { showReplies = !showReplies }) {
             Text(if (showReplies) "收起回复" else "${review.replies} 条回复（可能剧透）")
         }
-        GalKungalCommunityLink(galKungalReviewPage(review.id), "原站评价")
+        GalKungalCommunityLink(galKungalReviewPage(review.id), "原站评价", "${review.author.name} 的评价")
     }
     if (showAspects) Text(review.aspects.joinToString(" · ") { (name, score) -> "$name $score/10" },
         style = MaterialTheme.typography.bodySmall)
@@ -183,10 +182,10 @@ internal fun GalKungalAuthorLine(author: GalKungalAuthor, metadata: String) {
 }
 
 @Composable
-internal fun GalKungalCommunityLink(url: String, label: String) {
-    val context = LocalMangaContext.current
+internal fun GalKungalCommunityLink(url: String, label: String, title: String = label) {
+    val openWebsite = LocalGalWebsiteOpener.current
     MotionTextButton(onClick = {
-        if (!openPlatformUrl(context, url)) PlatformNotices.show("无法打开鲲 Galgame 原站页面。")
+        if (!openWebsite(url, title)) PlatformNotices.show("无法打开鲲 Galgame 原站页面。")
     }) { Text(label) }
 }
 

@@ -232,11 +232,14 @@ private fun cnGalEdition(row: JSONObject, workId: Int, hideLinks: Boolean): GalW
         else -> null
     }
     val systems = cnGalReleaseSystems(row)
-    val launch = if (hideLinks) null else cnGalRelease(row)
+    val release = if (hideLinks) null else cnGalRelease(row, systems)
+    val launch = release?.forGalDevice()
+    val editionSystems = systems.ifEmpty { release?.platforms.orEmpty().map(GalDownloadPlatform::title) }
     val title = name ?: platform ?: kind ?: return null
+    // The edition identity is based on the source, without device-specific filtering.
     val identity = listOfNotNull(title, platform, kind, released, row.optString("link").take(2_048)).plus(systems).joinToString("\n")
     val engine = row.cnGalText("engine", 80)
-    return GalWorkEdition("$CNGAL_KEY$workId:${animeHash(identity).take(24)}", title, released, platforms = systems, kind = kind,
+    return GalWorkEdition("$CNGAL_KEY$workId:${animeHash(identity).take(24)}", title, released, platforms = editionSystems, kind = kind,
         links = listOfNotNull(launch?.let { GalWorkLink(it.label, it.url) }),
         notes = listOfNotNull(platform?.takeUnless { it == title }, row.cnGalText("timeNote", 240), engine?.let { "引擎 · $it" }))
 }
@@ -257,10 +260,11 @@ private fun JSONObject.cnGalText(field: String, length: Int): String? = optStrin
 private fun JSONObject.cnGalDate(field: String): String? = optString(field).take(10).takeIf(cnGalDatePattern::matches)
 
 internal suspend fun loadGalChineseReleases(context: PlatformContext, game: GalOnlineGame): List<GalOnlineRelease> {
+    if (currentGalDownloadPlatform == null) return emptyList()
     val id = cnGalWorkId(game) ?: return emptyList()
     return cnGalEntry(context, id, renderMarkdown = false) { entry ->
         if (entry.optBoolean("isHideOutlink")) emptyList() else entry.cnGalRows("releases")
-            .filterNot(::cnGalSteamRelease).mapNotNull(::cnGalRelease).distinctBy(GalOnlineRelease::url).take(16)
+            .filterNot(::cnGalSteamRelease).mapNotNull { cnGalRelease(it)?.forGalDevice() }.distinctBy(GalOnlineRelease::url).take(16)
     }.orEmpty()
 }
 
@@ -279,7 +283,7 @@ private suspend fun <T> cnGalEntry(
     }
 }
 
-private fun cnGalRelease(release: JSONObject): GalOnlineRelease? {
+private fun cnGalRelease(release: JSONObject, systems: List<String> = cnGalReleaseSystems(release)): GalOnlineRelease? {
     val link = release.optString("link").trim().takeIf { it.isNotEmpty() && it.length <= 2048 } ?: return null
     val platform = release.optString("publishPlatformType").lowercase()
     val url = link.toHttpUrlOrNull() ?: when (platform) {
@@ -318,8 +322,19 @@ private fun cnGalRelease(release: JSONObject): GalOnlineRelease? {
         "ea", "2" -> "抢先体验"
         else -> null
     }
-    val systems = cnGalReleaseSystems(release).joinToString("/").takeIf(String::isNotEmpty)
-    return GalOnlineRelease(listOfNotNull(label, edition, systems).joinToString(" · "), url.toString())
+    val declared = galDeclaredPlatforms(systems)
+    val targets = when (url.host) {
+        "apps.apple.com" -> emptySet()
+        "play.google.com" -> {
+            // A verified Google Play package page identifies an Android app. Explicit CnGal
+            // declarations still constrain the handoff when present.
+            val android = setOf(GalDownloadPlatform.ANDROID)
+            val undeclared = release.isNull("gamePlatformTypes") || release.optJSONArray("gamePlatformTypes")?.length() == 0
+            if (undeclared) android else declared.intersect(android)
+        }
+        else -> declared
+    }
+    return GalOnlineRelease(listOfNotNull(label, edition).joinToString(" · "), url.toString(), platforms = targets)
 }
 
 private fun cnGalReleaseSystems(row: JSONObject): List<String> {
