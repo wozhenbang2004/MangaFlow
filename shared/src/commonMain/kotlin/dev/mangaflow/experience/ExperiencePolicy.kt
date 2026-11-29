@@ -66,7 +66,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     private var sampledDiskBytes = 0L
     private var activeSavedTransfers = 0
     private var activePages = 0
-    private var activeImages = 0
+    private var activeVisibleImages = 0
     private var activeReaderImages = 0
     private var activeResolves = 0
     private var activeDecodes = 0
@@ -611,15 +611,15 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             return admit(
                 ready = {
                     (if (reader) activeReaderImages < mutableState.value.readerRequests
-                        else activeImages < mutableState.value.backgroundPages) &&
-                        (source == null || sourceAvailable(source, reader))
+                        else activeVisibleImages < mutableState.value.visibleImageRequests) &&
+                        (source == null || sourceAvailable(source, reader, visibleImage = !reader))
                 },
                 enter = {
-                    if (reader) activeReaderImages++ else activeImages++
+                    if (reader) activeReaderImages++ else activeVisibleImages++
                     if (source != null) enterSource(source)
                 },
                 leave = {
-                    if (reader) activeReaderImages-- else activeImages--
+                    if (reader) activeReaderImages-- else activeVisibleImages--
                     if (source != null) releaseSource(source)
                 },
                 source = source,
@@ -896,13 +896,14 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         ((sources[source]?.blockedUntil ?: 0L) - monotonicTimeMillis()).coerceAtLeast(0L)
     }
 
-    private fun sourceAvailable(source: String, reader: Boolean = false): Boolean {
+    private fun sourceAvailable(source: String, reader: Boolean = false, visibleImage: Boolean = false): Boolean {
         val now = monotonicTimeMillis()
         val observed = sources[source]
         if ((observed?.blockedUntil ?: 0L) > now) return false
-        val ceiling = mutableState.value.sourceParallelism.coerceAtLeast(1)
-        val learned = if (mutableOverrides.value.sourcePages != null) ceiling
-            else minOf(observed?.parallelism ?: 1, ceiling)
+        val budget = mutableState.value
+        val manualSourceLimit = mutableOverrides.value.sourcePages != null
+        val ceiling = budget.sourceParallelism.coerceAtLeast(1)
+        val learned = if (manualSourceLimit) ceiling else minOf(observed?.parallelism ?: 1, ceiling)
         val active = sourceActive[source] ?: 0
         if (reader) {
             // One foreground lane may sit above learned optional concurrency, but never above
@@ -910,8 +911,12 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             return active.toLong() < minOf(ceiling.toLong(), learned.toLong() + 1L)
         }
         if ((sourceReaderWaiters[source] ?: 0) > 0) return false
-        val reserve = if (foregroundUsers > 0 && readerUsers > 0 && ceiling > 1 &&
-            mutableOverrides.value.sourcePages == null) 1 else 0
+        val reserve = if (foregroundUsers > 0 && readerUsers > 0 && ceiling > 1 && !manualSourceLimit) 1 else 0
+        if (visibleImage && !manualSourceLimit && now >= (observed?.recoverAfter ?: 0L)) {
+            // Leave room in the artwork budget for other visible providers.
+            val visibleSourceLimit = (budget.visibleImageRequests * 2 / 3 - reserve).coerceAtLeast(1)
+            return active < visibleSourceLimit
+        }
         return active < minOf(learned, ceiling - reserve)
     }
 
@@ -1211,6 +1216,15 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             it <= reserve + o.runtime.diskRecoveryMiB.toLong() * EXPERIENCE_MIB } ?: storageLow
         val foreground = foregroundUsers > 0
         val reading = foreground && readerUsers > 0 && o.yieldToReading
+        // Keep visible artwork schedulable when the background transfer budget is zero.
+        val visibleImageRequests = when {
+            resources.networkAvailable == false -> 0
+            !foreground || severe || reading && readerWaiting -> if (desktop) 4 else 2
+            mode == ExperienceMode.ECO || power || lowRam || cpuBusy || frameBusy || decodeBusy ->
+                if (desktop) 6 else 3
+            desktop -> 12
+            else -> 6
+        }
         var networkCap = when (tier) { 0 -> 2; 1 -> 6; 2 -> 8; else -> 12 }
         var resolveCap = when (tier) { 0 -> 2; 1 -> 4; 2 -> 6; else -> 8 }
         var decodeCap = when (tier) { 0 -> 1; 1 -> 2; 2 -> 3; else -> 4 }
@@ -1345,6 +1359,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             chapterParallelism = if (background == 0) 0 else o.chapters ?: minOf(goal.chapterParallelism,
                 if (severe || warm || power || lowRam || cpuBusy || reading) 1 else 4),
             sourceParallelism = o.sourcePages ?: minOf(goal.sourceParallelism, networkCap),
+            visibleImageRequests = visibleImageRequests,
             readerRequests = o.readerRequests ?: minOf(goal.readerRequests, if (severe) 1 else 4),
             resolveRequests = o.resolveRequests ?: minOf(goal.resolveRequests, resolveCap).coerceAtLeast(1),
             decodeRequests = o.decodeRequests ?: minOf(goal.decodeRequests, decodeCap).coerceAtLeast(1),
