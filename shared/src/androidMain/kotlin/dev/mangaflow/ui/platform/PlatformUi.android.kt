@@ -7,21 +7,28 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.MultiWindowModeChangedInfo
+import androidx.core.util.Consumer
 import androidx.core.view.WindowCompat
 import coil3.BitmapImage
 import coil3.Image
@@ -134,6 +141,27 @@ actual fun ImageRequest.Builder.softwareBitmap(): ImageRequest.Builder = allowHa
 actual fun imagePixelAt(image: Image, x: Int, y: Int): Int? = runCatching {
     (image as? BitmapImage)?.bitmap?.takeUnless { it.isRecycled }?.getPixel(x, y)
 }.getOrNull()
+
+@Composable
+internal actual fun AppOrientation(readingManga: Boolean) {
+    val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return
+    val phoneWidth = LocalConfiguration.current.smallestScreenWidthDp in 1 until 600
+    val orientation = if (readingManga && phoneWidth) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    val windowed = remember(activity) { mutableStateOf(activity.isInMultiWindowMode) }
+    DisposableEffect(activity) {
+        val listener = Consumer<MultiWindowModeChangedInfo> { windowed.value = it.isInMultiWindowMode }
+        activity.addOnMultiWindowModeChangedListener(listener)
+        windowed.value = activity.isInMultiWindowMode
+        onDispose { activity.removeOnMultiWindowModeChangedListener(listener) }
+    }
+    LaunchedEffect(activity, orientation, windowed.value) {
+        // PiP and split-screen share their orientation with the other windows.
+        if (!activity.isInMultiWindowMode && activity.requestedOrientation != orientation) {
+            activity.requestedOrientation = orientation
+        }
+    }
+}
 
 @Composable
 actual fun SystemBarAppearance(lightStatus: Boolean, lightNavigation: Boolean, active: Boolean) {

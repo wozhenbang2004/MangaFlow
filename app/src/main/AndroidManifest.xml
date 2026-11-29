@@ -41,6 +41,7 @@
         android:theme="@style/Theme.MangaFlow">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:theme="@style/Theme.MangaFlow.Starting"
+            android:screenOrientation="sensorLandscape"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:resizeableActivity="true" android:windowSoftInputMode="adjustResize">
@@ -53,7 +54,8 @@
         <activity android:name="dev.mangaflow.update.UpdateInstallActivity" android:exported="false"
             android:launchMode="singleTop" android:excludeFromRecents="true" />
         <activity android:name="dev.mangaflow.galgame.GalgameWebActivity" android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
         <activity android:name=".RelayLinkAuthorizationActivity" android:exported="false"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name=".WallpaperImportActivity"

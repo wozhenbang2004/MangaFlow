@@ -1175,6 +1175,7 @@ private fun MangaFlowContent(
     }
     val frame: Frame = reading?.let { Frame.Reader(it, profileKey) } ?: detailFrame ?:
         if (copyExploreOpen && !restrictedMode) Frame.CopyExplore else Frame.Root(section, profileKey)
+    AppOrientation(readingManga = frame is Frame.Reader)
     LaunchedEffect(frame.key) {
         if (desktopFindOwner != frame.key) desktopFindOwner = null
     }
@@ -2239,21 +2240,13 @@ private fun MangaFlowContent(
                                                     }
                                                 }
                                             },
-                                            moduleBar = {
+                                            moduleBar = { overArtwork, selectedModule ->
                                                 KayoHomeOverview(homeRecords.recent, active = rootActive, loading = homeRecords.loading,
                                                     unavailable = homeRecords.unavailable,
+                                                    overArtwork = overArtwork, selectedModule = selectedModule,
                                                     onOpenModule = { module -> if (rootActive) openHomeModule(module) })
-                                            })
-                                        if (!desktopNavigationVisible) {
-                                            Box(Modifier.align(Alignment.TopStart)
-                                                .windowInsetsPadding(screenFitContentInsets()
-                                                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                                                .padding(6.dp)) {
-                                                androidx.compose.runtime.CompositionLocalProvider(
-                                                    androidx.compose.material3.LocalContentColor provides Color(0xFFFDFBF8)
-                                                ) { navigation() }
-                                            }
-                                        }
+                                            },
+                                            navigation = if (desktopNavigationVisible) null else navigation)
                                     }
                                     Section.DISCOVER -> {
                                         val gallery: @Composable () -> Unit = {

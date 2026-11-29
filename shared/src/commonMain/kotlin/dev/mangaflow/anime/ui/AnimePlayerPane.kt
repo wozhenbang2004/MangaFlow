@@ -570,7 +570,6 @@ internal fun AnimePlayerPane(
                 hideControls()
         }
     }
-    AnimePlayerOrientation(fullscreen, active = active && !playback.inPictureInPicture)
     // This shared window policy restores the previous flags on UI disposal without stopping playback.
     if (active) ReaderWindow(
         keepScreenOn = state.resolving || playback.playWhenReady &&
