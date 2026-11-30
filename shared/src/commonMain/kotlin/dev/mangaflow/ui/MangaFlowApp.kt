@@ -1554,6 +1554,7 @@ private fun MangaFlowContent(
     var discoveryArtworkVisible by remember { mutableStateOf(false) }
     var animeArtworkVisible by remember { mutableStateOf(false) }
     var novelArtworkVisible by remember { mutableStateOf(false) }
+    var novelSceneVisible by remember { mutableStateOf(false) }
     val artworkUnderSystemBars = when (section) {
         Section.DISCOVER -> discoveryArtworkVisible
         Section.ANIME -> animeArtworkVisible
@@ -2257,7 +2258,9 @@ private fun MangaFlowContent(
                         val displayedDiscovery = if (!browse.isSearch) browse else discoveryBackground
                         val discoveryModes = DiscoveryMode.entries
                         val discoveryLabels = discoveryModes.map { if (restrictedMode && it == DiscoveryMode.RANKING) "榜单" else it.label }
-                        val rankingExpanded = !restrictedMode && displayedDiscovery.mode == DiscoveryMode.RANKING
+                        val rankingPage = !restrictedMode && displayedDiscovery.mode == DiscoveryMode.RANKING
+                        val rankingExpanded = rankingPage && !landscapeTools
+                        var rankFiltersOpen by remember(current.profile) { mutableStateOf(false) }
                         var retainedRankingState by remember { mutableStateOf(displayedDiscovery) }
                         SideEffect { if (rankingExpanded) retainedRankingState = displayedDiscovery }
                         var rankingEmphasis by remember { mutableStateOf<State<Float>?>(null) }
@@ -2266,9 +2269,9 @@ private fun MangaFlowContent(
                             mutableIntStateOf(with(chromeDensity) { (48.dp + chromeTopInset).roundToPx() })
                         }
                         val discoveryTabFontSize = if (landscapeTools) 12.sp else 14.sp
-                        val discoveryTabsWidth = with(chromeDensity) {
-                            val labelSlot = if (landscapeTools) maxOf(48.dp, discoveryTabFontSize.toDp() * 2 + 20.dp)
-                                else maxOf(52.dp, discoveryTabFontSize.toDp() * 2 + 24.dp)
+                        val discoveryTabsWidth = if (landscapeTools) DiscoveryModeHitWidth * discoveryModes.size + 8.dp
+                        else with(chromeDensity) {
+                            val labelSlot = maxOf(52.dp, discoveryTabFontSize.toDp() * 2 + 24.dp)
                             labelSlot * discoveryModes.size + 8.dp
                         }
                         var searchPresent by remember { mutableStateOf(searchExpanded) }
@@ -2279,7 +2282,7 @@ private fun MangaFlowContent(
                         val sceneBacking = when {
                             discoveryArtwork -> DiscoverySceneBase
                             current.section == Section.ANIME && animeArtworkVisible -> DiscoverySceneBase
-                            current.section == Section.NOVEL && novelArtworkVisible -> NovelSceneGround
+                            current.section == Section.NOVEL && novelSceneVisible -> NovelSceneGround
                             else -> null
                         }
                         val phoneChromeInset = if (!desktop && current.section == Section.DISCOVER && landscapeWindow)
@@ -2293,6 +2296,9 @@ private fun MangaFlowContent(
                         val rootActive = current.key == frame.key && !drawerVisible && !rootHandoff && !recentReadingOpen && authorWorks == null && !tagSearchVisible &&
                             !lanReadingSyncOpen && !mangaTrackingOpen &&
                             !currentBack.gesturing && !currentBack.completed
+                        val rankingFilterReady = current.section == Section.DISCOVER && landscapeTools &&
+                            rootActive && chromeReady && !searchVisible && rankingPage
+                        LaunchedEffect(rankingFilterReady) { if (!rankingFilterReady) rankFiltersOpen = false }
                         val closeSearch: () -> Unit = {
                             keyboard?.hide()
                             focus.clearFocus(force = true)
@@ -2314,10 +2320,9 @@ private fun MangaFlowContent(
                             }
                         }
                         val contentBounds = when {
-                            playerOwnsScreen || current.section == Section.GALGAME || current.section == Section.HOME -> Modifier
+                            playerOwnsScreen || landscapeTools || current.section == Section.GALGAME || current.section == Section.HOME -> Modifier
                             desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
-                            desktop || current.section == Section.ANIME ||
-                                platformKind == PlatformKind.ANDROID && landscapeWindow ->
+                            desktop || current.section == Section.ANIME ->
                                 Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
                             else -> Modifier.widthIn(max = when (current.section) {
                                 Section.SETTINGS -> MangaLayout.SettingsWidth
@@ -2326,7 +2331,10 @@ private fun MangaFlowContent(
                                 else -> MangaLayout.BrowseWidth
                             })
                         }
-                        val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) + 16.dp
+                        // The rank affordance has a reserved slot so the navigation rail and search never move.
+                        val landscapeRankSlot = landscapeTools && !restrictedMode
+                        val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) +
+                            (if (landscapeRankSlot) 44.dp else 0.dp) + 16.dp
                         val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null else {
                             val direction = LocalLayoutDirection.current
                             val sideInsets = chromeInsets.calculateLeftPadding(direction) + chromeInsets.calculateRightPadding(direction)
@@ -2349,8 +2357,8 @@ private fun MangaFlowContent(
                             translationY = ((1f - rootOpacity.value) / (1f - MangaMotion.RootEntryAlpha))
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
                         }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
-                            val discoveryTabHeight = with(chromeDensity) {
-                                val lines = if (!artworkChrome && !landscapeTools && fontScale > 1.3f) 2.6f else 1.3f
+                            val discoveryTabHeight = if (landscapeTools) 44.dp else with(chromeDensity) {
+                                val lines = if (!artworkChrome && fontScale > 1.3f) 2.6f else 1.3f
                                 maxOf(44.dp, discoveryTabFontSize.toDp() * lines + 16.dp)
                             }
                             val discoveryChromeBase = (if (discoveryStacked) 44.dp + 4.dp + discoveryTabHeight
@@ -2363,16 +2371,22 @@ private fun MangaFlowContent(
                                 else discoveryChromeBase
                             } else with(chromeDensity) { chromeHeightPx.toDp() }) + HeaderContentGap
                             val hasUpdate = update.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)
+                            val openNavigation: () -> Unit = {
+                                if (!animeMode) closeSearch()
+                                model.cancelLibraryReading()
+                                drawerAction = DrawerAction(DrawerValue.Open)
+                            }
                             val navigation: @Composable () -> Unit = {
                                 if (!desktopNavigationVisible) Box {
                                     val showUpdate = hasUpdate && current.section == Section.DISCOVER
                                     val label = if (useKayoNavigation) "工具" else "打开导航"
                                     val description = if (showUpdate) "$label，有新版本" else label
-                                    MotionIconButton(modifier = Modifier.size(44.dp), tooltip = description, onClick = {
-                                        if (!animeMode) closeSearch()
-                                        model.cancelLibraryReading()
-                                        drawerAction = DrawerAction(DrawerValue.Open)
-                                    }) {
+                                    val target = if (current.section == Section.HOME) {
+                                        kayoHomeFocusTarget(KayoHomeToolsFocus,
+                                            rootActive && !shellOverlayOpen && libraryOpening == null, openNavigation)
+                                    } else Modifier
+                                    MotionIconButton(modifier = Modifier.size(44.dp).then(target), tooltip = description,
+                                        onClick = openNavigation) {
                                         Icon(if (useKayoNavigation) Icons.Outlined.MoreHoriz else Icons.Outlined.Menu,
                                             description, Modifier.size(if (landscapeTools) 17.dp else 22.dp),
                                             tint = if (artworkChrome) DiscoverySceneInk else androidx.compose.material3.LocalContentColor.current)
@@ -2547,6 +2561,7 @@ private fun MangaFlowContent(
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigation = navigation, onNestedBackChange = { novelNestedBack = it },
                                         onArtworkVisibility = { shown -> novelArtworkVisible = shown },
+                                        onSceneVisibility = { shown -> novelSceneVisible = shown },
                                         onFindAvailable = { novelFindAvailable = it },
                                         homeResumeBookKey = homeRequest?.takeIf { it.module == KayoHomeModule.NOVEL }?.targetId,
                                         onHomeResumeConsumed = { if (homeRequest?.module == KayoHomeModule.NOVEL) homeRequest = null },
@@ -2859,6 +2874,18 @@ private fun MangaFlowContent(
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top)),
                                 )
                             } else if (current.section == Section.DISCOVER) {
+                                val chooseDiscovery: (DiscoveryMode) -> Unit = { mode ->
+                                    rankFiltersOpen = false
+                                    closeSearch()
+                                    browseActions.selectDiscovery(mode, clearQuery = true)
+                                }
+                                val rankingFilters: @Composable () -> Unit = {
+                                    RankingControls(displayedDiscovery,
+                                        onPeriod = { browseActions.selectDiscovery(DiscoveryMode.RANKING, period = it) },
+                                        onAudience = { browseActions.selectDiscovery(DiscoveryMode.RANKING, audience = it) },
+                                        onRefresh = browseActions::refresh, backdrop = searchBackdrop,
+                                        active = rankingFilterReady && rankFiltersOpen)
+                                }
                                 SegmentedGlassHeader(searchBackdrop, navigation,
                                     controlsWidth = discoveryTabsWidth,
                                     actionsWidth = discoveryActionsWidth,
@@ -2878,6 +2905,20 @@ private fun MangaFlowContent(
                                         Row(Modifier.padding(horizontal = 8.dp).height(44.dp)
                                             .motionInputGate(rootActive && chromeReady),
                                             verticalAlignment = Alignment.CenterVertically) {
+                                            if (landscapeRankSlot) {
+                                                if (rankingPage) Box {
+                                                    val rankFilterLabel = "榜单筛选，${displayedDiscovery.period.label}，${displayedDiscovery.audience.label}"
+                                                    MotionIconButton(onClick = { rankFiltersOpen = true },
+                                                        enabled = rankingFilterReady, modifier = Modifier.size(44.dp),
+                                                        tooltip = rankFilterLabel) {
+                                                        Icon(Icons.Outlined.Tune, rankFilterLabel, Modifier.size(17.dp),
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
+                                                    CompactGlassPopover(rankingFilterReady && rankFiltersOpen, searchBackdrop,
+                                                        onDismiss = { rankFiltersOpen = false }, maximumWidth = 348.dp,
+                                                        content = { rankingFilters() })
+                                                } else Spacer(Modifier.size(44.dp))
+                                            }
                                             if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(modifier = Modifier.size(44.dp), onClick = {
                                                 feedback.perform(FeelEvent.Selection)
                                                 closeSearch()
@@ -2895,7 +2936,7 @@ private fun MangaFlowContent(
                                             Spacer(Modifier.size(44.dp))
                                         }
                                     },
-                                    secondary = {
+                                    secondary = if (landscapeTools) null else ({
                                         RankingsFromTab(searchBackdrop, rankingExpanded, rankingAnchor,
                                             enabled = rootActive && chromeReady && rankingExpanded,
                                             onEmphasisState = { rankingEmphasis = it }) {
@@ -2905,8 +2946,11 @@ private fun MangaFlowContent(
                                                 onRefresh = browseActions::refresh, backdrop = searchBackdrop,
                                                 active = rootActive && chromeReady && rankingExpanded)
                                         }
-                                    }) {
-                                    BrowseTabs(discoveryModes.indexOf(browse.mode).coerceAtLeast(0), discoveryLabels, searchBackdrop,
+                                    })) {
+                                    if (landscapeTools) DiscoveryModeRail(displayedDiscovery.mode, discoveryLabels, artworkChrome,
+                                        Modifier.fillMaxWidth().padding(horizontal = 4.dp).motionInputGate(rootActive && chromeReady),
+                                        onSelect = chooseDiscovery)
+                                    else BrowseTabs(discoveryModes.indexOf(browse.mode).coerceAtLeast(0), discoveryLabels, searchBackdrop,
                                         Modifier.fillMaxWidth().padding(horizontal = 4.dp)
                                             .graphicsLayer { alpha = 1f - .24f * (rankingEmphasis?.value ?: 0f) }
                                             .onGloballyPositioned { coordinates ->
@@ -2916,10 +2960,7 @@ private fun MangaFlowContent(
                                                 val left = bounds.left + slot * discoveryModes.indexOf(DiscoveryMode.RANKING).coerceAtLeast(0)
                                                 rankingAnchor = Rect(left, bounds.top, left + slot, bounds.bottom)
                                             }.motionInputGate(rootActive && chromeReady),
-                                        fontSize = discoveryTabFontSize, overArtwork = artworkChrome, quiet = landscapeTools) { index ->
-                                        closeSearch()
-                                        browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
-                                    }
+                                        fontSize = discoveryTabFontSize, overArtwork = artworkChrome) { chooseDiscovery(discoveryModes[it]) }
                                 }
                             }
                         if (current.section == Section.DISCOVER && !desktop) ExpandingSearchBar(

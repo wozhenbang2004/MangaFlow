@@ -14,6 +14,7 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +47,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import dev.mangaflow.platform.sha256
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.platform.AndroidLandscapeSystemBars
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -83,6 +85,7 @@ class GalgameWebActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val tree = intent.getStringExtra(GAL_WEB_TREE)
         val title = intent.getStringExtra(GAL_WEB_NAME)?.take(160) ?: "吉里吉里"
         val libraryId = intent.getStringExtra(GAL_WEB_GAME).orEmpty()
@@ -90,6 +93,7 @@ class GalgameWebActivity : ComponentActivity() {
             override fun handleOnBackPressed() = closePlayer()
         })
         setContent {
+            AndroidLandscapeSystemBars()
             MaterialTheme(colorScheme = darkColorScheme()) {
                 if (tree == null) CoreSetup()
                 else GamePlayer(tree, title, libraryId)

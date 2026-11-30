@@ -13,6 +13,8 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.view.ViewTreeObserver
+import android.view.Window
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,8 +31,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.MultiWindowModeChangedInfo
+import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil3.BitmapImage
 import coil3.Image
 import coil3.request.ImageRequest
@@ -38,6 +44,7 @@ import coil3.request.allowHardware
 import dev.mangaflow.account.CopyWebsiteLogin
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.LocalMangaWindow
+import java.util.WeakHashMap
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -152,22 +159,16 @@ internal actual fun AppOrientation(readingManga: Boolean): Boolean {
     val phoneWidth = configuration.smallestScreenWidthDp in 1 until 600
     val orientation = if (readingManga && phoneWidth) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-    val windowed = remember(activity) { mutableStateOf(activity.isInMultiWindowMode) }
-    DisposableEffect(activity) {
-        val listener = Consumer<MultiWindowModeChangedInfo> { windowed.value = it.isInMultiWindowMode }
-        activity.addOnMultiWindowModeChangedListener(listener)
-        windowed.value = activity.isInMultiWindowMode
-        onDispose { activity.removeOnMultiWindowModeChangedListener(listener) }
-    }
-    LaunchedEffect(activity, orientation, windowed.value) {
+    val windowed = attachAndroidLandscapeSystemBars(activity)
+    LaunchedEffect(activity, orientation, windowed) {
         // PiP and split-screen share their orientation with the other windows.
-        if (!activity.isInMultiWindowMode && activity.requestedOrientation != orientation) {
+        if (!activity.inWindowedMode && activity.requestedOrientation != orientation) {
             activity.requestedOrientation = orientation
         }
     }
 
     val viewport = LocalMangaWindow.current
-    val awaitingOrientation = !windowed.value && !activity.isInMultiWindowMode && if (readingManga && phoneWidth) {
+    val awaitingOrientation = !windowed && !activity.inWindowedMode && if (readingManga && phoneWidth) {
         configuration.orientation != Configuration.ORIENTATION_PORTRAIT || viewport.width > viewport.height
     } else {
         configuration.orientation != Configuration.ORIENTATION_LANDSCAPE || viewport.width < viewport.height
@@ -182,6 +183,141 @@ internal actual fun AppOrientation(readingManga: Boolean): Boolean {
         }
     }
     return ready.value || !awaitingOrientation
+}
+
+/** An independent app Activity can share the same per-window policy without requesting rotation. */
+@Composable
+internal fun AndroidLandscapeSystemBars() {
+    val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return
+    attachAndroidLandscapeSystemBars(activity)
+}
+
+@Composable
+private fun attachAndroidLandscapeSystemBars(activity: ComponentActivity): Boolean {
+    val orientation = LocalConfiguration.current.orientation
+    val windowed = remember(activity) { mutableStateOf(activity.inWindowedMode) }
+    val bars = remember(activity) { systemBarsFor(activity.window) }
+    DisposableEffect(activity, bars) {
+        val decor = activity.window.decorView
+        val observer = decor.viewTreeObserver
+        fun updateWindowMode(reapply: Boolean = false) {
+            windowed.value = activity.inWindowedMode
+            bars.reconcile(activity, reapply)
+        }
+        val multiWindowListener = Consumer<MultiWindowModeChangedInfo> { updateWindowMode() }
+        val pipListener = Consumer<PictureInPictureModeChangedInfo> { updateWindowMode() }
+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (focused) updateWindowMode(reapply = true)
+        }
+        bars.rootAttached = true
+        activity.addOnMultiWindowModeChangedListener(multiWindowListener)
+        activity.addOnPictureInPictureModeChangedListener(pipListener)
+        observer.addOnWindowFocusChangeListener(focusListener)
+        updateWindowMode()
+        onDispose {
+            activity.removeOnMultiWindowModeChangedListener(multiWindowListener)
+            activity.removeOnPictureInPictureModeChangedListener(pipListener)
+            val currentObserver = if (observer.isAlive) observer else decor.viewTreeObserver
+            if (currentObserver.isAlive) currentObserver.removeOnWindowFocusChangeListener(focusListener)
+            bars.rootAttached = false
+            bars.reconcile(activity)
+        }
+    }
+    // Config changes are handled in place. This never participates in orientation readiness.
+    SideEffect { bars.reconcile(activity, orientation = orientation) }
+    return windowed.value
+}
+
+private val Activity.inWindowedMode: Boolean
+    get() = isInMultiWindowMode || isInPictureInPictureMode
+
+private val androidWindowBars = WeakHashMap<Window, AndroidWindowSystemBars>()
+
+private fun systemBarsFor(window: Window): AndroidWindowSystemBars =
+    androidWindowBars.getOrPut(window) { AndroidWindowSystemBars() }
+
+private data class AndroidBarVisibility(val status: Boolean, val navigation: Boolean, val behavior: Int) {
+    fun applyTo(controller: WindowInsetsControllerCompat) {
+        val statusType = WindowInsetsCompat.Type.statusBars()
+        val navigationType = WindowInsetsCompat.Type.navigationBars()
+        val visible = (if (status) statusType else 0) or (if (navigation) navigationType else 0)
+        val hidden = (statusType or navigationType) and visible.inv()
+        controller.systemBarsBehavior = behavior
+        if (visible != 0) controller.show(visible)
+        if (hidden != 0) controller.hide(hidden)
+    }
+}
+
+internal fun WindowInsetsControllerCompat.hideAndroidLandscapeSystemBars() {
+    AndroidBarVisibility(status = false, navigation = false,
+        behavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE).applyTo(this)
+}
+
+private class AndroidWindowSystemBars {
+    var rootAttached = false
+    val immersive = mutableStateOf(false)
+    var reader: Pair<Any, Boolean>? = null
+    private var original: AndroidBarVisibility? = null
+    private var applied: AndroidBarVisibility? = null
+
+    fun reconcile(
+        activity: Activity,
+        reapply: Boolean = false,
+        orientation: Int = activity.resources.configuration.orientation,
+    ) {
+        val windowed = activity.inWindowedMode
+        val landscape = rootAttached && !windowed && orientation == Configuration.ORIENTATION_LANDSCAPE
+        immersive.value = landscape
+        val controlsVisible = when {
+            windowed -> null
+            landscape -> false
+            else -> reader?.second
+        }
+        val next = controlsVisible?.let {
+            AndroidBarVisibility(it, it, WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE)
+        }
+        if ((next == applied && !reapply) || (next == null && original == null)) return
+        val window = activity.window
+        val decor = window.decorView
+        val controller = WindowCompat.getInsetsController(window, decor)
+        // Keep the pre-app visibility through ownership changes. A reader disposing
+        // behind landscape never restores a snapshot over the current root.
+        if (next == null) {
+            original?.applyTo(controller)
+            original = null
+        } else {
+            if (original == null) {
+                val insets = ViewCompat.getRootWindowInsets(decor)
+                original = AndroidBarVisibility(
+                    status = insets?.isVisible(WindowInsetsCompat.Type.statusBars()) ?: true,
+                    navigation = insets?.isVisible(WindowInsetsCompat.Type.navigationBars()) ?: true,
+                    behavior = controller.systemBarsBehavior,
+                )
+            }
+            next.applyTo(controller)
+        }
+        applied = next
+    }
+}
+
+internal fun setAndroidReaderSystemBars(activity: Activity, owner: Any, controlsVisible: Boolean) {
+    val bars = systemBarsFor(activity.window)
+    bars.reader = owner to controlsVisible
+    bars.reconcile(activity)
+}
+
+internal fun releaseAndroidReaderSystemBars(activity: Activity, owner: Any) {
+    val bars = systemBarsFor(activity.window)
+    if (bars.reader?.first !== owner) return
+    bars.reader = null
+    bars.reconcile(activity)
+}
+
+@Composable
+internal fun androidLandscapeImmersiveBars(): Boolean {
+    val activity = LocalContext.current.nativeActivity() ?: return false
+    val bars = remember(activity) { systemBarsFor(activity.window) }
+    return bars.immersive.value
 }
 
 @Composable

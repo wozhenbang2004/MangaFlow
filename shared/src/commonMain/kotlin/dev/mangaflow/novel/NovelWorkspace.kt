@@ -138,6 +138,7 @@ internal fun NovelWorkspace(
     homeResumeBookKey: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onArtworkVisibility: (Boolean) -> Unit = {},
+    onSceneVisibility: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -425,17 +426,34 @@ internal fun NovelWorkspace(
         }
     }
 
-    var browseArtworkVisible by remember(tab) { mutableStateOf(false) }
-    var detailArtworkVisible by remember(currentKey) { mutableStateOf(false) }
-    val darkArtworkVisible = platformKind == PlatformKind.ANDROID && active &&
+    var browseScene by remember(tab) { mutableStateOf(NovelSceneVisibility.HIDDEN) }
+    var detailScene by remember(currentKey) { mutableStateOf(NovelSceneVisibility.HIDDEN) }
+    val scene = when {
+        platformKind != PlatformKind.ANDROID || readingTarget != null -> NovelSceneVisibility.HIDDEN
+        current == null && tab.feed != null -> browseScene
+        detail != null -> detailScene
+        else -> NovelSceneVisibility.HIDDEN
+    }
+    val darkSceneVisible = scene != NovelSceneVisibility.HIDDEN
+    val darkArtworkVisible = scene == NovelSceneVisibility.UNOBSTRUCTED && active &&
         lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && LocalWindowInfo.current.isWindowFocused &&
-        readingTarget == null && personalSheet == null && discussion == null && trackingBook == null &&
+        personalSheet == null && discussion == null && trackingBook == null &&
         sourceSheetOwner == null && problem == null && saveConfirmation == null && historyConfirmation == null &&
-        !importing && (if (current == null) tab.feed != null && browseArtworkVisible
-            else detail != null && detailArtworkVisible)
-    PublishNovelArtworkVisibility(darkArtworkVisible, onArtworkVisibility)
-    // This surface precedes the child pane's system-bar/cutout padding.
-    val artworkBackground = if (darkArtworkVisible) Modifier.background(NovelSceneGround) else Modifier
+        !importing
+    val reportArtwork by rememberUpdatedState(onArtworkVisibility)
+    val reportScene by rememberUpdatedState(onSceneVisibility)
+    SideEffect {
+        reportArtwork(darkArtworkVisible)
+        reportScene(darkSceneVisible)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            reportArtwork(false)
+            reportScene(false)
+        }
+    }
+    // Paint before child insets even when Android snapshots an unfocused window for Recents.
+    val artworkBackground = if (darkSceneVisible) Modifier.background(NovelSceneGround) else Modifier
     Box(Modifier.fillMaxSize().then(artworkBackground)) {
         if (readingTarget != null) {
             val target = readingTarget
@@ -526,7 +544,7 @@ internal fun NovelWorkspace(
                     }) else null,
                     onOpenTracking = { trackingBook = detail.book },
                     findRequest = findRequest,
-                    onArtworkVisibility = { detailArtworkVisible = it },
+                    onSceneVisibility = { detailScene = it },
                     sourceLabel = services::label,
                     onRetryVolume = { chapterRetry++ },
                     downloadErrors = workTransfers.mapNotNull { (key, job) ->
@@ -559,7 +577,7 @@ internal fun NovelWorkspace(
                     onLoadMore = { scope.launch { catalogue.more() } },
                     onRefresh = { scope.launch { catalogue.refresh() } },
                     onNavigation = navigation, searchRequest = searchRequest,
-                    onArtworkVisibility = { browseArtworkVisible = it },
+                    onSceneVisibility = { browseScene = it },
                 )
             }
         } else saveable.SaveableStateProvider("personal/" + tab.name) {

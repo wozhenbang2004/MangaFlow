@@ -7,6 +7,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
+import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.runtime.Composable
@@ -22,8 +24,12 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.core.view.HapticFeedbackConstantsCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.monotonicTimeMillis
+import dev.mangaflow.ui.platform.androidLandscapeImmersiveBars
+import dev.mangaflow.ui.platform.hideAndroidLandscapeSystemBars
 import java.util.WeakHashMap
 
 @Composable
@@ -92,8 +98,42 @@ internal actual fun rememberNativeFeelFeedback(): (FeelEvent) -> Boolean {
 }
 
 @Composable
+internal fun AndroidDialogLandscapeSystemBars(window: Window?, visible: Boolean) {
+    val immersive = androidLandscapeImmersiveBars()
+    val controller = remember(window) { window?.let { WindowCompat.getInsetsController(it, it.decorView) } }
+    val originalBehavior = remember(controller) { controller?.systemBarsBehavior }
+    var appliedImmersion by remember(window) { mutableStateOf(false) }
+    DisposableEffect(window, controller, visible, immersive) {
+        if (window != null && controller != null && visible && immersive) {
+            val decor = window.decorView
+            val observer = decor.viewTreeObserver
+            val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+                if (focused) controller.hideAndroidLandscapeSystemBars()
+            }
+            observer.addOnWindowFocusChangeListener(focusListener)
+            controller.hideAndroidLandscapeSystemBars()
+            appliedImmersion = true
+            onDispose {
+                val currentObserver = if (observer.isAlive) observer else decor.viewTreeObserver
+                if (currentObserver.isAlive) currentObserver.removeOnWindowFocusChangeListener(focusListener)
+            }
+        } else {
+            // A closing dialog gives visibility back to its owner. Restore only if
+            // this same dialog stays open as the Activity leaves immersive mode.
+            if (controller != null && visible && !immersive && appliedImmersion) {
+                originalBehavior?.let { controller.systemBarsBehavior = it }
+                controller.show(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+                appliedImmersion = false
+            }
+            onDispose { }
+        }
+    }
+}
+
+@Composable
 internal actual fun MotionDialogWindowPolicy(visible: Boolean, backgroundDim: Float) {
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    AndroidDialogLandscapeSystemBars(window, visible)
     SideEffect {
         window?.let { target ->
             val attributes = target.attributes

@@ -588,8 +588,9 @@ fun DetailScreen(
         // Hit targets keep their dp footprint at larger text sizes. Reserve extra
         // width for a legible title in each pane without scaling both full tracks.
         val largeText = (fontScale - 1f).coerceIn(0f, 1f)
-        val phoneWorkMinimum = 216.dp + 26.dp * largeText
-        val phoneCatalogueMinimum = 228.dp + 32.dp * largeText
+        val phoneWorkMinimum = 172.dp + 20.dp * largeText +
+            38.dp * (fontScale - 1.35f).coerceIn(0f, .65f)
+        val phoneCatalogueMinimum = 228.dp + 22.dp * largeText
         val phoneSplit = androidLandscape && paneSpace >= phoneWorkMinimum + phoneCatalogueMinimum &&
             stageHeight >= 188.dp + 32.dp * largeText
         val desiredCatalogueWidth = desktopWidth * (if (compactLandscape) .45f else .40f)
@@ -601,6 +602,7 @@ fun DetailScreen(
             if (platformKind == PlatformKind.ANDROID) phoneSplit
             else maxWidth >= unobscuredHeight * 1.12f && stageHeight >= 196.dp && artworkWidth >= 225.dp * stageScale
         )
+        val slimWork = androidLandscape && artworkWidth < 216.dp + 26.dp * largeText
         // The safe-area matte follows the measured scene even when screen-fit adds padding.
         SideEffect { fixedSceneFrame = fixedDetail }
         val compactHero = availableHeight < 600.dp
@@ -769,7 +771,7 @@ fun DetailScreen(
                 MaterialTheme(colorScheme = LandscapeWorkColors) {
                     Row(Modifier.width(desktopWidth).fillMaxHeight().align(Alignment.TopCenter)
                         .padding(horizontal = stageGutter), horizontalArrangement = Arrangement.spacedBy(columnGap)) {
-                        LandscapeWorkScene(current, coverPainter, compactLandscape,
+                        LandscapeWorkScene(current, coverPainter, compactLandscape, slimWork,
                             Modifier.weight(1f).fillMaxHeight().padding(top = toolbarClearance, bottom = bottomClearance)) { position ->
                             if (!directoryKeyboard) dock(position, true)
                         }
@@ -960,6 +962,7 @@ fun DetailScreen(
         val toolbar: @Composable () -> Unit = {
             ArtworkToolbar(header, compact = fixedDetail || collapsedHero, fixedArtwork = fixedDetail,
                 compactLandscape = compactLandscape,
+                groupWorkInfo = fixedDetail && artworkWidth < 208.dp,
                 manga = current, backdrop = readingBackdrop, favorite = isFavorite,
                 coverFailed = coverFailed, active = active, coverLight = !fixedDetail && lightDetail,
                 onBack = onBack, onIntroduction = { fullIntroduction = true },
@@ -1024,6 +1027,7 @@ private fun LandscapeWorkScene(
     manga: Manga,
     cover: Painter,
     compact: Boolean,
+    slim: Boolean,
     modifier: Modifier,
     readAction: @Composable (Modifier) -> Unit,
 ) {
@@ -1038,6 +1042,7 @@ private fun LandscapeWorkScene(
         }
         val titleSize = when {
             room < 145.dp -> 18.sp
+            slim -> 20.sp
             compact || narrow -> 22.sp
             room < 320.dp -> 30.sp
             else -> 39.sp
@@ -1047,22 +1052,17 @@ private fun LandscapeWorkScene(
         val metadata = listOf(byline, manga.status.trim().ifBlank { manga.latestChapter.trim() })
             .filter(String::isNotBlank).joinToString(" · ")
         val synopsis = manga.description.trim().takeUnless { it == manga.title.trim() }.orEmpty()
-        Row(Modifier.fillMaxSize().padding(start = if (compact) 4.dp else 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(gap)) {
-            Column(Modifier.weight(1f - coverShare).fillMaxHeight()
-                .padding(bottom = if (compact) 8.dp else 22.dp),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp,
-                    if (room >= 330.dp) Alignment.CenterVertically else Alignment.Bottom)) {
-                Text(manga.title, Modifier.fillMaxWidth().semantics { heading() },
-                    style = browseTitleStyle(titleSize, (titleSize.value * 1.18f).sp), color = DetailForeground,
-                    maxLines = if (room < 120.dp) 1 else 2, overflow = TextOverflow.Ellipsis)
-                if (room >= 156.dp && metadata.isNotEmpty()) Text(metadata, color = DetailSecondary,
-                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (room >= 330.dp && !narrow && synopsis.isNotEmpty()) Text(synopsis, color = DetailSecondary,
-                    style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                readAction(Modifier.widthIn(max = if (compact) 228.dp else 296.dp).fillMaxWidth())
-            }
-            BoxWithConstraints(Modifier.weight(coverShare).fillMaxHeight(), contentAlignment = Alignment.Center) {
+        val workText: @Composable () -> Unit = {
+            Text(manga.title, Modifier.fillMaxWidth().semantics { heading() },
+                style = browseTitleStyle(titleSize, (titleSize.value * 1.18f).sp), color = DetailForeground,
+                maxLines = if (room < 120.dp) 1 else 2, overflow = TextOverflow.Ellipsis)
+            if (room >= (if (slim) 170.dp else 156.dp) && metadata.isNotEmpty()) Text(metadata, color = DetailSecondary,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (room >= 330.dp && !narrow && synopsis.isNotEmpty()) Text(synopsis, color = DetailSecondary,
+                style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        val poster: @Composable (Modifier) -> Unit = { placement ->
+            BoxWithConstraints(placement, contentAlignment = Alignment.Center) {
                 val intrinsic = cover.intrinsicSize
                 val decoded = intrinsic != Size.Unspecified && intrinsic.width.isFinite() && intrinsic.width > 0f &&
                     intrinsic.height.isFinite() && intrinsic.height > 0f
@@ -1077,6 +1077,30 @@ private fun LandscapeWorkScene(
                 }
             }
         }
+        if (slim) {
+            // Let the reading dock use the whole work pane, including its separate cloud action.
+            Column(Modifier.fillMaxSize().padding(start = 4.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(.58f), verticalArrangement = Arrangement.spacedBy(4.dp)) { workText() }
+                    poster(Modifier.weight(.42f).fillMaxHeight())
+                }
+                readAction(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(Modifier.fillMaxSize().padding(start = if (compact) 4.dp else 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap)) {
+                Column(Modifier.weight(1f - coverShare).fillMaxHeight()
+                    .padding(bottom = if (compact) 8.dp else 22.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp,
+                        if (room >= 330.dp) Alignment.CenterVertically else Alignment.Bottom)) {
+                    workText()
+                    readAction(Modifier.widthIn(max = if (compact) 228.dp else 296.dp).fillMaxWidth())
+                }
+                poster(Modifier.weight(coverShare).fillMaxHeight())
+            }
+        }
     }
 }
 
@@ -1087,6 +1111,7 @@ private fun ArtworkToolbar(
     compact: Boolean,
     fixedArtwork: Boolean,
     compactLandscape: Boolean,
+    groupWorkInfo: Boolean,
     manga: Manga,
     backdrop: HazeState,
     favorite: Boolean,
@@ -1136,15 +1161,19 @@ private fun ArtworkToolbar(
                     cornerRadius = 23.dp, elevation = 0.dp, role = GlassSurfaceRole.ARTWORK,
                     preferSource = true, surfaceColor = colors.surface, contentColor = tint) {}
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    introduction(0f)
+                    if (!groupWorkInfo) introduction(0f)
                     bookmark(0f)
-                    if (coverFailed || onOpenRatings != null || onOpenTracking != null) Box {
+                    if (groupWorkInfo || coverFailed || onOpenRatings != null || onOpenTracking != null) Box {
                         var toolsOpen by remember(manga.id) { mutableStateOf(false) }
                         LaunchedEffect(active) { if (!active) toolsOpen = false }
                         ArtworkAction(Icons.Outlined.MoreHoriz, "作品操作", backdrop, 0f, tint, glassTone,
                             onClick = { toolsOpen = !toolsOpen }, enabled = active, compactLandscape = compactLandscape)
                         CompactGlassPopover(visible = toolsOpen && active, backdrop = backdrop,
                             onDismiss = { toolsOpen = false }, maximumWidth = 208.dp) {
+                            if (groupWorkInfo) CompactMenuAction(Icons.Outlined.Info, "作品资料") {
+                                toolsOpen = false
+                                onIntroduction()
+                            }
                             if (coverFailed) CompactMenuAction(Icons.Outlined.Refresh, "重新加载封面") {
                                 toolsOpen = false
                                 onRetryCover()
@@ -1728,7 +1757,7 @@ private fun DetailSections(
                 modifier = Modifier.width(tabWidth),
                 foreground = DetailForeground, muted = DetailSecondary,
                 track = Color.Transparent, indicator = DetailForeground.copy(alpha = .85f),
-                compact = true, controlHeight = touchSize, fontSize = 13.sp,
+                compact = !compactSource || tabWidth >= 140.dp * scale, controlHeight = touchSize, fontSize = 13.sp,
                 treatment = MotionTabTreatment.Underline,
                 itemContent = { index, chosen, color ->
                     val count = if (index == 0) chapterCount.takeIf { it > 0 }?.toString() else commentCount

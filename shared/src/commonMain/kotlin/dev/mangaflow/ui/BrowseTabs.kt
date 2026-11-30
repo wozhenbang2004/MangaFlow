@@ -4,6 +4,12 @@ import dev.mangaflow.ui.platform.*
 
 import dev.mangaflow.platform.*
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.Leaderboard
+import androidx.compose.material.icons.outlined.NewReleases
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
@@ -20,11 +26,40 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 
 private val BrowseTabSize = 14.sp
+internal val DiscoveryModeHitWidth = 44.dp
+
+/** Destination glyphs share one fixed rail while the active pane owns the viewport. */
+@Composable
+internal fun DiscoveryModeRail(selected: DiscoveryMode, labels: List<String>, overArtwork: Boolean,
+    modifier: Modifier, onSelect: (DiscoveryMode) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface
+    val secondary = when {
+        highContrast -> foreground
+        overArtwork -> DiscoverySceneMuted
+        else -> colors.onSurfaceVariant
+    }
+    val modes = DiscoveryMode.entries
+    MotionTabs(selected.ordinal, labels, onSelect = { onSelect(modes[it]) }, modifier = modifier,
+        foreground = foreground, muted = secondary, indicator = foreground.copy(alpha = if (highContrast) 1f else .75f),
+        controlHeight = 44.dp, indicatorHeight = 1.5.dp, treatment = MotionTabTreatment.Underline,
+        fontSize = 10.sp, tooltips = labels,
+        itemContent = { index, active, ink ->
+            val icon = when (modes[index]) {
+                DiscoveryMode.RECOMMENDED -> Icons.Outlined.Explore
+                DiscoveryMode.RANKING -> Icons.Outlined.Leaderboard
+                DiscoveryMode.LATEST -> Icons.Outlined.NewReleases
+            }
+            Icon(icon, labels[index], Modifier.size(if (active) 21.dp else 17.dp), tint = ink)
+        })
+}
 
 @Composable
 internal fun rememberBrowseTabInk(labels: List<String>, fontSize: TextUnit = BrowseTabSize, inset: Dp = 4.dp): HeaderInkCells {

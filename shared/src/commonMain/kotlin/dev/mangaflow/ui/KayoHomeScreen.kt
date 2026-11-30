@@ -143,6 +143,7 @@ private val HomeTitle = Color(0xFFFDFBF8)
 private val HomeSecondary = Color(0xFFD2CED4)
 private val HomeFocusInk = Color(0xFFCEE7FF)
 private const val HomeDefaultFocus = "module:MANGA"
+internal const val KayoHomeToolsFocus = "tools"
 
 private class KayoHomeFocusControl(val requester: FocusRequester, val activate: () -> Unit)
 
@@ -483,11 +484,18 @@ internal fun KayoHomeScreen(
                     from.startsWith("module:") -> {
                         if (step != 0) {
                             val next = KayoHomeModuleOrder.indexOfFirst { "module:${it.name}" == from } + step
-                            focusMemory.request(KayoHomeModuleOrder.getOrNull(next)?.let { "module:${it.name}" })
+                            val target = if (next == KayoHomeModuleOrder.size) KayoHomeToolsFocus
+                                else KayoHomeModuleOrder.getOrNull(next)?.let { "module:${it.name}" }
+                            focusMemory.request(target)
                         } else if (towardAction && stageKey != null) {
                             if (landscape) focusAction(stageKey, from) || focusCover(stageKey, from)
                             else focusCover(stageKey, from) || focusAction(stageKey, from)
                         } else false
+                    }
+                    from == KayoHomeToolsFocus -> when {
+                        step < 0 -> focusMemory.request("module:${KayoHomeModuleOrder.last().name}")
+                        towardAction && stageKey != null -> focusAction(stageKey, from) || focusCover(stageKey, from)
+                        else -> false
                     }
                     from.startsWith("cover:") -> {
                         val work = from.removePrefix("cover:")

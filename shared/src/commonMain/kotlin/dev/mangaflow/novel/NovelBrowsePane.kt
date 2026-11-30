@@ -191,11 +191,23 @@ internal val NovelSceneGround = Color(0xFF151920)
 private val NovelSceneInk = Color(0xFFF7F6F3)
 private val NovelSceneMuted = Color(0xFFC5C7CC)
 
+internal enum class NovelSceneVisibility { HIDDEN, BACKDROP, UNOBSTRUCTED }
+
 @Composable
-internal fun PublishNovelArtworkVisibility(visible: Boolean, onArtworkVisibility: (Boolean) -> Unit) {
-    val report by rememberUpdatedState(onArtworkVisibility)
-    SideEffect { report(visible) }
-    DisposableEffect(Unit) { onDispose { report(false) } }
+internal fun PublishNovelSceneVisibility(
+    hasBackdrop: Boolean,
+    unobstructed: Boolean,
+    onSceneVisibility: (NovelSceneVisibility) -> Unit,
+) {
+    val report by rememberUpdatedState(onSceneVisibility)
+    SideEffect {
+        report(when {
+            !hasBackdrop -> NovelSceneVisibility.HIDDEN
+            unobstructed -> NovelSceneVisibility.UNOBSTRUCTED
+            else -> NovelSceneVisibility.BACKDROP
+        })
+    }
+    DisposableEffect(Unit) { onDispose { report(NovelSceneVisibility.HIDDEN) } }
 }
 
 @Composable
@@ -303,7 +315,7 @@ internal fun NovelBrowsePane(
     modifier: Modifier = Modifier,
     searchRequest: Int = 0,
     resultQuery: String = query,
-    onArtworkVisibility: (Boolean) -> Unit = {},
+    onSceneVisibility: (NovelSceneVisibility) -> Unit = {},
 ) {
     val backdrop = rememberHazeState()
     var editing by rememberSaveable { mutableStateOf(false) }
@@ -373,9 +385,10 @@ internal fun NovelBrowsePane(
         val showInlineSearch = inlineSearch && (editing || searchActive)
         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         BackHandler(inlineSearch && editing && !imeVisible && !sourcesOpen) { finishEditing() }
-        PublishNovelArtworkVisibility(
-            horizontalWorkspace && !editing && !sourcesOpen && (if (inlineSearch) !imeVisible else !searchPresent),
-            onArtworkVisibility,
+        PublishNovelSceneVisibility(
+            hasBackdrop = horizontalWorkspace,
+            unobstructed = !editing && !sourcesOpen && (if (inlineSearch) !imeVisible else !searchPresent),
+            onSceneVisibility = onSceneVisibility,
         )
         val catalogueWidth = novelCatalogueWidth(maxWidth)
         val actualColumns = if (horizontalWorkspace)

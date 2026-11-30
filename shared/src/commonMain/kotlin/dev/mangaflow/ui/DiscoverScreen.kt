@@ -1157,7 +1157,7 @@ private fun DiscoveryPane(
     val inset = sidePadding + ((contentWidth - preferredWidth) / 2f).coerceAtLeast(0.dp)
     val supportsArtworkStage = platformKind == PlatformKind.ANDROID || desktop
     val wideStage = if (desktop) contentWidth >= 540.dp && contentWidth > maxHeight * 1.12f
-        else androidLandscape && contentWidth >= 448.dp + 52.dp * (fontScale - 1f).coerceIn(0f, 1f)
+        else androidLandscape && contentWidth >= 420.dp + 32.dp * (fontScale - 1f).coerceIn(0f, 1f)
     val scopedGallery = adultProfile && (aggregateAdult || wideStage)
     val featured = remember(recommended, scopedGallery, adultProfile, displayedBooks, featuredIds, stageSelection) {
         when {
@@ -1186,9 +1186,12 @@ private fun DiscoveryPane(
     val sourceAllowance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
         sourceHeaderHeight.toDp().coerceAtLeast(48.dp)
     }
-    val sceneFloor = if (androidLandscape) 152.dp else 138.dp
+    // The short Android rail reserves one title line and a full touch target each
+    // for the work action and the catalogue icon. Source controls use their measured height.
+    val sceneFloor = if (compactLandscape) 144.dp + 36.dp * (fontScale - 1f)
+        else (if (androidLandscape) 152.dp else 138.dp) + 52.dp * (fontScale - 1f)
     val hasLandscapeStage = recommended && wideStage && featured.isNotEmpty() &&
-        afterHeader >= sceneFloor + 52.dp * (fontScale - 1f) + sourceAllowance
+        afterHeader >= sceneFloor + sourceAllowance
     val showLandscapeStage = hasLandscapeStage && !openCatalogue
     SideEffect { onArtworkVisibility(showLandscapeStage) }
     val inputMode = LocalInputModeManager.current
@@ -1253,8 +1256,9 @@ private fun DiscoveryPane(
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
-    val scrollSectionActions = sectionWidth < 132.dp
-    val showCategoryLabel = indexed || androidManga && !compactLandscape && sectionWidth >= 330.dp && fontScale <= 1.3f
+    val categoryBesideHeading = onExplore != null && !androidLandscape
+    val scrollSectionActions = sectionWidth < if (androidLandscape && onExplore != null) 180.dp else 132.dp
+    val showCategoryLabel = indexed || androidManga && !androidLandscape && sectionWidth >= 330.dp && fontScale <= 1.3f
     // Put the larger gap below each book's caption, keeping the section heading close to its first row.
     val afterCover = when {
         ranking || columns == 1 -> 0.dp
@@ -1283,6 +1287,23 @@ private fun DiscoveryPane(
             else -> "作品"
         }
         val provider = state.items.firstOrNull()?.takeIf { aggregateAdult && !mixedSources && !showFeatured }
+        val categoryAction: @Composable () -> Unit = {
+            if (onExplore != null) {
+                if (showCategoryLabel) {
+                    TextButton(onClick = onExplore, enabled = active, modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Icon(Icons.Outlined.Explore, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("分类", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else MotionIconButton(onClick = onExplore, enabled = active,
+                    modifier = Modifier.size(if (androidManga) 48.dp else 36.dp), tooltip = "分类与专题") {
+                    Icon(Icons.Outlined.Explore, "分类与专题", Modifier.size(if (androidLandscape) 16.dp else 18.dp),
+                        tint = if (access.increaseContrast) colors.onSurface
+                            else if (androidLandscape) colors.onSurfaceVariant else colors.primary)
+                }
+            }
+        }
         if (indexed) {
             Row(Modifier.fillMaxWidth().padding(top = if (showFeatured) 16.dp else 5.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1316,24 +1337,10 @@ private fun DiscoveryPane(
                     if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
                 }
             }
-            if (onExplore != null) {
-                if (showCategoryLabel) {
-                    TextButton(onClick = onExplore, enabled = active, modifier = Modifier.heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Icon(Icons.Outlined.Explore, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("分类", style = MaterialTheme.typography.labelMedium)
-                    }
-                } else MotionIconButton(onClick = onExplore, enabled = active,
-                    modifier = Modifier.size(if (androidManga) 48.dp else 36.dp), tooltip = "分类与专题") {
-                    Icon(Icons.Outlined.Explore, "分类与专题", Modifier.size(if (compactLandscape) 16.dp else 18.dp),
-                        tint = if (access.increaseContrast) colors.onSurface
-                            else if (compactLandscape) colors.onSurfaceVariant else colors.primary)
-                }
-            }
+            if (categoryBesideHeading) categoryAction()
             Row(Modifier.then(if (scrollSectionActions) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                 .drawBehind {
-                    if (!compactLandscape || access.increaseContrast) {
+                    if (!androidLandscape || access.increaseContrast) {
                         val h = minOf(size.height, 32.dp.toPx())
                         val insetX = minOf(size.width / 2f, 2.dp.toPx())
                         drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
@@ -1341,14 +1348,15 @@ private fun DiscoveryPane(
                     }
                 },
                 verticalAlignment = Alignment.CenterVertically) {
-                BrowseCacheStatus(state, backdrop, active)
+                if (androidLandscape) categoryAction() else BrowseCacheStatus(state, backdrop, active)
                 DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
-                    compactGlyph = compactLandscape, onPresenceChange = { layoutPresent = it })
-                DiscoveryRefresh(state, onRefresh, active, compactGlyph = compactLandscape)
+                    compactGlyph = androidLandscape, onPresenceChange = { layoutPresent = it })
+                DiscoveryRefresh(state, onRefresh, active, compactGlyph = androidLandscape)
+                if (androidLandscape) BrowseCacheStatus(state, backdrop, active)
             }
         }) { children, bounds ->
             val loose = bounds.copy(minWidth = 0, minHeight = 0)
-            val category = if (onExplore != null) children[1].measure(loose) else null
+            val category = if (categoryBesideHeading) children[1].measure(loose) else null
             val titleGap = if (category != null) 4.dp.roundToPx() else 0
             val categoryWidth = (category?.width ?: 0) + titleGap
             val heading = children.first().measure(loose.copy(maxWidth = (bounds.maxWidth - categoryWidth).coerceAtLeast(0)))

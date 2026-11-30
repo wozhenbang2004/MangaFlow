@@ -165,7 +165,7 @@ internal fun NovelDetailPane(
     onOpenComments: (() -> Unit)? = null,
     onOpenTracking: (() -> Unit)? = null,
     findRequest: Int = 0,
-    onArtworkVisibility: (Boolean) -> Unit = {},
+    onSceneVisibility: (NovelSceneVisibility) -> Unit = {},
 ) {
     val book = detail.book
     val sourceName = sourceLabel(book.sourceId)
@@ -233,7 +233,11 @@ internal fun NovelDetailPane(
         // list stays beside the stage and retains its query and scroll position.
         val split = isNovelLandscapeWorkspace(maxWidth, maxHeight, scale)
         val compactStage = compactLandscape && split
-        PublishNovelArtworkVisibility(split && sheet == null && !sourceSheetOpen && !searchOpen, onArtworkVisibility)
+        PublishNovelSceneVisibility(
+            hasBackdrop = split,
+            unobstructed = sheet == null && !sourceSheetOpen && !searchOpen,
+            onSceneVisibility = onSceneVisibility,
+        )
         val workspaceMaxWidth = if (split) MangaLayout.DesktopWorkspaceWidth else MangaLayout.DetailWidth
         val width = minOf(maxWidth, workspaceMaxWidth)
         val inset = if (compactLandscape) 12.dp else MangaLayout.sidePadding(width)

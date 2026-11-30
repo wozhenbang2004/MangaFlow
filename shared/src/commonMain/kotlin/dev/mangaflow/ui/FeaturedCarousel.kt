@@ -923,6 +923,7 @@ internal fun DiscoverArtworkStage(
         ratio / compositionRatio in (if (standalone) .66f..1.36f else .85f..1.18f) && !opaqueScene
     val scenicCrop = standalone && !opaqueScene && (decoded.ready || decoded.hasPreview)
     val artworkInk = standalone || fullScene
+    val iconCatalogue = standalone && platformKind == PlatformKind.ANDROID
     val sceneInk = DiscoverySceneInk
     // Composite a small, consistently dark surface only under ink. Even a white
     // patch of artwork behind it stays readable; the surrounding scene is untouched.
@@ -962,7 +963,7 @@ internal fun DiscoverArtworkStage(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 MotionButton(onClick = { openWork(selected) }, enabled = visibleAction,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = if (iconCatalogue) Modifier else Modifier.weight(1f, fill = false),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                         containerColor = if (artworkInk) sceneInk else colors.onSurface,
                         contentColor = if (artworkInk) DiscoverySceneBase else colors.surface,
@@ -1091,7 +1092,12 @@ internal fun DiscoverArtworkStage(
                 Row(Modifier.weight(1f).fillMaxWidth().then(sceneSwipe),
                     horizontalArrangement = Arrangement.spacedBy(if (short) 12.dp else 22.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    val titleWeight = if (standalone) .48f else if (fullScene) .42f else .41f
+                    val titleWeight = when {
+                        iconCatalogue && compactPhone -> .53f
+                        standalone -> .48f
+                        fullScene -> .42f
+                        else -> .41f
+                    }
                     if (standalone) Box(Modifier.weight(titleWeight).align(Alignment.Bottom)
                         .padding(bottom = if (tightCaption) 4.dp else 14.dp)) {
                         titleBlock(Modifier.widthIn(max = 465.dp))
@@ -1106,7 +1112,10 @@ internal fun DiscoverArtworkStage(
                 else Row(Modifier.fillMaxWidth().padding(bottom = 3.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.weight(1f)) { if (works.size > 1) strip() }
-                    dev.mangaflow.ui.motion.MotionTextButton(onClick = onBrowseCatalogue, enabled = visibleAction,
+                    if (iconCatalogue) MotionIconButton(onClick = onBrowseCatalogue, enabled = visibleAction,
+                        modifier = catalogueButton.size(48.dp), tooltip = "全部作品") {
+                        Icon(Icons.Outlined.GridView, "全部作品", Modifier.size(17.dp), tint = DiscoverySceneMuted)
+                    } else dev.mangaflow.ui.motion.MotionTextButton(onClick = onBrowseCatalogue, enabled = visibleAction,
                         modifier = catalogueButton.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 6.dp),
                         colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
                             contentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface)
