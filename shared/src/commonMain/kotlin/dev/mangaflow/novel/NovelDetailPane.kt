@@ -68,12 +68,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -82,6 +87,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.heading
@@ -114,12 +121,17 @@ import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.BackHandler
+import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.rememberMatchingChapters
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private enum class NovelDetailSheet { VOLUMES, INTRODUCTION, BOOK_ACTIONS }
@@ -151,6 +163,7 @@ internal fun NovelDetailPane(
     backdrop: HazeState,
     onOpenSources: (() -> Unit)?,
     sourceSheetOpen: Boolean,
+    canRestoreFocus: Boolean,
     onVolume: (String) -> Unit,
     onRead: (NovelChapter) -> Unit,
     onResume: () -> Unit,
@@ -181,15 +194,32 @@ internal fun NovelDetailPane(
     }
     var query by rememberSaveable(owner, openVolume) { mutableStateOf("") }
     var searchOpen by rememberSaveable(owner) { mutableStateOf(false) }
-    var searchFocus by remember(owner) { mutableIntStateOf(0) }
+    var searchFocus by rememberSaveable(owner) { mutableIntStateOf(0) }
     var consumedFind by remember(owner) { mutableIntStateOf(findRequest) }
     var sheet by remember(owner) { mutableStateOf<NovelDetailSheet?>(null) }
     var pendingBookAction by remember(owner) { mutableStateOf<(() -> Unit)?>(null) }
     val matching = rememberMatchingChapters(searchable, query)
     val visible = remember(query, matching, chapters) {
-        if (query.isBlank()) chapters else matching.map { chapters[it.index] }
+        (if (query.isBlank()) chapters else matching.map { chapters[it.index] }).distinctBy(NovelChapter::id)
     }
-    val chapterList = key(owner, "chapters") { rememberLazyListState() }
+    val input = LocalInputModeManager.current
+    val desktopKeyboard = LocalDesktopKeyboardFocus.current
+    val window = LocalWindowInfo.current
+    val motion = LocalMotionEnabled.current
+    val feedback = rememberFeelFeedback()
+    fun keyboardInput() = input.inputMode == InputMode.Keyboard && desktopKeyboard?.value != false
+    fun rowKey(chapter: NovelChapter): String {
+        val volume = openVolume.orEmpty()
+        return "chapter:${volume.length}:$volume${chapter.id}"
+    }
+    var launchTarget by rememberSaveable(owner) { mutableStateOf<String?>(null) }
+    var returnTarget by remember(owner) { mutableStateOf(launchTarget) }
+    val returnFocus = remember(owner) { FocusRequester() }
+    LaunchedEffect(owner) { launchTarget = null }
+    fun openChapter(chapter: NovelChapter, target: String) {
+        launchTarget = target.takeIf { keyboardInput() }
+        onRead(chapter)
+    }
     val scope = rememberCoroutineScope()
     val first = chapters.firstOrNull { !it.locked || it.id in downloaded }
     val pendingVolume = if (onDownloadVolume == null) emptyList() else chapters.filter {
@@ -200,7 +230,10 @@ internal fun NovelDetailPane(
         if (searchOpen) searchFocus++ else query = ""
     }
     val readTarget = checkpoint?.chapter ?: first
-    val readerAction: () -> Unit = { if (checkpoint != null) onResume() else first?.let(onRead) }
+    val readerAction: () -> Unit = {
+        launchTarget = "read".takeIf { keyboardInput() }
+        if (checkpoint != null) onResume() else first?.let(onRead)
+    }
     val bookActions = buildList {
         add(NovelBookAction(if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
             if (saved) "移出本机书架" else "加入本机书架", onSave, selected = saved))
@@ -246,26 +279,75 @@ internal fun NovelDetailPane(
         val iconVolume = split && catalogueWidth < 312.dp * scale
         val wideArtwork = !split && !short && width >= 740.dp * scale
         val catalogueIndex = if (split) 0 else 1
+        val directory = key(owner, openVolume, "chapters") { rememberLazyListState() }
+        val chapterList = if (searchOpen && query.isNotBlank()) key(owner, openVolume, query) {
+            rememberLazyListState(initialFirstVisibleItemIndex = catalogueIndex)
+        } else directory
+        var requestedVolume by remember(owner) { mutableStateOf<String?>(null) }
         val showHeaderTitle by remember(chapterList, split) {
             derivedStateOf { !split && chapterList.firstVisibleItemIndex > 0 }
         }
         val jumpToCatalogue: () -> Unit = {
-            scope.launch { chapterList.animateScrollToItem(catalogueIndex) }
+            scope.launch {
+                if (motion) chapterList.animateScrollToItem(catalogueIndex)
+                else chapterList.scrollToItem(catalogueIndex)
+            }
         }
         LaunchedEffect(findRequest, catalogueIndex) {
             if (findRequest != consumedFind) {
                 consumedFind = findRequest
                 searchOpen = true
                 searchFocus++
-                jumpToCatalogue()
+                if (!split) jumpToCatalogue()
             }
         }
         val pickVolume: (String) -> Unit = { id ->
             if (id != openVolume) {
                 query = ""
+                feedback.perform(FeelEvent.Selection)
+                requestedVolume = id
                 onVolume(id)
-                scope.launch { chapterList.scrollToItem(catalogueIndex) }
             }
+        }
+        LaunchedEffect(requestedVolume, openVolume, directory, catalogueIndex) {
+            if (requestedVolume != null && openVolume == requestedVolume) {
+                directory.scrollToItem(catalogueIndex)
+                requestedVolume = null
+            }
+        }
+        val keyboard = keyboardInput()
+        LaunchedEffect(returnTarget, keyboard, canRestoreFocus, window.isWindowFocused, sheet, sourceSheetOpen, openVolume,
+            chapterLoading, visible, readTarget, split) {
+            val target = returnTarget ?: return@LaunchedEffect
+            if (!keyboard) { returnTarget = null; return@LaunchedEffect }
+            if (!canRestoreFocus || !window.isWindowFocused || sheet != null || sourceSheetOpen) return@LaunchedEffect
+            when (target) {
+                "find" -> {
+                    if (searchOpen) searchFocus++
+                    returnTarget = null
+                    return@LaunchedEffect
+                }
+                "read" -> if (readTarget == null) {
+                    if (!chapterLoading && (openVolume != null || detail.volumes.isEmpty())) returnTarget = null
+                    return@LaunchedEffect
+                }
+                else -> {
+                    if (chapterLoading || openVolume == null && detail.volumes.isNotEmpty()) return@LaunchedEffect
+                    val index = visible.indexOfFirst { rowKey(it) == target && (!it.locked || it.id in downloaded) }
+                    if (index < 0) {
+                        returnTarget = "read".takeIf { readTarget != null }
+                        return@LaunchedEffect
+                    }
+                    val viewport = snapshotFlow { chapterList.layoutInfo.visibleItemsInfo }.first { it.isNotEmpty() }
+                    if (viewport.none { it.key == target }) {
+                        val preceding = (if (split) 0 else 2) + (if (chapterError == null) 0 else 1)
+                        chapterList.scrollToItem(preceding + index)
+                    }
+                }
+            }
+            withFrameNanos {}
+            if (keyboardInput() && window.isWindowFocused) runCatching { returnFocus.requestFocus() }
+            returnTarget = null
         }
         val coverHeight = when {
             compactLandscape -> (maxHeight * .29f).coerceIn(56.dp, 104.dp)
@@ -284,7 +366,7 @@ internal fun NovelDetailPane(
                 }
                 val options = buildList {
                     if (checkpoint != null && first != null && first.id != checkpoint.chapter.id) {
-                        add(DetailDockOption("从本卷第一章开始", onClick = { onRead(first) }))
+                        add(DetailDockOption("从本卷第一章开始", onClick = { openChapter(first, "read") }))
                     }
                     add(DetailDockOption("章节列表", onClick = jumpToCatalogue))
                 }
@@ -293,7 +375,8 @@ internal fun NovelDetailPane(
                         "$actionTitle，${readTarget.title}"),
                     canActivate = true, active = sheet == null && !sourceSheetOpen, persistent = desktop,
                     compactLandscape = compactLandscape, scenePrimary = split,
-                    modifier = area, collapseProgress = { if (compactLandscape) 1f else 0f },
+                    modifier = area.then(if (returnTarget == "read") Modifier.focusRequester(returnFocus) else Modifier),
+                    collapseProgress = { if (compactLandscape) 1f else 0f },
                     optionsLabel = "阅读选项", options = options, onActivate = readerAction)
             }
         }
@@ -389,7 +472,7 @@ internal fun NovelDetailPane(
                 val firstMatch = visible.firstOrNull { !it.locked || it.id in downloaded }
                 ChapterSearchField(query, { query = it }, searchFocus, active = true,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    onOpenMatch = firstMatch?.let { target -> { onRead(target) } },
+                    onOpenMatch = firstMatch?.let { target -> { openChapter(target, "find") } },
                     showKeyboardOnOpen = !desktop, showFindShortcut = desktop)
             }
         }
@@ -402,7 +485,7 @@ internal fun NovelDetailPane(
                     if (event.type == KeyEventType.KeyDown) {
                         searchOpen = true
                         searchFocus++
-                        jumpToCatalogue()
+                        if (!split) jumpToCatalogue()
                     }
                     true
                 }
@@ -446,7 +529,7 @@ internal fun NovelDetailPane(
                                     }
                                 }
                             }
-                            items(visible.distinctBy(NovelChapter::id), key = { chapter -> "chapter:${chapter.id}" }) { chapter ->
+                            items(visible, key = { chapter -> rowKey(chapter) }) { chapter ->
                                 val isDownloaded = chapter.id in downloaded
                                 val isDownloading = chapter.id in downloading
                                 val error = downloadErrors[chapter.id]
@@ -454,7 +537,9 @@ internal fun NovelDetailPane(
                                     chapter, isDownloaded, isDownloading, error,
                                     isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
                                     compact = compactLandscape, localEdition = localEdition,
-                                    onRead = { onRead(chapter) }, onDownload = { onDownload(chapter) },
+                                    onRead = { openChapter(chapter, rowKey(chapter)) }, onDownload = { onDownload(chapter) },
+                                    readingModifier = if (returnTarget == rowKey(chapter))
+                                        Modifier.focusRequester(returnFocus) else Modifier,
                                 )
                             }
                         }
@@ -743,6 +828,7 @@ private fun NovelChapterRow(
     localEdition: Boolean,
     onRead: () -> Unit,
     onDownload: () -> Unit,
+    readingModifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
@@ -758,6 +844,7 @@ private fun NovelChapterRow(
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(9.dp))
+            .then(readingModifier)
             .clickable(interaction, indication = null, enabled = readable, role = Role.Button,
                 onClickLabel = "阅读${chapter.title}", onClick = onRead)
             .motionPress(interaction, enabled = readable, pressedScale = .99f)

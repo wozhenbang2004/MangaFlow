@@ -540,7 +540,8 @@ fun LibraryScreen(
                     if (resumeLane != null && preview != null) {
                         LandscapeResumeShelf(
                             progress = preview, recent = recentWorks, repository = repository,
-                            active = active && !showHistory,
+                            active = active && !showHistory && chapterHistoryManga == null &&
+                                !libraryActionsOpen && !showCollections && !showStats && managedId == null,
                             onSelect = { recentPreviewKey = it.historyBookKey() },
                             onContinue = onContinue, onDetails = onDetails,
                             onHistory = { chapterHistoryManga = it },

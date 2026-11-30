@@ -1,6 +1,7 @@
 package dev.mangaflow.reader
 
-import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.animateTo
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
@@ -78,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -100,6 +102,8 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -114,6 +118,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 import coil3.size.Scale
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.Page
@@ -138,6 +143,7 @@ import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
@@ -206,6 +212,7 @@ internal fun NovelReaderPane(
     canDownload: Boolean = true,
     sourceId: String = "",
     onChapterRead: (() -> Unit)? = null,
+    loadingChapterDirection: Int = 0,
 ) {
     val context = LocalMangaContext.current
     val preferences = remember(context) { context.getSharedPreferences("novel-reading-appearance") }
@@ -230,7 +237,7 @@ internal fun NovelReaderPane(
     key(documentKey) {
         NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, appearance, saveFailed,
             updateAppearance, onPosition, onBack, onDirectory, onPrevious, onNext, onDownload,
-            bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead)
+            bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection)
     }
 }
 
@@ -256,6 +263,7 @@ private fun NovelChapterReadingSurface(
     canDownload: Boolean,
     sourceId: String,
     onChapterRead: (() -> Unit)?,
+    loadingChapterDirection: Int,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = when (appearance.theme) {
@@ -312,6 +320,7 @@ private fun NovelChapterReadingSurface(
     var selectedImage by remember { mutableStateOf<NovelBlock.Image?>(null) }
     var pendingSeek by remember { mutableStateOf<Float?>(null) }
     val focus = remember { FocusRequester() }
+    var bodyFocused by remember { mutableStateOf(false) }
     val backdrop = rememberHazeState()
     val titleInteraction = remember { MutableInteractionSource() }
     val toolsInteraction = remember { MutableInteractionSource() }
@@ -417,8 +426,15 @@ private fun NovelChapterReadingSurface(
                 }
                 if (animated) {
                     var travelled = 0f
-                    animate(0f, delta, animationSpec = tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)) { value, _ ->
-                        travelled += move(value - travelled)
+                    AnimationState(0f).animateTo(delta, animationSpec = tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing)) {
+                        when {
+                            scrollRevision != revision -> cancelAnimation()
+                            !edgePagingMotion -> {
+                                move(delta - travelled)
+                                cancelAnimation()
+                            }
+                            else -> travelled += move(value - travelled)
+                        }
                     }
                 } else move(delta)
             }
@@ -577,13 +593,13 @@ private fun NovelChapterReadingSurface(
             }
             Box(Modifier.fillMaxSize().background(paper)) {
                 Box(Modifier.fillMaxSize().mangaHazeSource(backdrop)
-                    .focusRequester(focus).onPreviewKeyEvent { event ->
+                    .focusRequester(focus).onFocusChanged { bodyFocused = it.isFocused }.onPreviewKeyEvent { event ->
                         if (!keyboardReading || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         if (event.key == Key.F && event.isCtrlPressed && textPositions.isNotEmpty()) {
                             showInspector(NovelInspector.SEARCH)
                             return@onPreviewKeyEvent true
                         }
-                        if (event.isCtrlPressed) return@onPreviewKeyEvent false
+                        if (!bodyFocused || event.isCtrlPressed) return@onPreviewKeyEvent false
                         val viewport = list.novelViewportHeight()
                         val step = when (event.key) {
                             Key.DirectionUp -> -viewport * .12f
@@ -738,8 +754,9 @@ private fun NovelChapterReadingSurface(
                         }
                         val actions: @Composable () -> Unit = {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一章",
-                                    interactive && onPrevious != null, emphasized = compactLandscape) {
+                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                    if (loadingChapterDirection < 0) "正在读取上一卷目录" else "上一章",
+                                    interactive && onPrevious != null, emphasized = compactLandscape, busy = loadingChapterDirection < 0) {
                                     onPrevious?.let { leave(it) }
                                 }
                                 NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive,
@@ -747,8 +764,9 @@ private fun NovelChapterReadingSurface(
                                 if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive,
                                     glyphSize = if (compactLandscape) 16.dp else 21.dp, onClick = onDownload)
                                 if (onNext != null) {
-                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一章", interactive,
-                                        emphasized = compactLandscape) {
+                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                        if (loadingChapterDirection > 0) "正在读取下一卷目录" else "下一章", interactive,
+                                        emphasized = compactLandscape, busy = loadingChapterDirection > 0) {
                                         completeChapter()
                                         leave(onNext)
                                     }
@@ -974,11 +992,14 @@ private fun NovelReaderAction(
     enabled: Boolean,
     glyphSize: Dp = 21.dp,
     emphasized: Boolean = false,
+    busy: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled, tooltip = label) {
-        Icon(icon, label, Modifier.size(glyphSize), tint = if (emphasized) colors.onSurface else colors.onSurfaceVariant)
+    val tint = if (emphasized) colors.onSurface else colors.onSurfaceVariant
+    MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled && !busy, tooltip = label) {
+        if (busy) MotionBusyIndicator(Modifier.size(glyphSize).semantics { contentDescription = label }, color = tint, strokeWidth = 2.dp)
+        else Icon(icon, label, Modifier.size(glyphSize), tint = tint)
     }
 }
 
@@ -990,7 +1011,8 @@ private fun rememberNovelIllustrationRequest(
     attempt: Int = 0,
 ): ImageRequest? {
     val context = LocalMangaContext.current
-    return remember(context, image, sourceId, preview, attempt) {
+    val motion = LocalMotionEnabled.current
+    return remember(context, image, sourceId, preview, attempt, motion) {
         val address = novelMediaUrl(image.url, "")?.toHttpUrlOrNull()
         val model = address?.toString() ?: image.url.takeIf { it.startsWith("file:///") } ?: return@remember null
         val source = sourceId.takeIf { it.isNotBlank() }?.let(::novelRouteId).orEmpty()
@@ -1003,7 +1025,7 @@ private fun rememberNovelIllustrationRequest(
         } else null
         val headers = referrer?.let { mapOf("Referer" to it) }.orEmpty()
         readerPageRequest(context, Page(0, model, headers = headers, sourceRouteId = source), emptyMap())
-            .size(preview.width, preview.height).scale(Scale.FIT).build()
+            .size(preview.width, preview.height).scale(Scale.FIT).crossfade(if (motion) MangaMotion.Quick else 0).build()
     }
 }
 

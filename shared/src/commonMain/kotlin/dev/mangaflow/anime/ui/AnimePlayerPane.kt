@@ -46,6 +46,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -53,6 +54,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -271,6 +274,9 @@ internal fun AnimePlayerPane(
     val windowInfo = LocalWindowInfo.current
     val touchExploration = LocalTouchExplorationEnabled.current
     var videoWorkspaceFocused by remember { mutableStateOf(false) }
+    var playerContainsFocus by remember { mutableStateOf(false) }
+    var assignedInitialFocus by remember { mutableStateOf(false) }
+    val mouseVideoBounds = remember { mutableStateOf(Rect.Zero) }
     var controlsVisible by remember { mutableStateOf(true) }
     var desktopChromeHidden by remember { mutableStateOf(false) }
     var interactionEpoch by remember { mutableIntStateOf(0) }
@@ -279,7 +285,7 @@ internal fun AnimePlayerPane(
         { pressed ->
             chromeContacts += if (pressed) 1 else -1
             if (pressed) {
-                if (desktop) interactionEpoch++
+                if (desktop) { desktopChromeHidden = false; interactionEpoch++ }
                 controlsVisible = true
             }
         }
@@ -323,7 +329,8 @@ internal fun AnimePlayerPane(
     // Only the small chrome layers observe the spring on each frame. Native video and its
     // sampling source need to know only when those layers actually mount or leave.
     val stillRevealed by remember(reveal) { derivedStateOf { reveal.value > .001f } }
-    val chromeMounted = !playback.inPictureInPicture && (showChrome || stillRevealed)
+    val chromeMounted = !playback.inPictureInPicture && (showChrome || motion && stillRevealed)
+    fun chromeOpacity() = if (motion) reveal.value.coerceIn(0f, 1f) else if (showChrome) 1f else 0f
     val feedbackNotice = remember(player, playback.sessionGeneration, playback.assetKey, playback.episodeId) {
         mutableStateOf<AnimePlayerCue?>(null)
     }
@@ -487,6 +494,25 @@ internal fun AnimePlayerPane(
         return screen.playbackTarget == null && !screen.resolving && screen.pendingPlayback == null &&
             last.ownsInput(owner.timelineGeneration, live.timelineGeneration, monotonicTimeMillis())
     }
+    fun chooseAdjacent(candidate: AnimeEpisode): Boolean {
+        val live = player.state.value
+        val screen = controller.state.value
+        val owner = screen.detail ?: return false
+        if (!active || !canControl || locked || obscured || panelPresent || screen.pendingPlayback != null ||
+            owner.subject.id != candidate.subjectId || !playback.sameMedia(live) || live.episodeId != screen.selectedEpisodeId ||
+            screen.playbackTarget?.episode?.let { it.id != live.episodeId } == true) return false
+        val siblings = owner.episodes.filter { it.subjectId == owner.subject.id && it.kind == candidate.kind }
+        val current = siblings.indexOfFirst { it.id == live.episodeId }
+        val neighbor = if (current < 0) null else when (candidate.id) {
+            previous?.id -> siblings.getOrNull(current - 1)
+            next?.id -> siblings.getOrNull(current + 1)
+            else -> null
+        }
+        if (neighbor == null || neighbor.id != candidate.id) return false
+        interact()
+        onEpisode(neighbor)
+        return true
+    }
     fun seek(delta: Long, keyRepeat: Boolean = false) {
         val current = player.state.value
         if (!canControl || !ownsPlaybackInput(playback, current) || current.durationMs <= 0L ||
@@ -541,9 +567,12 @@ internal fun AnimePlayerPane(
         } else if (event.type == KeyEventType.KeyUp && heldArrow == event.key) heldArrow = null
         return true
     }
-    LaunchedEffect(Unit) { if (!desktop) focus.requestFocus() }
-    LaunchedEffect(desktopMouseActivity, browseVisit) {
-        if (desktopMouseActivity && browseVisit == null) focus.requestFocus()
+    LaunchedEffect(active, windowInfo.isWindowFocused, panelPresent, obscured, browseVisit, touchExploration) {
+        if (assignedInitialFocus || !active || !windowInfo.isWindowFocused || panelPresent || obscured ||
+            browseVisit != null || playback.inPictureInPicture || touchExploration) return@LaunchedEffect
+        // Panel dismissal has its own return target. Later pointer motion never claims keyboard focus.
+        assignedInitialFocus = true
+        if (!playerContainsFocus && focusChromeOnReveal == null) focus.requestFocus()
     }
     LaunchedEffect(fullscreen) {
         desktopChromeHidden = false
@@ -597,6 +626,7 @@ internal fun AnimePlayerPane(
         BoxWithConstraints(modifier.fillMaxSize().background(if (headerOverVideo) videoColors.background else colors.surface)
             .focusRequester(focus)
             .onFocusChanged {
+                playerContainsFocus = it.hasFocus
                 videoWorkspaceFocused = it.isFocused
                 if (!it.isFocused) heldArrow = null
             }
@@ -650,18 +680,13 @@ internal fun AnimePlayerPane(
                     }
                     Key.N, Key.P -> {
                         val neighbor = if (event.key == Key.N) next else previous
-                        if (desktop && canControl && neighbor != null && windowInfo.isWindowFocused &&
-                            playback.owns(player.state.value)) {
-                            interact()
-                            onEpisode(neighbor)
-                            true
-                        } else false
+                        desktop && neighbor != null && windowInfo.isWindowFocused && chooseAdjacent(neighbor)
                     }
                     Key.F -> { toggleFullscreen(); true }
                     Key.Escape -> if (fullscreen) { onFullscreenChange(false); true } else browseBack()
                     else -> false
                 }
-            }.revealOnMouseActivity(hoverEnabled && (desktop || fullscreen), ::interact).focusable()) {
+            }.revealOnMouseActivity(chromeInputActive && (desktop || fullscreen), mouseVideoBounds, ::interact).focusable()) {
             val videoTop = if (headerOverVideo) 0.dp else headerHeight
             val room = (maxHeight - videoTop - bottomInset).coerceAtLeast(1.dp)
             val desktopScale = density.fontScale.coerceAtLeast(1f)
@@ -736,6 +761,7 @@ internal fun AnimePlayerPane(
             val latestChromeVisible by rememberUpdatedState(showChrome)
             // One native surface keeps its composition identity through fullscreen and size changes.
             Box(Modifier.padding(top = videoTop).width(videoWidth).height(videoHeight)
+                .onGloballyPositioned { mouseVideoBounds.value = it.boundsInParent() }
                 .background(Color.Black).clipToBounds()
                 .pointerInput(pointerMedia.sessionGeneration, pointerMedia.assetKey, active, locked, fullscreen, canControl,
                     state.settings.longPressSpeed, obscured, settingsPresent, watchPanelPresent, playback.inPictureInPicture) {
@@ -831,7 +857,7 @@ internal fun AnimePlayerPane(
                             hasAudioAlternative = hasAudioAlternative,
                             canChooseSource = episode != null && !compactStage, canRetry = canRetry,
                             compact = videoHeight - statusTop - statusBottom < 196.dp,
-                            next = next, nextUpcoming = nextUpcoming, onRetry = onRetry, onSources = ::showSources, onEpisode = onEpisode,
+                            next = next, nextUpcoming = nextUpcoming, onRetry = onRetry, onSources = ::showSources, onEpisode = { chooseAdjacent(it) },
                             onKeepPlayback = onKeepPlayback,
                             canKeepPlayback = playback.phase == AnimePlayerPhase.READY && (state.resolving || resolutionError != null),
                             onRestorePlayback = onRestorePlayback, canRestorePlayback = state.canRestorePlayback,
@@ -929,7 +955,7 @@ internal fun AnimePlayerPane(
                 if (centralTransport && canControl && chromeMounted) {
                     Box(Modifier.fillMaxSize().padding(top = statusTop, bottom = statusBottom), contentAlignment = Alignment.Center) {
                         AnimePlaybackSurface(controlBackdrop, Modifier.graphicsLayer {
-                            val amount = reveal.value.coerceIn(0f, 1f)
+                            val amount = chromeOpacity()
                             alpha = amount
                             scaleX = .92f + .08f * amount
                             scaleY = scaleX
@@ -943,7 +969,7 @@ internal fun AnimePlayerPane(
                             cornerRadius = 32.dp) {
                             Row(Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
                                 horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (previous != null) MotionIconButton(onClick = { interact(); onEpisode(previous) },
+                                if (previous != null) MotionIconButton(onClick = { chooseAdjacent(previous) },
                                     modifier = Modifier.size(48.dp), tooltip = "上一集") {
                                     AnimeGlassIcon(Icons.Outlined.SkipPrevious, "上一集", Modifier.size(23.dp))
                                 }
@@ -954,7 +980,7 @@ internal fun AnimePlayerPane(
                                             Modifier.size(27.dp))
                                     }
                                 }
-                                if (next != null) MotionIconButton(onClick = { interact(); onEpisode(next) },
+                                if (next != null) MotionIconButton(onClick = { chooseAdjacent(next) },
                                     modifier = Modifier.size(48.dp), tooltip = "下一集") {
                                     AnimeGlassIcon(Icons.Outlined.SkipNext, "下一集", Modifier.size(23.dp))
                                 }
@@ -973,7 +999,7 @@ internal fun AnimePlayerPane(
                     .width(if (!fillVideo && headerOverVideo) videoWidth else maxWidth)
                     .onSizeChanged { headerHeight = with(density) { it.height.toDp() } }
                     .graphicsLayer {
-                        val amount = if (headerOverVideo) reveal.value.coerceIn(0f, 1f) else 1f
+                        val amount = if (headerOverVideo) chromeOpacity() else 1f
                         alpha = amount
                         transformOrigin = TransformOrigin(.5f, 0f)
                         scaleY = .99f + .01f * amount
@@ -1080,7 +1106,7 @@ internal fun AnimePlayerPane(
                 Box(transportPlacement
                     .onSizeChanged { footerHeight = with(density) { it.height.toDp() } }
                     .graphicsLayer {
-                        val amount = reveal.value.coerceIn(0f, 1f)
+                        val amount = chromeOpacity()
                         alpha = amount
                         transformOrigin = TransformOrigin(.5f, 1f)
                         scaleX = .995f + .005f * amount
@@ -1110,7 +1136,7 @@ internal fun AnimePlayerPane(
                         Modifier.widthIn(max = dockWidth).fillMaxWidth().playerChromeContact(chromeInputActive && showChrome, onChromeContact),
                         cornerRadius = if (desktop) 16.dp else 23.dp) {
                         AnimePlayerControls(player, playback, observations,
-                            previous, next, onEpisode, onToggle = { toggle() },
+                            previous, next, { chooseAdjacent(it) }, onToggle = { toggle() },
                             onSeekTo = { current, position ->
                                 val screen = controller.state.value
                                 if (screen.selectedEpisodeId == current.episodeId &&
@@ -1215,27 +1241,29 @@ internal fun AnimePlayerPane(
 }
 
 @Composable
-private fun Modifier.revealOnMouseActivity(enabled: Boolean, onActivity: () -> Unit): Modifier {
+private fun Modifier.revealOnMouseActivity(enabled: Boolean, videoBounds: State<Rect>, onActivity: () -> Unit): Modifier {
     val currentOnActivity by rememberUpdatedState(onActivity)
-    return if (!enabled) this else pointerInput(Unit) {
+    return if (!enabled) this else pointerInput(videoBounds) {
         awaitPointerEventScope {
-            var lastPosition: Offset? = null
+            var previous: Offset? = null
+            var inside = false
             var lastRevealMs = -1L
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val mouse = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+                val inVideo = event.type != PointerEventType.Exit && videoBounds.value.contains(mouse.position)
+                val moved = mouse.position != previous &&
+                    (event.type == PointerEventType.Move || event.type == PointerEventType.Enter)
+                val contact = event.type == PointerEventType.Press || event.type == PointerEventType.Scroll
                 val now = monotonicTimeMillis()
-                when (event.type) {
-                    PointerEventType.Enter, PointerEventType.Press, PointerEventType.Release, PointerEventType.Scroll -> {
-                        lastRevealMs = now
-                        currentOnActivity()
-                    }
-                    PointerEventType.Move -> if (mouse.position != lastPosition && now - lastRevealMs >= 120L) {
-                        lastRevealMs = now
-                        currentOnActivity()
-                    }
+                // A moving toolbar can generate hover changes under a stationary cursor. Only a real
+                // input inside the video wakes it; browsing episodes alongside it keeps the video quiet.
+                if (inVideo && (contact || moved && (!inside || now - lastRevealMs >= MangaMotion.Quick))) {
+                    currentOnActivity()
+                    lastRevealMs = now
                 }
-                lastPosition = mouse.position
+                previous = mouse.position
+                inside = inVideo
             }
         }
     }
@@ -1633,14 +1661,14 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
             }
         }
         val nextEpisode: @Composable () -> Unit = {
-            if (nextButton && next != null) MotionIconButton(onClick = { onInteraction(); onEpisode(next) },
+            if (nextButton && next != null) MotionIconButton(onClick = { onEpisode(next) },
                 modifier = Modifier.size(if (desktop) 40.dp else 44.dp), tooltip = nextPreparation?.takeIf { it.episodeId == next.id }
                     ?.let { "下一集 · ${animePreparationLabel(it)}" } ?: if (desktop) "下一集 · N" else "下一集") {
                 AnimeGlassIcon(Icons.Outlined.SkipNext, "下一集", Modifier.size(21.dp))
             }
         }
         val transport: @Composable () -> Unit = {
-            if (!desktop && previousButton && previous != null) MotionIconButton(onClick = { onInteraction(); onEpisode(previous) },
+            if (!desktop && previousButton && previous != null) MotionIconButton(onClick = { onEpisode(previous) },
                 modifier = Modifier.size(44.dp), tooltip = "上一集") {
                 AnimeGlassIcon(Icons.Outlined.SkipPrevious, "上一集", Modifier.size(21.dp))
             }
@@ -1655,7 +1683,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                     }
                 }
             }
-            if (desktop && previousButton && previous != null) MotionIconButton(onClick = { onInteraction(); onEpisode(previous) },
+            if (desktop && previousButton && previous != null) MotionIconButton(onClick = { onEpisode(previous) },
                 modifier = Modifier.size(40.dp), tooltip = "上一集 · P") {
                 AnimeGlassIcon(Icons.Outlined.SkipPrevious, "上一集", Modifier.size(20.dp))
             }

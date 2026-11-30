@@ -2,6 +2,7 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,13 +14,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Movie
@@ -33,6 +32,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
@@ -43,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.GlassTabChoice
 import dev.mangaflow.ui.motion.FeelEvent
@@ -78,6 +82,8 @@ internal fun AnimeDestinationRail(destinations: List<GlassTabChoice>, selected: 
     }
     val scroll = rememberScrollState()
     val feedback = rememberFeelFeedback()
+    val cursor = animateFloatAsState(index.toFloat(), if (motion)
+        spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(), label = "anime-tab-position")
     val targetSize = 44.dp
     val labelGap = 6.dp
     val railWidth = targetSize * destinations.size
@@ -86,7 +92,7 @@ internal fun AnimeDestinationRail(destinations: List<GlassTabChoice>, selected: 
         val gap = if (labelWidth > 0.dp) labelGap else 0.dp
         val viewport = minOf(railWidth, (maxWidth - labelWidth - gap).coerceAtLeast(0.dp))
         val overflow = viewport < railWidth
-        LaunchedEffect(index, viewport, density, scroll.maxValue) {
+        LaunchedEffect(index, viewport, density, scroll.maxValue, motion) {
             if (overflow) with(density) {
                 val start = (targetSize * index).roundToPx()
                 val end = start + targetSize.roundToPx()
@@ -96,12 +102,22 @@ internal fun AnimeDestinationRail(destinations: List<GlassTabChoice>, selected: 
                     end > scroll.value + visible -> end - visible
                     else -> scroll.value
                 }.coerceIn(0, scroll.maxValue)
-                if (target != scroll.value) scroll.scrollTo(target)
+                if (target != scroll.value) {
+                    if (motion) scroll.animateScrollTo(target, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+                    else scroll.scrollTo(target)
+                }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.width(viewport).then(if (overflow) Modifier.horizontalScroll(scroll) else Modifier)
-                .focusGroup().selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                .focusGroup().selectableGroup().drawBehind {
+                    val logicalCenter = targetSize.toPx() * (.5f + cursor.value)
+                    val center = if (layoutDirection == LayoutDirection.Rtl) size.width - logicalCenter else logicalCenter
+                    val half = 4.5.dp.toPx()
+                    val thickness = 2.dp.toPx()
+                    drawRoundRect(foreground, Offset(center - half, size.height - 3.dp.toPx() - thickness),
+                        Size(half * 2f, thickness), CornerRadius(thickness / 2f))
+                }, verticalAlignment = Alignment.CenterVertically) {
                 destinations.forEachIndexed { position, destination ->
                     val current = position == index
                     val interactions = remember { MutableInteractionSource() }
@@ -123,8 +139,6 @@ internal fun AnimeDestinationRail(destinations: List<GlassTabChoice>, selected: 
                             Icon(destination.icon, null, Modifier.size(18.dp), tint = if (focused || contrasting) foreground
                                 else lerp(muted, foreground, emphasis))
                         }
-                        if (current) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 3.dp).size(9.dp, 2.dp)
-                            .background(foreground, CircleShape))
                     }
                 }
             }

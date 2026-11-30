@@ -269,8 +269,10 @@ internal fun AnimeDetailPlayAction(
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface, contentColor = colors.inverseOnSurface),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                if (busy) MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
-                else Icon(actionIcon, null, Modifier.size(17.dp))
+                MotionSwap(actionIcon.takeUnless { busy }, Modifier.size(18.dp).clearAndSetSemantics { }, scaleContent = false) { glyph ->
+                    if (glyph == null) MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                    else Icon(glyph, null, Modifier.size(17.dp))
+                }
                 Spacer(Modifier.width(6.dp))
                 Column(Modifier.weight(1f).clearAndSetSemantics { }) {
                     Text(control.compactTitle, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,

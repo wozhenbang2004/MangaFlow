@@ -1,8 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -53,9 +51,6 @@ internal fun CompactDownloadIcon(
     val motion = LocalMotionEnabled.current
     val actualProgress = if (state == CompactDownloadState.COMPLETE) 1f
         else progress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
-    val animatedProgress by animateFloatAsState(actualProgress ?: 0f,
-        animationSpec = if (motion) tween(MangaMotion.Content) else snap(),
-        label = "download-pages")
     val check = remember { Animatable(1f) }
     var previousState by remember { mutableStateOf(state) }
     LaunchedEffect(state, motion) {
@@ -70,8 +65,8 @@ internal fun CompactDownloadIcon(
         if (contentDescription != null) this.contentDescription = contentDescription
         if (state == CompactDownloadState.DOWNLOADING || state == CompactDownloadState.PAUSED ||
             state == CompactDownloadState.COMPLETE) {
-            progressBarRangeInfo = actualProgress?.let { ProgressBarRangeInfo(it, 0f..1f) }
-                ?: ProgressBarRangeInfo.Indeterminate
+            if (actualProgress != null) progressBarRangeInfo = ProgressBarRangeInfo(actualProgress, 0f..1f)
+            else if (state == CompactDownloadState.DOWNLOADING) progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
         }
     }, contentAlignment = Alignment.Center) {
         // Progress changes redraw only this ring, rather than keying another icon transition.
@@ -79,7 +74,8 @@ internal fun CompactDownloadIcon(
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 when (visual) {
                     CompactDownloadState.DOWNLOADING, CompactDownloadState.PAUSED -> {
-                        if (actualProgress != null) MotionBusyIndicator(progress = { animatedProgress },
+                        // The owner can change the chapter, restart a transfer, or correct its total in this slot.
+                        if (actualProgress != null) MotionBusyIndicator(progress = { actualProgress },
                             modifier = Modifier.size(23.dp), color = tint, strokeWidth = 1.4.dp,
                             trackColor = tint.copy(alpha = .14f))
                         else if (visual == CompactDownloadState.DOWNLOADING)
@@ -89,7 +85,7 @@ internal fun CompactDownloadIcon(
                             tint = tint)
                     }
                     CompactDownloadState.WAITING -> Icon(Icons.Rounded.Schedule, null, Modifier.size(19.dp), tint = tint)
-                    CompactDownloadState.COMPLETE -> DownloadCheckMark({ check.value }, tint, Modifier.size(21.dp))
+                    CompactDownloadState.COMPLETE -> DownloadCheckMark({ if (motion) check.value else 1f }, tint, Modifier.size(21.dp))
                     CompactDownloadState.ERROR -> Icon(Icons.Rounded.Refresh, null, Modifier.size(21.dp), tint = tint)
                     CompactDownloadState.AVAILABLE -> Icon(Icons.Rounded.Download, null, Modifier.size(21.dp), tint = tint)
                 }

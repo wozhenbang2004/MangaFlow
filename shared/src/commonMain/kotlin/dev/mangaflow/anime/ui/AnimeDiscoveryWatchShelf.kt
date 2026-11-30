@@ -59,7 +59,9 @@ import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
@@ -71,15 +73,36 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val motion = LocalMotionEnabled.current
     val scope = rememberCoroutineScope()
+    val keys = remember(entries) { entries.map { it.subject.id } }
+    var pagingTarget by remember(scroll) { mutableStateOf<Int?>(null) }
+    var pagingJob by remember(scroll) { mutableStateOf<Job?>(null) }
+    var pageRevision by remember(scroll) { mutableIntStateOf(0) }
+    DisposableEffect(scroll, keys, active, motion) {
+        onDispose {
+            pageRevision++
+            pagingJob?.cancel()
+            pagingTarget = null
+        }
+    }
     fun turn(direction: Int) {
-        scope.launch {
-            val layout = scroll.layoutInfo
-            val visible = layout.visibleItemsInfo.count {
-                it.offset >= layout.viewportStartOffset && it.offset + it.size <= layout.viewportEndOffset
-            }.coerceAtLeast(1)
-            val leading = scroll.firstVisibleItemIndex + if (direction < 0 && scroll.firstVisibleItemScrollOffset > 0) 1 else 0
-            val target = (leading + visible * direction).coerceIn(0, entries.lastIndex)
-            if (motion) scroll.animateScrollToItem(target) else scroll.scrollToItem(target)
+        if (!active) return
+        val layout = scroll.layoutInfo
+        val visible = layout.visibleItemsInfo.count {
+            it.offset >= layout.viewportStartOffset && it.offset + it.size <= layout.viewportEndOffset
+        }.coerceAtLeast(1)
+        val leading = pagingTarget ?: (scroll.firstVisibleItemIndex +
+            if (direction < 0 && scroll.firstVisibleItemScrollOffset > 0) 1 else 0)
+        val target = (leading + visible * direction).coerceIn(0, entries.lastIndex)
+        if (pagingTarget == target) return
+        val revision = ++pageRevision
+        pagingJob?.cancel()
+        pagingTarget = target
+        pagingJob = scope.launch {
+            try {
+                if (motion) scroll.animateScrollToItem(target) else scroll.scrollToItem(target)
+            } finally {
+                if (pageRevision == revision) pagingTarget = null
+            }
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -175,8 +198,20 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         Row(click.heightIn(min = if (onArtwork) 48.dp else 50.dp).background(surface).padding(horizontal = 6.dp, vertical = 3.dp)
             .semantics { stateDescription = "$episode，$playbackPosition" },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            AnimeResumePoster(entry, title, Modifier.size(32.dp, if (onArtwork) 40.dp else 46.dp),
-                wide = false, preserveAspect = true)
+            Box(Modifier.size(32.dp, if (onArtwork) 40.dp else 46.dp), contentAlignment = Alignment.Center) {
+                AnimeResumePoster(entry, title, Modifier.matchParentSize(), wide = false, preserveAspect = true)
+                val pointed by interaction.collectIsHoveredAsState()
+                val pressed by interaction.collectIsPressedAsState()
+                val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
+                val affordance = animateFloatAsState(if (active && (pointed || pressed || focused)) 1f else 0f,
+                    if (motion && !opaque) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+                    label = "anime-resume-affordance")
+                Box(Modifier.size(24.dp).graphicsLayer { alpha = affordance.value }
+                    .background(colors.surface, RoundedCornerShape(50)).clearAndSetSemantics { },
+                    contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(17.dp), tint = colors.onSurface)
+                }
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (progress.completed) action else "$episode · $playbackPosition", Modifier.clearAndSetSemantics { },

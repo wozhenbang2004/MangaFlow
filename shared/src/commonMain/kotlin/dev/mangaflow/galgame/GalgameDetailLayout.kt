@@ -41,7 +41,6 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -152,6 +151,7 @@ internal fun GalWorkDetailLayout(
     active: Boolean,
     loading: Boolean,
     state: SaveableStateHolder,
+    modifier: Modifier,
     actions: @Composable () -> Unit,
     body: @Composable () -> Unit,
 ) {
@@ -162,10 +162,11 @@ internal fun GalWorkDetailLayout(
         GalDetailTabs(tab, { if (active) onSelectTab(it) }, loading, landscape)
     }
     val placeTabs = remember { movableContentOf<Boolean> { landscape -> currentTabs(landscape) } }
+    val tabArrival = galPaneArrival(tab, tab.ordinal, 9.dp, active)
     val currentWorkspace by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
         state.SaveableStateProvider("${game.stageId}:${tab.name}") {
             val compact = LocalGalCompactDetail.current
-            Column(frame.verticalScroll(rememberScrollState()).padding(
+            Column(frame.then(tabArrival).verticalScroll(rememberScrollState()).padding(
                 top = if (compact) 9.dp else 16.dp, bottom = if (compact) 14.dp else 24.dp,
             ), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
@@ -173,7 +174,7 @@ internal fun GalWorkDetailLayout(
         }
     }
     val placeWorkspace = remember { movableContentOf<Modifier> { frame -> currentWorkspace(frame) } }
-    Surface(Modifier.fillMaxSize().motionInputGate(active), color = DetailSceneNight) {
+    Surface(modifier.fillMaxSize().motionInputGate(active), color = DetailSceneNight) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val insets = screenFitContentInsets()
             val padding = insets.asPaddingValues()
@@ -382,7 +383,7 @@ private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(ink.copy(alpha = if (highContrast) .25f else .09f))) {
-            if (loading) LinearProgressIndicator(Modifier.fillMaxSize(),
+            if (loading) GalBusyLine(Modifier.fillMaxSize(),
                 color = ink, trackColor = Color.Transparent)
         }
     }

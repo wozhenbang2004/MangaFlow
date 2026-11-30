@@ -36,7 +36,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
@@ -58,6 +60,7 @@ internal fun KayoHomeOverview(
     overArtwork: Boolean = false,
     selectedModule: KayoHomeModule? = null,
 ) {
+    val feedback = rememberFeelFeedback()
     val latest = remember(items) {
         items.asSequence().filter { it.updatedAt > 0L && it.title.isNotBlank() }
             .groupBy(KayoHomeItem::module)
@@ -76,7 +79,12 @@ internal fun KayoHomeOverview(
                     else -> "暂无活动"
                 }
                 KayoHomeModuleCell(module, caption, active, dock, launcher = !overArtwork,
-                    current = selectedModule == module, onClick = { onOpenModule(module) })
+                    current = selectedModule == module, onClick = {
+                        if (active) {
+                            feedback.perform(FeelEvent.Confirm)
+                            onOpenModule(module)
+                        }
+                    })
             }
         }
         if (dock) {
@@ -102,7 +110,7 @@ private fun KayoHomeModuleCell(module: KayoHomeModule, caption: String, active: 
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val label = module.title
     val hitArea = (if (dock) Modifier.size(48.dp) else Modifier.heightIn(min = 48.dp))
-        .then(kayoHomeFocusTarget("module:${module.name}", active, onClick))
+        .then(kayoHomeFocusTarget("module:${module.name}", active, onClick, interaction = interaction))
         .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "打开$label", onClick = onClick)
         .semantics {

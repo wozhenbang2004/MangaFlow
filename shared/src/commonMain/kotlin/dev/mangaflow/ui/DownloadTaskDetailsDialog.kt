@@ -18,7 +18,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -27,6 +26,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,10 +66,10 @@ internal fun DownloadTaskDetails(
     onRetry: (DownloadEntry) -> Unit,
     onRetryUsingLatestRoute: (DownloadEntry) -> Unit,
     enhancement: ReaderChapterEnhancementTask? = null,
-    onEnhance: ((DownloadEntry) -> Unit)? = null,
-    onPauseEnhancement: (String) -> Unit = {},
-    onResumeEnhancement: (String) -> Unit = {},
-    onCancelEnhancement: (String) -> Unit = {},
+    onEnhance: ((DownloadEntry, ReaderChapterEnhancementTask?) -> Unit)? = null,
+    onPauseEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
+    onResumeEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
+    onCancelEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onQualitySettings: (() -> Unit)? = null,
     onClosed: (() -> Unit)? = null,
 ) {
@@ -151,10 +152,10 @@ internal fun DownloadTaskDetails(
                         }
                         if (shown.totalPages > 0) {
                             val savedFraction = (shown.completedPages.toFloat() / shown.totalPages).coerceIn(0f, 1f)
-                            if (platformKind == PlatformKind.DESKTOP) key(shown.id, shown.createdAt, shown.totalPages) {
-                                ManagementProgressTrack(savedFraction, "章节已保存页数", tone, Modifier.fillMaxWidth().height(4.dp))
-                            } else LinearProgressIndicator(progress = { savedFraction }, modifier = Modifier.fillMaxWidth().height(4.dp),
-                                color = tone, trackColor = colors.onSurface.copy(alpha = .09f))
+                            key(shown.id, shown.createdAt, shown.progress.generation, shown.totalPages) {
+                                ManagementProgressTrack(savedFraction, "章节已保存页数", tone, Modifier.fillMaxWidth().height(4.dp),
+                                    interpolateSteps = enabled && shown.status == DownloadStatus.RUNNING)
+                            }
                         }
                         Text("原始下载 · ${downloadBytes(shown.downloadedBytes)}", style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
@@ -167,7 +168,10 @@ internal fun DownloadTaskDetails(
                             .padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(if (failed) "失败详情" else "最近一次传输", style = MaterialTheme.typography.titleSmall, color = ink)
                             val cause = shown.error.ifBlank { shown.progress.failureReason?.label ?: "未记录具体原因" }
-                            SelectionContainer { Text(cause, style = MaterialTheme.typography.bodySmall, color = ink) }
+                            SelectionContainer {
+                                Text(cause, Modifier.semantics { if (enabled && failed) liveRegion = LiveRegionMode.Polite },
+                                    style = MaterialTheme.typography.bodySmall, color = ink)
+                            }
                             shown.progress.httpStatus?.let { Text("HTTP $it", style = MaterialTheme.typography.labelMedium, color = ink) }
                         }
                     } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
@@ -201,10 +205,14 @@ internal fun DownloadTaskDetails(
                             Text("画质增强", style = MaterialTheme.typography.titleSmall)
                         }
                         if (enhanced == null) DownloadFactRow("增强进度", "尚未建立任务") else {
-                            DownloadFactRow("增强进度", "${enhanced.completedPages} / ${enhanced.totalPages} 页 · ${chapterEnhancementPhase(enhanced.phase)}")
+                            val saved = if (enhanced.totalPages > 0) "${enhanced.completedPages} / ${enhanced.totalPages} 页"
+                                else "已处理 ${enhanced.completedPages} 页 · 总页数待获取"
+                            DownloadFactRow("增强进度", "$saved · ${chapterEnhancementPhase(enhanced.phase)}")
                             DownloadFactRow("处理目标", "${enhanced.policy.tier.label} · ${enhanced.policy.scale}×")
                             enhanced.reason?.takeIf(String::isNotBlank)?.let { reason -> SelectionContainer {
-                                Text(reason, style = MaterialTheme.typography.bodySmall,
+                                Text(reason, Modifier.semantics {
+                                    if (enabled && enhanced.phase == EnhancementTaskPhase.FAILED) liveRegion = LiveRegionMode.Polite
+                                }, style = MaterialTheme.typography.bodySmall,
                                     color = if (enhanced.phase == EnhancementTaskPhase.FAILED) colors.error else colors.onSurfaceVariant)
                             } }
                         }
@@ -212,36 +220,38 @@ internal fun DownloadTaskDetails(
                             "增强单独保存，原始下载保留。应用运行时处理；重启后可从已完成页面继续。"
                             else "增强单独保存，原图始终可读。后台受系统限制；应用退出后可从已完成页面继续。",
                             style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            onQualitySettings?.let { open -> MotionTextButton(onClick = open, enabled = enabled) {
-                                Text("画质设置", style = MaterialTheme.typography.labelMedium)
-                            } }
-                            if (enhanced == null || enhanced.phase == EnhancementTaskPhase.COMPLETED) {
-                                onEnhance?.let { start -> MotionTextButton(onClick = { start(shown) },
-                                    enabled = enabled && shown.status == DownloadStatus.COMPLETED) {
-                                    Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
-                                    Text(if (enhanced == null) "增强整章" else "重新检查并增强")
+                        key(shown.progress.generation, enhanced?.id, enhanced?.generation, enhanced?.phase) {
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                onQualitySettings?.let { open -> MotionTextButton(onClick = open, enabled = enabled) {
+                                    Text("画质设置", style = MaterialTheme.typography.labelMedium)
                                 } }
-                            } else when (enhanced.phase) {
-                                EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING -> {
-                                    MotionTextButton(onClick = { onCancelEnhancement(enhanced.id) }, enabled = enabled) { Text("取消增强") }
-                                    MotionTextButton(onClick = { onPauseEnhancement(enhanced.id) }, enabled = enabled) {
-                                        Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("暂停增强")
-                                    }
-                                }
-                                EnhancementTaskPhase.PAUSED, EnhancementTaskPhase.FAILED, EnhancementTaskPhase.CANCELLED -> {
-                                    onEnhance?.let { start -> MotionTextButton(onClick = { start(shown) },
+                                if (enhanced == null || enhanced.phase == EnhancementTaskPhase.COMPLETED) {
+                                    onEnhance?.let { start -> MotionTextButton(onClick = { start(shown, enhanced) },
                                         enabled = enabled && shown.status == DownloadStatus.COMPLETED) {
-                                        Text("按当前设置重建", style = MaterialTheme.typography.labelMedium)
+                                        Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
+                                        Text(if (enhanced == null) "增强整章" else "重新检查并增强")
                                     } }
-                                    if (enhanced.phase != EnhancementTaskPhase.CANCELLED)
-                                        MotionTextButton(onClick = { onCancelEnhancement(enhanced.id) }, enabled = enabled) { Text("取消增强") }
-                                    MotionTextButton(onClick = { onResumeEnhancement(enhanced.id) }, enabled = enabled) {
-                                        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("继续增强")
+                                } else when (enhanced.phase) {
+                                    EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING -> {
+                                        MotionTextButton(onClick = { onCancelEnhancement(enhanced) }, enabled = enabled) { Text("取消增强") }
+                                        MotionTextButton(onClick = { onPauseEnhancement(enhanced) }, enabled = enabled) {
+                                            Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("暂停增强")
+                                        }
                                     }
+                                    EnhancementTaskPhase.PAUSED, EnhancementTaskPhase.FAILED, EnhancementTaskPhase.CANCELLED -> {
+                                        onEnhance?.let { start -> MotionTextButton(onClick = { start(shown, enhanced) },
+                                            enabled = enabled && shown.status == DownloadStatus.COMPLETED) {
+                                            Text("按当前设置重建", style = MaterialTheme.typography.labelMedium)
+                                        } }
+                                        if (enhanced.phase != EnhancementTaskPhase.CANCELLED)
+                                            MotionTextButton(onClick = { onCancelEnhancement(enhanced) }, enabled = enabled) { Text("取消增强") }
+                                        MotionTextButton(onClick = { onResumeEnhancement(enhanced) }, enabled = enabled) {
+                                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("继续增强")
+                                        }
+                                    }
+                                    EnhancementTaskPhase.COMPLETED -> Unit
                                 }
-                                EnhancementTaskPhase.COMPLETED -> Unit
                             }
                         }
                     }
@@ -253,22 +263,24 @@ internal fun DownloadTaskDetails(
                     DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))
                 }
             } else facts(Modifier.weight(1f, fill = false))
-            if (pausable || retryable) FlowRow(Modifier.fillMaxWidth().motionInputGate(enabled),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                if (pausable) MotionTextButton(onClick = { onPause(shown) }, enabled = enabled && !refreshing) {
-                    Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
-                    Text("暂停")
-                }
-                if (retryable) {
-                    MotionTextButton(onClick = { onRetryUsingLatestRoute(shown) }, enabled = enabled && !refreshing) {
-                        Text("使用当前设置重试", style = MaterialTheme.typography.labelMedium)
+            if (pausable || retryable) key(shown.progress.generation) {
+                FlowRow(Modifier.fillMaxWidth().motionInputGate(enabled),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (pausable) MotionTextButton(onClick = { onPause(shown) }, enabled = enabled && !refreshing) {
+                        Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
+                        Text("暂停")
                     }
-                    MotionButton(onClick = { onRetry(shown) }, enabled = enabled && !refreshing) {
-                        if (refreshing) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
-                        else Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (refreshing) "正在准备" else "原线路重试")
+                    if (retryable) {
+                        MotionTextButton(onClick = { onRetryUsingLatestRoute(shown) }, enabled = enabled && !refreshing) {
+                            Text("使用当前设置重试", style = MaterialTheme.typography.labelMedium)
+                        }
+                        MotionButton(onClick = { onRetry(shown) }, enabled = enabled && !refreshing) {
+                            if (refreshing) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
+                            else Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (refreshing) "正在准备" else "原线路重试")
+                        }
                     }
                 }
             }
@@ -278,7 +290,9 @@ internal fun DownloadTaskDetails(
         properties = DialogProperties(usePlatformDefaultWidth = false), maximumWidth = 520.dp) {
         Box(Modifier.padding(horizontal = 12.dp)) {
             LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-                role = GlassSurfaceRole.PANEL, elevation = 0.dp) { content() }
+                role = GlassSurfaceRole.PANEL, elevation = 0.dp) {
+                key(shown.id, shown.manga.id, shown.chapter.id, shown.createdAt) { content() }
+            }
         }
     }
 }

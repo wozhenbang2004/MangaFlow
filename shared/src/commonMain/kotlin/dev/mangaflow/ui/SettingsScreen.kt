@@ -102,7 +102,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import dev.mangaflow.ui.motion.MotionButton as Button
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedTextField
@@ -117,6 +116,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
@@ -201,6 +201,7 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
+import dev.mangaflow.update.UpdateState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -253,7 +254,7 @@ fun SettingsScreen(
     val update by updateManager.state.collectAsStateWithLifecycle()
     var automatic by remember(updateManager) { mutableStateOf(updateManager.automatic) }
     var notifications by remember { mutableStateOf(notificationsEnabled(context)) }
-    var expandedNotes by remember(update.release?.versionCode) { mutableStateOf(false) }
+    var expandedNotes by remember(update.release?.versionCode, update.release?.sha256) { mutableStateOf(false) }
     val routeStore = remember(context) { DownloadRoutingStore.get(context) }
     val routes by routeStore.state.collectAsStateWithLifecycle()
     val experienceStore = remember(context) { ExperiencePolicyStore.get(context) }
@@ -697,21 +698,15 @@ fun SettingsScreen(
                             val timestamp = update.lastChecked.takeIf { it > 0 }?.let {
                                 formatInstantMillis(it, "yyyy-MM-dd HH:mm")
                             }
-                            val updateAction = when (update.phase) {
-                                UpdatePhase.CHECKING -> "检查中"
-                                UpdatePhase.VERIFYING -> "核对中"
-                                UpdatePhase.AVAILABLE -> if (update.downloaded > 0) "继续下载更新" else "下载更新"
-                                UpdatePhase.DOWNLOADING -> "暂停下载"
-                                UpdatePhase.READY -> if (platformKind == PlatformKind.IOS) "打开更新" else "安装更新"
-                                UpdatePhase.ERROR -> "重试检查更新"
-                                else -> "检查更新"
-                            }
+                            val phase = update.phase
+                            val release = update.release
+                            val updateVisible = screenActive && (selected == null || selected == 3)
                             Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                                 SettingsRowIcon(Icons.Outlined.SystemUpdate)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text("软件更新", style = MaterialTheme.typography.titleSmall, color = foreground)
-                                    val version = update.release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
+                                    val version = release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
                                         ?: "v${platformVersion(LocalContext.current)}"
                                     Text(listOfNotNull(version, checked).joinToString(" · "),
                                         style = MaterialTheme.typography.bodySmall, color = secondary,
@@ -722,53 +717,15 @@ fun SettingsScreen(
                                                 showPlatformMessage(context, "上次检查 $timestamp")
                                             }))
                                 }
-                                val updateEnabled = update.phase !in setOf(UpdatePhase.CHECKING, UpdatePhase.VERIFYING)
-                                val runUpdate: () -> Unit = {
-                                        when (update.phase) {
-                                            UpdatePhase.AVAILABLE -> updateManager.download()
-                                            UpdatePhase.DOWNLOADING -> updateManager.cancelDownload()
-                                            UpdatePhase.READY -> updateManager.install(context)
-                                            UpdatePhase.IDLE, UpdatePhase.CURRENT, UpdatePhase.ERROR -> updateManager.check()
-                                            else -> Unit
-                                        }
-                                }
-                                val updateGlyph: @Composable () -> Unit = {
-                                    MotionSwap(update.phase, Modifier.size(20.dp)) { phase ->
-                                        when (phase) {
-                                            UpdatePhase.CHECKING, UpdatePhase.VERIFYING ->
-                                                CircularProgressIndicator(Modifier.size(15.dp), color = secondary, strokeWidth = 1.5.dp)
-                                            UpdatePhase.AVAILABLE -> Icon(Icons.Outlined.ArrowDownward, null, Modifier.size(20.dp), tint = colors.primary)
-                                            UpdatePhase.DOWNLOADING -> Icon(Icons.Outlined.Pause, null, Modifier.size(20.dp), tint = foreground)
-                                            UpdatePhase.READY -> Icon(Icons.Outlined.SystemUpdate, null, Modifier.size(20.dp), tint = colors.primary)
-                                            UpdatePhase.CURRENT -> Icon(if (desktop) Icons.Outlined.CheckCircle else Icons.Outlined.Refresh,
-                                                null, Modifier.size(20.dp), tint = foreground)
-                                            else -> Icon(Icons.Outlined.Refresh, null, Modifier.size(20.dp), tint = foreground)
-                                        }
-                                    }
-                                }
-                                if (desktop) TextButton(onClick = runUpdate, enabled = updateEnabled,
-                                    shape = RoundedCornerShape(8.dp),
-                                    colors = ButtonDefaults.textButtonColors(containerColor = colors.secondaryContainer,
-                                        contentColor = colors.onSecondaryContainer),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
-                                    updateGlyph()
-                                    Text(updateAction, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge)
-                                } else MotionIconButton(onClick = runUpdate, enabled = updateEnabled,
-                                    modifier = Modifier.size(44.dp).semantics { contentDescription = updateAction }) { updateGlyph() }
+                                SettingsUpdateAction(updateManager, update, desktop, updateVisible)
                             }
-                            val status = when (update.phase) {
-                                UpdatePhase.IDLE -> null
-                                UpdatePhase.CURRENT -> update.message
-                                UpdatePhase.CHECKING, UpdatePhase.VERIFYING, UpdatePhase.DOWNLOADING -> null
-                                else -> update.message
-                            }
-                            if (!status.isNullOrBlank()) {
-                                Text(status, style = MaterialTheme.typography.bodySmall,
-                                    color = if (update.phase == UpdatePhase.ERROR) colors.error else secondary,
+                            if (update.message.isNotBlank() && (phase != UpdatePhase.IDLE || update.message != UpdateState().message)) {
+                                Text(update.message, style = MaterialTheme.typography.bodySmall,
+                                    color = if (phase == UpdatePhase.ERROR) colors.error else secondary,
                                     modifier = Modifier.padding(start = 32.dp, bottom = 2.dp)
-                                        .semantics { liveRegion = LiveRegionMode.Polite })
+                                        .semantics { if (updateVisible) liveRegion = LiveRegionMode.Polite })
                             }
-                            update.release?.let { release ->
+                            if (release != null) {
                                 if (release.notes.isNotBlank()) {
                                     SettingsDisclosure("更新说明", release.versionName, Icons.Outlined.Info,
                                         expandedNotes, { expandedNotes = !expandedNotes }, compact = true) {
@@ -777,22 +734,20 @@ fun SettingsScreen(
                                         }
                                     }
                                 }
-                                if (update.phase == UpdatePhase.AVAILABLE && release.bytes > 0 && update.downloaded == 0L) {
-                                    Text(settingsBytes(release.bytes), style = MaterialTheme.typography.bodySmall,
+                                if (phase == UpdatePhase.AVAILABLE) {
+                                    val plannedBytes = update.total.takeIf { it > 0L } ?: release.bytes
+                                    val sizeLabel = when {
+                                        update.downloaded > 0L -> "上次已接收 ${settingsBytes(update.downloaded)}"
+                                        plannedBytes > 0L -> "下载大小 ${settingsBytes(plannedBytes)}"
+                                        else -> null
+                                    }
+                                    if (sizeLabel != null) Text(sizeLabel, style = MaterialTheme.typography.bodySmall,
                                         color = secondary, modifier = Modifier.padding(start = 32.dp))
                                 }
                             }
-                            if (update.phase == UpdatePhase.DOWNLOADING) {
-                                Row(Modifier.fillMaxWidth().padding(start = 32.dp), verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    if (update.total > 0L) LinearProgressIndicator(progress = { update.progress },
-                                        modifier = Modifier.weight(1f).height(2.dp).clip(CircleShape),
-                                        color = colors.primary.copy(alpha = .8f), trackColor = colors.primary.copy(alpha = .10f))
-                                    else LinearProgressIndicator(modifier = Modifier.weight(1f).height(2.dp).clip(CircleShape),
-                                        color = colors.primary.copy(alpha = .8f), trackColor = colors.primary.copy(alpha = .10f))
-                                    Text(if (update.total > 0L) "${settingsBytes(update.downloaded)} / ${settingsBytes(update.total)}"
-                                        else "已下载 ${settingsBytes(update.downloaded)}",
-                                        style = MaterialTheme.typography.bodySmall, color = secondary)
+                            if (phase == UpdatePhase.DOWNLOADING) {
+                                CompositionLocalProvider(LocalMotionEnabled provides (LocalMotionEnabled.current && updateVisible)) {
+                                    SettingsUpdateTransfer(update, Modifier.fillMaxWidth().padding(start = 32.dp))
                                 }
                             }
                         }
@@ -1622,6 +1577,87 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
         val minimum = if (desktop) 396.dp else if (workspace) 300.dp else 260.dp
         row(maxWidth >= minimum * LocalDensity.current.fontScale.coerceAtLeast(1f))
     } else row(false)
+}
+
+@Composable
+private fun SettingsUpdateAction(manager: UpdateManager, update: UpdateState, desktop: Boolean, visible: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val label = when (update.phase) {
+        UpdatePhase.CHECKING -> "检查中"
+        UpdatePhase.VERIFYING -> "核对中"
+        UpdatePhase.AVAILABLE -> if (update.downloaded > 0L) "继续下载更新" else "下载更新"
+        UpdatePhase.DOWNLOADING -> "暂停下载"
+        UpdatePhase.READY -> if (platformKind == PlatformKind.IOS) "打开更新" else "安装更新"
+        UpdatePhase.ERROR -> "重试检查更新"
+        else -> "检查更新"
+    }
+    val action = remember(update.release, update.phase, label) { Triple(update.release, update.phase, label) }
+    CompositionLocalProvider(LocalMotionEnabled provides (LocalMotionEnabled.current && visible)) {
+        key(manager) {
+            // Cancel a held action when its package or purpose changes, including download → install.
+            MotionSwap(action, scaleContent = false) { shown ->
+                val (release, phase, actionLabel) = shown
+                val enabled = visible && shown == action && phase != UpdatePhase.CHECKING && phase != UpdatePhase.VERIFYING
+                val run: () -> Unit = click@{
+                    val current = manager.state.value
+                    if (!enabled || current.phase != phase || current.release != release) return@click
+                    when (phase) {
+                        UpdatePhase.AVAILABLE -> manager.download()
+                        UpdatePhase.DOWNLOADING -> manager.cancelDownload()
+                        UpdatePhase.READY -> manager.install(context)
+                        UpdatePhase.IDLE, UpdatePhase.CURRENT, UpdatePhase.ERROR -> manager.check()
+                        else -> Unit
+                    }
+                }
+                val glyph: @Composable () -> Unit = {
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        when (phase) {
+                            UpdatePhase.CHECKING, UpdatePhase.VERIFYING ->
+                                CircularProgressIndicator(Modifier.size(15.dp), color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
+                            UpdatePhase.AVAILABLE -> Icon(Icons.Outlined.ArrowDownward, null, tint = colors.primary)
+                            UpdatePhase.DOWNLOADING -> Icon(Icons.Outlined.Pause, null, tint = colors.onSurface)
+                            UpdatePhase.READY -> Icon(Icons.Outlined.SystemUpdate, null, tint = colors.primary)
+                            UpdatePhase.CURRENT -> Icon(if (desktop) Icons.Outlined.CheckCircle else Icons.Outlined.Refresh, null, tint = colors.onSurface)
+                            else -> Icon(Icons.Outlined.Refresh, null, tint = colors.onSurface)
+                        }
+                    }
+                }
+                if (desktop) TextButton(onClick = run, enabled = enabled, shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.textButtonColors(containerColor = colors.secondaryContainer,
+                        contentColor = colors.onSecondaryContainer),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                    glyph()
+                    Text(actionLabel, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge)
+                } else MotionIconButton(onClick = run, enabled = enabled, tooltip = actionLabel,
+                    modifier = Modifier.size(44.dp).semantics { contentDescription = actionLabel }) { glyph() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsUpdateTransfer(update: UpdateState, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val received = update.downloaded.coerceAtLeast(0L)
+    if (update.total <= 0L) {
+        Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CircularProgressIndicator(Modifier.size(15.dp).semantics { contentDescription = "更新包下载进度" },
+                color = colors.primary, strokeWidth = 1.5.dp)
+            Text("已下载 ${settingsBytes(received)} · 总大小未知",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        return
+    }
+    val percent = measuredTransferPercent(received, update.total)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(mangaNumberText("${settingsBytes(received)} / ${settingsBytes(update.total)} · $percent%"),
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        // The updater can switch from a delta to a full installer without leaving DOWNLOADING.
+        ManagementProgressTrack(update.progress, "更新包下载进度", colors.primary,
+            Modifier.fillMaxWidth().height(3.dp).semantics { stateDescription = "$percent%" },
+            interpolateSteps = false)
+    }
 }
 
 private fun settingsBytes(bytes: Long): String = when {

@@ -1,12 +1,13 @@
 package dev.mangaflow.novel
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
@@ -81,6 +82,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,6 +91,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,6 +113,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -122,6 +126,8 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -141,7 +147,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Constraints
+import coil3.decode.DataSource
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import coil3.Image as CoilImage
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
@@ -175,6 +183,7 @@ import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
@@ -190,7 +199,9 @@ import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.platform.softwareBitmap
 import dev.mangaflow.ui.useQuietLandscapeHeader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,6 +306,7 @@ private fun NovelDestinationRail(selected: NovelTab, onTab: (NovelTab) -> Unit) 
     val tabs = NovelTab.entries
     val colors = MaterialTheme.colorScheme
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val motion = LocalMotionEnabled.current
     val labelSize = 11.sp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val density = LocalDensity.current
@@ -303,10 +315,12 @@ private fun NovelDestinationRail(selected: NovelTab, onTab: (NovelTab) -> Unit) 
         val railWidth = slot * tabs.size
         val height = maxOf(48.dp, with(density) { 14.sp.toDp() } + 32.dp)
         val scroll = rememberScrollState()
-        if (available < railWidth) LaunchedEffect(selected, available, slot) {
+        if (available < railWidth) LaunchedEffect(selected, available, slot, motion) {
             val start = with(density) { (slot * selected.ordinal).roundToPx() }
             val end = with(density) { (slot * (selected.ordinal + 1) - available).roundToPx() }
-            scroll.scrollTo(scroll.value.coerceIn(end.coerceAtMost(start).coerceAtLeast(0), start))
+            val destination = scroll.value.coerceIn(end.coerceAtMost(start).coerceAtLeast(0), start)
+            if (motion) scroll.animateScrollTo(destination, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+            else scroll.scrollTo(destination)
         }
         val rail = if (available < railWidth) Modifier.fillMaxWidth().horizontalScroll(scroll).width(railWidth)
             else Modifier.width(railWidth)
@@ -381,6 +395,7 @@ internal fun NovelBrowsePane(
         sourceOptions.none { it.available && it.id in selectedSources }
     val desktop = platformKind == PlatformKind.DESKTOP
     val input = LocalInputModeManager.current
+    val keyboardMode = LocalDesktopKeyboardFocus.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val window = LocalMangaWindow.current
@@ -525,7 +540,7 @@ internal fun NovelBrowsePane(
                                 onFeaturedFocusHandled = { featuredFocusRequest = null },
                                 onOpenFeatured = { selection, group ->
                                     featuredFocusRequest = null
-                                    openGroup(group, selection.takeIf { input.inputMode == InputMode.Keyboard })
+                                    openGroup(group, selection.takeIf { input.inputMode == InputMode.Keyboard && keyboardMode?.value != false })
                                 },
                                 focusRequest = resultFocusRequest.takeIf { chromeReady && it != handledResultFocus } ?: 0,
                                 onFocusHandled = { handledResultFocus = it })
@@ -899,6 +914,9 @@ private fun NovelLandscapeBrowse(
     } == true
     val feedback = rememberFeelFeedback()
     val input = LocalInputModeManager.current
+    val keyboardMode = LocalDesktopKeyboardFocus.current
+    val motion = LocalMotionEnabled.current
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
@@ -906,8 +924,32 @@ private fun NovelLandscapeBrowse(
     val catalogueState = rememberLazyGridState()
     val grid = if (coverGallery) coverState else catalogueState
     val scope = rememberCoroutineScope()
-    val focusTargets = remember(grid) { mutableMapOf<String, FocusRequester>() }
+    var scrollJob by remember(grid) { mutableStateOf<Job?>(null) }
+    var requestedPage by remember(grid) { mutableIntStateOf(0) }
+    DisposableEffect(grid) { onDispose { scrollJob?.cancel() } }
+    fun page(direction: Int) {
+        val count = grid.layoutInfo.totalItemsCount
+        if (count == 0) return
+        val step = (grid.layoutInfo.visibleItemsInfo.size - 1).coerceAtLeast(1)
+        val start = if (scrollJob?.isActive == true) requestedPage else grid.firstVisibleItemIndex
+        requestedPage = (start + direction * step).coerceIn(0, count - 1)
+        val target = requestedPage
+        scrollJob?.cancel()
+        scrollJob = scope.launch { if (motion) grid.animateScrollToItem(target) else grid.scrollToItem(target) }
+    }
+    LaunchedEffect(grid, motion) {
+        if (!motion && scrollJob?.isActive == true) {
+            scrollJob?.cancel()
+            val last = grid.layoutInfo.totalItemsCount - 1
+            if (last >= 0) grid.scrollToItem(requestedPage.coerceIn(0, last))
+        }
+    }
+    val catalogueFraction = animateFloatAsState(if (coverGallery) 0f else 1f,
+        if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+        label = "novel-catalogue-placement")
+    val focusTargets = remember(grid) { mutableStateMapOf<String, FocusRequester>() }
     fun choose(key: String) {
+        if (manualKey == key) return
         manualKey = key
         if (key != selectedKey) feedback.perform(FeelEvent.Selection)
     }
@@ -923,11 +965,16 @@ private fun NovelLandscapeBrowse(
             if (keyToReveal == manualKey && viewport.none { it.index == index }) grid.scrollToItem(index)
         }
     }
-    LaunchedEffect(focusRequest) {
-        if (focusRequest <= 0) return@LaunchedEffect
-        withFrameNanos {}
-        val key = grid.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { it.key as? String }
-        key?.let(focusTargets::get)?.let { runCatching { it.requestFocus() } }
+    val window = LocalWindowInfo.current
+    LaunchedEffect(focusRequest, grid, groups.isEmpty(), window.isWindowFocused) {
+        if (focusRequest <= 0 || groups.isEmpty() || !window.isWindowFocused) return@LaunchedEffect
+        val target = snapshotFlow {
+            val visible = grid.layoutInfo.visibleItemsInfo
+            val selectedVisible = visible.firstOrNull { it.key == selectedKey }?.key as? String
+            selectedVisible?.let(focusTargets::get)
+                ?: visible.firstNotNullOfOrNull { (it.key as? String)?.let(focusTargets::get) }
+        }.filterNotNull().first()
+        if (keyboardMode?.value != false && window.isWindowFocused) runCatching { target.requestFocus() }
         onFocusHandled(focusRequest)
     }
     LaunchedEffect(featuredFocusRequest, restoringSelected, state.pending) {
@@ -935,6 +982,14 @@ private fun NovelLandscapeBrowse(
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val side = if (compact) 12.dp else 22.dp
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val selectorArrival = Modifier.graphicsLayer {
+            val remaining = if (coverGallery) catalogueFraction.value else 1f - catalogueFraction.value
+            alpha = if (contrast) 1f else 1f - .24f * remaining
+            translationY = if (coverGallery) 8.dp.toPx() * remaining else 0f
+            translationX = if (coverGallery) 0f else 12.dp.toPx() * remaining *
+                (if (rtl) -1f else 1f)
+        }
         val controlInsets = if (coverGallery) Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) else Modifier
         val catalogueWidth = novelCatalogueWidth(maxWidth)
@@ -962,13 +1017,20 @@ private fun NovelLandscapeBrowse(
                     onDispose { if (focusTargets[key] === target) focusTargets.remove(key) }
                 }
                 val choice = Modifier.focusRequester(target)
-                    .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard) choose(key) }
+                    .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard && keyboardMode?.value != false) choose(key) }
                     .selectable(chosen, interactionSource = interaction, indication = null, role = Role.Tab,
                         onClick = { choose(key) })
                     .motionPress(interaction)
+                val emphasis = animateFloatAsState(if (chosen) 1f else 0f,
+                    if (motion && !contrast) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+                    label = "novel-cover-selection")
                 if (coverGallery) {
-                    val shape = RoundedCornerShape(7.dp)
-                    val frame = if (chosen) Modifier.border(2.dp, colors.onSurface, shape) else Modifier
+                    val frame = Modifier.graphicsLayer {
+                        if (motion && !contrast) {
+                            scaleX = .93f + .07f * emphasis.value
+                            scaleY = scaleX
+                        }
+                    }.border(2.dp, colors.onSurface.copy(alpha = emphasis.value), RoundedCornerShape(7.dp))
                     Box(Modifier.width(thumbWidth).fillMaxHeight().then(choice)
                         .semantics { contentDescription = work.title }.then(frame).padding(3.dp),
                         contentAlignment = Alignment.Center) {
@@ -978,8 +1040,10 @@ private fun NovelLandscapeBrowse(
                             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                     }
                 } else {
-                    Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 54.dp else 66.dp).then(choice)
-                        .background(if (chosen) colors.onSurface.copy(alpha = .11f) else Color.Transparent,
+                    val outline = if (contrast && chosen) Modifier.border(2.dp, colors.onSurface,
+                        RoundedCornerShape(8.dp)) else Modifier
+                    Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 54.dp else 66.dp).then(choice).then(outline)
+                        .background(colors.onSurface.copy(alpha = .13f * emphasis.value),
                             RoundedCornerShape(8.dp)).padding(horizontal = 6.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         NovelCompactBookCard(group, names, includeChapter = true, compactRail = compact)
@@ -998,28 +1062,24 @@ private fun NovelLandscapeBrowse(
         } else if (coverGallery) {
             preview(Modifier.fillMaxSize(), railHeight + side)
             Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().then(controlInsets).padding(start = side, end = side, bottom = side / 2)
-                .height(railHeight).semantics { paneTitle = "作品封面" }, verticalAlignment = Alignment.CenterVertically) {
-                if (desktop && grid.canScrollBackward) MotionIconButton(onClick = {
-                    val step = grid.layoutInfo.visibleItemsInfo.size.coerceAtLeast(2) - 1
-                    scope.launch { grid.scrollToItem((grid.firstVisibleItemIndex - step).coerceAtLeast(0)) }
-                }, modifier = Modifier.size(44.dp), tooltip = "向前浏览封面") {
+                .height(railHeight).then(selectorArrival).semantics { paneTitle = "作品封面" }, verticalAlignment = Alignment.CenterVertically) {
+                val arrows = desktop && (grid.canScrollBackward || grid.canScrollForward)
+                if (arrows) MotionIconButton(onClick = { page(-1) }, enabled = grid.canScrollBackward,
+                    modifier = Modifier.size(44.dp), tooltip = "向前浏览封面") {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "向前浏览封面", Modifier.size(22.dp))
                 }
                 LazyHorizontalGrid(GridCells.Fixed(1), state = grid,
                     modifier = Modifier.weight(1f).fillMaxHeight().focusGroup().selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp),
                     content = contents)
-                if (desktop && grid.canScrollForward) MotionIconButton(onClick = {
-                    val last = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: grid.firstVisibleItemIndex
-                    val next = maxOf(grid.firstVisibleItemIndex + 1, last - 1)
-                    scope.launch { grid.scrollToItem(next.coerceAtMost(grid.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
-                }, modifier = Modifier.size(44.dp), tooltip = "向后浏览封面") {
+                if (arrows) MotionIconButton(onClick = { page(1) }, enabled = grid.canScrollForward,
+                    modifier = Modifier.size(44.dp), tooltip = "向后浏览封面") {
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, "向后浏览封面", Modifier.size(22.dp))
                 }
             }
         } else Row(Modifier.fillMaxSize()) {
             preview(Modifier.weight(1f).fillMaxHeight(), 0.dp)
-            Box(Modifier.width(catalogueWidth).fillMaxHeight().semantics { paneTitle = "作品目录" }) {
+            Box(Modifier.width(catalogueWidth).fillMaxHeight().then(selectorArrival).semantics { paneTitle = "作品目录" }) {
                 LazyVerticalGrid(GridCells.Fixed(columns), state = grid,
                     modifier = Modifier.fillMaxSize().focusGroup().selectableGroup(),
                     contentPadding = PaddingValues(end = 8.dp, bottom = 8.dp),
@@ -1075,11 +1135,23 @@ private fun NovelStageCaption(
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
+    val keyboardMode = LocalDesktopKeyboardFocus.current
+    val motion = LocalMotionEnabled.current && !LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val arrival = remember(book.key, motion) { Animatable(if (motion) .85f else 1f) }
+    LaunchedEffect(arrival) {
+        if (motion) arrival.animateTo(1f, tween(MangaMotion.StateSwapEnter, easing = MangaMotion.EnterEasing))
+    }
+    val inkArrival = Modifier.graphicsLayer {
+        alpha = arrival.value
+        translationY = 14.dp.toPx() * (1f - arrival.value)
+    }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(restoreFocus) {
-        if (restoreFocus) {
+    val window = LocalWindowInfo.current
+    LaunchedEffect(restoreFocus, window.isWindowFocused) {
+        if (restoreFocus && window.isWindowFocused) {
             withFrameNanos {}
-            if (input.inputMode == InputMode.Keyboard) runCatching { focus.requestFocus() }
+            if (input.inputMode == InputMode.Keyboard && keyboardMode?.value != false && window.isWindowFocused)
+                runCatching { focus.requestFocus() }
             onFocusHandled()
         }
     }
@@ -1092,38 +1164,40 @@ private fun NovelStageCaption(
         val scale = density.fontScale.coerceAtLeast(1f)
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (novelCoverUrl(book) == null) .9f else .55f)
             .padding(start = pad, end = 4.dp, bottom = minOf(pad, height * .08f))
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(key(book.key) { rememberScrollState() }),
             verticalArrangement = Arrangement.spacedBy(if (compactCopy) 5.dp else 10.dp)) {
-            Text(book.title, Modifier.semantics { heading() }, color = colors.onSurface,
+            Text(book.title, inkArrival.semantics { heading() }, color = colors.onSurface,
                 style = browseTitleStyle(titleFont, (titleFont.value * 1.18f).sp),
                 maxLines = if (height >= 142.dp * scale) 2 else 1, overflow = TextOverflow.Ellipsis)
             if (height >= 110.dp * scale) {
                 val trail = progressLabel ?: listOf(book.author, sourceName).filter(String::isNotBlank).joinToString(" · ")
-                if (trail.isNotBlank()) Text(trail, color = colors.onSurfaceVariant,
+                if (trail.isNotBlank()) Text(trail, inkArrival, color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (!compactCopy && height >= 300.dp * scale && book.summary.isNotBlank()) {
-                Text(book.summary, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                Text(book.summary, inkArrival, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            val interaction = remember { MutableInteractionSource() }
-            val ink = NovelSceneGround
-            val shape = RoundedCornerShape(if (compactCopy) 18.dp else 22.dp)
-            Box {
-                val surface = Modifier.matchParentSize().padding(vertical = if (compactCopy && scale <= 1.35f) 6.dp else 0.dp)
-                if (!opaque) LiquidGlassSurface(backdrop, surface, cornerRadius = if (compactCopy) 18.dp else 22.dp,
-                    role = GlassSurfaceRole.ARTWORK, elevation = 0.dp, interactionSource = interaction,
-                    surfaceColor = NovelSceneInk, contentColor = ink, preferSource = true) {}
-                else Box(surface.background(NovelSceneInk, shape))
-                MaterialTheme(colorScheme = colors.copy(onSurface = ink)) {
-                    MotionButton(onClick = onOpen, modifier = Modifier.heightIn(min = 48.dp).focusRequester(focus),
-                        shape = shape, interactionSource = interaction,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = ink),
-                        contentPadding = PaddingValues(
-                            horizontal = if (width < 320.dp) 9.dp else if (compactCopy) 14.dp else 19.dp,
-                            vertical = 8.dp,
-                        )) {
-                        Text(actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            key(book.key) {
+                val interaction = remember { MutableInteractionSource() }
+                val ink = NovelSceneGround
+                val shape = RoundedCornerShape(if (compactCopy) 18.dp else 22.dp)
+                Box {
+                    val surface = Modifier.matchParentSize().padding(vertical = if (compactCopy && scale <= 1.35f) 6.dp else 0.dp)
+                    if (!opaque) LiquidGlassSurface(backdrop, surface, cornerRadius = if (compactCopy) 18.dp else 22.dp,
+                        role = GlassSurfaceRole.ARTWORK, elevation = 0.dp, interactionSource = interaction,
+                        surfaceColor = NovelSceneInk, contentColor = ink, preferSource = true) {}
+                    else Box(surface.background(NovelSceneInk, shape))
+                    MaterialTheme(colorScheme = colors.copy(onSurface = ink)) {
+                        MotionButton(onClick = onOpen, modifier = Modifier.heightIn(min = 48.dp).focusRequester(focus),
+                            shape = shape, interactionSource = interaction,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = ink),
+                            contentPadding = PaddingValues(
+                                horizontal = if (width < 320.dp) 9.dp else if (compactCopy) 14.dp else 19.dp,
+                                vertical = 8.dp,
+                            )) {
+                            Text(actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -1160,19 +1234,33 @@ private fun NovelFeaturedScene(
     modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val cover = rememberNovelCoverRequest(book)
-    val request = remember(cover, decodeWidth, decodeHeight) {
-        cover?.newBuilder()?.size(decodeWidth, decodeHeight)?.softwareBitmap()?.crossfade(0)?.build()
-    }
+    val cover = rememberNovelCoverRequest(book, animate = false)
     val paletteKey = remember(book.sourceId, book.id, book.cover) { novelArtworkPaletteKey(book) }
-    val (painter, ready) = key(paletteKey, request) {
-        var decoded by remember { mutableStateOf<CoilImage?>(null) }
-        val rendered = request?.let {
-            rememberAsyncImagePainter(it, contentScale = ContentScale.Fit,
-                onSuccess = { result -> decoded = result.result.image }, onError = { decoded = null })
-        }
-        rendered to decoded
+    val request = remember(cover, paletteKey, decodeWidth, decodeHeight) {
+        cover?.newBuilder()?.size(decodeWidth, decodeHeight)?.softwareBitmap()
+            ?.memoryCacheKey("$paletteKey:stage")?.placeholderMemoryCacheKey("$paletteKey:cover")?.crossfade(0)?.build()
     }
+    var delivered by remember(paletteKey) { mutableStateOf<Painter?>(null) }
+    var preview by remember(paletteKey) { mutableStateOf<Painter?>(null) }
+    var ready by remember(paletteKey) { mutableStateOf<CoilImage?>(null) }
+    var immediate by remember(paletteKey) { mutableStateOf(false) }
+    val latestRequest by rememberUpdatedState(request)
+    val loadingPainter = key(request) {
+        request?.let {
+            val loader = rememberAsyncImagePainter(it, contentScale = ContentScale.Fit, onSuccess = { success ->
+                if (latestRequest === it) {
+                    if (delivered == null) immediate = preview != null || success.result.dataSource == DataSource.MEMORY_CACHE
+                    delivered = success.painter
+                    ready = success.result.image
+                    preview = null
+                }
+            })
+            val state by loader.state.collectAsState()
+            (state as? AsyncImagePainter.State.Loading)?.painter
+        }
+    }
+    if (loadingPainter != null && delivered == null) SideEffect { preview = loadingPainter }
+    val painter = delivered ?: loadingPainter ?: preview
     var pigment by remember(paletteKey) { mutableStateOf(FeaturedCoverColors.get(paletteKey)) }
     LaunchedEffect(paletteKey, ready, opaque) {
         val pixels = ready ?: return@LaunchedEffect
@@ -1185,10 +1273,10 @@ private fun NovelFeaturedScene(
     val dimensions = painter?.intrinsicSize
     val ratio = if (dimensions != null && dimensions.isSpecified && dimensions.width > 0f && dimensions.height > 0f &&
         dimensions.width.isFinite() && dimensions.height.isFinite()) dimensions.width / dimensions.height else 0f
-    val image = painter?.takeIf { ready != null && ratio > 0f }
+    val image = painter?.takeIf { ratio > 0f }
     val artworkOpacity by key(paletteKey) {
         animateFloatAsState(if (image != null) 1f else 0f,
-            if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+            if (motion && delivered != null && !immediate) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
             label = "novel-preview-artwork")
     }
     Box(modifier.drawWithCache {
@@ -1299,11 +1387,12 @@ internal fun NovelCover(
 }
 
 @Composable
-private fun rememberNovelCoverRequest(book: NovelBook): ImageRequest? {
+private fun rememberNovelCoverRequest(book: NovelBook, animate: Boolean = LocalMotionEnabled.current): ImageRequest? {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
-    return remember(context, book.sourceId, url) {
-        url?.let { ImageRequest.Builder(imagePlatformContext(context)).data(it).sourceNetwork(novelRouteId(book.sourceId)).build() }
+    return remember(context, book.key, url, animate) {
+        url?.let { ImageRequest.Builder(imagePlatformContext(context)).data(it).sourceNetwork(novelRouteId(book.sourceId))
+            .memoryCacheKey(novelArtworkPaletteKey(book) + ":cover").crossfade(if (animate) MangaMotion.Quick else 0).build() }
     }
 }
 

@@ -499,11 +499,13 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
         else -> "继续"
     }
     val label = if (targets.size > 1) "$verb ${targets.size} 话" else "$verb ${targets.first().chapter.title}"
-    MotionIconButton(onClick = { if (pausable.isNotEmpty()) onPause(targets) else onRetry(targets) },
-        modifier = Modifier.size(buttonSize), enabled = active, tooltip = label) {
-        if (state == CompactDownloadState.WAITING) Icon(Icons.Outlined.Pause, label, Modifier.size(20.dp), tint = colors.primary)
-        else CompactDownloadIcon(state, downloadKnownProgress(entries), contentDescription = label,
-            tint = if (state == CompactDownloadState.ERROR) colors.error else colors.primary)
+    key(verb, targets.map { Triple(it.id, it.createdAt, it.progress.generation) }) {
+        MotionIconButton(onClick = { if (pausable.isNotEmpty()) onPause(targets) else onRetry(targets) },
+            modifier = Modifier.size(buttonSize), enabled = active, tooltip = label) {
+            if (state == CompactDownloadState.WAITING) Icon(Icons.Outlined.Pause, label, Modifier.size(20.dp), tint = colors.primary)
+            else CompactDownloadIcon(state, downloadKnownProgress(entries), contentDescription = label,
+                tint = if (state == CompactDownloadState.ERROR) colors.error else colors.primary)
+        }
     }
 }
 
@@ -511,13 +513,15 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
 internal fun DownloadProgressLine(entries: List<DownloadEntry>) {
     val knownProgress = downloadCurrentPageFraction(entries) ?: return
     val observed = downloadObservedEntry(entries) ?: return
-    key(observed.id, observed.createdAt, observed.progress.pageIndex, observed.progress.generation,
-        observed.progress.transferId, observed.progress.expectedBytes) {
+    val page = observed.progress
+    val total = page.expectedBytes ?: return
+    val percent = measuredTransferPercent(page.receivedBytes, total)
+    key(observed.id, observed.createdAt, page.pageIndex, page.generation, page.transferId, total) {
         Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             ManagementProgressTrack(knownProgress, "当前图片接收进度", mangaStatusColors().activity,
-                Modifier.weight(1f).height(3.dp), interpolateSteps = false)
-            Text(mangaNumberText("当前页 ${(knownProgress * 100).toInt()}%"), Modifier.clearAndSetSemantics {},
+                Modifier.weight(1f).height(3.dp).semantics { stateDescription = "$percent%" }, interpolateSteps = false)
+            Text(mangaNumberText("当前页 $percent%"), Modifier.clearAndSetSemantics {},
                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
     }

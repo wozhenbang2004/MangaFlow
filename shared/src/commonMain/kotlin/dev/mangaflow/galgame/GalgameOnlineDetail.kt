@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
@@ -24,7 +25,6 @@ import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -52,6 +52,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.ManagementProgressTrack
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -100,6 +101,7 @@ internal fun GalOnlinePanel(
     onEdit: (GalGame) -> Unit,
     onSave: (GalOnlineGame) -> Unit,
     onArtwork: (GalOnlineGame, GalWorkImage) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalMangaContext.current
     var tabName by rememberSaveable(initial.stageId) { mutableStateOf(initialTab.name) }
@@ -173,29 +175,31 @@ internal fun GalOnlinePanel(
             }
         },
     ) {
-        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, acceptsDetailInput, detailLoading, state,
+        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, acceptsDetailInput, detailLoading, state, modifier,
             actions = {
                 val compact = LocalGalCompactDetail.current
                 val glyph = if (compact) 17.dp else 24.dp
                 Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    MotionButton(onClick = {
-                        when (primaryAction) {
-                            GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
-                            GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
-                            GalWorkAction.EDITIONS -> tabName = GalDetailTab.EDITIONS.name
-                            GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
-                                onDownload(game, file)
-                                tabName = GalDetailTab.EDITIONS.name
+                    key(game.stageId, primaryAction, primary?.id, singleFile?.key) {
+                        MotionButton(onClick = {
+                            when (primaryAction) {
+                                GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
+                                GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
+                                GalWorkAction.EDITIONS -> tabName = GalDetailTab.EDITIONS.name
+                                GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
+                                    onDownload(game, file)
+                                    tabName = GalDetailTab.EDITIONS.name
+                                }
                             }
+                        }, enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
+                            contentPadding = if (compact) PaddingValues(horizontal = 11.dp, vertical = 5.dp)
+                                else ButtonDefaults.ContentPadding) {
+                            Icon(primaryAction.icon, null, modifier = Modifier.size(if (compact) 15.dp else 18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                         }
-                    }, enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
-                        contentPadding = if (compact) PaddingValues(horizontal = 11.dp, vertical = 5.dp)
-                            else ButtonDefaults.ContentPadding) {
-                        Icon(primaryAction.icon, null, modifier = Modifier.size(if (compact) 15.dp else 18.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                     }
                     if (primaryAction != GalWorkAction.SOURCE && primaryAction != GalWorkAction.WEB) {
                         val label = if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页"
@@ -617,15 +621,15 @@ private fun GalFileActions(
         GalDownloadPhase.WAITING, GalDownloadPhase.TRANSFERRING -> {
             val current = requireNotNull(state)
             val total = current.total?.takeIf { it > 0 }
-            if (total != null) LinearProgressIndicator(progress = { (current.received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth())
-            else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (total != null) ManagementProgressTrack((current.received.toDouble() / total).toFloat(),
+                "$label · 下载进度", MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(3.dp))
+            else GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
             val status = if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${amount(current.received)}" +
                 (total?.let { " / ${amount(it)}" } ?: "")
             GalTransferRow(status, "取消下载", onCancel)
         }
         GalDownloadPhase.PREPARING -> {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            GalBusyLine(Modifier.fillMaxWidth().height(3.dp))
             GalTransferRow("正在解压并入库 · ${amount(requireNotNull(state).received)}", "取消解压", onCancel)
         }
         GalDownloadPhase.READY -> state?.file?.let { file ->

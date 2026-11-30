@@ -193,7 +193,9 @@ internal fun GalgameWorkspace(
     var libraryFilter by remember { mutableStateOf(GalLibraryFilter()) }
     var detailHistory by remember { mutableStateOf<List<GalDetailVisit>>(emptyList()) }
     var nextDetailSerial by remember { mutableStateOf(0) }
-    val selectedOnlineDetail = detailHistory.lastOrNull()?.game
+    val visit = detailHistory.lastOrNull()
+    val selectedOnlineDetail = visit?.game
+    val routeArrival = galPaneArrival(visit?.serial, detailHistory.size, 14.dp, active)
     val detailUiState = rememberSaveableStateHolder()
     fun discardDetails(from: Int) {
         detailHistory.drop(from).forEach { detailUiState.removeState("detail:${it.serial}") }
@@ -551,7 +553,7 @@ internal fun GalgameWorkspace(
                 val existing = known.firstOrNull { it.favorite } ?: known.firstOrNull()
                 if (online != null && existing == null) library.addOnline(online, favorite = true)
                 else library.toggleFavorite(existing?.id ?: game.id)
-            } } }, modifier = Modifier.fillMaxSize(),
+            } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !discover && !library.loaded,
             primaryLabel = { game ->
                 if (discover) "查看详情" else when {
@@ -580,7 +582,7 @@ internal fun GalgameWorkspace(
             },
             onRetryEmpty = if (discover && allDiscoverSourcesFailed) ({ retryDiscover() }) else null)
 
-        detailHistory.lastOrNull()?.let { visit ->
+        visit?.let { visit ->
             val online = visit.game
             val catalogOrigins = groups.firstOrNull { group -> group.origins.any { it.stageId == online.stageId } }?.origins.orEmpty()
             detailUiState.SaveableStateProvider("detail:${visit.serial}") {
@@ -588,7 +590,7 @@ internal fun GalgameWorkspace(
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
                         active = active && editor == null && launchIssue == null && website == null && !working,
-                        state = tabUiState, visitState = visit.state,
+                        state = tabUiState, visitState = visit.state, modifier = routeArrival,
                         onDismiss = { discardDetails(detailHistory.lastIndex.coerceAtLeast(0)) }, onOpen = ::openSourcePage,
                         onRelatedWork = ::openRelatedDetail,
                         onDownload = { owner, item -> library.downloads.startGame(item, owner) { registerArchive(owner, it) } },

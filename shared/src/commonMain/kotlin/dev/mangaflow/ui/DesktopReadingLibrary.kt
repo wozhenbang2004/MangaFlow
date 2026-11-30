@@ -31,13 +31,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Brush
@@ -45,6 +49,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -54,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
@@ -64,11 +71,14 @@ import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberFeelFeedback
 import kotlin.math.abs
 
 /** A horizontal recent-work picker changes the preview; only the main action resumes a chapter. */
@@ -86,6 +96,46 @@ internal fun LandscapeResumeShelf(
 ) {
     val colors = MaterialTheme.colorScheme
     val selectedKey = progress.historyBookKey()
+    val motion = LocalMotionEnabled.current
+    val feedback = rememberFeelFeedback()
+    val inputMode = LocalInputModeManager.current
+    val keyboardFocus = LocalDesktopKeyboardFocus.current
+    val readFocus = remember { FocusRequester() }
+    val detailsFocus = remember { FocusRequester() }
+    val chaptersFocus = remember { FocusRequester() }
+    var returnControl by rememberSaveable(selectedKey) { mutableStateOf<String?>(null) }
+    fun rememberControl(control: String) {
+        returnControl = "$control:$selectedKey".takeIf { inputMode.inputMode == InputMode.Keyboard && keyboardFocus?.value != false }
+    }
+    LaunchedEffect(active, selectedKey) {
+        if (!active) return@LaunchedEffect
+        val restore = when (returnControl) {
+            "read:$selectedKey" -> readFocus
+            "detail:$selectedKey" -> detailsFocus
+            "chapters:$selectedKey" -> chaptersFocus
+            else -> return@LaunchedEffect
+        }
+        withFrameNanos { }
+        if (inputMode.inputMode == InputMode.Keyboard && keyboardFocus?.value != false) runCatching { restore.requestFocus() }
+        returnControl = null
+    }
+    val physicalDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
+    var previousKey by remember { mutableStateOf(selectedKey) }
+    val arrival = remember { Animatable(0f) }
+    LaunchedEffect(selectedKey, motion, active) {
+        val previousIndex = recent.indexOfFirst { it.historyBookKey() == previousKey }
+        val currentIndex = recent.indexOfFirst { it.historyBookKey() == selectedKey }
+        previousKey = selectedKey
+        if (motion && active && previousIndex >= 0 && currentIndex >= 0 && previousIndex != currentIndex) {
+            arrival.snapTo(currentIndex.compareTo(previousIndex).toFloat())
+            arrival.animateTo(0f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+        } else arrival.snapTo(0f)
+    }
+    val previewMotion = Modifier.graphicsLayer {
+        val offset = if (motion && active) arrival.value else 0f
+        translationX = offset * physicalDirection * 9.dp.toPx()
+        alpha = 1f - .13f * abs(offset)
+    }
     val material = lerp(colors.surface, colors.secondaryContainer, .34f)
     BoxWithConstraints(modifier.clip(RoundedCornerShape(14.dp))
         .background(Brush.verticalGradient(listOf(material, colors.surfaceContainerLow)))) {
@@ -98,35 +148,39 @@ internal fun LandscapeResumeShelf(
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val coverWidth = minOf(maxWidth * .84f, maxHeight * .70f)
                 if (coverWidth > 1.dp) key(selectedKey) {
-                    MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f)
+                    MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f).then(previewMotion)
                         .mangaCoverCard(if (short) 5.dp else 10.dp, shadowRadius = if (short) 3.dp else 7.dp),
                         decodeSize = density.coverDecodeSize(coverWidth, .70f), scale = ContentScale.Fit)
                 }
             }
             // The text can scroll independently with large system fonts. The
             // action row and recent picker keep their own hit targets.
-            Column(Modifier.fillMaxWidth().heightIn(max = if (short) 64.dp else 135.dp)
-                .verticalScroll(rememberScrollState()).padding(top = if (short) 3.dp else 9.dp)) {
+            Column(Modifier.fillMaxWidth().heightIn(max = if (short) 64.dp else 135.dp).then(previewMotion)
+                .verticalScroll(key(selectedKey) { rememberScrollState() }).padding(top = if (short) 3.dp else 9.dp)) {
                 Text(progress.manga.title, Modifier.semantics { heading() },
                     style = if (short) browseTitleStyle(17.sp, 21.sp) else browseTitleStyle(24.sp, 30.sp),
                     color = colors.onSurface, maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
                 Text(mangaNumberText(recentReadingLocation(progress)), style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Row(Modifier.fillMaxWidth().padding(top = if (short) 1.dp else 5.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                MotionButton(onClick = { onContinue(progress) }, enabled = active,
-                    modifier = Modifier.weight(1f).widthIn(max = 208.dp),
-                    shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
-                    Text("继续阅读", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                MotionIconButton(onClick = { onDetails(progress.manga) }, enabled = active,
-                    modifier = Modifier.size(44.dp), tooltip = "详情与目录") {
-                    Icon(Icons.Outlined.ViewList, "详情与目录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-                }
-                MotionIconButton(onClick = { onHistory(progress.manga) }, enabled = active,
-                    modifier = Modifier.size(44.dp), tooltip = "章节记录") {
-                    Icon(Icons.Outlined.History, "章节记录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            // Cancelling an old press here is essential: a release over the same
+            // button must never open a book selected by another input meanwhile.
+            key(selectedKey) {
+                Row(Modifier.fillMaxWidth().padding(top = if (short) 1.dp else 5.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    MotionButton(onClick = { rememberControl("read"); onContinue(progress) }, enabled = active,
+                        modifier = Modifier.weight(1f).widthIn(max = 208.dp).focusRequester(readFocus),
+                        shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
+                        Text("继续阅读", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    MotionIconButton(onClick = { rememberControl("detail"); onDetails(progress.manga) }, enabled = active,
+                        modifier = Modifier.size(44.dp).focusRequester(detailsFocus), tooltip = "详情与目录") {
+                        Icon(Icons.Outlined.ViewList, "详情与目录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    }
+                    MotionIconButton(onClick = { rememberControl("chapters"); onHistory(progress.manga) }, enabled = active,
+                        modifier = Modifier.size(44.dp).focusRequester(chaptersFocus), tooltip = "章节记录") {
+                        Icon(Icons.Outlined.History, "章节记录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    }
                 }
             }
             if (recent.size > 1) LazyRow(Modifier.fillMaxWidth().selectableGroup()
@@ -137,8 +191,17 @@ internal fun LandscapeResumeShelf(
                     val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
                     val shape = RoundedCornerShape(7.dp)
                     Box(Modifier.size(44.dp, if (short) 44.dp else 53.dp)
+                        .onFocusChanged {
+                            if (it.isFocused && active && !chosen && inputMode.inputMode == InputMode.Keyboard &&
+                                keyboardFocus?.value != false) onSelect(record)
+                        }
                         .selectable(selected = chosen, enabled = active, role = Role.Tab,
-                            interactionSource = interaction, indication = null, onClick = { onSelect(record) })
+                            interactionSource = interaction, indication = null, onClick = {
+                                if (!chosen) {
+                                    feedback.perform(FeelEvent.Selection)
+                                    onSelect(record)
+                                }
+                            })
                         .motionPress(interaction, enabled = active, pressedScale = .96f)
                         .semantics { contentDescription = record.manga.title + "，" + recentReadingLocation(record) }
                         .then(if (chosen || focused) Modifier.border(if (focused || highContrast) 2.dp else 1.5.dp,

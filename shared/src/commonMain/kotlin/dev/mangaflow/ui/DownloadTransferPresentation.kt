@@ -75,9 +75,11 @@ internal fun downloadTransferPhaseLabel(entry: DownloadEntry, now: Long): String
 internal fun downloadTransferByteLabel(entry: DownloadEntry, now: Long): String {
     val observed = entry.progress
     val bytes = observed.receivedBytes.coerceAtLeast(0L)
-    if (bytes == 0L) return ""
+    val receiving = entry.status == DownloadStatus.RUNNING && observed.activePages > 0
+    if (bytes == 0L && !receiving) return ""
     val expected = observed.expectedBytes?.takeIf { it > 0L && observed.activePages == 1 }
     val received = if (expected != null) downloadBytes(bytes) + " / " + downloadBytes(expected)
+        else if (receiving && observed.activePages == 1) "已接收 " + downloadBytes(bytes) + " · 大小未知"
         else "已接收 " + downloadBytes(bytes)
     val speed = observed.bytesPerSecond?.takeIf { it > 0L && entry.status == DownloadStatus.RUNNING &&
         observed.phase == DownloadPhase.TRANSFERRING &&
@@ -85,11 +87,9 @@ internal fun downloadTransferByteLabel(entry: DownloadEntry, now: Long): String 
     return received + (speed?.let { " · " + downloadBytes(it) + "/s" } ?: "")
 }
 
-/** Only the exact current page length gives a byte percentage. Other pages remain saved counts. */
+/** Only one active page with a measured length can report a byte percentage. */
 internal fun downloadCurrentPageFraction(entries: List<DownloadEntry>): Float? {
-    val active = entries.filter { it.progress.activePages > 0 && it.status == DownloadStatus.RUNNING }
-    if (active.size != 1) return null
-    val observation = active.single().progress
-    val total = observation.expectedBytes?.takeIf { it > 0L && observation.activePages == 1 } ?: return null
-    return (observation.receivedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
+    val observed = entries.singleOrNull { it.status == DownloadStatus.RUNNING && it.progress.activePages > 0 }?.progress ?: return null
+    val total = observed.expectedBytes?.takeIf { it > 0L && observed.activePages == 1 } ?: return null
+    return (observed.receivedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
 }

@@ -350,7 +350,7 @@ internal fun AnimeFeaturedCarousel(
         val stripScroll = rememberScrollState()
         var stripViewport by remember { mutableIntStateOf(0) }
         val requestedIndex = requestedKey?.let(pageKeys::indexOf)?.takeIf { it >= 0 } ?: settledPage
-        LaunchedEffect(catalogueStage, requestedIndex, stripViewport, tileWidth, density, stripScroll.maxValue, visible, active) {
+        LaunchedEffect(catalogueStage, requestedIndex, stripViewport, tileWidth, density, stripScroll.maxValue, visible, active, motion) {
             if (!catalogueStage || !visible || !active || stripViewport <= 0) return@LaunchedEffect
             val tile = with(density) { tileWidth.roundToPx() }
             val start = requestedIndex * (tile + with(density) { 7.dp.roundToPx() })
@@ -359,7 +359,10 @@ internal fun AnimeFeaturedCarousel(
                 start + tile > stripScroll.value + stripViewport -> start + tile - stripViewport
                 else -> stripScroll.value
             }.coerceIn(0, stripScroll.maxValue)
-            if (target != stripScroll.value) stripScroll.scrollTo(target)
+            if (target != stripScroll.value) {
+                if (motion) stripScroll.animateScrollTo(target, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+                else stripScroll.scrollTo(target)
+            }
         }
         val controlsInset = if (compactLandscape) 14.dp else 24.dp
         val catalogueShowsLabel = maxWidth >= 720.dp * fontScale

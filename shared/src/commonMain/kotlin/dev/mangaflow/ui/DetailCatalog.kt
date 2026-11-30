@@ -134,6 +134,7 @@ import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwap
@@ -147,6 +148,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+
+/** Read again at activation and after deferred layout; desktop reports pointer-down before Compose clicks. */
+@Composable
+private fun rememberCatalogKeyboardInput(): () -> Boolean {
+    val desktopKeys = LocalDesktopKeyboardFocus.current
+    val input = LocalInputModeManager.current
+    return remember(desktopKeys, input) { { desktopKeys?.value ?: (input.inputMode == InputMode.Keyboard) } }
+}
 
 private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
 
@@ -206,6 +215,9 @@ internal fun DetailCatalog(
     var restoredFocus by remember(mangaId) { mutableStateOf<String?>(null) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val keyboardInput = rememberCatalogKeyboardInput()
+    val restoreKeyboardFocus = keyboardInput()
+    val locateFromKeyboard = remember(mangaId, locateRevision) { keyboardInput() }
     val search = chapterQuery.trim().takeIf { desktop || mobileSearch }.orEmpty()
     val searching = search.isNotEmpty()
     val searchResults = rememberMatchingChapters(chapters, search)
@@ -220,14 +232,19 @@ internal fun DetailCatalog(
         if (!desktop) keyboard?.hide()
         focus.clearFocus()
     }
+    fun recordReturnFocus(chapter: Chapter) {
+        returnFocus = if (keyboardInput()) chapter.logicalId.ifBlank { chapter.id } else null
+    }
     fun readChapter(chapter: Chapter) {
-        if (desktop) returnFocus = chapter.logicalId.ifBlank { chapter.id }
-        else if (mobileSearch) keyboard?.hide()
+        if (!active) return
+        recordReturnFocus(chapter)
+        if (!desktop && mobileSearch) keyboard?.hide()
         onRead(chapter)
     }
-    LaunchedEffect(active) {
-        if (active && desktop) {
-            restoredFocus = returnFocus
+    LaunchedEffect(active, restoreKeyboardFocus) {
+        if (active) {
+            if (!restoreKeyboardFocus) firstMatchFocus = null
+            restoredFocus = returnFocus.takeIf { restoreKeyboardFocus }
             returnFocus = null
         }
     }
@@ -558,11 +575,14 @@ internal fun DetailCatalog(
                                 contentType = { if (isVolumeChapter(it)) "volume" else "chapter" }) { chapter ->
                                 val downloadAnchor = remember(chapter.logicalId, chapter.id) { PopupAnchor() }
                                 val rowKey = chapter.logicalId.ifBlank { chapter.id }
-                                val focusTarget = if (desktop) remember(chapter.id) { FocusRequester() } else null
-                                val takeFocus = desktop && paneActive && (firstMatchFocus == chapter.id ||
-                                    restoredFocus == rowKey || landing?.chapterId == chapter.id)
+                                val focusTarget = if (restoreKeyboardFocus) remember(chapter.id) { FocusRequester() } else null
+                                val landingFocus = locateFromKeyboard && landing?.revision == locateRevision &&
+                                    landing?.chapterId == chapter.id
+                                val takeFocus = restoreKeyboardFocus && paneActive &&
+                                    (firstMatchFocus == chapter.id || restoredFocus == rowKey || landingFocus)
                                 if (takeFocus && focusTarget != null) LaunchedEffect(focusTarget) {
                                     withFrameNanos { }
+                                    if (!keyboardInput()) return@LaunchedEffect
                                     focusTarget.requestFocus()
                                     if (firstMatchFocus == chapter.id) firstMatchFocus = null
                                     if (restoredFocus == rowKey) restoredFocus = null
@@ -614,11 +634,11 @@ internal fun DetailCatalog(
                                             progressKnown = chapterPositions != null,
                                             current = chapterContainsProgress(chapter, progress),
                                             downloadMode = downloadMode,
-                                            // One offline variant cannot disable choosing another source.
-                                            enabled = true,
+                                            // A completed download may still have other source variants.
+                                            enabled = paneActive,
                                             onRead = { readChapter(chapter) }, onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
                                             onActions = { selectedChapterId = chapter.logicalId.ifBlank { chapter.id }; selectedChapterAnchor = downloadAnchor.bounds() },
-                                            sourcesEnabled = !sourceLoading && chapter.variants.isNotEmpty(),
+                                            sourcesEnabled = paneActive && !sourceLoading && chapter.variants.isNotEmpty(),
                                             onSources = {
                                                 sourceCloseRequested = false
                                                 sourceChapter = chapter; sourceAnchor = downloadAnchor.bounds()
@@ -633,7 +653,7 @@ internal fun DetailCatalog(
                                             sourceMarks = {
                                                 CatalogSourceEntry(
                                                     chapter, Modifier.fillMaxWidth(),
-                                                    enabled = !sourceLoading,
+                                                    enabled = paneActive && !sourceLoading,
                                                     onOpen = { anchor ->
                                                         if (downloadMode) onDownload(chapter, anchor) else {
                                                             sourceCloseRequested = false
@@ -652,7 +672,7 @@ internal fun DetailCatalog(
                                     progressKnown = chapterPositions != null,
                                     downloadMode = downloadMode,
                                     height = tileHeight,
-                                    sourceEnabled = !sourceLoading,
+                                    enabled = paneActive, sourceEnabled = paneActive && !sourceLoading,
                                     modifier = downloadAnchorModifier,
                                     onRead = { readChapter(chapter) },
                                     onDownload = { onDownload(chapter, downloadAnchor.bounds()) },
@@ -695,8 +715,10 @@ internal fun DetailCatalog(
         repository = repository, workMangaId = mangaId,
         onDismiss = { sourceChapter = null; sourceAnchor = null; sourceCloseRequested = false },
         onReadVariant = { chapter, variant ->
-            if (desktop) returnFocus = chapter.logicalId.ifBlank { chapter.id }
-            onReadVariant(chapter, variant)
+            if (active) {
+                recordReturnFocus(chapter)
+                onReadVariant(chapter, variant)
+            }
         }, onSetPreferredSource = onSetPreferredSource,
         onClearChapterSource = onClearChapterSource, onSplitVariant = onSplitVariant,
         onRelinkVariant = onRelinkVariant, chapters = chapters, downloaded = downloaded,
@@ -924,7 +946,7 @@ private fun LandscapeChapterGroups(
     var present by remember { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
     val triggerFocus = remember { FocusRequester() }
-    val inputMode = LocalInputModeManager.current
+    val keyboardInput = rememberCatalogKeyboardInput()
     val interaction = remember { MutableInteractionSource() }
     LaunchedEffect(active, open, present) {
         if (!active) {
@@ -932,7 +954,7 @@ private fun LandscapeChapterGroups(
             restoreFocus = false
         } else if (!open && !present && restoreFocus) {
             withFrameNanos { }
-            if (inputMode.inputMode == InputMode.Keyboard) runCatching { triggerFocus.requestFocus() }
+            if (keyboardInput()) runCatching { triggerFocus.requestFocus() }
             restoreFocus = false
         }
     }
@@ -941,7 +963,7 @@ private fun LandscapeChapterGroups(
             .focusRequester(triggerFocus)
             .clickable(enabled = active, interactionSource = interaction, indication = null,
                 role = Role.Button, onClickLabel = "选择章节分组") {
-                restoreFocus = inputMode.inputMode == InputMode.Keyboard
+                restoreFocus = keyboardInput()
                 open = true
             }
             .motionPress(interaction, enabled = active, pressedScale = .98f)
@@ -992,6 +1014,7 @@ private fun ChapterTile(
     progressKnown: Boolean,
     downloadMode: Boolean,
     height: Dp,
+    enabled: Boolean,
     sourceEnabled: Boolean,
     modifier: Modifier = Modifier,
     onRead: () -> Unit,
@@ -1001,7 +1024,7 @@ private fun ChapterTile(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val desktopActions = if (desktop) listOf(
+    val desktopActions = if (desktop && enabled) listOf(
         DesktopMenuAction("阅读章节", icon = Icons.Outlined.AutoStories, onClick = onRead),
         DesktopMenuAction("选择来源下载", icon = Icons.Outlined.Download, onClick = onDownload),
         DesktopMenuAction("选择章节来源", icon = Icons.Outlined.Tune, enabled = sourceEnabled && chapter.variants.isNotEmpty()) { onSources(null) },
@@ -1039,10 +1062,10 @@ private fun ChapterTile(
                         drawRoundRect(readingColor, Offset(x, (size.height - h) / 2f), Size(w, h), CornerRadius(w / 2f))
                     }
                 }
-                .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+                .combinedClickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button,
                     onClickLabel = if (downloadMode) "选择来源下载章节" else "阅读章节",
                     onClick = if (downloadMode) onDownload else onRead)
-                .motionPress(interaction, pressedScale = .99f).semantics {
+                .motionPress(interaction, enabled, pressedScale = .99f).semantics {
                     contentDescription = chapter.title
                     stateDescription = listOf(if (current) "当前阅读章节" else "",
                         chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null))
@@ -1079,7 +1102,7 @@ private fun ChapterTile(
             Box(
                 Modifier.fillMaxSize()
                     .combinedClickable(
-                        interactionSource = interaction, indication = null,
+                        enabled = enabled, interactionSource = interaction, indication = null,
                         role = Role.Button,
                         onClickLabel = if (downloadMode) "选择来源下载章节" else "阅读章节",
                         onLongClickLabel = "章节详情和操作",
@@ -1094,7 +1117,7 @@ private fun ChapterTile(
                     },
             ) {
                 Column(Modifier.fillMaxSize().padding(vertical = 4.dp)
-                    .motionPress(interaction, pressedScale = .98f)
+                    .motionPress(interaction, enabled, pressedScale = .98f)
                     .clip(RoundedCornerShape(10.dp))
                     .then(if (current) Modifier.background(readingColor.copy(alpha = .09f)).drawBehind {
                         val width = 2.dp.toPx()

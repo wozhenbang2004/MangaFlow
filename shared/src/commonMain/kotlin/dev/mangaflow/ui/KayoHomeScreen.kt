@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -96,6 +98,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -123,8 +126,6 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.galgame.GalControllerAction
 import dev.mangaflow.galgame.ObserveGalController
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.glass.MangaHazeRuntime
@@ -135,6 +136,8 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.platform.softwareBitmap
@@ -157,7 +160,15 @@ private val HomeFocusInk = Color(0xFFCEE7FF)
 private const val HomeDefaultFocus = "module:MANGA"
 internal const val KayoHomeToolsFocus = "tools"
 
-private class KayoHomeFocusControl(val requester: FocusRequester, val activate: () -> Unit)
+private class KayoHomeFocusControl(val requester: FocusRequester, private val interaction: MutableInteractionSource?, val activate: () -> Unit) {
+    var center = Offset.Zero
+
+    fun beginContact(): Pair<MutableInteractionSource, PressInteraction.Press>? {
+        val source = interaction ?: return null
+        val press = PressInteraction.Press(center)
+        return if (source.tryEmit(press)) source to press else null
+    }
+}
 
 private class KayoHomeFocusMemory {
     val controls = mutableMapOf<String, KayoHomeFocusControl>()
@@ -167,6 +178,8 @@ private class KayoHomeFocusMemory {
     var move: (String, Key) -> Boolean = { _, _ -> false }
     private var heldKey: Key? = null
     private var pressedControl: String? = null
+    private var keyContact: Pair<MutableInteractionSource, PressInteraction.Press>? = null
+    var confirmedCover: String? = null
 
     fun request(id: String?): Boolean = id?.let(controls::get)?.let {
         runCatching { it.requester.requestFocus() }.getOrDefault(false)
@@ -176,26 +189,50 @@ private class KayoHomeFocusMemory {
         if (focusedId == id) controls[id]?.activate?.invoke()
     }
 
+    fun confirmFromController(id: String) {
+        val control = controls[id]?.takeIf { focusedId == id && heldKey == null } ?: return
+        control.beginContact()?.let { (source, press) -> source.tryEmit(PressInteraction.Release(press)) }
+        control.activate()
+    }
+
     fun pressConfirmation(id: String, key: Key) {
         if (focusedId != id || heldKey != null) return
         heldKey = key
         pressedControl = id
+        keyContact = controls[id]?.beginContact()
+    }
+
+    private fun finishContact(committed: Boolean) {
+        val (source, press) = keyContact ?: return
+        keyContact = null
+        source.tryEmit(if (committed) PressInteraction.Release(press) else PressInteraction.Cancel(press))
     }
 
     fun cancelConfirmation(id: String) {
-        if (pressedControl == id) pressedControl = null
+        if (pressedControl == id) {
+            finishContact(false)
+            pressedControl = null
+        }
+        if (confirmedCover == id) confirmedCover = null
     }
 
     fun releaseConfirmation(id: String?, key: Key) {
         if (heldKey != key) return
         val confirmed = pressedControl?.takeIf { it == id }
+        finishContact(confirmed != null)
         clearConfirmation()
         confirmed?.let(::activate)
     }
 
-    fun clearConfirmation() {
-        heldKey = null
+    fun interruptConfirmation() {
+        finishContact(false)
+        confirmedCover = null
         pressedControl = null
+    }
+
+    fun clearConfirmation() {
+        interruptConfirmation()
+        heldKey = null
     }
 }
 private val LocalKayoHomeFocusMemory = compositionLocalOf<KayoHomeFocusMemory?> { null }
@@ -203,13 +240,13 @@ private val LocalKayoHomeFocusMemory = compositionLocalOf<KayoHomeFocusMemory?> 
 /** Associates existing clickable controls with one semantic identity; it adds no focus target. */
 @Composable
 internal fun kayoHomeFocusTarget(id: String, enabled: Boolean, onActivate: () -> Unit,
-    onKeyboardFocus: (() -> Unit)? = null): Modifier {
+    onKeyboardFocus: (() -> Unit)? = null, interaction: MutableInteractionSource? = null): Modifier {
     val owner = LocalKayoHomeFocusMemory.current ?: return Modifier
     val input = LocalInputModeManager.current
     val desktopKeyboardFocus = LocalDesktopKeyboardFocus.current
     val requester = remember(owner, id) { FocusRequester() }
     val activate by rememberUpdatedState(if (enabled) onActivate else null)
-    val control = remember(requester) { KayoHomeFocusControl(requester) { activate?.invoke() } }
+    val control = remember(requester, interaction) { KayoHomeFocusControl(requester, interaction) { activate?.invoke() } }
     DisposableEffect(owner, id, control) {
         owner.controls[id] = control
         onDispose {
@@ -220,7 +257,7 @@ internal fun kayoHomeFocusTarget(id: String, enabled: Boolean, onActivate: () ->
             }
         }
     }
-    return Modifier.focusRequester(requester).onFocusChanged {
+    return Modifier.focusRequester(requester).onSizeChanged { control.center = Offset(it.width * .5f, it.height * .5f) }.onFocusChanged {
         if (it.isFocused && enabled) {
             owner.focusedId = id
             if (owner.controllerInput || input.inputMode == InputMode.Keyboard && desktopKeyboardFocus?.value != false) {
@@ -242,7 +279,7 @@ internal fun kayoHomeFocusTarget(id: String, enabled: Boolean, onActivate: () ->
                 owner.cancelConfirmation(id)
                 owner.move(id, event.key)
             }
-            Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.ButtonA -> {
+            Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter, Key.ButtonA -> {
                 // Repeated downs stay owned by the first press even as focus crosses the scene.
                 if (event.type == KeyEventType.KeyDown) owner.pressConfirmation(id, event.key)
                 if (event.type == KeyEventType.KeyUp) owner.releaseConfirmation(id, event.key)
@@ -303,7 +340,8 @@ internal fun KayoHomeScreen(
     val currentKeys by rememberUpdatedState(keys)
     val currentEntries by rememberUpdatedState(entries)
     val latestOpen by rememberUpdatedState(onOpen)
-    val homeActive by rememberUpdatedState(active)
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val homeActive by rememberUpdatedState(active && windowFocused)
     var manualSelectionRevision by remember { mutableIntStateOf(0) }
     var pendingButtonKey by remember { mutableStateOf<String?>(null) }
     var pendingButtonJob by remember { mutableStateOf<Job?>(null) }
@@ -312,31 +350,46 @@ internal fun KayoHomeScreen(
         .firstOrNull { it.index == pager.settledPage }?.key as? String
     fun canOpenWork(key: String): Boolean =
         homeActive && pendingButtonKey == null && !pager.isScrollInProgress && settledKey() == key
+    fun openWork(key: String) {
+        if (!canOpenWork(key)) return
+        val item = currentEntries.firstOrNull { it.key == key } ?: return
+        feedback.perform(FeelEvent.Confirm)
+        latestOpen(item)
+    }
     suspend fun revealCover(work: String, from: String?): Boolean {
         val index = currentKeys.indexOf(work)
         if (index < 0 || !homeActive || currentKeys.size < 2) return false
-        rail.scrollToItem(index)
+        val layout = rail.layoutInfo
+        val last = layout.visibleItemsInfo.lastOrNull()
+        // Enter just inside the trailing edge, so reaching an off-screen neighbour does not
+        // jump an entire row of works past the user before keyboard focus can move.
+        val viewport = layout.viewportEndOffset - layout.afterContentPadding - layout.viewportStartOffset - layout.beforeContentPadding
+        val offset = if (last != null && index > last.index) (last.size - viewport).coerceAtMost(0) else 0
+        rail.scrollToItem(index, offset)
         withFrameNanos { }
         val directional = focusMemory.controllerInput || inputMode.inputMode == InputMode.Keyboard && homeDesktopFocus.value
         return homeActive && directional && currentKeys.getOrNull(index) == work &&
             (focusMemory.focusedId == null || focusMemory.focusedId == from) && focusMemory.request("cover:$work")
     }
-    LaunchedEffect(active, keyboardMode) {
-        if (!active || !keyboardMode) {
+    LaunchedEffect(homeActive, keyboardMode) {
+        if (!homeActive || !keyboardMode) {
             focusJob?.cancel()
             focusJob = null
         }
-        if (!active) focusMemory.controllerInput = false
+        if (!homeActive) focusMemory.controllerInput = false
     }
-    LaunchedEffect(pager, keys) {
+    LaunchedEffect(pager, keys, homeActive) {
         manualSelectionRevision++
+        focusMemory.confirmedCover = null
         pendingButtonJob?.cancel()
         pendingButtonJob = null
         pendingButtonKey = null
         // Only an explicit user choice owns selection. Passive updates leave the
         // host's newest real record as the initial work, and never activate one.
         val index = keys.indexOf(manualKey).coerceAtLeast(0)
-        if (keys.isNotEmpty() && pager.currentPage != index) pager.scrollToPage(index)
+        if (homeActive && keys.isNotEmpty() && (pager.currentPage != index || pager.currentPageOffsetFraction != 0f)) {
+            pager.scrollToPage(index)
+        }
     }
     LaunchedEffect(pager) {
         var start: DragInteraction.Start? = null
@@ -346,6 +399,8 @@ internal fun KayoHomeScreen(
         pager.interactionSource.interactions.collectLatest { drag ->
             when (drag) {
                 is DragInteraction.Start -> {
+                    if (!homeActive) return@collectLatest
+                    focusMemory.interruptConfirmation()
                     start = drag
                     startKey = settledKey() ?: currentKeys.getOrNull(pager.settledPage)
                     dragKeys = currentKeys
@@ -360,10 +415,10 @@ internal fun KayoHomeScreen(
                     start = null
                     withFrameNanos { }
                     snapshotFlow {
-                        !pager.isScrollInProgress || manualSelectionRevision != dragRevision || dragKeys != currentKeys
+                        !homeActive || !pager.isScrollInProgress || manualSelectionRevision != dragRevision || dragKeys != currentKeys
                     }.first { it }
                     // A newer button action or catalogue change is not this drag's selection.
-                    if (manualSelectionRevision != dragRevision || dragKeys != currentKeys) return@collectLatest
+                    if (!homeActive || manualSelectionRevision != dragRevision || dragKeys != currentKeys) return@collectLatest
                     val landed = settledKey()?.takeIf { it in currentKeys } ?: return@collectLatest
                     manualKey = landed
                     if (startKey != null && landed != startKey) feedback.perform(FeelEvent.Selection)
@@ -379,9 +434,11 @@ internal fun KayoHomeScreen(
         val prior = settledKey() ?: before.getOrNull(pager.settledPage)
         if (id == prior && pendingButtonKey == null && !pager.isScrollInProgress) return
         val request = ++manualSelectionRevision
+        focusMemory.confirmedCover = null
         pendingButtonJob?.cancel()
         pendingButtonKey = id
         pendingButtonJob = scope.launch {
+            var openAfterArrival = false
             try {
                 if (manualSelectionRevision != request) return@launch
                 val target = currentKeys.indexOf(id)
@@ -391,17 +448,24 @@ internal fun KayoHomeScreen(
                 if (motion) pager.animateScrollToPage(target,
                     animationSpec = tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
                 else pager.scrollToPage(target)
-                if (manualSelectionRevision == request && before == currentKeys && settledKey() == id) {
+                if (homeActive && manualSelectionRevision == request && before == currentKeys && settledKey() == id) {
                     manualKey = id
-                    if (prior != null && prior != id) feedback.perform(FeelEvent.Selection)
+                    openAfterArrival = focusMemory.confirmedCover == "cover:$id" && focusMemory.focusedId == "cover:$id"
+                    if (!openAfterArrival && prior != null && prior != id) feedback.perform(FeelEvent.Selection)
                 }
             } finally {
                 if (manualSelectionRevision == request) {
                     pendingButtonKey = null
                     pendingButtonJob = null
+                    focusMemory.confirmedCover = null
                 }
             }
+            if (openAfterArrival) openWork(id)
         }
+    }
+    fun confirmCover(id: String) {
+        if (!homeActive || focusMemory.focusedId != "cover:$id") return
+        if (pendingButtonKey == id) focusMemory.confirmedCover = "cover:$id" else openWork(id)
     }
     fun focusCover(work: String, from: String): Boolean {
         if (currentKeys.size < 2 || work !in currentKeys) return false
@@ -421,7 +485,6 @@ internal fun KayoHomeScreen(
         }
         return true
     }
-    val windowFocused = LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(active, windowFocused) {
         if (!active || !windowFocused) focusMemory.clearConfirmation()
     }
@@ -439,19 +502,20 @@ internal fun KayoHomeScreen(
             GalControllerAction.RIGHT -> focusMemory.move(from, Key.DirectionRight)
             GalControllerAction.UP -> focusMemory.move(from, Key.DirectionUp)
             GalControllerAction.DOWN -> focusMemory.move(from, Key.DirectionDown)
-            GalControllerAction.CONFIRM -> focusMemory.activate(from)
+            GalControllerAction.CONFIRM -> focusMemory.confirmFromController(from)
             GalControllerAction.BACK -> Unit
         }
     }
-    val pointerMode = if (platformKind == PlatformKind.DESKTOP) Modifier.pointerInput(focusMemory) {
+    val pointerMode = Modifier.pointerInput(focusMemory) {
         awaitPointerEventScope {
             while (true) {
                 if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Press) {
+                    focusMemory.interruptConfirmation()
                     focusMemory.controllerInput = false
                 }
             }
         }
-    } else Modifier
+    }
     BoxWithConstraints(modifier.fillMaxSize().background(HomeNight).then(pointerMode)
         .onPreviewKeyEvent { event ->
             if (event.type == KeyEventType.KeyUp && (focusMemory.focusedId == null || event.isAltPressed ||
@@ -463,10 +527,16 @@ internal fun KayoHomeScreen(
         val landscape = maxWidth > maxHeight * 1.10f
         val dockedModules = landscape && entries.isNotEmpty()
         val layoutKey = landscape to entries.isEmpty()
-        LaunchedEffect(active, keyboardMode, returnRequest, layoutKey) {
-            if (!active || !keyboardMode || restoredLayout == layoutKey && (returnRequest == 0 || restoredRequest == returnRequest))
-                return@LaunchedEffect
+        LaunchedEffect(homeActive, keyboardMode, returnRequest, layoutKey, keys) {
+            if (!homeActive || !keyboardMode) return@LaunchedEffect
             val wanted = savedFocus
+            val removed = when {
+                wanted == null -> false
+                wanted.startsWith("cover:") -> keys.size < 2 || wanted.removePrefix("cover:") !in keys
+                wanted.startsWith("work:") -> wanted.removePrefix("work:") !in keys
+                else -> false
+            }
+            if (!removed && restoredLayout == layoutKey && (returnRequest == 0 || restoredRequest == returnRequest)) return@LaunchedEffect
             val returning = returnRequest != 0 && restoredRequest != returnRequest
             withFrameNanos { }
             withFrameNanos { }
@@ -568,7 +638,8 @@ internal fun KayoHomeScreen(
         val shelfHeight = maxOf(48.dp, cardHeight) + shelfInset * 2
         val headerHeight = topGap + if (entries.size > 1) shelfHeight else 48.dp
         val selectedKey = settledKey() ?: keys.getOrNull(pager.settledPage)
-        val selectedModule = entries.firstOrNull { it.key == selectedKey }?.module
+        val previewKey = pendingButtonKey ?: keys.getOrNull(pager.currentPage) ?: selectedKey
+        val selectedModule = entries.firstOrNull { it.key == previewKey }?.module
         val sceneGlass = rememberHazeState()
         val access = LocalPlatformAccessibilityPreferences.current
         val solid = access.increaseContrast || access.reduceTransparency
@@ -579,7 +650,7 @@ internal fun KayoHomeScreen(
                     KayoHomeEmpty(loading, area, landscape, headerHeight, gutter, moduleBar)
                 } else {
                     HorizontalPager(pager, key = { index -> entries[index].key }, modifier = area,
-                        userScrollEnabled = active && entries.size > 1,
+                        userScrollEnabled = homeActive && entries.size > 1,
                         flingBehavior = if (motion) PagerDefaults.flingBehavior(pager)
                             else PagerDefaults.flingBehavior(pager, snapAnimationSpec = snap()),
                     ) { index ->
@@ -587,18 +658,16 @@ internal fun KayoHomeScreen(
                         KayoHomeWork(item, mangaRepository, artworkRequest, landscape, compactLandscape,
                             contentStart, gutter, safeWidth, safeHeight, headerHeight, sceneGlass,
                             drawGlassSource = active && pager.currentPage == index, active = canOpenWork(item.key),
-                            onOpen = {
-                                if (canOpenWork(item.key)) currentEntries.firstOrNull { it.key == item.key }?.let(latestOpen)
-                            })
+                            onOpen = { openWork(item.key) })
                     }
                 }
             }
             val covers: @Composable (Modifier) -> Unit = { area ->
-                if (entries.size > 1) KayoHomeCoverRail(entries, selectedKey, pendingButtonKey, active, rail,
+                if (entries.size > 1) KayoHomeCoverRail(entries, selectedKey, previewKey, homeActive, rail,
                     cardHeight, area, overArtwork = landscape, compactLandscape = compactLandscape,
                     verticalPadding = shelfInset, sidePadding = if (landscape) 2.dp else gutter,
                     repository = mangaRepository, artworkRequest = artworkRequest, onSelect = ::selectWork,
-                    onActivate = { id -> if (canOpenWork(id)) currentEntries.firstOrNull { it.key == id }?.let(latestOpen) })
+                    onActivate = ::confirmCover)
             }
             if (landscape) {
                 stage(Modifier.fillMaxSize())
@@ -642,7 +711,7 @@ internal fun KayoHomeScreen(
 private fun KayoHomeCoverRail(
     entries: List<KayoHomeItem>,
     selectedKey: String?,
-    pendingKey: String?,
+    previewKey: String?,
     active: Boolean,
     state: LazyListState,
     cardHeight: Dp,
@@ -664,7 +733,7 @@ private fun KayoHomeCoverRail(
         LocalDesktopKeyboardFocus.current?.value != false
     val keyboardFocusKey = if (keyboardMode) owner?.focusedId?.takeIf { it.startsWith("cover:") }
         ?.removePrefix("cover:") else null
-    val revealKey = pendingKey ?: keyboardFocusKey?.takeIf { it in keys } ?: selectedKey
+    val revealKey = keyboardFocusKey?.takeIf { it in keys } ?: previewKey ?: selectedKey
     LaunchedEffect(keys, revealKey, cardHeight, overArtwork, compactLandscape, active, motion) {
         val index = keys.indexOf(revealKey)
         if (!active || index < 0) return@LaunchedEffect
@@ -714,11 +783,12 @@ private fun KayoHomeCoverRail(
     ) {
         items(entries, key = KayoHomeItem::key) { item ->
             val selected = item.key == selectedKey
-            val pending = item.key == pendingKey && !selected
+            val previewed = item.key == previewKey
+            val pending = previewed && !selected
             val focused = active && keyboardFocusKey == item.key
             val interaction = remember { MutableInteractionSource() }
             val hovered by interaction.collectIsHoveredAsState()
-            val emphasis = selected || pending || focused
+            val emphasis = previewed || focused
             val displayScale by animateFloatAsState(
                 if (overArtwork && !access.increaseContrast && !emphasis && !hovered) .85f else 1f,
                 if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
@@ -727,7 +797,7 @@ private fun KayoHomeCoverRail(
             val outline = when {
                 focused -> 1f
                 pending -> if (access.increaseContrast) 1f else .84f
-                selected -> if (pendingKey == null || item.key == pendingKey) .95f else .54f
+                previewed -> .95f
                 hovered && active -> .53f
                 access.increaseContrast -> .48f
                 overArtwork -> 0f
@@ -740,7 +810,7 @@ private fun KayoHomeCoverRail(
             Box(
                 Modifier.size(width = maxOf(48.dp, cardWidth), height = maxOf(48.dp, cardHeight))
                     .then(kayoHomeFocusTarget("cover:${item.key}", active, onActivate = { onActivate(item.key) },
-                        onKeyboardFocus = { onSelect(item.key) }))
+                        onKeyboardFocus = { onSelect(item.key) }, interaction = interaction))
                     .selectable(selected = selected, enabled = active, role = Role.Tab,
                         interactionSource = interaction, indication = null, onClick = { onSelect(item.key) })
                     .semantics {
@@ -758,8 +828,9 @@ private fun KayoHomeCoverRail(
                         MangaCover(manga, repository, Modifier.fillMaxSize(), scale = ContentScale.Crop)
                     } else if (item.manga == null) {
                         val sourceRequest = artworkRequest(item)
-                        val request = remember(sourceRequest, decodeSize) {
-                            sourceRequest?.newBuilder()?.size(decodeSize.first, decodeSize.second)?.build()
+                        val request = remember(sourceRequest, decodeSize, motion) {
+                            sourceRequest?.newBuilder()?.size(decodeSize.first, decodeSize.second)
+                                ?.crossfade(if (motion) MangaMotion.Quick else 0)?.build()
                         }
                         if (request != null) AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                     }
@@ -813,6 +884,10 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
     val sky = lerp(HomePaper, scheme.primary, .16f)
     val paper = lerp(HomePaper, scheme.tertiary, .04f)
     val portrait = if (landscape && !loading) LocalKayoHomePortrait.current() else null
+    val motion = LocalMotionEnabled.current
+    val showBusy = rememberDelayedBusy(loading)
+    val portraitAlpha by animateFloatAsState(if (portrait != null) 1f else 0f,
+        if (motion) tween(MangaMotion.StateSwapEnter, easing = MangaMotion.EnterEasing) else snap(), label = "kayo-home-welcome-art")
     val density = LocalDensity.current
     val inset = screenFitContentInsets()
     BoxWithConstraints(modifier.fillMaxSize().drawWithCache {
@@ -826,7 +901,9 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
         } ?: 0.dp
         val copyWidth = (maxWidth - gutter * 2 - extent * .79f).coerceAtLeast(1.dp)
         if (portrait != null && extent > 0.dp) {
-            Image(portrait, null, Modifier.align(Alignment.BottomEnd).size(extent).drawWithCache {
+            Image(portrait, null, Modifier.align(Alignment.BottomEnd).size(extent).graphicsLayer {
+                alpha = if (motion) portraitAlpha else 1f
+            }.drawWithCache {
                 val fade = Brush.horizontalGradient(listOf(Color.White, Color.White.copy(alpha = 0f)),
                     startX = if (rtl) size.width else 0f, endX = size.width * (if (rtl) .80f else .20f))
                 onDrawWithContent { drawContent(); drawRect(fade) }
@@ -838,9 +915,12 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
             contentAlignment = if (landscape) Alignment.BottomStart else Alignment.CenterStart) {
             Column(Modifier.widthIn(max = copyWidth).fillMaxWidth().padding(bottom = bottom),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 15.dp)) {
-                Text(if (loading) "正在读取最近作品" else "选择专区", Modifier.semantics { heading() },
-                    color = HomeNight, style = if (loading) MaterialTheme.typography.titleMedium
-                        else browseTitleStyle(if (compact) 26.sp else 40.sp, if (compact) 32.sp else 46.sp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("选择专区", Modifier.semantics { heading() }, color = HomeNight,
+                        style = browseTitleStyle(if (compact) 26.sp else 40.sp, if (compact) 32.sp else 46.sp))
+                    if (showBusy) MotionBusyIndicator(Modifier.size(15.dp).semantics { contentDescription = "正在读取最近作品" },
+                        color = HomeNight, strokeWidth = 1.5.dp)
+                }
                 KayoHomeFeedbackInk(HomeNight) { moduleBar(false, null) }
             }
         }
@@ -926,12 +1006,13 @@ private fun KayoHomeWork(
     )
     val swatch = pigment ?: Color(0xFF547581)
     val lightField = landscape && !opaqueControls && swatch.luminance() >= .32f
-    val paper by animateColorAsState(if (lightField) lerp(HomePaper, swatch, .24f) else lerp(HomeNight, swatch, .25f),
+    val targetPaper = if (lightField) lerp(HomePaper, swatch, .24f) else lerp(HomeNight, swatch, .25f)
+    val paper = animateColorAsState(targetPaper,
         if (motion && !opaqueControls) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
         label = "kayo-home-paper")
-    val ink = if (paper.luminance() >= .19f) HomeNight else HomeTitle
+    val ink by remember(paper) { derivedStateOf { if (paper.value.luminance() >= .19f) HomeNight else HomeTitle } }
     val inset = screenFitContentInsets()
-    BoxWithConstraints(Modifier.fillMaxSize().background(if (landscape) paper else HomeNight)) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(HomeNight)) {
         if (landscape) {
             // A jacket becomes a full-height illustration at the trailing edge. Wide key art can
             // bleed across the whole window. Neither path needs a second enlarged copy of the art.
@@ -939,24 +1020,26 @@ private fun KayoHomeWork(
             val fraction = (artWidth / maxWidth.coerceAtLeast(1.dp)).coerceIn(0f, 1f)
             val scene = Modifier.matchParentSize().then(if (drawGlassSource && !opaqueControls)
                 Modifier.mangaHazeSource(backdrop) else Modifier)
-            Box(scene.background(paper)) {
+            Box(scene.drawBehind { drawRect(paper.value) }) {
                 if (poster != null) {
                     Image(poster, null, Modifier.align(Alignment.CenterEnd).width(artWidth).fillMaxHeight()
-                        .graphicsLayer { alpha = arrival }, contentScale = ContentScale.Crop,
+                        .graphicsLayer { alpha = if (motion) arrival else 1f }, contentScale = ContentScale.Crop,
                         alignment = BiasAlignment(.25f, if (ratio < 1.16f) -.48f else -.12f))
                     Box(Modifier.matchParentSize().drawWithCache {
                         val seam = 1f - fraction
                         val knee = maxOf(seam, .46f).coerceAtMost(.99f)
                         val end = maxOf(.80f, seam + .22f).coerceAtMost(1f)
                         val opacity = if (fraction < .99f || opaqueControls) 1f else .91f
-                        val gradient = Brush.horizontalGradient(0f to paper.copy(alpha = opacity),
-                            knee to paper.copy(alpha = opacity), end to paper.copy(alpha = 0f),
+                        val tone = paper.value
+                        val gradient = Brush.horizontalGradient(0f to tone.copy(alpha = opacity),
+                            knee to tone.copy(alpha = opacity), end to tone.copy(alpha = 0f),
                             startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width.coerceAtLeast(1f))
                         onDrawBehind { drawRect(gradient) }
                     })
                 } else {
                     Box(Modifier.matchParentSize().drawWithCache {
-                        val wash = Brush.radialGradient(listOf(lerp(paper, swatch, .52f), paper),
+                        val tone = paper.value
+                        val wash = Brush.radialGradient(listOf(lerp(tone, swatch, .52f), tone),
                             center = Offset(size.width * (if (rtl) .18f else .82f), size.height * .32f),
                             radius = (size.width * .72f).coerceAtLeast(1f))
                         onDrawBehind { drawRect(wash) }
@@ -971,7 +1054,7 @@ private fun KayoHomeWork(
                 .padding(start = contentStart, end = gutter, top = headerHeight, bottom = bottom),
                 contentAlignment = Alignment.BottomStart) {
                 KayoHomeCaption(item, Modifier.widthIn(max = copyWidth), room, safeWidth, compactLandscape,
-                    centered = false, ink = ink, paper = paper, backdrop = backdrop, glass = !opaqueControls,
+                    centered = false, ink = ink, paper = targetPaper, backdrop = backdrop, glass = !opaqueControls,
                     active = active, onOpen = onOpen)
             }
         } else {
@@ -986,7 +1069,7 @@ private fun KayoHomeWork(
                             val height = minOf(mediaHeight, maxHeight).coerceAtLeast(1.dp)
                             val width = minOf(maxWidth, height * ratio)
                             Image(poster, null, Modifier.size(width, minOf(height, width / ratio)).clip(RoundedCornerShape(8.dp))
-                                .graphicsLayer { alpha = arrival }, contentScale = ContentScale.Fit)
+                                .graphicsLayer { alpha = if (motion) arrival else 1f }, contentScale = ContentScale.Fit)
                         }
                     }
                     KayoHomeCaption(item, Modifier.fillMaxWidth(), mediaHeight, safeWidth, compact = short, centered = true,
@@ -1036,7 +1119,7 @@ private fun KayoHomeCaption(item: KayoHomeItem, modifier: Modifier, room: Dp, wi
         }
     }
     val action: @Composable () -> Unit = {
-        KayoHomeOpenAction(item, backdrop, glass, ink, paper, compact, active, onOpen)
+        KayoHomeOpenAction(item, backdrop, glass, ink, compact, active, onOpen)
     }
     if (inline) {
         Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1052,21 +1135,21 @@ private fun KayoHomeCaption(item: KayoHomeItem, modifier: Modifier, room: Dp, wi
 }
 
 @Composable
-private fun KayoHomeOpenAction(item: KayoHomeItem, backdrop: HazeState, glass: Boolean, ink: Color, paper: Color,
+private fun KayoHomeOpenAction(item: KayoHomeItem, backdrop: HazeState, glass: Boolean, ink: Color,
     compact: Boolean, active: Boolean, onOpen: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(24.dp)
-    val glassButton = glass && active
     val buttonInk = if (ink == HomeNight) HomePaper else HomeNight
     Box {
-        if (glassButton) LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 4.dp),
-            cornerRadius = 24.dp, role = GlassSurfaceRole.ARTWORK, interactionSource = interaction, elevation = 0.dp,
+        if (glass) LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 4.dp),
+            cornerRadius = 24.dp, role = GlassSurfaceRole.ARTWORK, interactionSource = interaction.takeIf { active }, elevation = 0.dp,
             surfaceColor = ink, contentColor = buttonInk, preferSource = true) {}
         KayoHomeFeedbackInk(buttonInk) {
-            MotionButton(onClick = onOpen, modifier = kayoHomeFocusTarget("work:${item.key}", active, onOpen), enabled = active,
+            MotionButton(onClick = onOpen, modifier = kayoHomeFocusTarget("work:${item.key}", active, onOpen, interaction = interaction), enabled = active,
                 shape = shape, interactionSource = interaction,
-                colors = ButtonDefaults.buttonColors(containerColor = if (glassButton) Color.Transparent else ink,
-                    contentColor = buttonInk, disabledContainerColor = lerp(paper, ink, .28f), disabledContentColor = ink),
+                colors = ButtonDefaults.buttonColors(containerColor = if (glass) Color.Transparent else ink,
+                    contentColor = buttonInk, disabledContainerColor = if (glass) Color.Transparent else ink,
+                    disabledContentColor = buttonInk.copy(alpha = .76f)),
                 contentPadding = PaddingValues(horizontal = if (compact) 15.dp else 20.dp, vertical = if (compact) 6.dp else 10.dp)) {
                 Text(item.actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
                 Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 8.dp).size(if (compact) 15.dp else 17.dp))

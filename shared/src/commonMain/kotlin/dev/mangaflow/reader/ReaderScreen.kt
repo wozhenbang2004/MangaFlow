@@ -195,6 +195,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
@@ -1259,27 +1263,36 @@ fun ReaderScreen(
             focusReadingAfterSelection = false
         }
     }
+    var heldToolKey by remember(sourceIdentity, keyboardReady) { mutableStateOf<Pair<Key, ReaderKeyboardAction>?>(null) }
     val keyboardModifier = if (keyboard == null) Modifier else Modifier
         .focusRequester(keyboardFocus)
-        .onFocusChanged { keyboardFocused = it.isFocused }
-        // Bubble only while this reading surface itself owns focus. Editors,
-        // dialogs and their text/IME handling never share its shortcut target.
+        .onFocusChanged {
+            keyboardFocused = it.isFocused
+            if (!it.isFocused) heldToolKey = null
+        }
         .onKeyEvent { event ->
-            if (!keyboardReady || !keyboardFocused || event.type != KeyEventType.KeyDown) false
-            else keyboard.actionFor(event, preferences.mode != ReadingMode.VERTICAL &&
-                preferences.swipeRightForNext(desktop = true))?.let { action ->
-                if (action == ReaderKeyboardAction.PAGE_NAVIGATOR && pages.isNotEmpty() && !chapterChangeRequested) {
-                    openPageNavigator()
-                    true
-                } else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS) {
-                    controlsVisible = !controlsVisible
-                    true
-                } else if (keyboardTurnOwned && readingEligible) {
-                    requestTurn(action)
-                    true
-                } else false
-            } ?: false
+            if (!keyboardReady || !keyboardFocused) return@onKeyEvent false
+            val action = keyboard.actionFor(event, preferences.mode != ReadingMode.VERTICAL &&
+                preferences.swipeRightForNext(desktop = true))
+            val held = heldToolKey
+            if (event.type == KeyEventType.KeyUp) {
+                if (held == null || held.first != event.key) return@onKeyEvent false
+                heldToolKey = null
+                if (action == held.second) {
+                    if (action == ReaderKeyboardAction.TOGGLE_CONTROLS) controlsVisible = !controlsVisible
+                    else if (pages.isNotEmpty() && !chapterChangeRequested) openPageNavigator()
+                }
+                true
+            } else if (event.type != KeyEventType.KeyDown || action == null) false
+            else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS || action == ReaderKeyboardAction.PAGE_NAVIGATOR) {
+                if (held == null) heldToolKey = event.key to action
+                true
+            } else if (keyboardTurnOwned && readingEligible) {
+                requestTurn(action)
+                true
+            } else false
         }.focusable(enabled = keyboardReady)
+
     val desktopMouseRevealAllowed = desktopCanvasReady && !inspectorOpen && !touchExploration
     val revealDesktopTools by rememberUpdatedState<() -> Unit> {
         if (desktopMouseRevealAllowed && !controlsVisible) controlsVisible = true
@@ -1779,16 +1792,23 @@ fun ReaderScreen(
                 ) {
                     ReaderDockGroups(desktop, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts)
                         .hoverable(bottomChromeInteraction, enabled = desktop && interactive), progress = {
-                        if (pages.isNotEmpty()) key(chapterId) {
+                        if (pages.isNotEmpty()) key(manga.id, sourceIdentity, pages.size) {
+                            val canSeek = readerToolsVisible && readerForeground && !leavingReader &&
+                                !chapterChangeRequested && !sourcePickerBlocking && !sourceLoading && chapterId == chapter.id
                             ReaderProgressSlider(
                                 pageIndex = pageIndex, pages = pages, pendingPage = targetPage, currentSpread = currentSpread,
                                 showSpreadRange = preferences.panelEngine == PanelEngine.OFF &&
                                     preferences.doublePage && preferences.mode != ReadingMode.VERTICAL,
-                                enabled = readerToolsVisible,
+                                enabled = canSeek,
                                 onSeek = { destination ->
-                                    if (destination != pageIndex && currentSpread?.contains(destination) != true) {
-                                        returnLocation = cursor.location(pageIndex)
-                                        targetLocation = ReaderReturnLocation(destination, 0)
+                                    if (canSeek && destination in pages.indices) {
+                                        val from = cursor.location(pageIndex)
+                                        // A second scrub may arrive before the first jump lands.
+                                        // Keep its original return point; scrubbing back to this
+                                        // visible page restores the exact vertical offset.
+                                        if (targetLocation == null) returnLocation = from
+                                        targetLocation = if (destination == pageIndex || currentSpread?.contains(destination) == true)
+                                            from else ReaderReturnLocation(destination, 0)
                                     }
                                 },
                                 onOpenNavigator = ::openPageNavigator,
@@ -4976,12 +4996,19 @@ private fun ReaderPageJump(
             onJump(destination)
         }
     }
-    val enter = if (desktop) Modifier.onPreviewKeyEvent { event ->
-        if (event.key != Key.Enter && event.key != Key.NumPadEnter) false
-        else {
-            if (event.type == KeyEventType.KeyUp) go()
-            true
+    var heldJump by remember(visible, destination) { mutableStateOf<Key?>(null) }
+    val enter = if (desktop) Modifier.onFocusChanged { if (!it.isFocused) heldJump = null }.onPreviewKeyEvent { event ->
+        if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+        if (!visible || destination == null || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) {
+            heldJump = null
+            return@onPreviewKeyEvent false
         }
+        if (event.type == KeyEventType.KeyDown && heldJump == null) heldJump = event.key
+        if (event.type == KeyEventType.KeyUp && heldJump == event.key) {
+            heldJump = null
+            go()
+        }
+        true
     } else Modifier
     val invalid = input.isNotEmpty() && destination == null
     // Retain the editing session when a narrow inspector or large text moves the actions below it.
@@ -5101,9 +5128,12 @@ private fun ReaderProgressSlider(
             onValueChangeFinished = {
                 preview?.let {
                     val destination = it.roundToInt().coerceIn(0, lastPage)
-                    if (destination != (pendingPage ?: pageIndex) && currentSpread?.contains(destination) != true)
+                    val changed = if (pendingPage != null) destination != pendingPage
+                        else destination != pageIndex && currentSpread?.contains(destination) != true
+                    if (enabled && pageCount > 1 && changed) {
                         feedback.perform(FeelEvent.Selection)
-                    onSeek(destination)
+                        onSeek(destination)
+                    }
                 }
                 preview = null
             },

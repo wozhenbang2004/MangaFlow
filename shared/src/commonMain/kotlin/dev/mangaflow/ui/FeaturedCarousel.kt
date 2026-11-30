@@ -9,6 +9,7 @@ import dev.mangaflow.ui.platform.*
 import coil3.Image
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.snap
@@ -17,6 +18,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
@@ -86,6 +89,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -112,6 +116,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.scale
@@ -145,7 +150,10 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.SingletonImageLoader
+import coil3.compose.asPainter
 import coil3.compose.rememberAsyncImagePainter
+import coil3.memory.MemoryCache
 import coil3.decode.DataSource
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
@@ -167,8 +175,11 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
@@ -721,6 +732,37 @@ internal data class FeaturedArtwork(
     val immediateArrival: Boolean = false,
 )
 
+private val emptyArtwork = ColorPainter(Color.Transparent)
+
+/** Text, selection ink and cached jackets update immediately. Only the larger decode waits
+ * for a rapidly changing selection to settle. The first visible work starts immediately. */
+@Composable
+private fun allowSelectedArtwork(workId: String, visible: Boolean): Boolean {
+    var admitted by remember { mutableStateOf(workId.takeIf { visible }) }
+    LaunchedEffect(workId, visible) {
+        if (visible && admitted != workId) {
+            if (admitted != null) delay(MangaMotion.Quick.toLong())
+            admitted = workId
+        }
+    }
+    return admitted == workId
+}
+
+@Composable
+private fun rememberArtworkArrival(art: FeaturedArtwork?, visible: Boolean): State<Float> {
+    val motion = LocalMotionEnabled.current
+    val arrival = remember { Animatable(0f) }
+    LaunchedEffect(art?.ready, art?.immediateArrival, visible, motion) {
+        when {
+            art?.ready != true -> arrival.snapTo(0f)
+            !motion || !visible || art.immediateArrival -> arrival.snapTo(1f)
+            else -> arrival.animateTo(1f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+        }
+    }
+    return if (art?.ready == true && motion && visible && !art.immediateArrival) arrival.asState()
+        else rememberUpdatedState(1f)
+}
+
 @Composable
 internal fun rememberFeaturedArtwork(
     manga: Manga, repository: MangaRepository, imageWidthPx: Int, imageHeightPx: Int,
@@ -728,6 +770,7 @@ internal fun rememberFeaturedArtwork(
     sourceIdentity: MangaCoverIdentity? = null,
     animateDecode: Boolean = true,
     paletteKey: String = manga.coverUrl,
+    requestEnabled: Boolean = true,
 ): FeaturedArtwork {
     val context = LocalContext.current
     val motion = LocalMotionEnabled.current && animateDecode
@@ -745,6 +788,18 @@ internal fun rememberFeaturedArtwork(
                 ?.let { latestOnColor(it) }
         }
     }
+    // Read the exact routed owner synchronously for the first composition of a new work.
+    // Both entries are already-decoded images. A thumbnail is presentation only, and cannot
+    // satisfy a higher resolution request or supply the title/action of the previous book.
+    val cached = if (animateDecode || decoded != null) null else remember(context, identity) {
+        val platformContext = imagePlatformContext(context)
+        val cache = SingletonImageLoader.get(platformContext).memoryCache
+        val value = cache?.get(MemoryCache.Key("featured-cover:" + identity.cacheKey))
+            ?: cache?.get(MemoryCache.Key("manga-cover:" + identity.cacheKey))
+        value?.image?.asPainter(platformContext)
+    }
+    if (!requestEnabled && !animateDecode && decoded == null)
+        return FeaturedArtwork(cached ?: emptyArtwork, ready = false, hasPreview = cached != null)
     val request = remember(context, manga.id, manga.coverUrl, manga.sourceUrl, repository, identity, imageWidthPx, imageHeightPx, motion) {
         ImageRequest.Builder(imagePlatformContext(context)).data(identity.url)
             .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeManga(manga.id).sourceId).softwareBitmap()
@@ -759,7 +814,7 @@ internal fun rememberFeaturedArtwork(
     // The peek and fitted poster share one bounded Coil decode and the original request headers.
     val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = {
         if (!animateDecode) {
-            if (deliveredPainter == null) immediateArrival = previewShown || it.result.dataSource == DataSource.MEMORY_CACHE
+            if (deliveredPainter == null) immediateArrival = cached != null || previewShown || it.result.dataSource == DataSource.MEMORY_CACHE
             deliveredPainter = it.painter
         }
         decoded = it.result.image
@@ -767,11 +822,11 @@ internal fun rememberFeaturedArtwork(
     })
     if (animateDecode) return FeaturedArtwork(painter, decoded != null)
     val imageState by painter.state.collectAsState()
-    val preview = imageState.painter != null
+    val preview = cached != null || imageState.painter != null
     SideEffect { if (!previewShown && decoded == null && preview) previewShown = true }
     // Keep the delivered jacket during same-identity resize. A cache placeholder can bridge
     // the first decode, but belongs to this exact routed artwork and never to the previous work.
-    return FeaturedArtwork(deliveredPainter ?: painter, decoded != null,
+    return FeaturedArtwork(deliveredPainter ?: imageState.painter ?: cached ?: painter, decoded != null,
         hasPreview = preview, immediateArrival = immediateArrival)
 }
 
@@ -877,29 +932,23 @@ internal fun DiscoverArtworkStage(
     val coverTransition = LocalMangaCoverTransition.current
     val placement = "discovery-featured"
     val visibleAction = active && visible
+    var draggingScene by remember { mutableStateOf(false) }
     val openWork: (Manga) -> Unit = { work ->
-        coverTransition?.select?.invoke(if (!standalone && work.id == selected.id) MangaCoverKey(work.id, placement) else null)
-        onOpen(work)
+        if (visibleAction && !draggingScene) {
+            coverTransition?.select?.invoke(if (!standalone && work.id == selected.id) MangaCoverKey(work.id, placement) else null)
+            onOpen(work)
+        }
     }
     val artworkIdentity = mangaCoverIdentity(selected, repository)
     var color by remember(selected.id, artworkIdentity) {
         mutableStateOf(FeaturedCoverColors.get(artworkIdentity.cacheKey))
     }
+    val requestEnabled = allowSelectedArtwork(selected.id, visibleAction)
     val (decoded, artworkArrival) = key(selected.id, artworkIdentity) {
         val current = rememberFeaturedArtwork(selected, repository, artworkWidth, artworkHeight,
             onColor = { color = it }, onReady = {}, sourceIdentity = artworkIdentity, animateDecode = false,
-            paletteKey = artworkIdentity.cacheKey)
-        // A new authenticated image identity replaces the old painter immediately. Only
-        // the newly delivered image may animate in under the current title and action.
-        val arrival = remember { Animatable(0f) }
-        LaunchedEffect(current.ready, current.immediateArrival, motion, visible) {
-            when {
-                !current.ready -> arrival.snapTo(0f)
-                current.immediateArrival || !motion || !visible -> arrival.snapTo(1f)
-                else -> arrival.animateTo(1f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
-            }
-        }
-        current to arrival
+            paletteKey = artworkIdentity.cacheKey, requestEnabled = requestEnabled)
+        current to rememberArtworkArrival(current, visible)
     }
     val pigment by animateColorAsState(
         color ?: colors.surfaceVariant,
@@ -914,7 +963,7 @@ internal fun DiscoverArtworkStage(
         else -> lerp(paper, pigment, if (paper.luminance() > .5f) .18f else .26f)
     }
     val intrinsic = decoded.painter.intrinsicSize
-    val ratio = if (decoded.ready && intrinsic.isSpecified &&
+    val ratio = if ((decoded.ready || decoded.hasPreview) && intrinsic.isSpecified &&
         intrinsic.width.isFinite() && intrinsic.height.isFinite() && intrinsic.height > 0f)
         intrinsic.width / intrinsic.height else 0f
     // Manga supplies only a cover, not an invented banner asset or crop focus. A genuine
@@ -981,25 +1030,28 @@ internal fun DiscoverArtworkStage(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                MotionButton(onClick = { openWork(selected) }, enabled = visibleAction,
-                    modifier = if (standalone) Modifier else Modifier.weight(1f, fill = false),
-                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                        containerColor = if (artworkInk) sceneInk else colors.onSurface,
-                        contentColor = if (artworkInk) DiscoverySceneBase else colors.surface,
-                        disabledContainerColor = if (artworkInk) sceneInk.copy(alpha = .14f) else colors.onSurface.copy(alpha = .12f),
-                        disabledContentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface.copy(alpha = .38f)),
-                    contentPadding = if (compactPhone) PaddingValues(horizontal = 12.dp, vertical = 5.dp)
-                        else PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
-                    Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-                        else MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                key(selected.id) {
+                    MotionButton(onClick = { openWork(selected) }, enabled = visibleAction && !draggingScene,
+                        modifier = if (standalone) Modifier else Modifier.weight(1f, fill = false),
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                            containerColor = if (artworkInk) sceneInk else colors.onSurface,
+                            contentColor = if (artworkInk) DiscoverySceneBase else colors.surface,
+                            disabledContainerColor = if (artworkInk) sceneInk.copy(alpha = .14f) else colors.onSurface.copy(alpha = .12f),
+                            disabledContentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface.copy(alpha = .38f)),
+                        contentPadding = if (compactPhone) PaddingValues(horizontal = 12.dp, vertical = 5.dp)
+                            else PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
+                        Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            else MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 catalogueAction()
-                if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) },
-                    enabled = visibleAction, modifier = Modifier.size(48.dp)) {
-                    Box(if (fullScene) Modifier.size(30.dp).background(sceneShade, RoundedCornerShape(15.dp))
-                        else Modifier, contentAlignment = Alignment.Center) {
-                        Icon(Icons.Outlined.StarOutline, "各站评分", modifier = Modifier.size(if (compactPhone) 18.dp else 24.dp),
-                            tint = if (fullScene) sceneInk else colors.onSurfaceVariant)
+                if (onRatings != null) key(selected.id) {
+                    MotionIconButton(onClick = { onRatings(selected) }, enabled = visibleAction, modifier = Modifier.size(48.dp)) {
+                        Box(if (fullScene) Modifier.size(30.dp).background(sceneShade, RoundedCornerShape(15.dp))
+                            else Modifier, contentAlignment = Alignment.Center) {
+                            Icon(Icons.Outlined.StarOutline, "各站评分", modifier = Modifier.size(if (compactPhone) 18.dp else 24.dp),
+                                tint = if (fullScene) sceneInk else colors.onSurfaceVariant)
+                        }
                     }
                 }
                 if (showSource && compactPhone) MangaBrowseSource(selected,
@@ -1012,7 +1064,7 @@ internal fun DiscoverArtworkStage(
         if ((decoded.ready || decoded.hasPreview) && !fullScene) {
             Image(decoded.painter, null, modifier.mangaSharedCover(selected.id, placement)
                 .graphicsLayer {
-                    alpha = if (motion && decoded.ready && !decoded.immediateArrival) artworkArrival.value else 1f
+                    alpha = artworkArrival.value
                 },
                 contentScale = ContentScale.Fit)
         } else if (!fullScene) {
@@ -1032,23 +1084,64 @@ internal fun DiscoverArtworkStage(
     val sceneKeys = remember(works) { works.map(Manga::id) }
     val currentWork by rememberUpdatedState(selected.id)
     val selectSceneWork by rememberUpdatedState(onSelect)
-    val sceneSwipe = if (standalone && visibleAction && sceneKeys.size > 1)
-        Modifier.pointerInput(sceneKeys, reverseScene) {
-            var travel = 0f
-            detectHorizontalDragGestures(
-                onDragStart = { travel = 0f },
-                onDragEnd = {
-                    if (kotlin.math.abs(travel) >= 40.dp.toPx()) {
-                        val index = sceneKeys.indexOf(currentWork)
-                        if (index >= 0) {
-                            val step = if ((travel < 0f) != reverseScene) 1 else -1
-                            sceneKeys.getOrNull(index + step)?.let(selectSceneWork)
+    val displacement = remember(sceneKeys, motion) { mutableFloatStateOf(0f) }
+    val selectionFeedback = rememberFeelFeedback()
+    val touchExploration = LocalTouchExplorationEnabled.current
+    val sceneSwipe = if (standalone && visibleAction && !touchExploration && sceneKeys.size > 1)
+        Modifier.pointerInput(sceneKeys, reverseScene, motion) {
+            coroutineScope {
+                var travel = 0f
+                var origin = currentWork
+                var startOffset = 0f
+                var rebound: Job? = null
+                val threshold = 40.dp.toPx()
+                val limit = 10.dp.toPx()
+                fun neighbour(): String? {
+                    val originIndex = sceneKeys.indexOf(origin)
+                    val step = if ((travel < 0f) != reverseScene) 1 else -1
+                    return if (originIndex >= 0) sceneKeys.getOrNull(originIndex + step) else null
+                }
+                fun release() {
+                    draggingScene = false
+                    val from = displacement.floatValue
+                    if (!motion || from == 0f) return
+                    rebound = launch {
+                        animate(from, 0f, animationSpec = spring(dampingRatio = MangaMotion.NavigationDamping,
+                            stiffness = MangaMotion.GestureStiffness)) { value, _ -> displacement.floatValue = value }
+                    }
+                }
+                try {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            rebound?.cancel()
+                            travel = 0f
+                            startOffset = displacement.floatValue
+                            origin = currentWork
+                            draggingScene = true
+                        },
+                        onDragCancel = { release() },
+                        onDragEnd = {
+                            if (origin == currentWork && abs(travel) >= threshold) neighbour()?.let { next ->
+                                selectSceneWork(next)
+                                selectionFeedback.perform(FeelEvent.Selection)
+                            }
+                            release()
+                        },
+                    ) { change, distance ->
+                        change.consume()
+                        travel += distance
+                        if (motion) {
+                            val resistance = if (neighbour() == null) .045f else .14f
+                            displacement.floatValue = (startOffset + travel * resistance).coerceIn(-limit, limit)
                         }
                     }
-                },
-            ) { _, distance -> travel += distance }
-        }
-    else Modifier
+                } finally {
+                    rebound?.cancel()
+                    displacement.floatValue = 0f
+                    draggingScene = false
+                }
+            }
+        } else Modifier
 
     Box(Modifier.fillMaxWidth().height(stageHeight)) {
         // Only the background can paint into the grid's cross-axis gutter.
@@ -1084,7 +1177,13 @@ internal fun DiscoverArtworkStage(
                 Image(decoded.painter, null,
                     framing.then(if (standalone) Modifier else Modifier.mangaSharedCover(selected.id, placement))
                         .graphicsLayer {
-                            alpha = if (motion && decoded.ready && !decoded.immediateArrival) artworkArrival.value else 1f
+                            alpha = artworkArrival.value
+                            translationX = displacement.floatValue
+                            if (fullScene && size.width > 0f) {
+                                val overscan = 1f + 2f * abs(translationX) / size.width
+                                scaleX = overscan
+                                scaleY = overscan
+                            }
                         },
                     alignment = if (fullScene || fittedJacket) Alignment.Center else BiasAlignment(0f, -.18f),
                     contentScale = if (fittedJacket) ContentScale.Fit else ContentScale.Crop)
@@ -1124,6 +1223,7 @@ internal fun DiscoverArtworkStage(
                     } else titleBlock(Modifier.weight(titleWeight).widthIn(max = 465.dp))
                     if (fullScene || sceneArtwork) Spacer(Modifier.weight(1f - titleWeight))
                     else artwork(Modifier.weight(1f - titleWeight).fillMaxHeight()
+                        .graphicsLayer { translationX = displacement.floatValue }
                         .padding(top = if (standalone) 3.dp else 0.dp, bottom = if (standalone) 6.dp else 0.dp))
                 }
             }
@@ -1157,10 +1257,13 @@ internal fun MangaCataloguePreview(
         var pigment by remember(identity) { mutableStateOf(FeaturedCoverColors.get(identity.cacheKey)) }
         val widthPx = with(density) { coverDecodeSize(maxWidth, 1f).width }.coerceIn(1, 900)
         val heightPx = with(density) { coverDecodeSize(maxHeight, 1f).height }.coerceIn(1, 1000)
+        val requestEnabled = allowSelectedArtwork(work.id, enabled)
         val art = if (identity.url.isBlank()) null else key(work.id, identity) {
             rememberFeaturedArtwork(work, repository, widthPx, heightPx, onColor = { pigment = it }, onReady = {},
-                sourceIdentity = identity, animateDecode = false, paletteKey = identity.cacheKey)
+                sourceIdentity = identity, animateDecode = false, paletteKey = identity.cacheKey,
+                requestEnabled = requestEnabled)
         }
+        val arrival = key(work.id, identity) { rememberArtworkArrival(art, enabled) }
         val field = pigment ?: colors.surfaceVariant
         val paper = if (access.reduceTransparency || access.increaseContrast) colors.surface
             else lerp(colors.surface, field, if (colors.surface.luminance() > .5f) .17f else .23f)
@@ -1173,7 +1276,8 @@ internal fun MangaCataloguePreview(
                     val ratio = if (size.isSpecified && size.width.isFinite() && size.height.isFinite() &&
                         size.width > 0f && size.height > 0f) size.width / size.height else 2f / 3f
                     val width = minOf(maxWidth, maxHeight * ratio)
-                    Image(art.painter, null, Modifier.size(width, width / ratio).mangaSharedCover(work.id, placement),
+                    Image(art.painter, null, Modifier.size(width, width / ratio).mangaSharedCover(work.id, placement)
+                        .graphicsLayer { alpha = arrival.value },
                         contentScale = ContentScale.Fit)
                 } else Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(27.dp),
                     tint = colors.onSurfaceVariant.copy(alpha = .53f))
@@ -1189,12 +1293,14 @@ internal fun MangaCataloguePreview(
                     if (note.isNotEmpty() && !compact) Text(note, color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                MotionIconButton(onClick = onOpen, enabled = enabled, modifier = Modifier.size(48.dp),
-                    tooltip = "查看详情") {
-                    Box(Modifier.size(32.dp).background(colors.onSurface, RoundedCornerShape(16.dp)),
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, "查看${work.title}详情", Modifier.size(17.dp),
-                            tint = colors.surface)
+                key(placement, work.id) {
+                    MotionIconButton(onClick = onOpen, enabled = enabled, modifier = Modifier.size(48.dp),
+                        tooltip = "查看详情") {
+                        Box(Modifier.size(32.dp).background(colors.onSurface, RoundedCornerShape(16.dp)),
+                            contentAlignment = Alignment.Center) {
+                            Icon(Icons.AutoMirrored.Outlined.ArrowForward, "查看${work.title}详情", Modifier.size(17.dp),
+                                tint = colors.surface)
+                        }
                     }
                 }
             }
@@ -1245,21 +1351,39 @@ private fun DiscoverArtworkStrip(
         }
     }
     val keyOrder = remember(works) { works.map(Manga::id) }
-    LaunchedEffect(selectedId, keyOrder, active) {
+    LaunchedEffect(selectedId, keyOrder, active, height, motion) {
         if (!active) return@LaunchedEffect
         val restoreId = returnFocusId?.takeIf { it in keyOrder && input.inputMode == InputMode.Keyboard }
+        if (restoreId == null) returnFocusId = null
         val targetId = restoreId ?: selectedId
         val index = keyOrder.indexOf(targetId)
         if (index < 0) return@LaunchedEffect
-        snapshotFlow { state.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
-        if (state.layoutInfo.visibleItemsInfo.none { it.key == targetId }) {
-            if (motion && restoreId == null) state.animateScrollToItem(index)
-            else state.scrollToItem(index)
-        }
-        if (restoreId != null) {
+        snapshotFlow { state.layoutInfo.viewportSize.width }.collectLatest { width ->
+            if (width <= 0) return@collectLatest
             withFrameNanos { }
-            if (returnFocusId == restoreId && runCatching { restoreTarget.requestFocus() }.getOrDefault(false))
-                returnFocusId = null
+            val layout = state.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == targetId }
+            val animate = motion && restoreId == null
+            if (item == null) {
+                if (animate) state.animateScrollToItem(index) else state.scrollToItem(index)
+            } else {
+                val start = layout.viewportStartOffset + layout.beforeContentPadding
+                val end = layout.viewportEndOffset - layout.afterContentPadding
+                val distance = when {
+                    item.offset < start || item.size >= end - start -> item.offset - start
+                    item.offset + item.size > end -> item.offset + item.size - end
+                    else -> 0
+                }
+                if (distance != 0) {
+                    if (animate) state.animateScrollBy(distance.toFloat(), tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+                    else state.scrollBy(distance.toFloat())
+                }
+            }
+            if (restoreId != null && returnFocusId == restoreId && input.inputMode == InputMode.Keyboard) {
+                withFrameNanos { }
+                if (returnFocusId == restoreId && runCatching { restoreTarget.requestFocus() }.getOrDefault(false))
+                    returnFocusId = null
+            }
         }
     }
     LazyRow(

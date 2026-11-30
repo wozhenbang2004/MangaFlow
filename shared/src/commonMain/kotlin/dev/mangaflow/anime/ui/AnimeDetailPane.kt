@@ -16,10 +16,11 @@ import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -61,6 +62,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.LayoutDirection
@@ -1727,13 +1729,35 @@ private fun AnimeEpisodeCell(
     val selectSources = { if (active && !menuMounted) onSources() }
     LaunchedEffect(active) { if (!active) { menuVisible = false; sourcesAfterMenu = false } }
     val colors = MaterialTheme.colorScheme
-    var cardFocused by remember(episode.id) { mutableStateOf(false) }
     val surface = if (railCard) {
         val shape = RoundedCornerShape(12.dp)
+        var cardFocused by remember(episode.subjectId, episode.id) { mutableStateOf(false) }
+        val hover = remember(episode.subjectId, episode.id) { MutableInteractionSource() }
+        val pointed by hover.collectIsHoveredAsState()
+        val focused = active && motionFocusVisible(cardFocused)
+        val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+        val strength = when {
+            focused -> 1f
+            menuMounted || resume -> if (contrast) 1f else .64f
+            active && pointed -> if (contrast) .85f else .36f
+            else -> 0f
+        }
+        val edge = animateFloatAsState(strength, if (LocalMotionEnabled.current && !contrast)
+            tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "episode-focus")
         Modifier.onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
+            .then(if (platformKind == PlatformKind.DESKTOP) Modifier.hoverable(hover, enabled = active) else Modifier)
             .background(if (resume) Color.Transparent else colors.onSurface.copy(alpha = .045f), shape)
-            .then(if (cardFocused || resume) Modifier.border(if (cardFocused) 2.dp else 1.dp,
-                colors.primary.copy(alpha = if (cardFocused) 1f else .56f), shape) else Modifier)
+            .drawWithContent {
+                drawContent()
+                val amount = edge.value
+                if (amount > 0f) {
+                    val stroke = (1.dp + 1.dp * amount).toPx()
+                    val bounds = Size(size.width - stroke, size.height - stroke)
+                    if (bounds.width > 0f && bounds.height > 0f) drawRoundRect(colors.primary,
+                        topLeft = Offset(stroke / 2f, stroke / 2f), size = bounds,
+                        cornerRadius = CornerRadius(12.dp.toPx()), style = Stroke(stroke), alpha = amount)
+                }
+            }
     } else Modifier
     Box(modifier.then(surface)) {
         val openMenu = { if (active && !menuMounted) { menuMounted = true; menuVisible = true } }

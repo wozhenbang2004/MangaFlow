@@ -114,6 +114,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
@@ -210,6 +211,7 @@ import dev.mangaflow.ReadingSession
 import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.reader.ReaderScreen
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
@@ -568,9 +570,9 @@ private fun LandscapeToolsPanel(
 ) {
     val initial = selection.takeIf { it in tools } ?: currentModule ?: tools.firstOrNull()
     val initialFocus = remember(initial) { FocusRequester() }
-    val inputMode = LocalInputModeManager.current.inputMode
-    LaunchedEffect(initialFocus, enabled, inputMode) {
-        if (enabled && inputMode == InputMode.Keyboard && initial != null) {
+    val keyboard = LocalDesktopKeyboardFocus.current?.value ?: (LocalInputModeManager.current.inputMode == InputMode.Keyboard)
+    LaunchedEffect(initialFocus, enabled, keyboard) {
+        if (enabled && keyboard && initial != null) {
             withFrameNanos { }
             runCatching { initialFocus.requestFocus() }
         }
@@ -649,6 +651,7 @@ private class DrawerAction(val target: DrawerValue, val destination: Section? = 
     val profile: ContentProfile? = null, val animeDestination: AnimeWorkspaceDestination? = null,
     val openExperience: Boolean = false) {
     var rootCommitted by mutableStateOf(false)
+    var pickedRow: SidebarDestination? = null
 }
 
 /** Observe before the native drawer takes the event, without intercepting drags. */
@@ -1716,7 +1719,7 @@ private fun MangaFlowContent(
         frame is Frame.Root && drawer.currentOffset.let { it.isFinite() && it > -drawerWidthPx + .5f }
     }
     val selectDrawer: (SidebarDestination) -> Unit = selectDrawer@{ destination ->
-        if (!canSelectDrawer()) return@selectDrawer
+        if (!canSelectDrawer() || drawerAction?.pickedRow == destination) return@selectDrawer
         val module = destination.module
         if (module != null && destination in moduleShortcuts) {
             desktopTrail?.cancelReplay()
@@ -1730,14 +1733,17 @@ private fun MangaFlowContent(
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
             else if (useKayoNavigation) {
-                drawerAction = DrawerAction(DrawerValue.Closed)
+                drawerAction = DrawerAction(DrawerValue.Closed).also { it.pickedRow = destination }
                 return@selectDrawer
             }
             desktopTrail?.cancelReplay()
             if (destination.experience) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
             else if (destination.anime != null) navigateAnime(destination.anime)
             else changeSection(destination.section)
-        }
+        } else return@selectDrawer
+        // A second activation of this row may arrive before its drawer has settled.
+        // Another visible row can still replace this request using the normal route handoff.
+        drawerAction?.takeIf { it.target == DrawerValue.Closed }?.pickedRow = destination
     }
     BackHandler(drawerVisible || libraryOpening != null) {
         if (drawerVisible) drawerAction = DrawerAction(DrawerValue.Closed)
@@ -2496,7 +2502,23 @@ private fun MangaFlowContent(
                                 else discoveryChromeBase
                             } else with(chromeDensity) { chromeHeightPx.toDp() }) + HeaderContentGap
                             val hasUpdate = update.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)
+                            val toolsFocus = remember(current.key) { FocusRequester() }
+                            var returnToolsFocus by remember(current.key) { mutableStateOf(false) }
+                            val inputMode = LocalInputModeManager.current
+                            val desktopKeyboard = LocalDesktopKeyboardFocus.current
+                            val toolsWindow = LocalWindowInfo.current
+                            fun usingKeys() = desktopKeyboard?.value ?: (inputMode.inputMode == InputMode.Keyboard)
+                            LaunchedEffect(drawerVisible, drawerAction, shellOverlayOpen, rootActive) {
+                                if (returnToolsFocus && !drawerVisible && drawerAction == null) {
+                                    if (rootActive && !shellOverlayOpen) {
+                                        withFrameNanos { }
+                                        if (usingKeys() && toolsWindow.isWindowFocused) runCatching { toolsFocus.requestFocus() }
+                                    }
+                                    returnToolsFocus = false
+                                }
+                            }
                             val openNavigation: () -> Unit = {
+                                returnToolsFocus = usingKeys()
                                 if (!animeMode) closeSearch()
                                 model.cancelLibraryReading()
                                 drawerAction = DrawerAction(DrawerValue.Open)
@@ -2510,11 +2532,14 @@ private fun MangaFlowContent(
                                         else -> "打开导航"
                                     }
                                     val description = if (showUpdate) "$label，有新版本" else label
+                                    val homeInteraction = if (current.section == Section.HOME) remember { MutableInteractionSource() } else null
                                     val target = if (current.section == Section.HOME) {
                                         kayoHomeFocusTarget(KayoHomeToolsFocus,
-                                            rootActive && !shellOverlayOpen && libraryOpening == null, openNavigation)
+                                            rootActive && !shellOverlayOpen && libraryOpening == null, openNavigation,
+                                            interaction = homeInteraction)
                                     } else Modifier
-                                    MotionIconButton(modifier = Modifier.size(44.dp).then(target), tooltip = description,
+                                    MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus).then(target),
+                                        tooltip = description, interactionSource = homeInteraction,
                                         onClick = openNavigation) {
                                         Icon(if (useKayoNavigation) Icons.Outlined.Apps else Icons.Outlined.Menu,
                                             description, Modifier.size(if (landscapeTools) 17.dp else 22.dp),

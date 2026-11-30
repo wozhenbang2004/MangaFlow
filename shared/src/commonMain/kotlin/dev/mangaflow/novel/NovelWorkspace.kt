@@ -93,6 +93,7 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private data class NovelSelection(val book: NovelBook, val alternatives: List<NovelBook>)
@@ -103,6 +104,7 @@ private data class NovelReadingTarget(
     val position: Int,
     val requireExactPosition: Boolean = false,
 )
+private data class NovelVolumeTurn(val volume: NovelVolume, val direction: Int)
 private data class NovelCatalogueKey(val feed: NovelFeed, val query: String, val sourceIds: List<String>)
 private enum class NovelPersonalSheet { TOOLS, SOURCES, COPY_CLOUD, WENKU_SHELF, STATISTICS }
 
@@ -196,6 +198,7 @@ internal fun NovelWorkspace(
         }
     }
     val readingTarget = reading
+    var pendingVolumeTurn by remember(readingTarget) { mutableStateOf<NovelVolumeTurn?>(null) }
     val current = selection
     val currentKey = current?.book?.key
     var detailResult by remember(currentKey, detailRetry) { mutableStateOf<Result<NovelDetail>?>(null) }
@@ -400,22 +403,40 @@ internal fun NovelWorkspace(
         query = ""
     }
     val launchAdjacent: (Int) -> Unit = adjacent@ { direction ->
-        val target = reading ?: return@adjacent
+        val target = readingTarget ?: return@adjacent
+        if (reading !== target) return@adjacent
         val selectedDetail = detail?.takeIf { it.book.key == target.book.key } ?: return@adjacent
         val sameVolume = chapters.takeIf { volume?.id == target.volumeId }.orEmpty()
         val currentChapterIndex = sameVolume.indexOfFirst { it.id == target.chapter.id }
         if (currentChapterIndex < 0) return@adjacent
         val same = sameVolume.getOrNull(currentChapterIndex + direction)
-        if (same != null) read(target.book, target.volumeId, same)
-        else {
+        if (same != null) {
+            pendingVolumeTurn = null
+            read(target.book, target.volumeId, same)
+        } else {
             val index = selectedDetail.volumes.indexOfFirst { it.id == target.volumeId }
+            if (index < 0) return@adjacent
             val nextVolume = selectedDetail.volumes.getOrNull(index + direction) ?: return@adjacent
-            runWork("相邻卷目录加载失败") {
-                val next = if (usingOffline) nextVolume.chapters else services.chapters(target.book, nextVolume)
-                val chapter = if (direction > 0) next.firstOrNull() else next.lastOrNull()
-                if (reading == target && chapter != null) read(target.book, nextVolume.id, chapter)
-            }
+            pendingVolumeTurn = NovelVolumeTurn(nextVolume, direction)
         }
+    }
+    val volumeTurn = pendingVolumeTurn
+    LaunchedEffect(readingTarget, volumeTurn, active) {
+        val target = readingTarget ?: return@LaunchedEffect
+        val turn = volumeTurn ?: return@LaunchedEffect
+        if (!active) {
+            pendingVolumeTurn = null
+            return@LaunchedEffect
+        }
+        val result = novelResult { if (usingOffline) turn.volume.chapters else services.chapters(target.book, turn.volume) }
+        ensureActive()
+        if (reading !== target || pendingVolumeTurn != turn) return@LaunchedEffect
+        pendingVolumeTurn = null
+        result.onSuccess { neighbors ->
+            val chapter = if (turn.direction > 0) neighbors.firstOrNull() else neighbors.lastOrNull()
+            if (chapter != null) read(target.book, turn.volume.id, chapter)
+            else problem = "这一卷没有可阅读的章节。"
+        }.onFailure { problem = it.novelMessage("相邻卷目录加载失败") }
     }
 
     val requestDownload: (NovelBook, String, NovelChapter) -> Unit = { book, fromVolume, chapter ->
@@ -480,6 +501,7 @@ internal fun NovelWorkspace(
                     onBack = ::goBack, onDirectory = { reading = null },
                     onPrevious = if (previous) ({ launchAdjacent(-1) }) else null,
                     onNext = if (next) ({ launchAdjacent(1) }) else null,
+                    loadingChapterDirection = volumeTurn?.direction ?: 0,
                     onDownload = { requestDownload(target.book, target.volumeId, target.chapter) },
                     canDownload = target.book.sourceId != services.local.id &&
                         library.downloads.none { it.book.key == target.book.key && it.chapter.id == target.chapter.id } &&
@@ -514,7 +536,10 @@ internal fun NovelWorkspace(
                     downloading = workTransfers.filterValues { it.isActive }.keys.mapTo(mutableSetOf()) { it.chapterId },
                     localEdition = local,
                     onBack = ::goBack, backdrop = bookBackdrop, onOpenSources = openSources,
-                    sourceSheetOpen = sourceSheetOwner == current.book.key, onVolume = {
+                    sourceSheetOpen = sourceSheetOwner == current.book.key,
+                    canRestoreFocus = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        discussion == null && trackingBook == null && personalSheet == null && problem == null,
+                    onVolume = {
                         if (volumeId == it) chapterRetry++ else volumeId = it
                     },
                     onRead = { chapter -> volumeId?.let { read(detail.book, it, chapter) } },

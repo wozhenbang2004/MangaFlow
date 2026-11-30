@@ -18,6 +18,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -83,7 +84,6 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
@@ -98,15 +98,19 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -127,10 +131,12 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopIconTooltip
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal val LocalTabVisibilityScope = staticCompositionLocalOf<AnimatedVisibilityScope?> { null }
@@ -177,7 +183,7 @@ internal fun Modifier.motionPress(
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */
 @Composable
-private fun desktopPressState(source: MutableInteractionSource, enabled: Boolean): State<Boolean> {
+private fun heldPressState(source: MutableInteractionSource, enabled: Boolean): State<Boolean> {
     val state = remember(source, enabled) { mutableStateOf(false) }
     if (enabled) LaunchedEffect(source) {
         val active = mutableSetOf<PressInteraction.Press>()
@@ -228,15 +234,16 @@ private fun Modifier.motionPressFeedback(
     showKeyboardFocus: Boolean = true,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
-    val windowActive = !desktop || LocalWindowInfo.current.isWindowFocused
+    val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val windowActive = (!desktop && !keyboard) || LocalWindowInfo.current.isWindowFocused
     val feedbackEnabled = enabled && windowActive
-    val interactionPressed by if (desktop) desktopPressState(interaction, feedbackEnabled) else interaction.collectIsPressedAsState()
-    val accessibility = if (desktop) LocalPlatformAccessibilityPreferences.current else null
+    val interactionPressed by if (desktop || keyboard) heldPressState(interaction, feedbackEnabled)
+        else interaction.collectIsPressedAsState()
+    val accessibility = LocalPlatformAccessibilityPreferences.current
     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
     val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
-        (showKeyboardFocus || accessibility?.increaseContrast == true || accessibility?.touchExploration == true)
-    val keyboardFocused = !desktop && feedbackEnabled && showKeyboardFocus && LocalMotionKeyboardFocus.current &&
-        LocalInputModeManager.current.inputMode == InputMode.Keyboard && LocalWindowInfo.current.isWindowFocused &&
+        (showKeyboardFocus || accessibility.increaseContrast || accessibility.touchExploration)
+    val keyboardFocused = keyboard && feedbackEnabled && showKeyboardFocus && LocalMotionKeyboardFocus.current &&
         interaction.collectIsFocusedAsState().value
     val feedbackColor = MaterialTheme.colorScheme.onSurface
     var down by remember(interaction) { mutableStateOf(false) }
@@ -343,7 +350,7 @@ private fun Modifier.motionPressFeedback(
             return@drawWithContent
         }
         val hover = hoverAmount?.value ?: 0f
-        val contrast = accessibility?.increaseContrast == true
+        val contrast = accessibility.increaseContrast
         val glyph = icon
         val corner = CornerRadius(minOf(12.dp.toPx(), size.minDimension / 2f))
         if (glyph && hover > 0f) {
@@ -368,14 +375,20 @@ private fun Modifier.motionPressFeedback(
                 style = Stroke(stroke))
         }
     } else Modifier
-    val iconContact = if (icon && !desktop && motion) Modifier.drawBehind {
-        val amount = pressure.value.coerceIn(0f, 1f)
+    val iconInk = if (icon && !desktop) LocalContentColor.current else feedbackColor
+    val iconContact = if (icon && !desktop) Modifier.drawWithContent {
+        drawContent()
+        val amount = if (motion) maxOf(if (pressed) .46f else 0f, pressure.value.coerceIn(0f, 1f))
+            else if (pressed) 1f else 0f
         val radius = minOf(15.dp.toPx(), size.minDimension * .39f)
         if (amount > 0f && radius > 0f) {
-            // The contact has a fixed footprint; it fades as the glyph springs back.
             val reach = (size.minDimension / 2f - radius).coerceAtLeast(0f)
             val offset = Offset((contact.pivotFractionX - .5f) * reach, (contact.pivotFractionY - .5f) * reach)
-            drawCircle(feedbackColor.copy(alpha = .075f * amount), radius, center + offset)
+            val ink = if (iconInk == Color.Unspecified) feedbackColor else iconInk
+            drawCircle(ink.copy(alpha = (if (accessibility.increaseContrast) .18f else .12f) * amount),
+                radius, center + offset)
+            if (accessibility.increaseContrast) drawCircle(ink.copy(alpha = .72f * amount),
+                radius, center + offset, style = Stroke(1.dp.toPx()))
         }
     } else Modifier
     // A wide opaque cover hardly moves under a finger. Put its contact feedback above
@@ -387,7 +400,7 @@ private fun Modifier.motionPressFeedback(
         drawContactLight(contactBrush, contact, 42.dp, amount, motion)
     } else Modifier
     val keyboardOutline = if (keyboardFocused) {
-        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+        val highContrast = accessibility.increaseContrast
         Modifier.drawWithContent {
             drawContent()
             val edge = (if (highContrast) 2.dp else 1.5.dp).toPx()
@@ -412,13 +425,19 @@ private fun Modifier.motionPressFeedback(
         transformOrigin = contact
         scaleX = scale
         scaleY = scale
-        alpha = if (icon && !desktop && !motion && pressed) .72f else 1f
     }.then(iconContact).then(touchSurface).then(keyboardOutline)
 }
 
 /** beUI PresenceGate: outgoing visuals do not expose controls or handle new input. */
 internal fun Modifier.motionInputGate(active: Boolean): Modifier = if (active) this else
-    clearAndSetSemantics { }.focusProperties { canFocus = false }.pointerInput(Unit) {
+    clearAndSetSemantics { }.focusProperties { canFocus = false }.onPreviewKeyEvent {
+        // A focused descendant can outlive the first exit frame. Its held confirmation
+        // belongs to the retiring surface; traversal and platform Back still bubble.
+        when (it.key) {
+            Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter, Key.ButtonA -> true
+            else -> false
+        }
+    }.pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
         }
@@ -430,9 +449,10 @@ internal fun MotionIconButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     tooltip: String? = null,
+    interactionSource: MutableInteractionSource? = null,
     content: @Composable () -> Unit,
 ) {
-    val interaction = remember { MutableInteractionSource() }
+    val interaction = interactionSource ?: remember { MutableInteractionSource() }
     Box(modifier.size(48.dp)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.Button, onClick = onClick)
@@ -545,7 +565,6 @@ internal fun MotionDialog(
     val desktop = platformKind == PlatformKind.DESKTOP
     if (state.currentState || state.targetState || !state.isIdle) {
         Dialog(onDismissRequest = { if (visible) onDismissRequest() }, properties = properties) {
-            DialogBackdrop(visible, motion, reveal)
             val focus = LocalFocusManager.current
             SideEffect { if (!visible) focus.clearFocus(force = true) }
             // Read the dialog's own constraints: split-screen and the IME can be smaller
@@ -566,7 +585,13 @@ internal fun MotionDialog(
                 } else if (desktop || workspaceSheet) minOf(maxWidth, maximumWidth) else maxWidth
                 val panelWindow = MangaWindowSize(panelWidth, maxHeight, scale)
                 val close by rememberUpdatedState(onDismissRequest)
-                var drag by remember(endPanel) { mutableFloatStateOf(0f) }
+                val edgeEnabled = endPanel && !desktop && !LocalTouchExplorationEnabled.current
+                val drag = if (edgeEnabled) remember(motion) { SheetEdgeDrag() } else null
+                val panelWidthPx = with(LocalDensity.current) { panelWidth.toPx().coerceAtLeast(1f) }
+                val dim = if (drag == null || !motion) reveal else remember(reveal, drag, panelWidthPx) {
+                    derivedStateOf { reveal.value * (1f - drag.offset / panelWidthPx).coerceIn(0f, 1f) }
+                }
+                DialogBackdrop(visible, motion, dim, modalUntilClosed = workspaceSheet)
                 val endSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
                 if (workspaceSheet) {
                     // The sheet window spans the canvas. Only hits outside the panel dismiss it.
@@ -578,15 +603,18 @@ internal fun MotionDialog(
                     .width(panelWidth).pointerInput(Unit) { /* Shield the panel surface from the outside tap target. */ }
                     .semantics { if (visible) dismiss { close(); true } }
                 else Modifier.widthIn(max = maximumWidth)
-                val edgeGesture = if (endPanel && !desktop && visible) Modifier.sheetEdgeDismiss(endSign,
-                    onDrag = { drag = it }, onClose = { close() }) else Modifier
+                val edgeGesture = if (drag != null && visible) Modifier.sheetEdgeDismiss(endSign, drag, motion) { close() }
+                    else Modifier
                 CompositionLocalProvider(LocalMangaWindow provides panelWindow) {
                     Box(bounds.heightIn(max = maxHeight).then(edgeGesture).motionInputGate(visible).graphicsLayer {
-                        val progress = reveal.value.coerceIn(0f, 1f)
+                        val progress = if (motion) reveal.value.coerceIn(0f, 1f) else if (visible) 1f else 0f
                         val rest = 1f - progress
                         alpha = surfaceRevealAlpha(progress)
                         transformOrigin = TransformOrigin(.5f, if (desktop || endPanel) .5f else .78f)
-                        translationX = if (endPanel) endSign * (drag + minOf(size.width * .22f, 86.dp.toPx()) * rest) else 0f
+                        val dragged = drag?.offset ?: 0f
+                        val travel = if (drag?.committed == true) (size.width - dragged).coerceAtLeast(0f)
+                            else minOf(size.width * .22f, 86.dp.toPx())
+                        translationX = if (endPanel) endSign * (dragged + travel * rest) else 0f
                         translationY = if (endPanel) 0f else
                             minOf(size.height * .11f, if (desktop) 4.dp.toPx() else 24.dp.toPx()) * rest
                         scaleX = if (endPanel) 1f else 1f - (if (desktop) .028f else .014f) * rest
@@ -598,43 +626,95 @@ internal fun MotionDialog(
     }
 }
 
+private class SheetEdgeDrag {
+    var offset by mutableFloatStateOf(0f)
+        private set
+    var committed by mutableStateOf(false)
+        private set
+    private var settling: Job? = null
+
+    fun grab(): Float {
+        settling?.cancel()
+        return offset
+    }
+
+    fun move(distance: Float) { offset = distance }
+    fun commit() { committed = true }
+
+    fun release(scope: CoroutineScope, velocity: Float) {
+        if (offset <= .5f) {
+            offset = 0f
+            return
+        }
+        settling = scope.launch {
+            animate(initialValue = offset, targetValue = 0f, initialVelocity = velocity,
+                animationSpec = spring(MangaMotion.CancelDamping, MangaMotion.GestureStiffness)) { value, _ ->
+                offset = value.coerceAtLeast(0f)
+            }
+        }
+    }
+}
+
 /** A swipe from the sheet's inner edge dismisses it. Lists, sliders and pagers get first refusal. */
 @Composable
-private fun Modifier.sheetEdgeDismiss(endSign: Float, onDrag: (Float) -> Unit, onClose: () -> Unit): Modifier {
-    val move by rememberUpdatedState(onDrag)
+private fun Modifier.sheetEdgeDismiss(endSign: Float, drag: SheetEdgeDrag, motion: Boolean,
+    onClose: () -> Unit): Modifier {
     val close by rememberUpdatedState(onClose)
-    return pointerInput(endSign) {
+    val scope = rememberCoroutineScope()
+    val feedback = rememberFeelFeedback()
+    return pointerInput(endSign, drag, motion, feedback) {
         val edge = 28.dp.toPx()
         val threshold = 64.dp.toPx()
+        val flingTravel = 24.dp.toPx()
+        val flingSpeed = 650.dp.toPx()
+        val tracker = VelocityTracker()
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
-            val start = if (endSign > 0f) down.position.x else size.width - down.position.x
-            if (down.type != PointerType.Touch || start !in 0f..edge) return@awaitEachGesture
+            val inner = if (endSign > 0f) down.position.x else size.width - down.position.x
+            if (drag.committed || down.type != PointerType.Touch || inner - drag.offset !in 0f..edge)
+                return@awaitEachGesture
+            val origin = drag.grab()
+            tracker.resetTracking()
+            tracker.addPosition(down.uptimeMillis, down.position)
             var claimed = false
-            var dismissed = false
+            var slop = 0f
+            var velocity = 0f
             try {
                 while (true) {
                     val event = awaitPointerEvent()
                     val pointer = event.changes.singleOrNull()?.takeIf { it.id == down.id && !it.isConsumed } ?: break
                     val distance = pointer.position - down.position
                     val forward = distance.x * endSign
+                    tracker.addPosition(pointer.uptimeMillis, pointer.position)
                     if (!claimed) {
-                        val vertical = kotlin.math.abs(distance.y)
-                        if (vertical > viewConfiguration.touchSlop && vertical >= forward) break
-                        claimed = forward > viewConfiguration.touchSlop && forward > vertical
+                        val vertical = abs(distance.y)
+                        val horizontal = abs(forward)
+                        val deadZone = viewConfiguration.touchSlop
+                        if ((vertical > deadZone && vertical >= horizontal) || (origin == 0f && forward < -deadZone)) break
+                        if (horizontal > deadZone && horizontal > vertical) {
+                            claimed = true
+                            slop = if (forward > 0f) deadZone else -deadZone
+                        }
                     }
                     if (claimed) {
-                        if (!pointer.pressed && pointer.previousPressed && forward >= threshold) {
-                            dismissed = true
-                            close()
+                        val offset = (origin + forward - slop).coerceIn(0f, size.width.toFloat())
+                        if (motion) drag.move(offset)
+                        if (pointer.changedToUp()) {
+                            velocity = (tracker.calculateVelocity().x * endSign).takeIf { it.isFinite() } ?: 0f
+                            val draggedFar = offset >= threshold && velocity > -flingSpeed
+                            val flungOut = offset >= flingTravel && velocity >= flingSpeed
+                            if (draggedFar || flungOut) {
+                                drag.commit()
+                                feedback.perform(FeelEvent.Selection)
+                                close()
+                            }
                         }
-                        move(forward.coerceAtLeast(0f))
                         pointer.consume()
                     }
                     if (!pointer.pressed) break
                 }
             } finally {
-                if (!dismissed) move(0f)
+                if (!drag.committed && motion) drag.release(scope, velocity.coerceIn(-flingSpeed, flingSpeed))
             }
         }
     }
@@ -642,13 +722,15 @@ private fun Modifier.sheetEdgeDismiss(endSign: Float, onDrag: (Float) -> Unit, o
 
 /** Share the panel's reversible reveal with the Android window dim, without recomposing its content. */
 @Composable
-private fun DialogBackdrop(visible: Boolean, motion: Boolean, reveal: State<Float>) {
+private fun DialogBackdrop(visible: Boolean, motion: Boolean, reveal: State<Float>, modalUntilClosed: Boolean) {
     val opacity = if (platformKind == PlatformKind.ANDROID && motion) {
         // Native window updates cross a process boundary. Only publish visible changes.
         val level by remember(reveal) { derivedStateOf { (reveal.value.coerceIn(0f, 1f) * 24).roundToInt() } }
         level / 24f
     } else if (visible) 1f else 0f
-    MotionDialogWindowPolicy(visible, backgroundDim = mangaOverlayScrim().alpha * opacity)
+    // The full-canvas sheet owns input until onClosed. A second tap during its exit
+    // must not reach a different work underneath the still-visible Android window.
+    MotionDialogWindowPolicy(visible || modalUntilClosed, backgroundDim = mangaOverlayScrim().alpha * opacity)
 }
 
 /** A single dismissal path for buttons, outside taps and the platform sheet gesture. */

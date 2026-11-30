@@ -84,10 +84,10 @@ actual class UpdateManager private constructor(private val context: PlatformCont
             val channel = platformUpdateChannel(context)
             val opened = manual && channel != null && openPlatformUrl(context, channel)
             _state.value = UpdateState(
-                phase = if (channel == null) UpdatePhase.ERROR else UpdatePhase.IDLE,
+                phase = if (channel == null || (manual && !opened)) UpdatePhase.ERROR else UpdatePhase.IDLE,
                 message = when {
                     channel == null -> "此 iOS 构建未配置签名分发渠道，请通过原安装渠道更新"
-                    opened -> "已打开签名分发渠道"
+                    opened -> "已请求打开签名分发渠道"
                     manual -> "无法打开签名分发渠道"
                     else -> "通过原签名分发渠道更新"
                 },

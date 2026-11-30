@@ -128,6 +128,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.Modifier
@@ -202,6 +203,7 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.chrisbanes.haze.HazeState
 import androidx.lifecycle.Lifecycle
@@ -209,6 +211,50 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.PI
 import kotlin.math.sin
+
+/** At most one pending hover per pane. Mouse travel can preview a work without
+ * taking keyboard focus, opening a detail, or starting work for every row crossed. */
+private class MangaPreviewHover {
+    var candidate by mutableStateOf<String?>(null)
+
+    fun observe(id: String): Modifier = Modifier.pointerInput(this, id) {
+        try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    when (event.type) {
+                        PointerEventType.Enter, PointerEventType.Move -> if (
+                            event.changes.any { it.type == PointerType.Mouse && !it.pressed }
+                        ) candidate = id
+                        PointerEventType.Exit, PointerEventType.Press, PointerEventType.Scroll ->
+                            if (candidate == id) candidate = null
+                        else -> Unit
+                    }
+                }
+            }
+        } finally {
+            if (candidate == id) candidate = null
+        }
+    }
+}
+
+@Composable
+private fun rememberPreviewHover(owner: String, enabled: Boolean, canPreview: (String) -> Boolean,
+    select: (String) -> Unit): MangaPreviewHover? {
+    if (!enabled || platformKind != PlatformKind.DESKTOP) return null
+    val hover = remember(owner) { MangaPreviewHover() }
+    val eligible by rememberUpdatedState(canPreview)
+    val preview by rememberUpdatedState(select)
+    LaunchedEffect(hover) {
+        snapshotFlow { hover.candidate }.collectLatest { id ->
+            if (id != null && eligible(id)) {
+                delay(MangaMotion.Quick.toLong())
+                if (hover.candidate == id && eligible(id)) preview(id)
+            }
+        }
+    }
+    return hover
+}
 
 /** Native feeds/options belong to UI identity; non-search BrowseState keys omit their source scope. */
 private fun browseContentKey(state: BrowseState): String =
@@ -475,7 +521,8 @@ internal fun DiscoverySearchResults(
             val layout = retainedResults.layoutInfo
             val rows = layout.visibleItemsInfo
             // Prefer the first entirely visible work. A short window may only show a partial row.
-            val target = rows.firstNotNullOfOrNull { info ->
+            val selectedTarget = selectedResultId?.takeIf { id -> rows.any { it.key == id } }?.let(rowTargets::get)
+            val target = selectedTarget ?: rows.firstNotNullOfOrNull { info ->
                 if (info.offset >= layout.viewportStartOffset && info.offset + info.size <= layout.viewportEndOffset)
                     (info.key as? String)?.let(rowTargets::get) else null
             } ?: rows.firstNotNullOfOrNull { (it.key as? String)?.let(rowTargets::get) }
@@ -534,6 +581,10 @@ internal fun DiscoverySearchResults(
             this.maxHeight >= 142.dp + 34.dp * largeText
         val splitResults = !tagsOnly && showResults && search.items.isNotEmpty() && (desktopSplit || mobileSplit)
         val compactSearchRows = mobileLandscape && isCompactLandscapeViewport(maxWidth, this.maxHeight)
+        val searchHover = rememberPreviewHover(searchKey, splitResults && contentActive && desktopMainContent,
+            canPreview = { id -> !retainedResults.isScrollInProgress && retainedResults.layoutInfo.visibleItemsInfo.any { it.key == id } },
+            select = { selectedResultId = it })
+        val keyboardInput = LocalInputModeManager.current
         val selectedWork = if (splitResults)
             search.items.firstOrNull { it.id == selectedResultId } ?: search.items.firstOrNull()
         else null
@@ -699,8 +750,13 @@ internal fun DiscoverySearchResults(
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
                                     val selector = if (splitResults) rowFocus
-                                        .onFocusChanged { if (it.isFocused && contentActive) selectedResultId = manga.id }
-                                        else rowFocus
+                                        .then(searchHover?.observe(manga.id) ?: Modifier)
+                                        .onFocusChanged {
+                                            if (it.isFocused && contentActive && keyboardInput.inputMode == InputMode.Keyboard) {
+                                                searchHover?.candidate = null
+                                                selectedResultId = manga.id
+                                            }
+                                        } else rowFocus
                                     SearchResultRow(manga, repository, "search-$searchKey", modifier = selector,
                                         desktop = desktopMainContent, index = index, query = search.query,
                                         horizontalInset = if (tagsOnly) 0.dp else 6.dp,
@@ -710,7 +766,10 @@ internal fun DiscoverySearchResults(
                                         compactLandscape = compactSearchRows,
                                         onSource = if (federated) openSource else null,
                                         previewSelection = if (splitResults) selectedWork?.id == manga.id else null) {
-                                        if (splitResults) selectedResultId = manga.id else openResult(manga)
+                                        if (splitResults) {
+                                            searchHover?.candidate = null
+                                            selectedResultId = manga.id
+                                        } else openResult(manga)
                                     }
                                 }
                             }
@@ -1416,20 +1475,21 @@ private fun DiscoveryPane(
     }
     val selectionTint = MaterialTheme.colorScheme.primary.copy(alpha =
         if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .19f else .075f)
+    val catalogueHover = rememberPreviewHover(paneKey, previewWidth != null && active && !layoutPresent,
+        canPreview = { id -> !grid.isScrollInProgress && grid.layoutInfo.visibleItemsInfo.any { it.key == id } },
+        select = { previewId = it })
     val inspectWork: (String) -> Modifier = { id ->
         if (previewWidth == null || !active || layoutPresent) Modifier else Modifier
             .drawBehind {
                 if (previewId == id) drawRoundRect(selectionTint, cornerRadius = CornerRadius(6.dp.toPx()))
             }
-            .onFocusChanged { if (it.hasFocus && inputMode.inputMode == InputMode.Keyboard) previewId = id }
-            .then(if (!desktop) Modifier else Modifier.pointerInput(grid, id) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        if (event.type == PointerEventType.Enter && !grid.isScrollInProgress) previewId = id
-                    }
+            .then(catalogueHover?.observe(id) ?: Modifier)
+            .onFocusChanged {
+                if (it.hasFocus && inputMode.inputMode == InputMode.Keyboard) {
+                    catalogueHover?.candidate = null
+                    previewId = id
                 }
-            })
+            }
     }
     val loadingLabel = if (ranking) "正在加载${state.period.label}" else "正在加载漫画"
     val catalogue: @Composable (Boolean) -> Unit = { pinnedHeader ->

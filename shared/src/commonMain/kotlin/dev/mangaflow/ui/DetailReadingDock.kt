@@ -41,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -144,27 +145,30 @@ internal fun DetailReadingDock(
         if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
         if (onContents != null) add(DetailDockOption("章节列表", onClick = onContents))
     }
-    DetailActionDock(mangaId, backdrop, DetailDockContent(
-        title = if (canRead) actionTitle else subtitle,
-        compactTitle = if (!canRead) subtitle else if (resuming) "继续" else "阅读",
-        caption = if (savedPage != null) "第 $savedPage 页 · $chapterTitle" else chapterTitle,
-        description = listOf(actionTitle.takeIf { canRead }.orEmpty(), chapterTitle, subtitle)
-            .filter(String::isNotBlank).joinToString("，"),
-        fraction = detailReadingFraction(displayedResume), percent = percent,
-    ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
-        persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
-        compactLandscape = compactLandscape, scenePrimary = scenePrimary,
-        optionsLabel = "阅读选项", options = options, onActivate = {
-            if (preferred != null) onContinuePreferred?.invoke()
-            else if (resume != null) onContinue(resume)
-            else firstChapter?.let(onRead)
-        }, trailing = { collapse ->
-            cloudProgress?.let { hint ->
-                CopyProgressHint(hint, active = active,
-                    revealFraction = (1f - collapse * 2f).coerceIn(0f, 1f),
-                    onAdopt = onAdoptCloudProgress, onRetry = onRetryCloudProgress)
-            }
-        })
+    // A release may target only the chapter that was shown when the press began.
+    key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming) {
+        DetailActionDock(mangaId, backdrop, DetailDockContent(
+            title = if (canRead) actionTitle else subtitle,
+            compactTitle = if (!canRead) subtitle else if (resuming) "继续" else "阅读",
+            caption = if (savedPage != null) "第 $savedPage 页 · $chapterTitle" else chapterTitle,
+            description = listOf(actionTitle.takeIf { canRead }.orEmpty(), chapterTitle, subtitle)
+                .filter(String::isNotBlank).joinToString("，"),
+            fraction = detailReadingFraction(displayedResume), percent = percent,
+        ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
+            persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
+            compactLandscape = compactLandscape, scenePrimary = scenePrimary,
+            optionsLabel = "阅读选项", options = options, onActivate = {
+                if (preferred != null) onContinuePreferred?.invoke()
+                else if (resume != null) onContinue(resume)
+                else firstChapter?.let(onRead)
+            }, trailing = { collapse ->
+                cloudProgress?.let { hint ->
+                    CopyProgressHint(hint, active = active,
+                        revealFraction = (1f - collapse * 2f).coerceIn(0f, 1f),
+                        onAdopt = onAdoptCloudProgress, onRetry = onRetryCloudProgress)
+                }
+            })
+    }
 }
 
 internal data class DetailDockContent(
@@ -264,7 +268,10 @@ internal fun DetailActionDock(
                     detectVerticalDragGestures(
                         onDragStart = {
                             pullReturn?.cancel()
-                            travel = pull * threshold
+                            // The spring belongs to the preceding gesture. Its residual
+                            // displacement must never arm a fresh gesture early.
+                            travel = 0f
+                            pull = 0f
                             armed = false
                             tracking = true
                         },

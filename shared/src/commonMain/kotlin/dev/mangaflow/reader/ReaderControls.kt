@@ -275,9 +275,9 @@ internal fun ReaderToolPresence(
             else -> spring(dampingRatio = 1f, stiffness = 1_050f)
         }
     }, label = if (top) "reader-title-travel" else "reader-dock-travel") { if (it) 1f else 0f }
-    if (!presence.currentState && !presence.targetState && !presence.isRunning) return
+    if (!presence.targetState && (!motion || (!presence.currentState && !presence.isRunning))) return
     Box(modifier.graphicsLayer {
-        val amount = travel.value.coerceIn(0f, 1f)
+        val amount = if (motion) travel.value.coerceIn(0f, 1f) else 1f
         val remaining = 1f - amount
         // Keep the insets and the content height fixed even when the exit reverses halfway.
         transformOrigin = TransformOrigin(.5f, if (top) 0f else 1f)

@@ -47,6 +47,10 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 
+/** A known positive byte total reaches 100% only when all bytes have arrived. */
+internal fun measuredTransferPercent(received: Long, total: Long): Int =
+    if (received >= total) 100 else (received.coerceAtLeast(0L).toDouble() / total * 100).toInt().coerceAtMost(99)
+
 /** The caller keys the track to the measured operation. Corrections and new runs take effect immediately. */
 @Composable
 internal fun ManagementProgressTrack(

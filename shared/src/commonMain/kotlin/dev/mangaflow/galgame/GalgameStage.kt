@@ -70,6 +70,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -93,13 +94,13 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.InputMode
@@ -135,6 +136,7 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.useQuietLandscapeHeader
 import coil3.compose.AsyncImage
+import coil3.decode.DataSource
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -150,11 +152,15 @@ import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
@@ -179,9 +185,12 @@ private val GalViewIcons = listOf(Icons.Outlined.Explore, Icons.Outlined.SportsE
 private val KeyEvent.galShortcut: Boolean
     get() = isAltPressed || isCtrlPressed || isMetaPressed || isShiftPressed
 
+private data class GalPreviewArt(val source: String, val painter: Painter, val aspect: Float)
+
 /** A held confirmation stays with the starting tile until release, even after its focus is lost. */
 private class GalTileInput {
     val requesters = mutableStateMapOf<String, FocusRequester>()
+    val visibleCovers = mutableStateMapOf<String, GalPreviewArt>()
     var focusedId: String? = null
         private set
     private var heldKey: Key? = null
@@ -271,7 +280,14 @@ internal fun GalgameStage(
     val scenic = !showSearch && (discover || view == GalView.STAGE || games.size == 1)
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val highContrast = accessibility.increaseContrast
-    val current = games.firstOrNull { it.id == selected?.id } ?: games.firstOrNull()
+    val currentIndex = remember(games, selected?.id) {
+        if (games.isEmpty()) -1 else games.indexOfFirst { it.id == selected?.id }.coerceAtLeast(0)
+    }
+    val current = games.getOrNull(currentIndex)
+    val feedback = rememberFeelFeedback()
+    val desktopKeyboard = LocalDesktopKeyboardFocus.current
+    val primaryFocus = remember { FocusRequester() }
+    var focusedPrimary by rememberSaveable { mutableStateOf(false) }
     val input = LocalInputModeManager.current
     var focusedGameId by rememberSaveable { mutableStateOf<String?>(null) }
     var focusedView by rememberSaveable { mutableStateOf<String?>(null) }
@@ -280,25 +296,38 @@ internal fun GalgameStage(
     val enabled = active && !busy
     val tileInput = remember(view, scenic, enabled) { GalTileInput() }
 
-    LaunchedEffect(view, current?.id) { pendingGameId = null }
+    LaunchedEffect(view, current?.id) {
+        if (pendingGameId == current?.id) pendingGameId = null
+    }
     LaunchedEffect(games, pendingGameId) {
         val pending = pendingGameId
         if (pending != null && games.none { it.id == pending }) pendingGameId = null
     }
-    LaunchedEffect(view, active, showSearch) {
+    var covered by remember { mutableStateOf(false) }
+    val returningToGame = covered && focusedView == view.name && focusedGameId == current?.id && current != null &&
+        input.inputMode == InputMode.Keyboard && desktopKeyboard?.value != false
+    LaunchedEffect(view, active, current?.id, tileInput) {
+        if (!active) {
+            covered = true
+            return@LaunchedEffect
+        }
         val id = current?.id
-        if (active && !showSearch && input.inputMode == InputMode.Keyboard && id != null &&
-            focusedView == view.name && focusedGameId == id) {
+        covered = false
+        if (returningToGame && id != null) {
             withFrameNanos { }
+            if (focusedPrimary && runCatching { primaryFocus.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
             withTimeoutOrNull(500L) {
                 val target = snapshotFlow { tileInput.requesters[id] }.filterNotNull().first()
-                runCatching { target.requestFocus() }
+                if (input.inputMode == InputMode.Keyboard && desktopKeyboard?.value != false) {
+                    runCatching { target.requestFocus() }
+                }
             }
         }
     }
 
     val selectGame: (String) -> Unit = { id ->
-        if (enabled && games.any { it.id == id } && (id != current?.id || pendingGameId != null)) {
+        if (enabled && games.any { it.id == id } && id != (pendingGameId ?: current?.id)) {
+            feedback.perform(FeelEvent.Selection)
             pendingGameId = id
             onSelect(id)
         }
@@ -307,6 +336,7 @@ internal fun GalgameStage(
         if (enabled) {
             focusedGameId = id
             focusedView = view.name
+            focusedPrimary = false
             selectGame(id)
         }
     }
@@ -396,7 +426,7 @@ internal fun GalgameStage(
             Box(Modifier.fillMaxSize().then(if (liveGlass) Modifier.mangaHazeSource(scene) else Modifier).background(GalNight)) {
                 val artworkFrame = if (splitCollection) Modifier.align(Alignment.CenterStart)
                     .width(previewWidth + startInset).fillMaxHeight() else Modifier.fillMaxSize()
-                GalStageBackdrop(current, wideStage, compactLandscape, splitCollection, highContrast, artworkFrame)
+                GalStageBackdrop(current, tileInput, wideStage, compactLandscape, splitCollection, highContrast, artworkFrame)
             }
         }
 
@@ -413,6 +443,7 @@ internal fun GalgameStage(
                 side = side,
                 active = active,
                 searchRequest = handledSearch,
+                returningToGame = returningToGame,
                 hasArtwork = hasStage,
                 backdrop = scene.takeIf { liveGlass },
                 highContrast = highContrast,
@@ -423,7 +454,13 @@ internal fun GalgameStage(
                 onImport = onImport,
                 onOpenSearch = { searchOpen = true },
                 onCloseSearch = closeSearch,
-                modifier = Modifier.windowInsetsPadding(contentInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+                modifier = Modifier.onFocusChanged {
+                    if (it.hasFocus) {
+                        focusedPrimary = false
+                        focusedGameId = null
+                        focusedView = null
+                    }
+                }.focusGroup().windowInsetsPadding(contentInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
             )
 
             if (current == null) {
@@ -437,6 +474,15 @@ internal fun GalgameStage(
             fun Caption(frame: Modifier) {
                 GalStageTitle(
                     game = current,
+                    gameIndex = currentIndex,
+                    primaryFocus = primaryFocus,
+                    onPrimaryFocus = {
+                        if (input.inputMode == InputMode.Keyboard && desktopKeyboard?.value != false) {
+                            focusedPrimary = true
+                            focusedView = view.name
+                            focusedGameId = current.id
+                        }
+                    },
                     inlineActions = !landscapeDock && wideStage && short,
                     short = short,
                     compactTitleSize = if (compactLandscape) (if (landscapeDock) 25.sp else 19.sp) else null,
@@ -492,7 +538,7 @@ internal fun GalgameStage(
                                 .padding(vertical = 4.dp))
                             if (shelfHeight > 0.dp) {
                                 Row(Modifier.weight(.52f), verticalAlignment = Alignment.CenterVertically) {
-                                    val index = games.indexOfFirst { it.id == current.id }
+                                    val index = currentIndex
                                     val showArrows = platformKind == PlatformKind.DESKTOP && availableWidth >= 720.dp
                                     val rtl = direction == LayoutDirection.Rtl
                                     if (showArrows) GalStageStep(previous = true, rtl = rtl,
@@ -534,6 +580,7 @@ private fun GalStageHeader(
     side: Dp,
     active: Boolean,
     searchRequest: Int,
+    returningToGame: Boolean,
     hasArtwork: Boolean,
     backdrop: HazeState?,
     highContrast: Boolean,
@@ -679,8 +726,8 @@ private fun GalStageHeader(
     }
     LaunchedEffect(showSearch, active, searchRequest) {
         if (!active) return@LaunchedEffect
-        if (showSearch) searchFocus.requestFocus()
-        else if (searchHadKeyboardFocus) {
+        if (showSearch && !returningToGame) searchFocus.requestFocus()
+        else if (!showSearch && !returningToGame && searchHadKeyboardFocus) {
             searchHadKeyboardFocus = false
             withFrameNanos { }
             if (input.inputMode == InputMode.Keyboard) searchTrigger.requestFocus()
@@ -724,7 +771,7 @@ internal fun galSceneArtworkFillsFrame(imageRatio: Float, frameRatio: Float, inP
 }
 
 @Composable
-private fun GalStageBackdrop(game: GalGame?, wide: Boolean, compactLandscape: Boolean, collectionPreview: Boolean,
+private fun GalStageBackdrop(game: GalGame?, tileInput: GalTileInput, wide: Boolean, compactLandscape: Boolean, collectionPreview: Boolean,
     highContrast: Boolean, modifier: Modifier) {
     val motion = LocalMotionEnabled.current
     val context = LocalMangaContext.current
@@ -751,35 +798,41 @@ private fun GalStageBackdrop(game: GalGame?, wide: Boolean, compactLandscape: Bo
                 ImageRequest.Builder(imagePlatformContext(context)).data(source)
                     .size(targetWidth, targetHeight).crossfade(0).build()
             }
-            key(game?.id, request) {
-                var decoded by remember { mutableStateOf(false) }
-                val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit,
-                    onSuccess = { decoded = true }, onError = {
-                        decoded = false
-                        if (source == artwork && cover != source) artworkFailed = true
-                    })
-                val intrinsic = painter.intrinsicSize
-                val ratio = if (decoded && intrinsic.isSpecified && intrinsic.width > 0 && intrinsic.height > 0 &&
-                    intrinsic.width.isFinite() && intrinsic.height.isFinite()) intrinsic.width / intrinsic.height else 0f
-                val opacity = animateFloatAsState(if (ratio > 0f) 1f else 0f, if (motion)
-                    tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-stage-artwork")
-                if (ratio > 0f) {
-                    val fullScene = wide && source == artwork && galSceneArtworkFillsFrame(ratio, frameRatio, collectionPreview)
-                    val picture = when {
-                        fullScene -> Modifier.fillMaxSize()
-                        collectionPreview -> Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.88f)
-                        compactLandscape -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.59f).fillMaxHeight(.82f)
-                        wide -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.69f).fillMaxHeight(.90f)
-                        else -> Modifier.align(Alignment.TopCenter).fillMaxWidth(.90f).fillMaxHeight(.66f)
-                    }
-                    Image(
-                        painter = painter,
-                        contentDescription = null,
-                        contentScale = if (fullScene) ContentScale.Crop else ContentScale.Fit,
-                        alignment = if (collectionPreview) Alignment.Center else if (wide) BiasAlignment(.38f, 0f) else BiasAlignment(0f, -.16f),
-                        modifier = picture.graphicsLayer { alpha = opacity.value },
-                    )
+            val preview by remember(tileInput, game?.id, artwork, cover) {
+                derivedStateOf { game?.id?.let { tileInput.visibleCovers[it] }?.takeIf { it.source == artwork || it.source == cover } }
+            }
+            @Composable
+            fun Picture(art: GalPreviewArt, opacity: () -> Float) {
+                val fullScene = wide && art.source == artwork && galSceneArtworkFillsFrame(art.aspect, frameRatio, collectionPreview)
+                val picture = when {
+                    fullScene -> Modifier.fillMaxSize()
+                    collectionPreview -> Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.88f)
+                    compactLandscape -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.59f).fillMaxHeight(.82f)
+                    wide -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.69f).fillMaxHeight(.90f)
+                    else -> Modifier.align(Alignment.TopCenter).fillMaxWidth(.90f).fillMaxHeight(.66f)
                 }
+                Image(art.painter, contentDescription = null, contentScale = if (fullScene) ContentScale.Crop else ContentScale.Fit,
+                    alignment = if (collectionPreview) Alignment.Center else if (wide) BiasAlignment(.38f, 0f) else BiasAlignment(0f, -.16f),
+                    modifier = picture.graphicsLayer { alpha = opacity() })
+            }
+            key(game?.id, request) {
+                var delivered by remember { mutableStateOf<GalPreviewArt?>(null) }
+                var fromMemory by remember { mutableStateOf(false) }
+                rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { result ->
+                    val image = result.result.image
+                    if (image.width > 0 && image.height > 0) {
+                        fromMemory = result.result.dataSource == DataSource.MEMORY_CACHE
+                        delivered = GalPreviewArt(source, result.painter, image.width.toFloat() / image.height)
+                    }
+                }, onError = {
+                    if (source == artwork && cover != source) artworkFailed = true
+                })
+                val arrival = animateFloatAsState(if (delivered != null) 1f else 0f,
+                    if (motion && !fromMemory) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+                    label = "gal-stage-artwork")
+                val upgrading by remember(arrival) { derivedStateOf { arrival.value < 1f } }
+                if (upgrading) preview?.let { hint -> Picture(hint) { 1f - arrival.value } }
+                delivered?.let { art -> Picture(art) { arrival.value } }
             }
         }
     }
@@ -821,6 +874,9 @@ private fun Modifier.galStageFooterShade(shelfHeight: Dp, wide: Boolean, highCon
 @Composable
 private fun GalStageTitle(
     game: GalGame,
+    gameIndex: Int,
+    primaryFocus: FocusRequester,
+    onPrimaryFocus: () -> Unit,
     inlineActions: Boolean,
     short: Boolean,
     compactTitleSize: TextUnit?,
@@ -837,9 +893,10 @@ private fun GalStageTitle(
 ) {
     val compactLandscape = compactTitleSize != null
     val actionGlyph = if (compactLandscape) 16.dp else 24.dp
+    val captionArrival = galPaneArrival(game.id, gameIndex, 6.dp)
     @Composable
     fun Title(modifier: Modifier = Modifier) {
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(if (short) 2.dp else 5.dp)) {
+        Column(modifier.then(captionArrival), verticalArrangement = Arrangement.spacedBy(if (short) 2.dp else 5.dp)) {
             val style = when {
                 compactTitleSize != null -> MaterialTheme.typography.titleLarge.copy(
                     fontSize = compactTitleSize, lineHeight = compactTitleSize * 1.23f)
@@ -871,7 +928,10 @@ private fun GalStageTitle(
             verticalAlignment = Alignment.CenterVertically) {
             MotionButton(
                 onClick = onPlay, enabled = !busy,
-                modifier = Modifier.onFocusChanged { playFocused = it.isFocused },
+                modifier = Modifier.focusRequester(primaryFocus).onFocusChanged {
+                    playFocused = it.isFocused
+                    if (it.isFocused && !busy) onPrimaryFocus()
+                },
                 shape = RoundedCornerShape(24.dp),
                 border = if (playFocused) BorderStroke(2.dp, GalOnAccent) else null,
                 colors = ButtonDefaults.buttonColors(containerColor = GalAccent, contentColor = GalOnAccent,
@@ -897,8 +957,10 @@ private fun GalStageTitle(
             }
             val action = if (game.favorite) "取消收藏" else "收藏"
             GalStageIcon(action, onToggleFavorite, enabled = !busy) {
-                Icon(if (game.favorite) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder,
-                    action, Modifier.size(actionGlyph), tint = if (game.favorite) GalAccent else GalInk)
+                MotionSwap(game.favorite, Modifier.size(actionGlyph)) { saved ->
+                    Icon(if (saved) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder,
+                        if (saved) "取消收藏" else "收藏", Modifier.size(actionGlyph), tint = if (saved) GalAccent else GalInk)
+                }
             }
         }
     }
@@ -907,12 +969,12 @@ private fun GalStageTitle(
         Row(modifier, horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 8.dp else 12.dp),
             verticalAlignment = Alignment.Bottom) {
             Title(Modifier.weight(1f, fill = false))
-            Actions()
+            key(game.id, primaryLabel) { Actions() }
         }
     } else {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(if (short) 4.dp else 9.dp)) {
             Title(Modifier.fillMaxWidth())
-            Actions()
+            key(game.id, primaryLabel) { Actions() }
         }
     }
 }
@@ -1104,7 +1166,9 @@ private fun GalCover(
 ) {
     val shape = RoundedCornerShape(if (compact) 7.dp else 9.dp)
     val interaction = remember { MutableInteractionSource() }
+    val context = LocalMangaContext.current
     val input = LocalInputModeManager.current
+    val desktopKeyboard = LocalDesktopKeyboardFocus.current
     val focusManager = LocalFocusManager.current
     val requester = remember(game.id) { FocusRequester() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -1135,13 +1199,21 @@ private fun GalCover(
     val alternative = if (wideTile) cover else backdrop
     var mainFailed by remember(game.id, main) { mutableStateOf(false) }
     val image = if (mainFailed) alternative?.takeUnless { it == main } else main
-    var imageReady by remember(game.id, image) { mutableStateOf(false) }
+    var readyArt by remember(game.id, image) { mutableStateOf<GalPreviewArt?>(null) }
+    val imageReady = readyArt != null
+    val hint = readyArt
+    DisposableEffect(game.id, tileInput, hint) {
+        if (hint != null) tileInput.visibleCovers[game.id] = hint
+        onDispose {
+            if (hint != null && tileInput.visibleCovers[game.id] === hint) tileInput.visibleCovers.remove(game.id)
+        }
+    }
 
     Box(modifier
         .focusRequester(requester)
         .onFocusChanged {
             tileInput.setFocus(game.id, it.isFocused && enabled)
-            focused = it.isFocused && enabled && input.inputMode == InputMode.Keyboard
+            focused = it.isFocused && enabled && input.inputMode == InputMode.Keyboard && desktopKeyboard?.value != false
             if (focused) onKeyboardFocus()
         }
         .onPreviewKeyEvent { event ->
@@ -1179,13 +1251,25 @@ private fun GalCover(
             Icon(Icons.Outlined.SportsEsports, null, Modifier.size(if (compact) 17.dp else 24.dp), tint = GalMuted)
         }
         if (image != null) {
-            AsyncImage(model = image, contentDescription = null,
+            val request = remember(context, image) {
+                ImageRequest.Builder(imagePlatformContext(context)).data(image).crossfade(0).build()
+            }
+            AsyncImage(model = request, contentDescription = null,
                 contentScale = if (image == cover && (wideTile || compact)) ContentScale.Fit else ContentScale.Crop,
-                onSuccess = { imageReady = true }, onError = {
-                    imageReady = false
+                onSuccess = { result ->
+                    val decoded = result.result.image
+                    if (decoded.width > 0 && decoded.height > 0) {
+                        readyArt = GalPreviewArt(image, result.painter, decoded.width.toFloat() / decoded.height)
+                    }
+                }, onError = {
+                    readyArt = null
                     if (image == main) mainFailed = true
                 },
-                modifier = Modifier.fillMaxSize())
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    val zoom = if (motion && image != cover) 1f + .025f * outline else 1f
+                    scaleX = zoom
+                    scaleY = zoom
+                })
         }
         if (!wideTile || !imageReady) {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(

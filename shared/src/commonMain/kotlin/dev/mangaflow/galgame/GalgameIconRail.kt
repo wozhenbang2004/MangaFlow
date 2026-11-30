@@ -1,6 +1,6 @@
 package dev.mangaflow.galgame
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,11 +8,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -30,7 +28,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 
@@ -53,12 +53,13 @@ internal fun GalgameIconRail(
     val current = selected.coerceIn(labels.indices)
     val scroll = rememberScrollState()
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val motion = LocalMotionEnabled.current
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val labelGap = 6.dp
         val labelWidth = minOf(naturalLabelWidth, (maxWidth - slot - labelGap).coerceAtLeast(0.dp))
         val railWidth = slot * labels.size
         val viewport = (maxWidth - labelWidth - labelGap).coerceIn(0.dp, railWidth)
-        LaunchedEffect(viewport, current, slot, density) {
+        LaunchedEffect(viewport, current, slot, density, motion) {
             val target = with(density) {
                 val start = (slot * current).roundToPx()
                 val end = (slot * (current + 1)).roundToPx()
@@ -68,22 +69,20 @@ internal fun GalgameIconRail(
                     else -> scroll.value
                 }.coerceAtLeast(0)
             }
-            if (target != scroll.value) scroll.scrollTo(target)
+            if (target != scroll.value) {
+                if (motion) scroll.animateScrollTo(target, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+                else scroll.scrollTo(target)
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(labelGap), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(viewport).horizontalScroll(scroll)) {
                 MotionTabs(current, labels, onSelect, modifier = Modifier.width(railWidth).focusGroup(),
                     foreground = foreground, muted = if (highContrast) foreground else muted,
-                    treatment = MotionTabTreatment.Underline, indicator = Color.Transparent,
+                    treatment = MotionTabTreatment.Soft, indicator = foreground.copy(alpha = if (highContrast) .25f else .14f),
+                    indicatorHeight = 30.dp, indicatorCornerRadius = 10.dp,
                     controlHeight = slot, fontSize = 11.sp, tooltips = labels,
-                    itemContent = { index, active, tint ->
-                        Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
-                            if (active) Box(Modifier.size(30.dp).background(
-                                foreground.copy(alpha = if (highContrast) .22f else .14f), RoundedCornerShape(9.dp)))
-                            Icon(icons[index], contentDescription = labels[index], modifier = Modifier.size(18.dp), tint = tint)
-                            if (active) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp)
-                                .size(9.dp, 1.5.dp).background(foreground, RoundedCornerShape(1.dp)))
-                        }
+                    itemContent = { index, _, tint ->
+                        Icon(icons[index], contentDescription = labels[index], modifier = Modifier.size(18.dp), tint = tint)
                     })
             }
             Text(labels[current], modifier = Modifier.width(labelWidth).clearAndSetSemantics { },
