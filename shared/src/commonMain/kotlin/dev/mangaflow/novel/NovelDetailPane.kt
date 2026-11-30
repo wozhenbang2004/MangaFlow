@@ -144,6 +144,7 @@ internal fun NovelDetailPane(
     resume: NovelCheckpoint?,
     downloaded: Set<String>,
     downloading: Set<String>,
+    localEdition: Boolean,
     onBack: () -> Unit,
     backdrop: HazeState,
     onOpenSources: (() -> Unit)?,
@@ -231,6 +232,7 @@ internal fun NovelDetailPane(
         // Decide from the safe viewport before IME padding. The same keyed chapter
         // list stays beside the stage and retains its query and scroll position.
         val split = isNovelLandscapeWorkspace(maxWidth, maxHeight, scale)
+        val compactStage = compactLandscape && split
         PublishNovelArtworkVisibility(split && sheet == null && !sourceSheetOpen && !searchOpen, onArtworkVisibility)
         val workspaceMaxWidth = if (split) MangaLayout.DesktopWorkspaceWidth else MangaLayout.DetailWidth
         val width = minOf(maxWidth, workspaceMaxWidth)
@@ -290,9 +292,31 @@ internal fun NovelDetailPane(
                     DetailDockContent(actionTitle, collapsedTitle, readTarget.title,
                         "$actionTitle，${readTarget.title}"),
                     canActivate = true, active = sheet == null && !sourceSheetOpen, persistent = desktop,
+                    compactLandscape = compactLandscape, scenePrimary = compactStage,
                     modifier = area, collapseProgress = { if (compactLandscape) 1f else 0f },
                     optionsLabel = "阅读选项", options = options, onActivate = readerAction)
             }
+        }
+        val openBookActions: () -> Unit = { sheet = NovelDetailSheet.BOOK_ACTIONS }
+        val detailHeader: @Composable (Modifier) -> Unit = { placement ->
+            PageTitleHeader(
+                title = book.title,
+                backdrop = backdrop,
+                modifier = placement,
+                navigation = {
+                    MotionIconButton(onBack, Modifier.size(44.dp), tooltip = "返回") {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回",
+                            Modifier.size(if (compactStage) 17.dp else 20.dp))
+                    }
+                },
+                actions = if (compactStage) ({
+                    NovelDetailTool(Icons.Outlined.MoreHoriz, "作品操作", onClick = openBookActions)
+                }) else null,
+                summary = if (showHeaderTitle) ({
+                    Text(book.title, color = DetailForeground, style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }) else null,
+            )
         }
         val overview: @Composable () -> Unit = {
             NovelDetailHero(
@@ -300,12 +324,14 @@ internal fun NovelDetailPane(
                 onSources = onOpenSources,
                 onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
             ) {
-                if (split || compactLandscape) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                if (compactStage) {
+                    if (readTarget != null) readDock(Modifier.width(104.dp * scale.coerceAtMost(1.6f)))
+                } else if (split || compactLandscape) Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (readTarget != null) readDock(
                         Modifier.weight(1f, fill = false).widthIn(max =
                             if (compactLandscape) 104.dp * scale.coerceAtMost(1.6f) else 296.dp))
-                    DetailAction(Icons.Outlined.MoreHoriz, "作品操作", onClick = { sheet = NovelDetailSheet.BOOK_ACTIONS })
+                    DetailAction(Icons.Outlined.MoreHoriz, "作品操作", onClick = openBookActions)
                 } else {
                     HeaderGlassSurface(backdrop, Modifier.widthIn(max = if (split) overviewWidth else width - inset * 2)) {
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -340,28 +366,20 @@ internal fun NovelDetailPane(
                     true
                 }
             }) {
-                PageTitleHeader(
-                    title = book.title,
-                    backdrop = backdrop,
-                    modifier = Modifier.padding(horizontal = inset, vertical = if (compactLandscape) 2.dp else 6.dp),
-                    navigation = {
-                        MotionIconButton(onBack, tooltip = "返回") {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
-                        }
-                    },
-                    summary = if (showHeaderTitle) ({
-                        Text(book.title, color = DetailForeground, style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }) else null,
-                )
+                if (!compactStage) {
+                    detailHeader(Modifier.padding(horizontal = inset, vertical = if (compactLandscape) 2.dp else 6.dp))
+                }
                 Row(
                     Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop)
                         .padding(start = if (split) inset else 0.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (split) paneGap else 0.dp),
                 ) {
                     if (split) {
-                        Box(Modifier.width(overviewWidth).fillMaxHeight().verticalScroll(overviewScroll)
-                            .padding(top = if (compactLandscape) 3.dp else 6.dp, bottom = 12.dp)) { overview() }
+                        Column(Modifier.width(overviewWidth).fillMaxHeight()) {
+                            if (compactStage) detailHeader(Modifier)
+                            Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(overviewScroll)
+                                .padding(top = if (compactLandscape) 3.dp else 6.dp, bottom = 12.dp)) { overview() }
+                        }
                     }
                     LazyColumn(
                         Modifier.weight(1f).fillMaxHeight(),
@@ -379,8 +397,7 @@ internal fun NovelDetailPane(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
-                                    style = if (compactLandscape) MaterialTheme.typography.labelLarge
-                                        else MaterialTheme.typography.titleSmall,
+                                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                                     maxLines = 1)
                                 if (chapters.isNotEmpty() && !iconVolume) {
                                     Text(chapters.size.toString(), color = DetailSecondary,
@@ -389,8 +406,8 @@ internal fun NovelDetailPane(
                                 Spacer(Modifier.weight(1f))
                                 if (detail.volumes.size > 1 && iconVolume) {
                                     val volumeLabel = activeVolume?.title?.takeIf(String::isNotBlank)
-                                    DetailAction(Icons.Outlined.ExpandMore, volumeLabel?.let { "分卷 · $it" } ?: "选择分卷",
-                                        onClick = { sheet = NovelDetailSheet.VOLUMES })
+                                    NovelDetailTool(Icons.Outlined.ExpandMore, volumeLabel?.let { "分卷 · $it" } ?: "选择分卷",
+                                        quiet = compactStage, onClick = { sheet = NovelDetailSheet.VOLUMES })
                                 } else if (detail.volumes.size > 1) {
                                     MotionTextButton(onClick = { sheet = NovelDetailSheet.VOLUMES },
                                         modifier = Modifier.widthIn(max = if (compactTools) 108.dp else 176.dp),
@@ -405,10 +422,11 @@ internal fun NovelDetailPane(
                                         color = DetailSecondary,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
                                 }
-                                DetailAction(Icons.Outlined.Search, "查找章节", selected = searchOpen,
+                                NovelDetailTool(Icons.Outlined.Search, "查找章节", quiet = compactStage, selected = searchOpen,
                                     enabled = chapters.isNotEmpty() || searchOpen, onClick = chooseSearch)
                                 if (onDownloadVolume != null && pendingVolume.isNotEmpty()) {
-                                    DetailAction(Icons.Outlined.Download, "下载本卷", onClick = { onDownloadVolume(pendingVolume) })
+                                    NovelDetailTool(Icons.Outlined.Download, "下载本卷", quiet = compactStage,
+                                        onClick = { onDownloadVolume(pendingVolume) })
                                 }
                             }
                             if (searchOpen) {
@@ -442,7 +460,7 @@ internal fun NovelDetailPane(
                             NovelChapterRow(
                                 chapter, isDownloaded, isDownloading, error,
                                 isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
-                                compact = compactLandscape,
+                                compact = compactLandscape, localEdition = localEdition,
                                 onRead = { onRead(chapter) }, onDownload = { onDownload(chapter) },
                             )
                         }
@@ -539,7 +557,7 @@ private fun NovelDetailHero(
             if (!wideArtwork) cover()
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
                 Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
-                    style = if (compactLandscape) browseTitleStyle(18.sp, 22.sp)
+                    style = if (compactLandscape) browseTitleStyle(20.sp, 24.sp)
                         else if (wideArtwork || landscapeStage && !short) browseTitleStyle(32.sp, 39.sp)
                         else browseTitleStyle(22.sp, 28.sp),
                     maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
@@ -574,7 +592,8 @@ private fun NovelDetailHero(
                 Text(book.summary.ifBlank { book.latest }, Modifier.weight(1f), color = DetailSecondary,
                     style = MaterialTheme.typography.bodySmall, maxLines = if (short) 1 else if (wideArtwork) 3 else 2,
                     overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = DetailSecondary)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(if (compactLandscape) 13.dp else 16.dp),
+                    tint = DetailSecondary)
             }
         }
     }
@@ -643,6 +662,24 @@ private fun NovelDetailChoice(
 }
 
 @Composable
+private fun NovelDetailTool(
+    icon: ImageVector,
+    label: String,
+    quiet: Boolean = true,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    if (quiet) {
+        val colors = MaterialTheme.colorScheme
+        MotionIconButton(onClick, Modifier.size(44.dp), enabled = enabled, tooltip = label) {
+            Icon(icon, label, Modifier.size(if (selected) 18.dp else 16.dp),
+                tint = if (selected) colors.primary else DetailSecondary)
+        }
+    } else DetailAction(icon, label, selected = selected, enabled = enabled, onClick = onClick)
+}
+
+@Composable
 private fun NovelChapterRow(
     chapter: NovelChapter,
     downloaded: Boolean,
@@ -650,6 +687,7 @@ private fun NovelChapterRow(
     downloadError: String?,
     isCurrent: Boolean,
     compact: Boolean,
+    localEdition: Boolean,
     onRead: () -> Unit,
     onDownload: () -> Unit,
 ) {
@@ -658,24 +696,27 @@ private fun NovelChapterRow(
     val readable = !chapter.locked || downloaded
     val status = when {
         downloading -> "下载中"
-        downloaded -> "已下载，可离线阅读"
-        downloadError != null -> downloadError
-        chapter.locked -> "来源限制此章"
+        downloadError != null && !downloaded -> downloadError
+        !readable -> "来源限制此章"
         isCurrent -> "读到这里"
+        downloaded && !localEdition && !compact -> "已下载，可离线阅读"
         else -> null
     }
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
+        Column(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(9.dp))
             .clickable(interaction, indication = null, enabled = readable, role = Role.Button,
                 onClickLabel = "阅读${chapter.title}", onClick = onRead)
             .motionPress(interaction, enabled = readable, pressedScale = .99f)
-            .padding(vertical = if (compact) 5.dp else 8.dp)) {
+            .then(if (compact && isCurrent) Modifier.background(colors.primary.copy(alpha = .09f)) else Modifier)
+            .padding(start = if (compact) 6.dp else 0.dp, top = if (compact) 4.dp else 8.dp,
+                bottom = if (compact) 4.dp else 8.dp),
+            verticalArrangement = Arrangement.Center) {
             Text(chapter.title, color = when {
                 !readable -> DetailSecondary
                 isCurrent -> colors.primary
                 else -> DetailForeground
-            }, style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+            }, style = MaterialTheme.typography.bodyMedium,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal)
             if (status != null) Text(status, color = if (downloadError != null && !downloading && !downloaded) colors.error
@@ -686,14 +727,17 @@ private fun NovelChapterRow(
             downloading -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                 MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
             }
-            downloaded -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.Check, null, Modifier.size(17.dp), tint = colors.primary)
+            downloaded && !localEdition -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Check, "已下载，可离线阅读", Modifier.size(if (compact) 15.dp else 17.dp),
+                    tint = if (compact) DetailSecondary else colors.primary)
             }
+            localEdition -> Unit
             chapter.locked -> Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                 Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = DetailSecondary)
             }
-            downloadError != null -> DetailAction(Icons.Outlined.Refresh, "重试下载${chapter.title}", onClick = onDownload)
-            else -> DetailAction(Icons.Outlined.Download, "下载${chapter.title}", onClick = onDownload)
+            downloadError != null -> NovelDetailTool(Icons.Outlined.Refresh,
+                "重试下载${chapter.title}", quiet = compact, onClick = onDownload)
+            else -> NovelDetailTool(Icons.Outlined.Download, "下载${chapter.title}", quiet = compact, onClick = onDownload)
         }
     }
     HorizontalDivider(color = DetailLine)

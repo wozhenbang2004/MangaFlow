@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -104,6 +105,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -664,36 +666,54 @@ private fun NovelChapterReadingSurface(
                 }
                 val chrome = updateTransition(controlsVisible, label = "novel-reader-chrome")
                 ReaderToolPresence(chrome, top = true, modifier = Modifier.align(Alignment.TopCenter)) { interactive ->
-                    ReaderHeadingBar(desktop || compactLandscape, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
-                        modifier = Modifier.windowInsetsPadding(headingInsets.only(WindowInsetsSides.Top + readingSides))
-                            .widthIn(max = 1120.dp).fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = if (compactLandscape) 3.dp else 8.dp),
-                        identity = {
-                            NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack, "返回", interactive) { leave(onBack) }
-                            Column(Modifier.weight(1f, fill = !desktop).padding(end = 8.dp)) {
-                                Text(chapterTitle, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
-                                    style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val heading = Modifier.windowInsetsPadding(headingInsets.only(WindowInsetsSides.Top + readingSides))
+                        .widthIn(max = 1120.dp).fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = if (compactLandscape) 3.dp else 8.dp)
+                    val utilityGlyph = if (compactLandscape) 16.dp else 21.dp
+                    val identity: @Composable RowScope.() -> Unit = {
+                        NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack, "返回", interactive,
+                            glyphSize = if (compactLandscape) 17.dp else 21.dp) { leave(onBack) }
+                        Column(Modifier.weight(1f, fill = !desktop).padding(end = 8.dp)) {
+                            Text(chapterTitle, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (!compactLandscape || bookTitle != chapterTitle) {
                                 Text(bookTitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                        }, tools = {
-                            NovelReaderAction(Icons.Outlined.Search, "查找章内正文", interactive && textPositions.isNotEmpty()) {
-                                toggleInspector(NovelInspector.SEARCH)
+                        }
+                    }
+                    val tools: @Composable RowScope.() -> Unit = {
+                        NovelReaderAction(Icons.Outlined.Search, "查找章内正文", interactive && textPositions.isNotEmpty(),
+                            glyphSize = utilityGlyph) { toggleInspector(NovelInspector.SEARCH) }
+                        if (onBookmark != null) NovelReaderAction(
+                            if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
+                            else Icons.Outlined.BookmarkBorder,
+                            "段落书签", interactive && textPositions.isNotEmpty(), glyphSize = utilityGlyph,
+                        ) { toggleInspector(NovelInspector.BOOKMARKS) }
+                        NovelReaderAction(Icons.Rounded.Tune, "阅读设置", interactive, glyphSize = utilityGlyph) {
+                            toggleInspector(NovelInspector.SETTINGS)
+                        }
+                    }
+                    if (compactLandscape) {
+                        Box(heading) {
+                            LiquidGlassSurface(backdrop, Modifier.matchParentSize()
+                                .padding(vertical = if (density.fontScale > 1.25f) 2.dp else 6.dp),
+                                cornerRadius = 15.dp, role = GlassSurfaceRole.READING_DOCK,
+                                elevation = 0.dp, preferSource = true) {}
+                            Row(Modifier.fillMaxWidth().motionInputGate(interactive).readerControlContact(chromeContacts),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                identity()
+                                tools()
                             }
-                            if (onBookmark != null) NovelReaderAction(
-                                if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
-                                else Icons.Outlined.BookmarkBorder,
-                                "段落书签", interactive && textPositions.isNotEmpty()
-                            ) { toggleInspector(NovelInspector.BOOKMARKS) }
-                            NovelReaderAction(Icons.Rounded.Tune, "阅读设置", interactive) { toggleInspector(NovelInspector.SETTINGS) }
-                        })
+                        }
+                    } else ReaderHeadingBar(desktop, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
+                        modifier = heading, identity = identity, tools = tools)
                 }
                 ReaderToolPresence(chrome, top = false, modifier = Modifier.align(Alignment.BottomCenter)) { interactive ->
-                    LiquidGlassSurface(backdrop, Modifier.windowInsetsPadding(dockInsets.only(WindowInsetsSides.Bottom + readingSides))
+                    val dock = Modifier.windowInsetsPadding(dockInsets.only(WindowInsetsSides.Bottom + readingSides))
                         .widthIn(max = 820.dp).fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = if (compactLandscape) 6.dp else 12.dp),
-                        cornerRadius = if (compactLandscape) 22.dp else 28.dp, role = GlassSurfaceRole.READING_DOCK, trackPointer = true,
-                        softCard = true, preferSource = true) {
+                        .padding(start = 12.dp, end = 12.dp, bottom = if (compactLandscape) 6.dp else 12.dp)
+                    val dockContent: @Composable () -> Unit = {
                         val progress: @Composable () -> Unit = {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 if (lastIndex > 0) {
@@ -709,7 +729,7 @@ private fun NovelChapterReadingSurface(
                                 }
                                 if (returnAfterFind != null) {
                                     if (compactLandscape) NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack,
-                                        "返回查找前", interactive, ::returnToSearchStart)
+                                        "返回查找前", interactive, glyphSize = 16.dp, onClick = ::returnToSearchStart)
                                     else MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
                                         Text("返回查找前")
                                     }
@@ -719,17 +739,23 @@ private fun NovelChapterReadingSurface(
                         val actions: @Composable () -> Unit = {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                                 NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一章",
-                                    interactive && onPrevious != null) { onPrevious?.let { leave(it) } }
-                                NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive) { leave(onDirectory) }
-                                if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive, onDownload)
+                                    interactive && onPrevious != null, emphasized = compactLandscape) {
+                                    onPrevious?.let { leave(it) }
+                                }
+                                NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive,
+                                    glyphSize = if (compactLandscape) 18.dp else 21.dp) { leave(onDirectory) }
+                                if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive,
+                                    glyphSize = if (compactLandscape) 16.dp else 21.dp, onClick = onDownload)
                                 if (onNext != null) {
-                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一章", interactive) {
+                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下一章", interactive,
+                                        emphasized = compactLandscape) {
                                         completeChapter()
                                         leave(onNext)
                                     }
                                 } else if (onChapterRead != null && atChapterEnd) {
                                     NovelReaderAction(Icons.Outlined.Check,
-                                        if (completed) "已请求追踪" else "记录读完", interactive && !completed, ::completeChapter)
+                                        if (completed) "已请求追踪" else "记录读完", interactive && !completed,
+                                        emphasized = compactLandscape, onClick = ::completeChapter)
                                 }
                             }
                         }
@@ -747,6 +773,15 @@ private fun NovelChapterReadingSurface(
                             }
                         } else ReaderDockGroups(desktop, inputs, progress, actions)
                     }
+                    if (compactLandscape) {
+                        Box(dock) {
+                            LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 7.dp),
+                                cornerRadius = 16.dp, role = GlassSurfaceRole.READING_DOCK,
+                                elevation = 0.dp, preferSource = true) {}
+                            dockContent()
+                        }
+                    } else LiquidGlassSurface(backdrop, dock, cornerRadius = 28.dp, role = GlassSurfaceRole.READING_DOCK,
+                        trackPointer = true, softCard = true, preferSource = true) { dockContent() }
                 }
             }
         }
@@ -933,9 +968,17 @@ private fun NovelReadingSettings(
 }
 
 @Composable
-private fun NovelReaderAction(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun NovelReaderAction(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    glyphSize: Dp = 21.dp,
+    emphasized: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
     MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled, tooltip = label) {
-        Icon(icon, label, Modifier.size(21.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(icon, label, Modifier.size(glyphSize), tint = if (emphasized) colors.onSurface else colors.onSurfaceVariant)
     }
 }
 

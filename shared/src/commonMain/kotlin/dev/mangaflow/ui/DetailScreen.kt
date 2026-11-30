@@ -1102,9 +1102,10 @@ private fun ArtworkToolbar(
 ) {
     val colors = MaterialTheme.colorScheme
     val progress = if (compact) 1f else ((header.collapsedFraction - .68f) / .32f).coerceIn(0f, 1f)
-    val glassAlpha = if (fixedArtwork) 1f else 1f - progress
+    val quietActions = fixedArtwork && compactLandscape && !LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val glassAlpha = if (quietActions) 0f else if (fixedArtwork) 1f else 1f - progress
     val artworkTint = if (coverLight) Color(0xFF242426) else Color.White
-    val tint = lerp(artworkTint, DetailForeground, progress)
+    val tint = if (quietActions) DetailSecondary else lerp(artworkTint, DetailForeground, progress)
     val glassTone = if (coverLight) Color(0xFFFCFCFA) else Color(0xFF202023)
     val lightSurface = colors.surface.luminance() > .5f
     val lightStatusBars by remember(header, lightSurface, compact, coverLight) {
@@ -1131,7 +1132,7 @@ private fun ArtworkToolbar(
         if (fixedArtwork) {
             Spacer(Modifier.weight(1f))
             Box(contentAlignment = Alignment.Center) {
-                LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 5.dp),
+                if (!quietActions) LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 5.dp),
                     cornerRadius = 23.dp, elevation = 0.dp, role = GlassSurfaceRole.ARTWORK,
                     preferSource = true, surfaceColor = colors.surface, contentColor = tint) {}
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1190,8 +1191,8 @@ private fun ArtworkAction(icon: ImageVector, description: String, backdrop: Haze
     compactLandscape: Boolean = false,
     glyph: (@Composable () -> Unit)? = null) {
     val interaction = remember { MutableInteractionSource() }
-    val disc = if (compactLandscape) 34.dp else 40.dp
-    val glyphSize = if (compactLandscape) 18.dp else 21.dp
+    val disc = if (compactLandscape) 30.dp else 40.dp
+    val glyphSize = if (compactLandscape) 16.dp else 21.dp
     val focused by interaction.collectIsFocusedAsState()
     val focusRing = enabled && glassAlpha <= 0f && motionFocusVisible(focused)
     Box(Modifier.size(48.dp)
@@ -1255,7 +1256,7 @@ private fun ArtworkFavoriteAction(saved: Boolean, active: Boolean, backdrop: Haz
                 }
             }
         }) {
-        ArtworkBookmark(saved, label, tint, if (compactLandscape) 18.dp else 21.dp, ink) {
+        ArtworkBookmark(saved, label, tint, if (compactLandscape) 16.dp else 21.dp, ink) {
             val p = phase.value
             if (acknowledge) 4f * p * (1f - p) * (if (saved) 1f else -1f) else 0f
         }
@@ -1682,6 +1683,8 @@ private fun DetailSections(
     val measurer = rememberTextMeasurer()
     val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)
     val headingSize = if (compactLandscape) 14.sp else 15.sp
+    val countInk = if (compactLandscape) mangaMetricValueStyle(10.sp, 14.sp)
+        else mangaMetricValueStyle(12.sp, 16.sp)
     BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(active)
         .padding(horizontal = if (compactLandscape) 8.dp else 16.dp).padding(bottom = 2.dp)) {
         val availableWidth = maxWidth
@@ -1720,7 +1723,7 @@ private fun DetailSections(
                 Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
                     fontSize = headingSize, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 if (chapterCount > 0) Text(chapterCount.toString(), color = DetailSecondary,
-                    style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    style = countInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
             } else MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
                 modifier = Modifier.width(tabWidth),
                 foreground = DetailForeground, muted = DetailSecondary,
@@ -1736,7 +1739,7 @@ private fun DetailSections(
                             fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         count?.let { Text(it, Modifier.weight(1f, fill = false),
-                            color = color.copy(alpha = .80f), style = mangaMetricValueStyle(12.sp, 16.sp),
+                            color = if (compactLandscape) DetailSecondary else color.copy(alpha = .80f), style = countInk,
                             maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     }
                 })
@@ -1766,7 +1769,7 @@ private fun DetailSections(
                         } else DetailAction(icon, if (showingComments) {
                             if (filterOpen) "收起评论筛选" else "筛选评论"
                         } else if (downloadMode) "退出连续下载" else "连续下载章节", selected = chosen,
-                            enabled = active, hitSize = touchSize, onClick = action)
+                            enabled = active, hitSize = touchSize, compactGlyph = compactLandscape, onClick = action)
                     }
                 }
             }
@@ -1811,7 +1814,7 @@ private fun DetailSourceAction(
         }.padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp, if (compact) Alignment.CenterHorizontally else Alignment.Start)) {
-        BodySourceMark(sourceId, sourceName, Modifier.size(17.dp), muted = true)
+        BodySourceMark(sourceId, sourceName, Modifier.size(if (compact) 14.dp else 17.dp), muted = true)
         if (!compact) Text(label,
             Modifier.weight(1f), color = color, fontSize = 10.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1833,6 +1836,7 @@ internal fun DetailAction(
     selected: Boolean = false,
     enabled: Boolean = true,
     hitSize: Dp = 44.dp,
+    compactGlyph: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1842,13 +1846,16 @@ internal fun DetailAction(
                 enabled = enabled, onClick = onClick)
             .motionPress(interaction, enabled = enabled, pressedScale = .94f)
             .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) DetailForeground.copy(alpha = .10f) else Color.Transparent),
+            .background(if (selected && !compactGlyph) DetailForeground.copy(alpha = .10f) else Color.Transparent),
         contentAlignment = Alignment.Center,
     ) {
-        MotionSwap(icon, Modifier.size(19.dp)) { currentIcon ->
+        if (selected && compactGlyph) Box(Modifier.size(28.dp)
+            .background(DetailForeground.copy(alpha = .10f), RoundedCornerShape(8.dp)))
+        val glyphSize = if (compactGlyph) 16.dp else 19.dp
+        MotionSwap(icon, Modifier.size(glyphSize)) { currentIcon ->
             Icon(currentIcon, description,
                 tint = if (!enabled) DetailMuted.copy(alpha = .3f) else if (selected) DetailForeground else DetailSecondary,
-                modifier = Modifier.size(19.dp))
+                modifier = Modifier.size(glyphSize))
         }
         DesktopIconTooltip(description, interaction, enabled = enabled)
     }

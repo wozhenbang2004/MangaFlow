@@ -132,7 +132,9 @@ internal fun DownloadBookRow(
     }
     val chosen = if (managing) selected else expanded
     val directoryRow = if (!inspectMode) Modifier else Modifier.clip(RoundedCornerShape(9.dp))
-        .then(if (chosen) Modifier.background(colors.primary.copy(alpha = .105f)) else Modifier)
+        .then(if (chosen) Modifier.background(
+            if (touchDirectory && !managing) colors.onSurface.copy(alpha = .08f) else colors.primary.copy(alpha = .105f))
+        else Modifier)
         .semantics { this.selected = chosen }
     val rotation by animateFloatAsState(if (expanded && !inspectMode) 180f else 0f,
         if (LocalMotionEnabled.current) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(),
@@ -161,7 +163,8 @@ internal fun DownloadBookRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                     fontSize = if (touchDirectory) 14.sp else if (inspectMode) 15.sp else 17.sp,
-                    lineHeight = if (touchDirectory) 19.sp else if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
+                    lineHeight = if (touchDirectory) 19.sp else if (inspectMode) 21.sp else 23.sp,
+                    fontWeight = if (touchDirectory && !chosen) FontWeight.Medium else FontWeight.SemiBold,
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (inspectMode) {
                     val complete = entries.count { it.status == DownloadStatus.COMPLETED }
@@ -170,7 +173,8 @@ internal fun DownloadBookRow(
                         downloadTransferPhaseLabel(it, downloadObservationTime(entries, active))
                     }
                     Text(mangaNumberText(listOfNotNull(phase, "$complete/${entries.size} 话已保存").joinToString(" · ")),
-                        style = MaterialTheme.typography.bodySmall, color = if (observed?.status == DownloadStatus.FAILED)
+                        style = if (touchDirectory) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall,
+                        color = if (observed?.status == DownloadStatus.FAILED)
                             colors.error else colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 } else DownloadInlineTransferSummary(entries, active, if (managing) null else onInspect)
                 DownloadProgressLine(entries)
@@ -221,6 +225,7 @@ internal fun DownloadChapterRow(
     onInspect: ((DownloadEntry) -> Unit)? = null,
     enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
     alignedStatus: Boolean = false,
+    compact: Boolean = false,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val actions = buildList {
@@ -240,14 +245,16 @@ internal fun DownloadChapterRow(
         .clip(RoundedCornerShape(10.dp))
         .then(when {
             selected -> Modifier.background(if (desktop) colors.primary.copy(alpha = .11f) else colors.primaryContainer)
-            !desktop -> Modifier.background(colors.surfaceContainerLow)
+            !desktop && !compact -> Modifier.background(colors.surfaceContainerLow)
             else -> Modifier
         })
-        .padding(start = 13.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
+        .padding(start = if (compact) 8.dp else 13.dp, end = 4.dp,
+            top = if (compact) 3.dp else 6.dp, bottom = if (compact) 3.dp else 6.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = if (alignedStatus) 48.dp else 44.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(if (alignedStatus) 1.1f else 1f).padding(end = if (alignedStatus) 16.dp else 0.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(entry.chapter.title, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
+                Text(entry.chapter.title, fontSize = if (compact) 14.sp else 15.sp,
+                    lineHeight = if (compact) 19.sp else 20.sp, fontWeight = FontWeight.Medium,
                     color = colors.onSurface, maxLines = if (alignedStatus) 2 else 1, overflow = TextOverflow.Ellipsis)
                 val source = dev.mangaflow.data.sourceDisplayName(
                     dev.mangaflow.data.SourceKeys.decodeChapter(chapterSourceMangaId(entry.manga.id, entry.chapter), entry.chapter.id).sourceId)

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +65,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -491,6 +493,7 @@ internal fun NovelWorkspace(
                     saved = library.saved.any { it.key == detail.book.key }, following = detail.book.key in library.following,
                     resume = resume, downloaded = if (local) chapters.mapTo(mutableSetOf(), NovelChapter::id) else offline,
                     downloading = workTransfers.filterValues { it.isActive }.keys.mapTo(mutableSetOf()) { it.chapterId },
+                    localEdition = local,
                     onBack = ::goBack, backdrop = bookBackdrop, onOpenSources = openSources,
                     sourceSheetOpen = sourceSheetOwner == current.book.key, onVolume = {
                         if (volumeId == it) chapterRetry++ else volumeId = it
@@ -743,14 +746,16 @@ private fun NovelPersonalPane(
         val columns = if (landscape) MangaLayout.columns(laneWidth, 3,
             if (tab == NovelTab.DOWNLOADS) 274.dp * scale else 242.dp * scale, 12.dp, 12.dp) else 1
         val actions: (@Composable () -> Unit)? = if (tab == NovelTab.SHELF) ({
+            val glyph = if (compact) 16.dp else 24.dp
+            val tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current
             MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
+                Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT", Modifier.size(glyph), tint = tint)
             }
             if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.Refresh, "检查追更")
+                Icon(Icons.Outlined.Refresh, "检查追更", Modifier.size(glyph), tint = tint)
             }
             MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
+                Icon(Icons.Outlined.MoreVert, "轻小说书架工具", Modifier.size(glyph), tint = tint)
             }
         }) else null
         val populated = when (tab) {
@@ -802,7 +807,8 @@ private fun NovelPersonalPane(
                             NovelPersonalRow(entry.book, entry.chapter.title, sourceLabel(entry.book.sourceId), compact,
                                 onOpen = { onResume(entry) }) {
                                 MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
-                                    Icon(Icons.Outlined.DeleteOutline, "删除历史")
+                                    Icon(Icons.Outlined.DeleteOutline, "删除历史", Modifier.size(if (compact) 16.dp else 24.dp),
+                                        tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current)
                                 }
                             }
                         }
@@ -840,7 +846,9 @@ private fun NovelPersonalPane(
                                     }
                                     if (job.status == NovelDownloadStatus.FAILED) {
                                         MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp)) {
-                                            Icon(Icons.Outlined.DeleteOutline, "移除失败记录")
+                                            Icon(Icons.Outlined.DeleteOutline, "移除失败记录",
+                                                Modifier.size(if (compact) 16.dp else 24.dp),
+                                                tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current)
                                         }
                                     } else MotionTextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
                                 }
@@ -849,7 +857,9 @@ private fun NovelPersonalPane(
                                 NovelPersonalRow(entry.book, entry.chapter.title + " · 已下载",
                                     sourceLabel(entry.book.sourceId), compact, onOpen = { onOpenDownload(entry) }) {
                                     MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp)) {
-                                        Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
+                                        Icon(Icons.Outlined.DeleteOutline, "删除离线章节",
+                                            Modifier.size(if (compact) 16.dp else 24.dp),
+                                            tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current)
                                     }
                                 }
                             }
@@ -911,10 +921,12 @@ private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, 
                 .mangaCoverCard(6.dp, shadowRadius = 4.dp),
                 contentScale = ContentScale.Fit)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.SemiBold.takeIf { compact })
+                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                ChapterSourceLogo(book.sourceId, source)
+                ChapterSourceLogo(book.sourceId, source, if (compact) Modifier.size(12.dp) else Modifier, muted = compact)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) { actions() }

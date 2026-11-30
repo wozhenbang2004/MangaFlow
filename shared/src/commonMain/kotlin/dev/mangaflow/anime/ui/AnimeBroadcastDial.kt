@@ -92,7 +92,7 @@ private const val DialTicksPerPage = 5
 @Composable
 internal fun AnimeBroadcastDial(label: String, previous: String, next: String, noSelection: String,
     pageCount: Int, anchor: Int, selectionVisible: Boolean, owner: Any, active: Boolean,
-    pageKey: (Int) -> Any, mark: (Int) -> AnimeDialMark, onSelect: (Int) -> Unit) {
+    pageKey: (Int) -> Any, mark: (Int) -> AnimeDialMark, onSelect: (Int) -> Unit, compact: Boolean = false) {
     val motion = LocalMotionEnabled.current
     val touchExploration = LocalTouchExplorationEnabled.current
     val contrast = LocalGlassAccessibilitySettings.current.increaseContrast
@@ -235,8 +235,12 @@ internal fun AnimeBroadcastDial(label: String, previous: String, next: String, n
     val colors = MaterialTheme.colorScheme
     val ink = colors.onSurface
     val caption = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
-    val value = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp, lineHeight = 23.sp, fontFeatureSettings = "tnum")
-    val height = maxOf(58.dp, with(density) { caption.lineHeight.toDp() + value.lineHeight.toDp() + 24.dp })
+    val value = MaterialTheme.typography.titleMedium.copy(fontSize = if (compact) 15.sp else 18.sp,
+        lineHeight = if (compact) 19.sp else 23.sp, fontFeatureSettings = "tnum")
+    val height = maxOf(if (compact) 46.dp else 58.dp, with(density) {
+        caption.lineHeight.toDp() + value.lineHeight.toDp() + if (compact) 16.dp else 24.dp
+    })
+    val arrowSize = if (compact) 16.dp else 18.dp
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Row(Modifier.widthIn(max = 458.dp).fillMaxWidth().motionInputGate(active)
             .onPreviewKeyEvent { event ->
@@ -249,10 +253,11 @@ internal fun AnimeBroadcastDial(label: String, previous: String, next: String, n
             }.focusGroup(), verticalAlignment = Alignment.CenterVertically) {
             MotionIconButton(onClick = { step(-1) }, enabled = interactive && pager.currentPage > 0,
                 modifier = Modifier.size(44.dp), tooltip = previous) {
-                Icon(if (rtl) Icons.Outlined.ChevronRight else Icons.Outlined.ChevronLeft, previous, Modifier.size(18.dp))
+                Icon(if (rtl) Icons.Outlined.ChevronRight else Icons.Outlined.ChevronLeft, previous, Modifier.size(arrowSize))
             }
             BoxWithConstraints(Modifier.weight(1f).height(height).clip(RoundedCornerShape(14.dp))
-                .background(if (contrast) colors.surfaceContainerHigh else colors.surfaceContainerLow)
+                .background(if (contrast) colors.surfaceContainerHigh else if (compact) colors.surfaceContainerLow.copy(alpha = .42f)
+                    else colors.surfaceContainerLow)
                 .semantics {
                     contentDescription = label
                     stateDescription = if (selectionVisible) mark(anchor).description else noSelection
@@ -285,7 +290,8 @@ internal fun AnimeBroadcastDial(label: String, previous: String, next: String, n
                         .semantics { contentDescription = info.description }
                         .selectable(selectionVisible && page == anchor, pressInteraction, indication = null,
                             enabled = interactive, role = Role.RadioButton, onClick = { pick(page) }), contentAlignment = Alignment.Center) {
-                        Column(Modifier.fillMaxWidth().padding(bottom = 10.dp).clearAndSetSemantics { }.graphicsLayer {
+                        Column(Modifier.fillMaxWidth().padding(bottom = if (compact) 7.dp else 10.dp)
+                            .clearAndSetSemantics { }.graphicsLayer {
                             val offset = (page - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
                             val front = 1f - abs(offset)
                             if (motion) {
@@ -299,7 +305,7 @@ internal fun AnimeBroadcastDial(label: String, previous: String, next: String, n
                             Text(info.title, style = value, color = ink, fontWeight = FontWeight.SemiBold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Canvas(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 5.dp)
+                        Canvas(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = if (compact) 3.dp else 5.dp)
                             .height(8.dp).clearAndSetSemantics { }) {
                             for (i in -2..2) {
                                 val x = size.width * (.5f + i.toFloat() / DialTicksPerPage)
@@ -327,7 +333,7 @@ internal fun AnimeBroadcastDial(label: String, previous: String, next: String, n
             }
             MotionIconButton(onClick = { step(1) }, enabled = interactive && pager.currentPage < pageCount - 1,
                 modifier = Modifier.size(44.dp), tooltip = next) {
-                Icon(if (rtl) Icons.Outlined.ChevronLeft else Icons.Outlined.ChevronRight, next, Modifier.size(18.dp))
+                Icon(if (rtl) Icons.Outlined.ChevronLeft else Icons.Outlined.ChevronRight, next, Modifier.size(arrowSize))
             }
         }
     }

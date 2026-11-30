@@ -537,8 +537,6 @@ fun LibraryScreen(
                             .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = bottomInset + 6.dp)
                             .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("接着读", style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.semantics { heading() })
                             ReadingWorkLead(lastRead, repository, active && !showHistory, onContinue, onDetails,
                                 prominent = true, compact = true,
                                 onHistory = { if (active && !showHistory) chapterHistoryManga = lastRead.manga })
@@ -912,10 +910,12 @@ fun LibraryScreen(
             }
         }
         val scopeTabs: @Composable (Modifier, Dp) -> Unit = { modifier, height ->
-            val scrollTabs = shelfLabels.size > 3
+            val scrollTabs = shelfLabels.size > 3 || compactLandscape && density.fontScale > 1.3f
             MotionTabs(selectedShelfIndex, shelfLabels, selectShelf,
                 modifier = modifier.then(if (scrollTabs) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
-                treatment = MotionTabTreatment.Soft, compact = scrollTabs, controlHeight = height,
+                treatment = if (compactLandscape) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+                indicator = MaterialTheme.colorScheme.onSurface.copy(alpha = if (compactLandscape) .58f else .10f),
+                compact = scrollTabs, controlHeight = height,
                 itemContent = if (adultProfile) ({ index, _, color ->
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         val source = siteSources.firstOrNull { it.id == shelfOptions[index].first }
@@ -980,31 +980,34 @@ fun LibraryScreen(
                 leading = if (hasLeading) ({
                     if (showHistory) Row(Modifier.width(shelfWidth),
                         verticalAlignment = Alignment.CenterVertically) {
-                        MotionIconButton(onClick = { showHistory = false }, modifier = Modifier.size(40.dp),
+                        MotionIconButton(onClick = { showHistory = false }, modifier = Modifier.size(if (compactLandscape) 44.dp else 40.dp),
                             tooltip = "返回书架") {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(19.dp))
+                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(if (compactLandscape) 16.dp else 19.dp))
                         }
                         Text(historyTitle, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else LiquidGlassSurface(backdrop, Modifier.width(shelfWidth), cornerRadius = 22.dp,
+                    } else if (compactLandscape) scopeTabs(Modifier.width(shelfWidth), 44.dp)
+                    else LiquidGlassSurface(backdrop, Modifier.width(shelfWidth), cornerRadius = 22.dp,
                         role = GlassSurfaceRole.NAVIGATION, trackPointer = true) {
                         scopeTabs(Modifier.fillMaxWidth(), 40.dp)
                     }
                 }) else null,
                 summary = if (hasLeading) null else ({
-                    Text(shelfTitle, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(shelfTitle,
+                        style = if (compactLandscape) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }),
                 actions = {
                     toolbar {
                         if (showHistory && onAdultProgressSync != null) MotionIconButton(onClick = onAdultProgressSync,
                             enabled = active, modifier = Modifier.size(44.dp), tooltip = "同步成人阅读进度") {
-                            Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(19.dp))
+                            Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(if (compactLandscape) 17.dp else 19.dp))
                         }
                         Box {
                             MotionIconButton(onClick = {
                                 pendingLibraryTool = null
                                 libraryActionsOpen = !libraryActionsOpen
                             }, enabled = active, modifier = Modifier.size(44.dp)) {
-                                Icon(Icons.Outlined.MoreHoriz, "书架工具", Modifier.size(21.dp),
+                                Icon(Icons.Outlined.MoreHoriz, "书架工具", Modifier.size(if (compactLandscape) 18.dp else 21.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             CompactGlassPopover(libraryActionsOpen, backdrop,

@@ -955,10 +955,11 @@ internal fun DiscoverArtworkStage(
                 if (showMeta && (supporting.isNotEmpty() || chapter.isNotEmpty())) {
                     Text(listOf(supporting, chapter).filter(String::isNotBlank).joinToString(" · "),
                         color = subtitleInk,
-                        style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        style = if (compactPhone) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodyMedium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp),
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 MotionButton(onClick = { openWork(selected) }, enabled = visibleAction,
                     modifier = Modifier.weight(1f, fill = false),
@@ -969,8 +970,8 @@ internal fun DiscoverArtworkStage(
                         disabledContentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface.copy(alpha = .38f)),
                     contentPadding = if (compactPhone) PaddingValues(horizontal = 12.dp, vertical = 5.dp)
                         else PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
-                    Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("查看详情", style = if (compactPhone) MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                        else MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) },
                     enabled = visibleAction, modifier = Modifier.size(48.dp)) {
@@ -981,8 +982,7 @@ internal fun DiscoverArtworkStage(
                     }
                 }
                 if (showSource && compactPhone) MangaBrowseSource(selected,
-                    modifier = Modifier.weight(1f).then(if (fullScene) Modifier
-                        .background(sceneShade, RoundedCornerShape(6.dp)).padding(horizontal = 5.dp) else Modifier),
+                    modifier = Modifier.weight(1f),
                     foreground = subtitleInk)
             }
         }
@@ -1111,10 +1111,10 @@ internal fun DiscoverArtworkStage(
                         colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
                             contentColor = if (artworkInk) DiscoverySceneMuted else colors.onSurface)
                     ) {
-                        Icon(Icons.Outlined.GridView, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("全部作品", style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Outlined.GridView, null, Modifier.size(if (compactPhone) 14.dp else 16.dp))
+                        Spacer(Modifier.width(if (compactPhone) 4.dp else 6.dp))
+                        Text("全部作品", style = if (compactPhone) MaterialTheme.typography.labelSmall
+                            else MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

@@ -74,8 +74,10 @@ internal fun GalProfileOverview(game: GalOnlineGame) {
     val warnings = profile.warnings.filter(String::isNotBlank).distinct()
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
-        if (descriptions.isNotEmpty()) GalProfileGroup("简介") {
-            GalProfileDescriptions(game.stageId, descriptions)
+        if (descriptions.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                GalProfileDescriptions(game.stageId, descriptions)
+            }
         }
         if (facts.isNotEmpty()) GalProfileGroup("作品信息") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

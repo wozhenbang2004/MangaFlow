@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -151,6 +152,7 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -188,7 +190,6 @@ import dev.mangaflow.storage.WebDavBackupStore
 import dev.mangaflow.storage.WallpaperStore
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
@@ -532,7 +533,7 @@ fun SettingsScreen(
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
                 SettingsSection("阅读", sourceBackdrop, compactLandscape) {
-                    if (desktop) PreferenceSectionLabel("翻页方式")
+                    if (desktop || androidLandscape) SettingsGroupLabel("翻页方式")
                     SettingsDisclosure("阅读顺序", when (preferences.mode) {
                         ReadingMode.VERTICAL -> "纵向滚动"
                         ReadingMode.LEFT_TO_RIGHT -> "从左至右"
@@ -557,7 +558,7 @@ fun SettingsScreen(
                             selected = preferences.pageTurnGesture,
                             onSelected = { libraryStore.updatePageTurnGesture(it) })
                     }
-                    if (desktop) PreferenceSectionLabel("阅读画面", Modifier.padding(top = 12.dp))
+                    if (desktop || androidLandscape) SettingsGroupLabel("阅读画面", Modifier.padding(top = 12.dp))
                     SettingsDisclosure("阅读底色", when (preferences.theme) {
                         ReaderTheme.PAPER -> "纸白"
                         ReaderTheme.SEPIA -> "暖纸"
@@ -580,11 +581,11 @@ fun SettingsScreen(
                 }
                 RetainedSettingsCategory(1, selected) {
                 SettingsSection("外观", sourceBackdrop, compactLandscape) {
-                    if (desktop) PreferenceSectionLabel("作品详情")
+                    if (desktop || androidLandscape) SettingsGroupLabel("作品详情")
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
-                    if (desktop) PreferenceSectionLabel("界面个性化", Modifier.padding(top = 12.dp))
-                    SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
+                    if (desktop || androidLandscape) SettingsGroupLabel("界面个性化", Modifier.padding(top = 12.dp))
+                    SettingsDisclosure("字体", if (desktop || androidLandscape) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
                         FontSettings()
                     }
@@ -626,9 +627,9 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    if (desktop) {
-                        PreferenceSectionLabel("备份、同步与存储")
-                        lanReadingSyncEntry()
+                    if (desktop || androidLandscape) {
+                        SettingsGroupLabel("备份、同步与存储")
+                        if (desktop) lanReadingSyncEntry()
                     } else sourceActions()
                     SettingsDisclosure("备份与同步", when {
                         expandedSetting != "backup" && (backupBusy != null || backupFeedback?.kind == PreferenceNoticeKind.ERROR) ->
@@ -673,8 +674,8 @@ fun SettingsScreen(
                     }
                     SettingsLinkRow("存储管理", "阅读缓存、离线下载与模型", Icons.Outlined.Storage,
                         inlineDetail = true) { showStorage = true }
-                    if (desktop && (sourceRegistry != null || animeController != null)) {
-                        PreferenceSectionLabel("内容来源", Modifier.padding(top = 12.dp))
+                    if ((desktop || androidLandscape) && (sourceRegistry != null || animeController != null)) {
+                        SettingsGroupLabel("内容来源", Modifier.padding(top = 12.dp))
                         sourceActions()
                     }
                 }
@@ -682,13 +683,13 @@ fun SettingsScreen(
                 RetainedSettingsCategory(3, selected) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSection("应用", sourceBackdrop, compactLandscape) {
-                        if (desktop) PreferenceSectionLabel("播放与连接")
+                        if (desktop || androidLandscape) SettingsGroupLabel("播放与连接")
                         SettingsLinkRow("体验策略", if (desktop) experienceModeLabel(experienceMode)
                             else "画质、补帧、缓冲与预读 · ${experienceModeLabel(experienceMode)}", Icons.Outlined.Tune,
                             inlineDetail = true) { showExperience = true }
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
-                        if (desktop) PreferenceSectionLabel("版本与更新", Modifier.padding(top = 12.dp))
+                        if (desktop || androidLandscape) SettingsGroupLabel("版本与更新", Modifier.padding(top = 12.dp))
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
                             .animateContentSize(if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -815,7 +816,7 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Box(searchTarget("project").fillMaxWidth().padding(horizontal = if (desktop) 0.dp else 16.dp)) {
+                    Box(searchTarget("project").fillMaxWidth().padding(horizontal = if (desktop || androidLandscape) 0.dp else 16.dp)) {
                         SettingsLinkRow("项目主页", "", Icons.Outlined.Code, external = true, compact = true) { if (!openUrl(context, "https://github.com/${UpdateManager.REPOSITORY}")) showPlatformMessage(context, "暂时无法打开项目主页") }
                     }
                 }
@@ -1342,33 +1343,43 @@ private fun AndroidLandscapeSettingsLayout(
     val colors = MaterialTheme.colorScheme
     val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
     BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding).imePadding()) {
-        val railWidth = minOf(maxWidth * .34f, (maxWidth * .21f).coerceIn(104.dp, 174.dp))
+        val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
+        val railWidth = minOf(maxWidth * .30f, (maxWidth * .16f).coerceIn(94.dp, 132.dp) * fontScale)
         Row(Modifier.fillMaxSize().padding(start = 12.dp)) {
             Column(Modifier.width(railWidth).fillMaxHeight().padding(end = 8.dp, bottom = bottom)
                 .verticalScroll(rememberScrollState()).selectableGroup()) {
-                MotionNavigationColumn(selected, categories.size, routeMarker = true) { index, modifier ->
-                    val (label, icon) = categories[index]
+                categories.forEachIndexed { index, (label, icon) ->
                     val current = index == selected
                     val interaction = remember { MutableInteractionSource() }
                     val color = if (current) colors.primary else colors.onSurfaceVariant
-                    Row(modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).landscapeManagementSelection(current)
                         .selectable(current, enabled = active, interactionSource = interaction, indication = null,
                             role = Role.Tab, onClick = { onSelect(index) })
                         .motionPress(interaction, enabled = active, pressedScale = .98f)
                         .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(icon, null, Modifier.size(17.dp), tint = color)
-                        Text(label, color = color, style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                        Icon(icon, null, Modifier.size(15.dp), tint = color)
+                        Text(label, color = color, style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
-            Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .52f)))
+            Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .30f)))
             Box(Modifier.weight(1f).fillMaxHeight()) { content(6.dp) }
         }
     }
+}
+
+@Composable
+private fun SettingsGroupLabel(title: String, modifier: Modifier = Modifier) {
+    if (!LocalAndroidSettingsWorkspace.current) {
+        PreferenceSectionLabel(title, modifier)
+        return
+    }
+    Text(title, modifier.padding(start = 6.dp).semantics { heading() },
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
@@ -1376,14 +1387,16 @@ private fun SettingsSection(title: String, backdrop: HazeState?, compact: Boolea
     content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
-    if (desktop || LocalAndroidSettingsWorkspace.current) {
-        Column(Modifier.fillMaxWidth().padding(top = if (desktop) 6.dp else 0.dp),
-            verticalArrangement = Arrangement.spacedBy(if (desktop) 20.dp else 6.dp)) {
-            Text(title, style = if (desktop) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+    if (LocalAndroidSettingsWorkspace.current) {
+        Column(Modifier.fillMaxWidth().semantics { paneTitle = title },
+            verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
+        return
+    }
+    if (desktop) {
+        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.semantics { heading() })
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (desktop) 5.dp else 2.dp),
-                content = content)
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp), content = content)
         }
         return
     }
@@ -1426,6 +1439,8 @@ internal fun SettingsDisclosure(
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
     val workspace = LocalAndroidSettingsWorkspace.current
+    val compactLabels = compact || workspace && LocalDensity.current.fontScale <= 1.3f
+    val titleInk = if (workspace && expanded) colors.primary else colors.onSurface
     val reveal = animateFloatAsState(if (expanded) 1f else 0f,
         if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(), label = "setting-disclosure")
     Column(Modifier.fillMaxWidth().then(if (desktop) Modifier.drawBehind {
@@ -1435,6 +1450,7 @@ internal fun SettingsDisclosure(
     } else Modifier)) {
         val header: @Composable (Boolean) -> Unit = { stacked ->
             Row(headerModifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).preferencePointerSurface(interaction)
+                .then(if (workspace && expanded) Modifier.background(colors.primary.copy(alpha = .055f)) else Modifier)
                 .semantics(mergeDescendants = compact) {
                     stateDescription = listOf(if (compact) "" else value,
                         if (modified) "已自定义" else "", if (expanded) "已展开" else "已收起")
@@ -1451,17 +1467,17 @@ internal fun SettingsDisclosure(
                 SettingsRowIcon(icon, selected = expanded)
                 if (stacked) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                        Text(title, style = MaterialTheme.typography.titleSmall, color = titleInk)
                         if (value.isNotBlank()) Text(value, style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
                 } else {
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                        color = colors.onSurface, maxLines = if (compact || workspace) 1 else Int.MAX_VALUE,
+                        color = titleInk, maxLines = if (compactLabels) 1 else if (workspace) 2 else Int.MAX_VALUE,
                         overflow = if (compact || workspace) TextOverflow.Ellipsis else TextOverflow.Clip)
-                    if (value.isNotBlank()) Text(value, Modifier.weight(.85f), textAlign = TextAlign.End,
+                    if (value.isNotBlank()) Text(value, Modifier.weight(if (workspace) .70f else .85f), textAlign = TextAlign.End,
                         style = MaterialTheme.typography.bodySmall, color = if (expanded) colors.primary else colors.onSurfaceVariant,
-                            maxLines = if (compact || workspace) 1 else 2, overflow = TextOverflow.Ellipsis)
+                            maxLines = if (compactLabels) 1 else 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (compact && modified) Box(Modifier.size(4.dp).clip(CircleShape)
                     .background(colors.primary))
@@ -1513,7 +1529,7 @@ internal fun SettingsRowIcon(icon: ImageVector, selected: Boolean = false) {
             Icon(icon, null, Modifier.size(18.dp), tint = ink)
         }
     } else Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-        Icon(icon, null, Modifier.size(19.dp), tint = ink)
+        Icon(icon, null, Modifier.size(if (LocalAndroidSettingsWorkspace.current) 16.dp else 19.dp), tint = ink)
     }
 }
 
@@ -1535,13 +1551,18 @@ internal fun Modifier.preferencePointerSurface(interaction: MutableInteractionSo
 @Composable
 internal fun <T> SettingsChoices(choices: List<Pair<T, String>>, selected: T, onSelected: (T) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val workspace = LocalAndroidSettingsWorkspace.current
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     MotionTabs(
         selected = choices.indexOfFirst { it.first == selected }, labels = choices.map { it.second },
         onSelect = { onSelected(choices[it].first) }, role = Role.RadioButton,
-        track = colors.onSurface.copy(alpha = .045f), indicator = colors.surface,
-        fullWidthIndicator = true, controlHeight = if (LocalAndroidSettingsWorkspace.current) 48.dp else 44.dp,
-        treatment = MotionTabTreatment.Soft,
-        fontSize = MaterialTheme.typography.bodyMedium.fontSize,
+        modifier = if (workspace) Modifier.widthIn(max = 340.dp * scale) else Modifier,
+        foreground = if (workspace) colors.primary else colors.onSurface,
+        track = if (workspace) Color.Transparent else colors.onSurface.copy(alpha = .045f),
+        indicator = if (workspace) colors.primary else colors.surface,
+        fullWidthIndicator = !workspace, controlHeight = if (workspace) 48.dp else 44.dp,
+        treatment = if (workspace) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+        fontSize = if (workspace) MaterialTheme.typography.bodySmall.fontSize else MaterialTheme.typography.bodyMedium.fontSize,
         selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
     )
 }
@@ -1592,11 +1613,11 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
                 if (!trailing && detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
             }
-            if (trailing) Text(detail, Modifier.weight(.85f), textAlign = TextAlign.End,
+            if (trailing) Text(detail, Modifier.weight(if (workspace) .70f else .85f), textAlign = TextAlign.End,
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Icon(if (external) Icons.AutoMirrored.Outlined.OpenInNew else Icons.Outlined.ChevronRight,
-                contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(if (workspace) 14.dp else 16.dp))
         }
     }
     if ((inlineDetail || workspace) && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {

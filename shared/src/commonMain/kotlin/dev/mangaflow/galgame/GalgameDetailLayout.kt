@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -73,18 +74,13 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.ui.GlassSurfaceRole
-import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.MangaDarkColorScheme
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
-import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -150,7 +146,6 @@ internal fun GalWorkDetailLayout(
     body: @Composable () -> Unit,
 ) {
     BackHandler(enabled = active, onBack = onBack)
-    val backdrop = rememberHazeState()
     val currentActions by rememberUpdatedState(actions)
     val placeActions = remember { movableContentOf { currentActions() } }
     val currentTabs by rememberUpdatedState<@Composable () -> Unit> {
@@ -196,7 +191,7 @@ internal fun GalWorkDetailLayout(
                     labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
                 ) else typography
             }
-            GalDetailArtwork(game, stageFraction, Modifier.matchParentSize().mangaHazeSource(backdrop))
+            GalDetailArtwork(game, stageFraction, Modifier.matchParentSize())
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
                 MaterialTheme(
                     colorScheme = if (landscape) MangaDarkColorScheme else MaterialTheme.colorScheme,
@@ -227,7 +222,7 @@ internal fun GalWorkDetailLayout(
                             )))
                         Row(insetFrame) {
                             Column(Modifier.width(stageWidth).fillMaxHeight().padding(horizontal = edge)) {
-                                GalDetailBack({ if (active) onBack() }, backdrop, compact,
+                                GalDetailBack({ if (active) onBack() }, compact,
                                     Modifier.padding(top = if (compact) 2.dp else 8.dp))
                                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
                                     GalDetailSceneFooter(game, placeActions,
@@ -247,7 +242,7 @@ internal fun GalWorkDetailLayout(
                         Column(insetFrame) {
                             Row(Modifier.fillMaxWidth().background(DetailSceneNight.copy(alpha = .83f))
                                 .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                GalDetailBack({ if (active) onBack() }, backdrop, compact)
+                                GalDetailBack({ if (active) onBack() }, compact)
                                 Box(Modifier.weight(1f)) { placeTabs() }
                             }
                             Box(Modifier.fillMaxWidth().height((usableHeight * .38f).coerceAtMost(360.dp)),
@@ -325,13 +320,14 @@ private fun GalDetailArtwork(game: GalOnlineGame, stageFraction: Float?, modifie
 }
 
 @Composable
-private fun GalDetailBack(onBack: () -> Unit, backdrop: HazeState, compact: Boolean, modifier: Modifier = Modifier) {
-    Box(modifier) {
-        GalDetailGlass(backdrop, cornerRadius = if (compact) 18.dp else 22.dp) {
-            MotionIconButton(onClick = onBack, tooltip = "返回") {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回",
-                    modifier = Modifier.size(if (compact) 18.dp else 24.dp))
-            }
+private fun GalDetailBack(onBack: () -> Unit, compact: Boolean, modifier: Modifier = Modifier) {
+    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    MotionIconButton(onClick = onBack, modifier = modifier, tooltip = "返回") {
+        Box(Modifier.size(if (compact) 26.dp else 30.dp)
+            .background(DetailSceneNight.copy(alpha = if (highContrast) .88f else .63f), CircleShape),
+            contentAlignment = Alignment.Center) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = DetailSceneInk,
+                modifier = Modifier.size(if (compact) 15.dp else 18.dp))
         }
     }
 }
@@ -342,9 +338,10 @@ private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit
     val labels = tabs.map(GalDetailTab::title)
     val compact = LocalGalCompactDetail.current
     val density = LocalDensity.current
-    val tabSize = if (compact) 12.sp else 13.sp
+    val tabSize = if (compact) 11.sp else 12.sp
     val selected = tabs.indexOf(tab)
-    val slotWidth = maxOf(if (compact) 40.dp else 44.dp, measureGalCompactTabs(labels, tabSize).max())
+    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val slotWidth = maxOf(if (compact) 40.dp else 44.dp, measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max())
     val scroll = rememberScrollState()
     Column(Modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -366,12 +363,13 @@ private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit
             Box(Modifier.horizontalScroll(scroll)) {
                 MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
                     modifier = Modifier.width(railWidth).focusGroup(),
-                    foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = .76f),
+                    foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = if (highContrast) .94f else .70f),
                     treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
+                    selectedFontWeight = FontWeight.Bold,
                     fontSize = tabSize, controlHeight = if (compact) 44.dp else 48.dp)
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(DetailSceneInk.copy(alpha = .15f))) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(DetailSceneInk.copy(alpha = if (highContrast) .25f else .09f))) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxSize(),
                 color = DetailSceneInk, trackColor = Color.Transparent)
         }
@@ -399,13 +397,5 @@ private fun GalDetailSceneFooter(
         Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
             CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }
         }
-    }
-}
-
-@Composable
-private fun GalDetailGlass(backdrop: HazeState, cornerRadius: Dp, content: @Composable () -> Unit) {
-    LiquidGlassSurface(backdrop, cornerRadius = cornerRadius, role = GlassSurfaceRole.ARTWORK,
-        surfaceColor = DetailSceneNight, contentColor = DetailSceneInk, elevation = 0.dp, preferSource = true) {
-        content()
     }
 }

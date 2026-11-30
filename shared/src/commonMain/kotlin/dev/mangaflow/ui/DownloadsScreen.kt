@@ -692,7 +692,7 @@ fun DownloadsScreen(
         }
     }
 
-    val queueActions: @Composable () -> Unit = {
+    val queueActions: @Composable (Boolean) -> Unit = { quiet ->
                     if (managing) {
                         MotionIconButton(onClick = {
                             val visible = when (filter) {
@@ -720,7 +720,7 @@ fun DownloadsScreen(
                                 .semantics { contentDescription = "正在导入" }, strokeWidth = 1.5.dp, color = secondary)
                             else Icon(Icons.Outlined.Add,
                                 if (localImportAllowed) "导入漫画" else "本地导入保存在普通分区",
-                                Modifier.size(21.dp), tint = foreground)
+                                Modifier.size(if (quiet) 17.dp else 21.dp), tint = if (quiet) secondary else foreground)
                         }
                         Box {
                             MotionIconButton(onClick = {
@@ -728,7 +728,7 @@ fun DownloadsScreen(
                                 filterMenuExpanded = false
                                 showQueueActions = !showQueueActions
                             }, enabled = active, modifier = Modifier.size(44.dp)) {
-                                Icon(Icons.Outlined.MoreHoriz, "存储与下载管理", Modifier.size(21.dp), tint = secondary)
+                                Icon(Icons.Outlined.MoreHoriz, "存储与下载管理", Modifier.size(if (quiet) 18.dp else 21.dp), tint = secondary)
                             }
                             CompactGlassPopover(visible = showQueueActions && active, backdrop = backdrop,
                                 onDismiss = { showQueueActions = false },
@@ -853,7 +853,8 @@ fun DownloadsScreen(
             wallpaper()
             // Both lists occupy the same measured viewport below the global controls.
             Row(Modifier.fillMaxSize().padding(top = if (desktop || androidSplit) contentTopPadding else 0.dp)) {
-            Box(Modifier.then(if (splitQueue) Modifier.width(directoryWidth).background(colors.surfaceContainerLow.copy(alpha = .70f))
+            Box(Modifier.then(if (splitQueue) Modifier.width(directoryWidth).background(
+                if (androidSplit) colors.onSurface.copy(alpha = .025f) else colors.surfaceContainerLow.copy(alpha = .70f))
                 else Modifier.weight(1f)).fillMaxSize()) {
             MotionTabContent(filter.ordinal, Modifier.fillMaxSize()) { index ->
                 val pageFilter = DownloadFilter.entries[index]
@@ -1101,7 +1102,7 @@ fun DownloadsScreen(
                 if (!stackedTools) Spacer(Modifier.weight(1f))
                 if (!managing) TextButton(enabled = manageableEntries.isNotEmpty(),
                     onClick = { managing = true; selectedTasks = emptyMap() }) { Text("选择") }
-                queueActions()
+                queueActions(false)
             }
         } else Column(Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
@@ -1113,12 +1114,12 @@ fun DownloadsScreen(
                         filter.ordinal, DownloadFilter.entries.map { it.label },
                         { index -> if (active) selectFilter(DownloadFilter.entries[index]) },
                         modifier = Modifier.width(filterWidth).motionInputGate(active),
-                        treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
-                        fontSize = 13.sp, indicatorHeight = 30.dp,
+                        treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
+                        fontSize = 13.sp, indicator = colors.onSurface.copy(alpha = .58f),
                     ) else Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
                 }, actions = {
                 toolbar {
-                    queueActions()
+                    queueActions(compactLandscape)
                 }
             })
 
@@ -1370,8 +1371,8 @@ private fun DownloadQueueSummary(
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(count.toString(), Modifier.alignByBaseline(), style = mangaMetricValueStyle(
-                    if (compact) 20.sp else if (desktop) 33.sp else 29.sp,
-                    if (compact) 26.sp else if (desktop) 40.sp else 35.sp),
+                    if (compact) 16.sp else if (desktop) 33.sp else 29.sp,
+                    if (compact) 21.sp else if (desktop) 40.sp else 35.sp),
                     color = if (!working && failed > 0) colors.error else colors.onSurface)
                 Text(phase, Modifier.alignByBaseline(),
                     style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleSmall)
@@ -1467,8 +1468,8 @@ private fun DownloadChapterPane(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (touchLayout) 8.dp else 12.dp)) {
             entries.firstOrNull()?.manga?.let { manga ->
-                val cover = Modifier.size(if (touchLayout) 30.dp else if (alignedColumns) 58.dp else 44.dp,
-                    if (touchLayout) 42.dp else if (alignedColumns) 80.dp else 61.dp)
+                val cover = Modifier.size(if (touchLayout) 40.dp else if (alignedColumns) 58.dp else 44.dp,
+                    if (touchLayout) 55.dp else if (alignedColumns) 80.dp else 61.dp)
                     .mangaCoverCard(7.dp, shadowRadius = 3.dp)
                 if (manga.sourceUrl == LOCAL_SOURCE_URL)
                     coil3.compose.AsyncImage(manga.coverUrl, null, cover, contentScale = androidx.compose.ui.layout.ContentScale.Crop)
@@ -1477,22 +1478,30 @@ private fun DownloadChapterPane(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(entries.firstOrNull()?.manga?.title.orEmpty(),
                     fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), style = when {
-                        touchLayout -> MaterialTheme.typography.titleSmall
+                        touchLayout -> browseTitleStyle(18.sp, 22.sp)
                         alignedColumns -> MaterialTheme.typography.headlineSmall
                         else -> MaterialTheme.typography.titleLarge
-                    }, maxLines = if (touchLayout) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val saved = entries.count { it.status == DownloadStatus.COMPLETED }
                 Text("已保存 $saved / ${entries.size} 话 · ${downloadedSizeLabel(entries)}",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = if (touchLayout) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
             }
-            if (entries.isNotEmpty() && !managing && inspection == null) TextButton(enabled = active, onClick = {
-                val target = entries.firstOrNull { it.chapter.id == resumeChapterId }
-                    ?: entries.firstOrNull { it.status == DownloadStatus.COMPLETED }
-                    ?: entries.firstOrNull { it.completedPages > 0 } ?: entries.first()
-                onRead(target)
-            }) { Text(if (resumeChapterId != null) "继续阅读" else "阅读") }
+            if (entries.isNotEmpty() && !managing && inspection == null) {
+                val label = if (resumeChapterId != null) "继续阅读" else "阅读"
+                val read: () -> Unit = {
+                    val target = entries.firstOrNull { it.chapter.id == resumeChapterId }
+                        ?: entries.firstOrNull { it.status == DownloadStatus.COMPLETED }
+                        ?: entries.firstOrNull { it.completedPages > 0 } ?: entries.first()
+                    onRead(target)
+                }
+                if (touchLayout) MotionButton(onClick = read, enabled = active, shape = RoundedCornerShape(9.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)) {
+                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else TextButton(onClick = read, enabled = active) { Text(label) }
+            }
         }
+        if (touchLayout && entries.isNotEmpty()) HorizontalDivider(color = colors.onSurface.copy(alpha = .08f))
         if (inspection == null && canFind) {
             DisposableEffect(workId) { onDispose { onFindFocus(false) } }
             ChapterSearchField(query, { query = it }, focusRequest, active,
@@ -1525,7 +1534,7 @@ private fun DownloadChapterPane(
                                 onRead = { onRead(entry) }, onSelect = { onSelect(entry) },
                                 onManage = { onManage(entry) }, onPause = onPause, onRetry = onRetry,
                                 onRemove = { onRemove(entry) }, active = active, onInspect = onInspect,
-                                enhancementTasks = enhancementTasks, alignedStatus = alignedColumns)
+                                enhancementTasks = enhancementTasks, alignedStatus = alignedColumns, compact = touchLayout)
                         }
                         if (onSwipeRemove == null) row()
                         else SwipeToRemove(enabled = active && !managing, label = "删除 ${entry.chapter.title} 下载",

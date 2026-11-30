@@ -594,7 +594,10 @@ internal fun KayoHomeScreen(
                                     }
                                 } else moduleBar(true, selectedModule)
                             }
-                            navigation?.invoke()
+                            if (navigation != null) {
+                                if (useQuietLandscapeHeader()) QuietNavigationSlot(overArtwork = true, content = navigation)
+                                else navigation()
+                            }
                         }
                         if (!landscape) covers(Modifier)
                     }

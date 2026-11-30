@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -27,7 +28,22 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+
+@Composable
+internal fun Modifier.landscapeManagementSelection(selected: Boolean): Modifier {
+    if (!selected) return this
+    val colors = MaterialTheme.colorScheme
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val ink = if (contrast) colors.onSurface else colors.primary
+    return drawBehind {
+        val height = minOf(16.dp.toPx(), size.height)
+        val width = 2.dp.toPx()
+        val start = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width - width
+        drawRoundRect(ink, Offset(start, (size.height - height) / 2f), Size(width, height), CornerRadius(width / 2f))
+    }
+}
 
 /** Both slots keep their composition (including an active credential form) across a window resize. */
 @Composable
@@ -63,9 +79,9 @@ internal fun AccountWorkspace(
             wide -> top.coerceAtMost(10.dp)
             else -> top
         }
-        val laneGap = if (!wide) 0.dp else if (desktop) 26.dp else 14.dp
+        val laneGap = if (!wide) 0.dp else if (desktop) 26.dp else 12.dp
         val overviewInset = if (desktop) 20.dp else 10.dp
-        val rule = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .44f)
+        val rule = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (desktop) .44f else .28f)
         val scroll = key(if (desktop) detailKey else null) { rememberScrollState() }
         val overviewScroll = rememberScrollState()
         val detailScroll = key(detailKey) { rememberScrollState() }
@@ -86,7 +102,8 @@ internal fun AccountWorkspace(
                 val overviewWidth = when {
                     !wide -> bounds.maxWidth
                     desktop -> ((bounds.maxWidth - gap) / 3).coerceAtMost((292.dp * scale).roundToPx())
-                    else -> ((bounds.maxWidth - gap) * .29f).toInt().coerceAtMost((224.dp * scale).roundToPx())
+                    else -> ((bounds.maxWidth - gap) * (.24f + (scale - 1f).coerceIn(0f, .5f) * .1f)).toInt()
+                        .coerceAtMost((200.dp * scale).roundToPx())
                 }
                 val detailWidth = if (wide) bounds.maxWidth - gap - overviewWidth else bounds.maxWidth
                 val first = slots[0].measure(bounds.copy(minWidth = overviewWidth, maxWidth = overviewWidth, minHeight = 0))

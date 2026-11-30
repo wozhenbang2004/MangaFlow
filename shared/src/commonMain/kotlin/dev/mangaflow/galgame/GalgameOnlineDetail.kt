@@ -34,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -186,7 +188,7 @@ internal fun GalOnlinePanel(
                 }
                 GalDetailTab.EDITIONS -> {
                     if (installed.isNotEmpty()) {
-                        Text("本机已入库", style = MaterialTheme.typography.titleMedium)
+                        Text("本机已入库", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         for (version in installed) key(version.id) {
                             val ready = version in playable
                             val folder = version.folderUri?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')
@@ -209,7 +211,8 @@ internal fun GalOnlinePanel(
                     val hasDownloads = device != null && !cnGalEditionsLoaded &&
                         (game.source in galReleaseListSources || game.directFiles.any(GalDirectDownload::isUsable))
                     if (hasDownloads) {
-                        Text("${device?.title} 下载资源", style = MaterialTheme.typography.titleLarge)
+                        Text("${device?.title} 下载资源", style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
                             GalVersionList(game, library, canSave, onDownload = { onDownload(game, it) },
                                 onPrepare = { downloadKey, password -> onPrepare(game, downloadKey, password) },
@@ -422,7 +425,6 @@ private fun GalVersionList(
     }
 
     val direct = game.directFiles.filter(GalDirectDownload::isUsable)
-    if (hasList || direct.isNotEmpty()) HorizontalDivider()
     for (item in direct) key(item.key) {
         Actions(item.label, item.key, item.archivePassword) { onDownload(item) }
     }
@@ -578,14 +580,13 @@ private fun GalFileActions(
             if (total != null) LinearProgressIndicator(progress = { (current.received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
                 modifier = Modifier.fillMaxWidth())
             else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Text(if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${amount(current.received)}" +
-                (total?.let { " / ${amount(it)}" } ?: ""), style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onCancel) { Text("取消下载") }
+            val status = if (current.phase == GalDownloadPhase.WAITING) "$label · 排队中" else "$label · ${amount(current.received)}" +
+                (total?.let { " / ${amount(it)}" } ?: "")
+            GalTransferRow(status, "取消下载", onCancel)
         }
         GalDownloadPhase.PREPARING -> {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Text("正在解压并入库 · ${amount(requireNotNull(state).received)}", style = MaterialTheme.typography.bodySmall)
-            MotionTextButton(onClick = onCancel) { Text("取消解压") }
+            GalTransferRow("正在解压并入库 · ${amount(requireNotNull(state).received)}", "取消解压", onCancel)
         }
         GalDownloadPhase.READY -> state?.file?.let { file ->
             Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",
@@ -618,9 +619,22 @@ private fun GalFileActions(
         }
         GalDownloadPhase.FAILED, null -> {
             if (state?.message != null) Text(state.message, color = MaterialTheme.colorScheme.error)
-            MotionButton(onClick = onStart, enabled = canStart && !resolving) {
-                Text(if (resolving) "正在获取下载地址…" else if (state?.phase == GalDownloadPhase.FAILED) "重新下载 · $label" else "下载 · $label")
+            val action = if (resolving) "获取中" else if (state?.phase == GalDownloadPhase.FAILED) "重试" else "下载"
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                MotionTextButton(onClick = onStart, enabled = canStart && !resolving,
+                    modifier = Modifier.semantics { contentDescription = "$action · $label" },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
             }
         }
+    }
+}
+
+@Composable
+private fun GalTransferRow(status: String, action: String, onCancel: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        MotionTextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text(action) }
     }
 }

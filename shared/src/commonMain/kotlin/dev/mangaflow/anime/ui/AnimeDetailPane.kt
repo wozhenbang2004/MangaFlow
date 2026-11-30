@@ -387,7 +387,9 @@ internal fun AnimeDetailPane(
             else -> (width * .36f).coerceIn(280.dp, 420.dp)
         }
         val sectionWidth = if (wide && !landscapeStage) width - workWidth - splitGutters else width
-        val separateCommentTools = sectionWidth < (if (landscapeStage) 690.dp else 568.dp) * fontScale
+        val commentToolsMinimum = if (compactLandscape) maxOf(44.dp, 38.dp * fontScale) * detailTabs.size + 44.dp * 3 + 24.dp
+            else (if (landscapeStage) 690.dp else 568.dp) * fontScale
+        val separateCommentTools = sectionWidth < commentToolsMinimum
         val collapsingHero = !wide || landscapeStage
         val stageCollapsed by remember(header, landscapeStage) { derivedStateOf {
             landscapeStage && header.heightOffsetLimit < 0f && header.heightOffset <= header.heightOffsetLimit + 1f
@@ -590,7 +592,9 @@ internal fun AnimeDetailPane(
                     Box(Modifier.weight(1f)) {
                         if (compactLandscape) MotionTabs(detailTab, detailTabs, ::selectDetailTab,
                             modifier = Modifier.widthIn(max = 292.dp * fontScale).fillMaxWidth(), compact = true,
-                            controlHeight = 44.dp, fontSize = 12.sp, treatment = MotionTabTreatment.Underline)
+                            controlHeight = 44.dp, fontSize = 12.sp, treatment = MotionTabTreatment.Underline,
+                            indicator = colors.onSurface.copy(alpha = .74f), indicatorHeight = 2.dp,
+                            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
                         else if (desktop && wide) DesktopSectionTabs(detailTab, detailTabs, ::selectDetailTab,
                             Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth())
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
@@ -834,6 +838,12 @@ internal fun AnimeDetailPane(
                                 }
                             }
                             else -> Column(Modifier.fillMaxSize()) {
+                                var episodeToolsOpen by remember(subject.id) { mutableStateOf(false) }
+                                LaunchedEffect(paneActive) { if (!paneActive) episodeToolsOpen = false }
+                                fun toggleEpisodeSearch() {
+                                    episodeSearch = !episodeSearch
+                                    if (!episodeSearch) episodeQuery = ""
+                                }
                                 val sourceRow: @Composable (Modifier) -> Unit = { rowModifier ->
                                     AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                         sourceSearchInProgress, hasSourceIssues, paneActive, rowModifier,
@@ -848,7 +858,8 @@ internal fun AnimeDetailPane(
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
                                         onSelect = { episodeTab = it }, modifier = Modifier.weight(1f), compact = true,
                                         controlHeight = 44.dp, fontSize = if (compactLandscape) 12.sp else 13.sp,
-                                        treatment = MotionTabTreatment.Soft)
+                                        treatment = if (compactLandscape) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+                                        indicator = colors.onSurface.copy(alpha = if (compactLandscape) .68f else .10f))
                                     else Text(if (selectedEpisodes.isEmpty()) "全部剧集" else if (desktop && wide) "共 ${selectedEpisodes.size} 集"
                                         else "${selectedEpisodes.size} 集",
                                         style = if (desktop && wide) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
@@ -858,10 +869,26 @@ internal fun AnimeDetailPane(
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
                                         enabled = paneActive, onClick = ::locateSavedEpisode)
-                                    if (detail.episodes.size > 1 || episodeSearch) {
+                                    if (compactLandscape && (detail.episodes.size > 1 || episodeSearch)) Box {
+                                        MotionIconButton(onClick = { episodeToolsOpen = true }, enabled = paneActive,
+                                            modifier = Modifier.size(44.dp), tooltip = "集数选项") {
+                                            Icon(Icons.Outlined.MoreHoriz, "集数选项", Modifier.size(17.dp),
+                                                tint = colors.onSurfaceVariant)
+                                        }
+                                        CompactGlassPopover(episodeToolsOpen && paneActive, backdrop,
+                                            onDismiss = { episodeToolsOpen = false }, maximumWidth = 188.dp) {
+                                            CompactMenuAction(if (episodeSearch) Icons.Outlined.Close else Icons.Outlined.Search,
+                                                if (episodeSearch) "关闭集数查找" else "查找集数", onClick = {
+                                                    episodeToolsOpen = false
+                                                    toggleEpisodeSearch()
+                                                })
+                                            CompactMenuAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
+                                                onClick = { episodeToolsOpen = false; episodeReversed = !episodeReversed })
+                                        }
+                                    } else if (detail.episodes.size > 1 || episodeSearch) {
                                         DetailAction(if (episodeSearch) Icons.Outlined.Close else Icons.Outlined.Search,
                                             if (episodeSearch) "关闭集数查找" else "查找集数", selected = episodeSearch,
-                                            enabled = paneActive, onClick = { episodeSearch = !episodeSearch; if (!episodeSearch) episodeQuery = "" })
+                                            enabled = paneActive, onClick = ::toggleEpisodeSearch)
                                         DetailAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
                                             selected = episodeReversed, enabled = paneActive, onClick = { episodeReversed = !episodeReversed })
                                     }

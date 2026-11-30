@@ -125,6 +125,7 @@ internal fun ExpandingSearchBar(
     collapsedLabel: String? = null,
     landscapeWorkspace: Boolean = false,
     collapsedTriggerInk: Color? = null,
+    collapsedTriggerSize: Dp = if (landscapeWorkspace) 17.dp else 22.dp,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -331,7 +332,8 @@ internal fun ExpandingSearchBar(
                             decorationBox = { input ->
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
                                     if (displayedQuery.isEmpty()) Text(placeholder,
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = if (landscapeWorkspace) MaterialTheme.typography.bodyMedium
+                                            else MaterialTheme.typography.bodyLarge,
                                         color = colors.onSurfaceVariant,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     input()
@@ -377,14 +379,14 @@ internal fun ExpandingSearchBar(
                     stateDescription = if (expanded) "已展开" else "已收起"
                 },
         ) {
-            SearchTriggerGlyph(progress, collapsedTriggerInk)
+            SearchTriggerGlyph(progress, collapsedTriggerInk, collapsedTriggerSize)
         }
     }
 }
 
 /** The magnifier's ring folds into one arm of the close mark, including during a back swipe. */
 @Composable
-private fun SearchTriggerGlyph(progress: State<Float>, collapsedInk: Color?) {
+private fun SearchTriggerGlyph(progress: State<Float>, collapsedInk: Color?, collapsedSize: Dp) {
     val normalInk = LocalContentColor.current
     Canvas(Modifier.size(22.dp)) {
         val t = searchRevealWindow(progress.value, 0f, .83f)
@@ -393,15 +395,19 @@ private fun SearchTriggerGlyph(progress: State<Float>, collapsedInk: Color?) {
         val radius = 6.45f + 2.15f * t
         val thickness = 6.45f * (1f - t)
         val stroke = 2f
-        scale(size.width / 24f, size.height / 24f, Offset.Zero) {
-            rotate(45f, Offset(c, c)) {
-                if (thickness > .12f) drawOval(ink, Offset(c - radius, c - thickness),
-                    Size(2f * radius, 2f * thickness), style = Stroke(stroke))
-                else drawLine(ink, Offset(c - radius, c), Offset(c + radius, c), stroke, StrokeCap.Round)
-                val tip = radius + 6.4f * (1f - t)
-                if (tip > radius) drawLine(ink, Offset(c + radius, c), Offset(c + tip, c), stroke, StrokeCap.Round)
-                val cross = 8.6f * searchRevealWindow(t, .32f, 1f)
-                if (cross > 0f) drawLine(ink, Offset(c, c - cross), Offset(c, c + cross), stroke, StrokeCap.Round)
+        val restScale = (collapsedSize.toPx() / size.width.coerceAtLeast(1f)).coerceAtMost(1f)
+        val glyphScale = restScale + (1f - restScale) * t
+        scale(glyphScale, glyphScale, center) {
+            scale(size.width / 24f, size.height / 24f, Offset.Zero) {
+                rotate(45f, Offset(c, c)) {
+                    if (thickness > .12f) drawOval(ink, Offset(c - radius, c - thickness),
+                        Size(2f * radius, 2f * thickness), style = Stroke(stroke))
+                    else drawLine(ink, Offset(c - radius, c), Offset(c + radius, c), stroke, StrokeCap.Round)
+                    val tip = radius + 6.4f * (1f - t)
+                    if (tip > radius) drawLine(ink, Offset(c + radius, c), Offset(c + tip, c), stroke, StrokeCap.Round)
+                    val cross = 8.6f * searchRevealWindow(t, .32f, 1f)
+                    if (cross > 0f) drawLine(ink, Offset(c, c - cross), Offset(c, c + cross), stroke, StrokeCap.Round)
+                }
             }
         }
     }

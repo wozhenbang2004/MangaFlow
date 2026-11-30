@@ -318,8 +318,6 @@ internal fun GalgameStage(
         val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(availableWidth, availableHeight)
         val wideStage = availableWidth >= 660.dp || availableWidth > availableHeight * 1.18f
         val short = availableHeight < 430.dp
-        val wideHeader = if (compactLandscape) availableWidth >= 475.dp
-            else availableWidth >= (if (short) 617.dp else 745.dp) + 220.dp * (typeScale - 1f)
         val side = when {
             compactLandscape -> if (availableWidth >= 760.dp) 18.dp else 14.dp
             availableWidth >= 1100.dp -> 46.dp
@@ -379,7 +377,7 @@ internal fun GalgameStage(
                 view = view,
                 query = query,
                 showSearch = showSearch,
-                wide = wideHeader,
+                wide = wideStage,
                 short = short,
                 compactLandscape = compactLandscape,
                 availableWidth = availableWidth,
@@ -481,21 +479,23 @@ private fun GalStageHeader(
     val searchTrigger = remember { FocusRequester() }
     val input = LocalInputModeManager.current
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
-    val tabSize = if (compactLandscape) 12.sp else 13.sp
-    val glyphSize = if (compactLandscape) 18.dp else 24.dp
+    val tabSize = if (compactLandscape) 11.sp else 12.sp
+    val glyphSize = if (short) 17.dp else 20.dp
     val tabWidths = measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
     val phoneTabWidth = maxOf(40.dp, tabWidths.max())
     val density = LocalDensity.current
     // The three icons keep their touch bounds. On short windows the routes can scroll in the same row.
-    val controlsWidth = 154.dp + if (sourceTools == null) 0.dp else if (view == GalView.DISCOVER) 104.dp else 48.dp
-    val inlineTabs = !showSearch && wide &&
-        (!compactLandscape || availableWidth - side * 2 >= controlsWidth + 180.dp)
+    val controlsWidth = 172.dp + if (sourceTools == null) 0.dp else 53.dp
+    val naturalRailWidth = galCompactTabsWidth(tabWidths)
+    val inlineTabs = !showSearch && availableWidth - side * 2 >=
+        controlsWidth + if (compactLandscape) 170.dp else naturalRailWidth
+    val fixedSearchWidth = wide && !compactLandscape && availableWidth >= 520.dp
 
     @Composable
     fun Tabs() {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val viewport = maxWidth
-            val railWidth = if (compactLandscape) maxOf(viewport, phoneTabWidth * GalViews.size) else galCompactTabsWidth(tabWidths)
+            val railWidth = if (compactLandscape) phoneTabWidth * GalViews.size else naturalRailWidth
             val currentIndex = GalViews.indexOf(view).coerceAtLeast(0)
             val scroll = rememberScrollState()
             LaunchedEffect(currentIndex, viewport, railWidth, compactLandscape) {
@@ -519,7 +519,7 @@ private fun GalStageHeader(
                     onSelect = { index -> if (active) onView(GalViews[index]) },
                     modifier = Modifier.width(railWidth).focusGroup(),
                     foreground = GalInk,
-                    muted = GalMuted,
+                    muted = GalInk.copy(alpha = if (highContrast) .94f else .76f),
                     track = Color.Transparent,
                     indicator = GalAccent,
                     compact = !compactLandscape,
@@ -533,8 +533,8 @@ private fun GalStageHeader(
     }
 
     val protection = if (hasArtwork) Modifier.background(Brush.verticalGradient(
-        0f to GalNight.copy(alpha = if (highContrast) .86f else .69f),
-        .48f to GalNight.copy(alpha = if (highContrast) .62f else .44f),
+        0f to GalNight.copy(alpha = if (highContrast) .91f else .78f),
+        .50f to GalNight.copy(alpha = if (highContrast) .82f else .70f),
         1f to Color.Transparent,
     )) else Modifier
 
@@ -546,16 +546,12 @@ private fun GalStageHeader(
             GalStageIcon("打开导航", onNavigate, enabled = active) {
                 Icon(Icons.Outlined.Menu, "打开导航", Modifier.size(glyphSize), tint = GalInk)
             }
-            if (!compactLandscape && ((!showSearch || wide) && !(short && wide))) {
-                Text("Galgame", color = GalInk, style = MaterialTheme.typography.titleMedium.copy(shadow = GalTitleShadow),
-                    fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
             if (inlineTabs) {
-                Box(Modifier.weight(1f).padding(start = if (compactLandscape) 0.dp else 14.dp,
+                Box(Modifier.weight(1f).padding(start = if (compactLandscape) 0.dp else 8.dp,
                     end = if (compactLandscape) 4.dp else 8.dp)) {
                     Tabs()
                 }
-            } else if (!showSearch || wide && !compactLandscape) {
+            } else if (!showSearch || fixedSearchWidth) {
                 Spacer(Modifier.weight(1f))
             }
             if (showSearch) {
@@ -566,7 +562,7 @@ private fun GalStageHeader(
                     textStyle = (if (compactLandscape) MaterialTheme.typography.bodySmall
                         else MaterialTheme.typography.bodyMedium).copy(color = GalInk),
                     cursorBrush = SolidColor(GalAccent),
-                    modifier = (if (wide && !compactLandscape) Modifier.width(210.dp) else Modifier.weight(1f))
+                    modifier = (if (fixedSearchWidth) Modifier.width(210.dp) else Modifier.weight(1f))
                         .focusRequester(searchFocus).onFocusChanged {
                             if (it.isFocused && input.inputMode == InputMode.Keyboard) searchHadKeyboardFocus = true
                         },
@@ -588,7 +584,7 @@ private fun GalStageHeader(
                     Icon(Icons.Outlined.Search, "搜索游戏", Modifier.size(glyphSize), tint = GalInk)
                 }
             }
-            if (sourceTools != null) Box(if (compactLandscape) Modifier.widthIn(max = 104.dp) else Modifier) { sourceTools() }
+            sourceTools?.invoke()
             GalStageIcon("添加游戏", onImport, enabled = active && !busy) {
                 Icon(Icons.Outlined.Add, "添加游戏", Modifier.size(glyphSize), tint = GalInk)
             }

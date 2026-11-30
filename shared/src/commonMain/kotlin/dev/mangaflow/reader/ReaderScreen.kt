@@ -1699,7 +1699,8 @@ fun ReaderScreen(
                         else Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)),
                 identity = {
                     ReaderIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回漫画详情", interactive = readerToolsVisible,
-                        buttonSize = if (desktop) 40.dp else 48.dp, onClick = leaveReader)
+                        buttonSize = if (desktop) 40.dp else 48.dp, glyphSize = if (desktop) 21.dp else 17.dp,
+                        onClick = leaveReader)
                     Column(Modifier.weight(1f, fill = !desktop)
                         .padding(start = if (desktop) 4.dp else 3.dp, end = if (desktop) 12.dp else 4.dp, top = 5.dp, bottom = 5.dp)) {
                         Text(if (desktop) chapter.title else manga.title,
@@ -1713,7 +1714,8 @@ fun ReaderScreen(
                             },
                             currentSourceName.takeIf { chapter.variants.size > 1 },
                             clock.takeIf { it.isNotBlank() }).joinToString(" · "),
-                            color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp,
+                            color = colors.onSurfaceVariant, fontSize = if (desktop) 12.sp else 11.sp,
+                            lineHeight = if (desktop) 16.sp else 15.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }, tools = {
@@ -1744,11 +1746,11 @@ fun ReaderScreen(
                         buttonSize = 42.dp, emphasis = if (showChapters) 1f else .82f, onClick = ::toggleReaderChapters)
                     if (!desktop) ReaderIcon(Icons.Rounded.AutoAwesome, "画质与性能", interactive = readerToolsVisible,
                         emphasis = if (enhancementState.currentEnhanced || showEnhancement) 1f else .82f,
-                        onClick = openQuality)
+                        glyphSize = 17.dp, onClick = openQuality)
                     if (!compactDesktop) ReaderIcon(Icons.Rounded.Tune, if (desktop) "阅读设置与快捷键" else "阅读设置",
                         interactive = readerToolsVisible, emphasis = if (showSettings) 1f else .82f,
                         buttonSize = if (desktop) 42.dp else 48.dp,
-                        onClick = ::toggleReaderSettings)
+                        glyphSize = if (desktop) 21.dp else 17.dp, onClick = ::toggleReaderSettings)
                     if (!compactDesktop && fullscreen != null) ReaderIcon(
                         if (immersive) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
                         if (immersive) "退出全屏（Esc）" else "沉浸全屏（F11）",
@@ -1942,7 +1944,9 @@ fun ReaderScreen(
                                 key(chapterId) {
                                     Box {
                                         if (secondaryActions) ReaderIcon(Icons.Outlined.MoreHoriz, "其他阅读操作", interactive = readerToolsVisible,
-                                            buttonSize = ReaderDockActionSize) { showReaderActions = !showReaderActions }
+                                            buttonSize = ReaderDockActionSize, glyphSize = if (desktop) 21.dp else 17.dp) {
+                                            showReaderActions = !showReaderActions
+                                        }
                                         CompactGlassPopover(
                                             visible = secondaryActions && showReaderActions && readerToolsVisible && active && !leavingReader,
                                             backdrop = readerBackdrop, aboveAnchor = true,
@@ -5508,13 +5512,13 @@ private fun ReaderDownloadAction(
 
 @Composable
 private fun ReaderIcon(icon: ImageVector, label: String, enabled: Boolean = true, interactive: Boolean = true,
-    emphasis: Float = .82f, buttonSize: Dp = 48.dp, onClick: () -> Unit) {
+    emphasis: Float = .82f, buttonSize: Dp = 48.dp, glyphSize: Dp = 21.dp, onClick: () -> Unit) {
     // MotionIconButton supplies the disabled opacity for the entire glyph.
     val tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled && interactive) emphasis else 1f)
     val actionFinished = LocalReaderActionFinished.current
     MotionIconButton(onClick = { onClick(); actionFinished() }, enabled = enabled && interactive,
         modifier = Modifier.size(buttonSize), tooltip = label) {
-        Icon(icon, label, Modifier.size(21.dp), tint = tint)
+        Icon(icon, label, Modifier.size(glyphSize), tint = tint)
     }
 }
 

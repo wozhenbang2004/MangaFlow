@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 
@@ -47,21 +48,29 @@ internal fun rememberBrowseTabInk(labels: List<String>, fontSize: TextUnit = Bro
 @Composable
 internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState, modifier: Modifier = Modifier,
     fontSize: TextUnit = BrowseTabSize, indicatorHeight: Dp? = null,
-    overArtwork: Boolean = false, onSelect: (Int) -> Unit) {
+    overArtwork: Boolean = false, quiet: Boolean = false, onSelect: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface
+    val understated = overArtwork || quiet
     MotionTabs(
         selected = selected,
         labels = labels,
         onSelect = onSelect,
         modifier = modifier,
-        foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface,
-        muted = if (overArtwork) DiscoverySceneMuted.copy(alpha = .80f) else colors.onSurfaceVariant,
-        indicator = if (overArtwork) DiscoverySceneInk.copy(alpha = .88f) else colors.onSurface.copy(alpha = .10f),
+        foreground = foreground,
+        muted = when {
+            highContrast && quiet -> foreground
+            overArtwork -> DiscoverySceneMuted.copy(alpha = if (quiet) .94f else .80f)
+            else -> colors.onSurfaceVariant
+        },
+        indicator = if (understated) foreground.copy(alpha = if (quiet && !highContrast) .68f else .88f)
+            else colors.onSurface.copy(alpha = .10f),
         controlHeight = 44.dp,
-        treatment = if (overArtwork) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
-        selectionBackdrop = if (overArtwork) null else backdrop,
+        treatment = if (understated) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+        selectionBackdrop = if (understated) null else backdrop,
         fontSize = fontSize,
-        indicatorHeight = if (overArtwork) 2.dp else indicatorHeight,
+        indicatorHeight = if (quiet) 1.5.dp else if (overArtwork) 2.dp else indicatorHeight,
         selectedFontWeight = FontWeight.SemiBold,
         unselectedFontWeight = FontWeight.Normal,
     )

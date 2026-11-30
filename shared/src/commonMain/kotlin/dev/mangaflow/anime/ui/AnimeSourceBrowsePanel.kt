@@ -128,7 +128,7 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
                         contentPadding = PaddingValues(bottom = safeBottom + 8.dp)) {
                         items(sections, key = { it.first?.let { key -> "category:$key" } ?: "directory:home" }) { (key, label) ->
                             AnimeSelection(label, selected = key == state.categoryKey, onClick = { owner.selectCategory(key) },
-                                enabled = contentActive, titleMaxLines = 1)
+                                enabled = contentActive, titleMaxLines = 1, compact = true)
                         }
                     }
                 }

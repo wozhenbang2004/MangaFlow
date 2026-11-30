@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -64,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.anime.*
@@ -242,6 +244,8 @@ internal fun AnimeLibrary(
         val historyByWork = if (preview == null) emptyMap() else remember(state.episodeProgress) {
             state.episodeProgress.values.groupBy { it.subjectId }
         }
+        val filterSummary = listOfNotNull(folder?.ifBlank { "未分组" }, orderLabels[order].takeIf { order != 0 })
+            .joinToString(" · ")
         Row(Modifier.widthIn(max = if (preview != null) 1400.dp else MangaLayout.ListWidth).fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(if (preview == null) 0.dp else if (compactSplit) 10.dp else 20.dp)) {
         Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -250,17 +254,23 @@ internal fun AnimeLibrary(
                 MotionTabs(filter, filterLabels, onSelect = { viewState.filter = it },
                     modifier = Modifier.weight(1f).motionInputGate(contentActive),
                     controlHeight = 44.dp, treatment = MotionTabTreatment.Underline,
+                    fontSize = if (compactSplit) 12.sp else 13.sp,
+                    indicator = MaterialTheme.colorScheme.onSurface.copy(alpha = if (compactSplit) .70f else .10f),
                     tooltips = listOf("全部番剧", "已追番", "观看历史"))
                 if (!showingHistory || optionsPresent) Box {
                     MotionIconButton(onClick = { optionsOpen = true }, enabled = contentActive,
-                        modifier = Modifier.size(44.dp), tooltip = "片单选项") {
+                        modifier = Modifier.size(44.dp).semantics {
+                            if (filterSummary.isNotBlank()) stateDescription = filterSummary
+                        }, tooltip = "片单选项") {
                         Icon(if (folder == null) Icons.Outlined.FilterList else Icons.Outlined.Folder,
-                            "片单选项", Modifier.size(20.dp))
+                            "片单选项", Modifier.size(if (compactSplit) 17.dp else 20.dp))
                     }
                     CompactGlassPopover(optionsOpen && active && !showingHistory, backdrop, onDismiss = { optionsOpen = false },
                         onPresenceChange = { optionsPresent = it }) {
                         if (state.canUndo) CompactMenuAction(Icons.Outlined.Undo, "撤销上次修改",
                             onClick = { optionsOpen = false; controller.undo() })
+                        if (compactSplit && filterSummary.isNotBlank()) CompactMenuAction(Icons.Outlined.Close, "重置筛选和排序",
+                            onClick = { viewState.folder = null; viewState.order = 0; optionsOpen = false })
                         AnimeQuietLabel("文件夹", Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                         CompactMenuAction(if (folder == null) Icons.Outlined.Check else Icons.Outlined.Folder, "全部文件夹",
                             onClick = { viewState.folder = null; optionsOpen = false })
@@ -278,12 +288,11 @@ internal fun AnimeLibrary(
                     }
                 }
             }
-            if (folder != null || order != 0) Row(
+            if (!compactSplit && filterSummary.isNotBlank()) Row(
                 Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, bottom = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AnimeQuietLabel(listOfNotNull(folder?.ifBlank { "未分组" }, orderLabels[order].takeIf { order != 0 })
-                    .joinToString(" · "), Modifier.weight(1f))
+                AnimeQuietLabel(filterSummary, Modifier.weight(1f))
                 MotionIconButton(onClick = { viewState.folder = null; viewState.order = 0 },
                     enabled = contentActive, modifier = Modifier.size(44.dp),
                     tooltip = "重置筛选和排序") { Icon(Icons.Outlined.Close, "重置筛选和排序", Modifier.size(16.dp)) }
@@ -296,6 +305,9 @@ internal fun AnimeLibrary(
                         state = position, userScrollEnabled = contentActive,
                         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = contentBottomPadding),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (compactSplit && !showingHistory && filterSummary.isNotBlank()) item(key = "active-library-filters") {
+                            AnimeQuietLabel(filterSummary, Modifier.padding(start = 4.dp))
+                        }
                         if (state.libraryReadUnavailable) item(key = "library-unavailable") {
                             AnimeMessage(if (showingHistory) "观看历史暂时无法读取" else "片单暂时无法读取",
                                 "本地记录已保留。存储恢复前，新观看进度无法保存。",
@@ -311,6 +323,7 @@ internal fun AnimeLibrary(
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null),
                                     featured = !split, active = contentActive,
                                     previewSelected = if (split) preview?.subject?.id == continuation.subject.id else null,
+                                    quietSelection = compactSplit,
                                     onManage = { entryPresent = true; selectedId = continuation.subject.id })
                             }
                         }
@@ -343,7 +356,8 @@ internal fun AnimeLibrary(
                                 2 -> "最近观看"
                                 else -> if (continuation == null) "我的番剧" else "其他番剧"
                             }, count = works.size.takeUnless { showingHistory || state.libraryReadUnavailable },
-                                detail = recordedWatchMillis.takeIf { it > 0L }?.let { "已记录 ${animeWatchElapsed(it)}" })
+                                detail = recordedWatchMillis.takeIf { it > 0L }?.let { "已记录 ${animeWatchElapsed(it)}" },
+                                compact = compactSplit)
                         }
                         items(works, key = { it.subject.id }, contentType = { "library-work" }) { entry ->
                             val record = entry.resume
@@ -380,7 +394,8 @@ internal fun AnimeLibrary(
                                     } else null,
                                     onManage = { entryPresent = true; selectedId = entry.subject.id },
                                     showRatings = !showingHistory && !split, active = contentActive, historyPlayback = historyPlayback,
-                                    previewSelected = if (split) preview?.subject?.id == entry.subject.id else null)
+                                    previewSelected = if (split) preview?.subject?.id == entry.subject.id else null,
+                                    quietSelection = compactSplit)
                             }
                         }
                         if (showingHistory && works.isNotEmpty()) item(key = "visible-watch-time") {
@@ -440,10 +455,12 @@ internal fun AnimeLibrary(
 }
 
 @Composable
-private fun AnimeLibrarySection(title: String, count: Int? = null, detail: String? = null) {
-    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 14.dp, bottom = 4.dp),
+private fun AnimeLibrarySection(title: String, count: Int? = null, detail: String? = null, compact: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = if (compact) 5.dp else 14.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        Text(title, Modifier.weight(1f).semantics { heading() },
+            style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleLarge,
+            color = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
         val subtitle = detail ?: count?.let { "$it 部" }
         if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -466,8 +483,11 @@ internal fun AnimeLibraryWorkRow(
     modifier: Modifier = Modifier,
     previewSelected: Boolean? = null,
     onActivate: (() -> Unit)? = null,
+    quietSelection: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
+    val access = LocalGlassAccessibilitySettings.current
+    val quiet = quietSelection && !access.increaseContrast && !access.reduceTransparency
     val resume = entry.resume
     val interaction = remember(entry.subject.id) { MutableInteractionSource() }
     val shape = RoundedCornerShape(if (featured) 22.dp else 14.dp)
@@ -483,7 +503,7 @@ internal fun AnimeLibraryWorkRow(
     }
     Row(modifier.fillMaxWidth().clip(shape)
         .then(when {
-            previewSelected == true -> Modifier.background(colors.secondaryContainer)
+            previewSelected == true -> Modifier.background(if (quiet) colors.onSurface.copy(alpha = .085f) else colors.secondaryContainer)
             featured -> Modifier.background(lerp(colors.surface, colors.primary, .07f))
             else -> Modifier
         }),
@@ -550,7 +570,7 @@ internal fun AnimeLibraryWorkRow(
         }
         if (onManage != null) MotionIconButton(onClick = onManage, enabled = active,
             modifier = Modifier.size(44.dp), tooltip = "管理这部番剧") {
-            Icon(Icons.Outlined.MoreHoriz, "管理番剧", Modifier.size(19.dp))
+            Icon(Icons.Outlined.MoreHoriz, "管理番剧", Modifier.size(if (quietSelection) 17.dp else 19.dp))
         }
     }
 }

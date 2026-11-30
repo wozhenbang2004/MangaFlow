@@ -24,6 +24,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeEpisode
@@ -184,7 +185,9 @@ internal fun AnimeLibraryPreview(entry: AnimeLibraryEntry, subjectRecords: List<
                         verticalAlignment = Alignment.CenterVertically) {
                         AnimePoster(subject, Modifier.size(if (compact) 58.dp else 88.dp, if (compact) 87.dp else 132.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(subject.title, Modifier.semantics { heading() }, style = animeWorkTitleStyle(large = !compact),
+                            val titleStyle = animeWorkTitleStyle(large = true)
+                            Text(subject.title, Modifier.semantics { heading() },
+                                style = if (compact) titleStyle.copy(fontSize = 20.sp, lineHeight = 24.sp) else titleStyle,
                                 maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
                             if (!compact && subject.originalTitle.isNotBlank() && subject.originalTitle != subject.title)
                                 Text(subject.originalTitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,

@@ -746,7 +746,9 @@ private fun AnimeFeaturedCard(
                     bottom = stageMargin),
                     verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 2.dp else if (roomy) 9.dp else 5.dp)) {
                     val titleSize = when {
-                        compactLandscape -> if (bodyHeight < 115.dp * textScale) 19.sp else 22.sp
+                        compactLandscape && bodyHeight < 113.dp * textScale -> 19.sp
+                        compactLandscape && bodyHeight < 151.dp * textScale -> 23.sp
+                        compactLandscape -> 27.sp
                         roomy && spacious -> 52.sp
                         roomy -> 39.sp
                         condensed -> 22.sp

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.asPaddingValues
@@ -38,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +82,7 @@ internal fun ContentProfileAccountScreen(
     val densityScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val android = platformKind == PlatformKind.ANDROID
     val bottomInset = if (android) screenFitContentInsets().asPaddingValues().calculateBottomPadding() else 0.dp
+    val colors = MaterialTheme.colorScheme
 
     AccountWorkspace(Modifier.fillMaxSize().padding(top = contentTopPadding).imePadding(),
         mobileWidth = MangaLayout.ListWidth, top = 12.dp, bottom = 12.dp + bottomInset, sideInset = 20.dp,
@@ -87,7 +90,9 @@ internal fun ContentProfileAccountScreen(
             if (wide) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (android) "来源" else "来源账号", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        Text(if (android) "来源" else "来源账号", Modifier.weight(1f),
+                            style = if (android) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleSmall,
+                            color = if (android) colors.onSurfaceVariant else colors.onSurface)
                         MotionIconButton(onClick = onSources, enabled = enabled, tooltip = "管理来源",
                             modifier = Modifier.size(if (android) 48.dp else 38.dp)) {
                             Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(17.dp))
@@ -97,15 +102,18 @@ internal fun ContentProfileAccountScreen(
                         val current = source.id == selected?.id
                         MotionTextButton(onClick = { if (enabled) selectedId = source.id }, enabled = enabled,
                             modifier = Modifier.fillMaxWidth().heightIn(min = if (android) 48.dp else 44.dp)
+                                .then(if (android) Modifier.landscapeManagementSelection(current) else Modifier)
                                 .semantics { this.selected = current },
                             colors = ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                                containerColor = if (current) MaterialTheme.colorScheme.surface else Color.Transparent),
+                                contentColor = if (android && current) colors.primary else if (android) colors.onSurfaceVariant else colors.onSurface,
+                                containerColor = if (current && !android) colors.surface else Color.Transparent),
+                            contentPadding = if (android) PaddingValues(horizontal = 8.dp, vertical = 4.dp) else ButtonDefaults.TextButtonContentPadding,
                         ) {
-                            ChapterSourceLogo(source.id, source.name, Modifier.size(22.dp))
-                            Text(source.name, Modifier.weight(1f).padding(horizontal = 8.dp),
-                                maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                            if (current) Icon(Icons.Outlined.Check, null, Modifier.size(15.dp))
+                            ChapterSourceLogo(source.id, source.name, Modifier.size(if (android) 16.dp else 22.dp))
+                            Text(source.name, Modifier.weight(1f).padding(horizontal = if (android) 6.dp else 8.dp),
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                style = if (android) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+                            if (current && !android) Icon(Icons.Outlined.Check, null, Modifier.size(15.dp))
                         }
                     }
                 }
@@ -150,8 +158,12 @@ internal fun ContentProfileAccountScreen(
                 }
                 Row(Modifier.fillMaxWidth().padding(top = if (compact) 4.dp else 16.dp, bottom = if (compact) 6.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
-                    ChapterSourceLogo(source.id, source.name, Modifier.size(if (compact) 34.dp else 44.dp))
-                    PreferenceHeading(source.name, Modifier.weight(1f))
+                    if (compact) Text(source.name, Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    else {
+                        ChapterSourceLogo(source.id, source.name, Modifier.size(44.dp))
+                        PreferenceHeading(source.name, Modifier.weight(1f))
+                    }
                     MotionIconButton(onClick = { onInspect(source.id) }, enabled = enabled,
                         modifier = Modifier.size(if (compact) 48.dp else 44.dp), tooltip = "${source.name}设置") {
                         Icon(Icons.Outlined.Tune, "${source.name}设置", Modifier.size(19.dp))

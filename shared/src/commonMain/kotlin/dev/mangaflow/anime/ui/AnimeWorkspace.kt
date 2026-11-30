@@ -863,9 +863,12 @@ private fun AnimeWorkspaceContent(
                             val workspaceTabs = shown.depth == 0 && !cataloguePage &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                            val compactHeader = platformKind == PlatformKind.ANDROID && maxWidth >= 460.dp &&
+                                isCompactLandscapeViewport(maxWidth, maxHeight)
                             val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
-                            val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
+                            val tabsWidth = if (compactHeader) minOf(headerRoom, 132.dp * fontScale.coerceAtMost(1.85f))
+                                else headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
                             val sceneHeader = shown.key == route.key && discoveryScene
                             val wideHeader = maxWidth >= 490.dp && maxHeight >= 198.dp && maxWidth >= maxHeight * 1.14f
                             val discoveryHeader = wideHeader && shown.depth == 0 && !cataloguePage &&
@@ -894,7 +897,17 @@ private fun AnimeWorkspaceContent(
                                         else -> Unit
                                     }
                                 }
-                                if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
+                                if (compactHeader) {
+                                    val colors = MaterialTheme.colorScheme
+                                    val highContrast = LocalGlassAccessibilitySettings.current.increaseContrast
+                                    val ink = if (sceneHeader) AnimeStageInk else colors.onSurface
+                                    MotionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
+                                        modifier = Modifier.motionInputGate(rootActive), foreground = ink,
+                                        muted = if (highContrast) ink else if (sceneHeader) ink.copy(alpha = .72f) else colors.onSurfaceVariant,
+                                        indicator = ink.copy(alpha = if (highContrast) 1f else .77f), indicatorHeight = 2.dp,
+                                        treatment = MotionTabTreatment.Underline, controlHeight = 44.dp, fontSize = 12.sp,
+                                        selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
+                                } else if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
                                     Modifier.width(tabsWidth).motionInputGate(rootActive))
                                 else if (sceneHeader) BrowseTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, backdrop,
                                     Modifier.motionInputGate(rootActive), fontSize = animePrimaryTypeSize, overArtwork = true,
@@ -914,7 +927,7 @@ private fun AnimeWorkspaceContent(
                                         else "番剧 · ${baseDestination.label}") else
                                         shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情",
                                     backdrop = backdrop, navigationVisible = navigationVisible, artworkHeader = artworkHeader,
-                                    sceneHeader = sceneHeader,
+                                    sceneHeader = sceneHeader, compact = compactHeader,
                                     primary = primaryTabs.takeIf { workspaceTabs && !stackDesktopTabs },
                                     showTitle = shownDetail == null || heroCollapsed,
                                     tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
@@ -930,7 +943,8 @@ private fun AnimeWorkspaceContent(
                                         }, enabled = active && shown.key == route.key && !searchExpanded && !searchPresent &&
                                             !overlayVisible && (!(rankingPage || cataloguePage) || rootActive),
                                             modifier = Modifier.size(44.dp), tooltip = returnLabel) {
-                                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, returnLabel, Modifier.size(20.dp))
+                                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, returnLabel,
+                                                Modifier.size(if (compactHeader) 17.dp else 20.dp))
                                         }
                                     },
                                     actions = if (shown.depth != 0 || directoryDetailOpen) null else ({
@@ -1021,6 +1035,8 @@ private fun AnimeWorkspaceContent(
                 tagDraft = ""
                 tagChoicesOpen = false
             }
+            val window = LocalMangaWindow.current
+            val compactSearchWorkspace = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(window.width, window.height)
             if (!playing && (route.depth == 0 && !directoryDetailOpen || searchExpanded || searchPresent)) ExpandingSearchBar(
                 expanded = searchExpanded, query = if (tagSearch) tagDraft else query,
                 active = active && searchRouteActive && (!directoryDetailOpen || searchExpanded || searchPresent) &&
@@ -1052,6 +1068,7 @@ private fun AnimeWorkspaceContent(
                     }
                 },
                 titleAndTagsOnly = true, collapsedLabel = "搜索番剧或标签",
+                landscapeWorkspace = compactSearchWorkspace,
                 collapsedTriggerInk = AnimeStageInk.takeIf { discoveryScene },
                 showEmptyResults = true, focusInputOnExpand = focusSearchInput,
                 modifier = Modifier.fillMaxSize()
@@ -1307,12 +1324,29 @@ private fun AnimeHeaderViewport(header: @Composable () -> Unit, content: @Compos
 /** Desktop has a permanent navigation rail, so it must not receive an empty menu surface. */
 @Composable
 private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeState,
-    navigationVisible: Boolean, artworkHeader: Boolean, sceneHeader: Boolean, navigation: @Composable () -> Unit,
+    navigationVisible: Boolean, artworkHeader: Boolean, sceneHeader: Boolean, compact: Boolean,
+    navigation: @Composable () -> Unit,
     primary: (@Composable () -> Unit)?, showTitle: Boolean,
     tabsWidth: Dp, actionsWidth: Dp, controlsAlpha: () -> Float,
     actions: (@Composable () -> Unit)?) {
     val headerModifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .padding(horizontal = 8.dp, vertical = 2.dp)
+    if (compact) {
+        val showNavigation = !root || navigationVisible
+        val colors = MaterialTheme.colorScheme
+        Box(headerModifier.fillMaxWidth().heightIn(min = 44.dp).semantics { paneTitle = title }) {
+            if (showNavigation) AnimeCompactHeaderControl(backdrop, sceneHeader, Modifier.align(Alignment.CenterStart), navigation)
+            if (primary != null) Box(Modifier.align(Alignment.Center).width(tabsWidth)
+                .graphicsLayer { alpha = controlsAlpha() }) { primary() }
+            else if (showTitle) Text(title, Modifier.align(Alignment.CenterStart)
+                .padding(start = if (showNavigation) 46.dp else 2.dp, end = if (actions != null) actionsWidth + 4.dp else 4.dp),
+                style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (actions != null) AnimeCompactHeaderControl(backdrop, sceneHeader,
+                Modifier.align(Alignment.CenterEnd).graphicsLayer { alpha = controlsAlpha() }, actions)
+        }
+        return
+    }
     if (sceneHeader) {
         val accessibility = LocalGlassAccessibilitySettings.current
         val chip = AnimeStageGround.copy(alpha = if (accessibility.reduceTransparency || accessibility.increaseContrast) 1f else .42f)
@@ -1396,6 +1430,21 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
         }
     } else PageTitleHeader(title, backdrop, navigation, modifier = headerModifier,
         summary = heading, actions = if (actions == null) null else fadingActions)
+}
+
+@Composable
+private fun AnimeCompactHeaderControl(backdrop: HazeState, overArtwork: Boolean, modifier: Modifier, content: @Composable () -> Unit) {
+    val accessibility = LocalGlassAccessibilitySettings.current
+    val flat = accessibility.reduceTransparency || accessibility.increaseContrast
+    val colors = MaterialTheme.colorScheme
+    val ink = if (overArtwork) AnimeStageInk else colors.onSurface
+    Box(modifier.size(44.dp), contentAlignment = Alignment.Center) {
+        val face = Modifier.size(28.dp)
+        if (overArtwork) Box(face.background(AnimeStageGround.copy(alpha = if (flat) 1f else .58f), CircleShape))
+        else LiquidGlassSurface(backdrop, face, cornerRadius = 14.dp, role = GlassSurfaceRole.NAVIGATION,
+            elevation = 0.dp, softCard = false) { }
+        CompositionLocalProvider(LocalContentColor provides ink) { content() }
+    }
 }
 
 internal fun animeSubjectSummary(subject: AnimeSubject): String =

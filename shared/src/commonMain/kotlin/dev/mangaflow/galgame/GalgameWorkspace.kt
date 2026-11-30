@@ -6,17 +6,25 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -552,15 +562,13 @@ internal fun GalgameWorkspace(
                     else -> "关联游戏目录"
                 }
             },
-            sourceTools = if (discover) ({
-                MotionTextButton(onClick = { sourcePickerOpen = true }) {
-                    Text(source?.title ?: "全部来源", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            sourceTools = {
+                val label = if (discover) "线上来源 · ${source?.title ?: "全部来源"}" else "游戏库工具"
+                MotionIconButton(onClick = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true }, tooltip = label) {
+                    Icon(if (discover) Icons.Outlined.Language else Icons.Outlined.Tune, contentDescription = label,
+                        modifier = Modifier.size(18.dp), tint = Color.White)
                 }
-            }) else ({
-                MotionIconButton(onClick = { libraryToolsOpen = true }, tooltip = "游戏库工具") {
-                    Icon(Icons.Outlined.Tune, contentDescription = "游戏库工具", tint = Color.White)
-                }
-            }),
+            },
             emptyMessage = if (!discover) {
                 "暂时无法读取本机游戏库，已有数据未改动。".takeIf { library.unreadable }
             } else when {
@@ -608,20 +616,32 @@ internal fun GalgameWorkspace(
     }
 
     if (sourcePickerOpen) GalPanel("线上来源", { sourcePickerOpen = false }) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionButton(onClick = { chooseSource(null); sourcePickerOpen = false }) { Text("全部来源") }
-            MotionTextButton(onClick = { retryDiscover() }) { Text("刷新当前来源") }
-            MotionTextButton(onClick = { sourcePickerOpen = false; downloadQueueOpen = true }) { Text("下载记录") }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionTextButton(onClick = { sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER }) { Text("鲲站筛选") }
-            MotionTextButton(onClick = { sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.CALENDAR }) { Text("发行日历") }
-            MotionTextButton(onClick = { sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS }) { Text("NextMoe 榜单") }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            GalSourceChoice("全部来源", null, source == null, enabled = true, modifier = Modifier.weight(1f)) {
+                chooseSource(null)
+                sourcePickerOpen = false
+            }
+            MotionIconButton(onClick = { sourcePickerOpen = false; downloadQueueOpen = true }, tooltip = "下载记录") {
+                Icon(Icons.Outlined.Download, contentDescription = "下载记录", modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            GalSourceActions("更多浏览工具") { close ->
+                DropdownMenuItem(text = { Text("刷新当前来源") }, onClick = { close(); retryDiscover() })
+                DropdownMenuItem(text = { Text("鲲站筛选") }, onClick = {
+                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER
+                })
+                DropdownMenuItem(text = { Text("发行日历") }, onClick = {
+                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.CALENDAR
+                })
+                DropdownMenuItem(text = { Text("NextMoe 榜单") }, onClick = {
+                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS
+                })
+            }
         }
         for (kind in GalSourceKind.entries) {
-            HorizontalDivider()
-            Text(kind.title, style = MaterialTheme.typography.titleSmall)
-            for (option in GalSource.entries.filter { it.kind == kind }) {
+            Text(kind.title, Modifier.padding(start = 10.dp, top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium)
+            for (option in GalSource.entries.filter { it.kind == kind }) key(option) {
                 val enabled = option in enabledSources
                 val result = feeds[option]
                 val status = when {
@@ -632,27 +652,34 @@ internal fun GalgameWorkspace(
                     result != null -> "${result.games.size} 部"
                     else -> null
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MotionTextButton(onClick = { chooseSource(option); sourcePickerOpen = false }, enabled = enabled) {
-                        Text(listOfNotNull(option.title, status).joinToString(" · "))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    GalSourceChoice(option.title, status, source == option, enabled = enabled, modifier = Modifier.weight(1f)) {
+                        chooseSource(option)
+                        sourcePickerOpen = false
                     }
-                    if (result?.error != null && option !in pending) {
-                        MotionTextButton(onClick = { retryDiscover(option) }) { Text("重试") }
-                    }
-                    MotionTextButton(onClick = { if (!openWebsite(option.home, option.title)) notify("无法打开来源网站。") }) { Text("站点") }
-                    if (option == GalSource.TOUCHGAL) {
-                        MotionTextButton(onClick = { touchGalSettings = !touchGalSettings }) { Text("授权设置") }
-                    }
-                    if (option != GalSource.TOUCHGAL || touchGalConfigured) {
-                        MotionTextButton(onClick = {
-                            val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
-                            hiddenSources = next
-                            if (enabled && source == option) chooseSource(null)
-                            scope.launch {
-                                val stored = withContext(Dispatchers.IO) { sourcePrefs.edit().putStringSet("hidden", next).commit() }
-                                if (!stored) notify("无法保存来源设置。")
-                            }
-                        }) { Text(if (enabled) "停用" else "启用") }
+                    GalSourceActions("${option.title} 操作") { close ->
+                        if (result?.error != null && option !in pending) {
+                            DropdownMenuItem(text = { Text("重试") }, onClick = { close(); retryDiscover(option) })
+                        }
+                        DropdownMenuItem(text = { Text("打开站点") }, onClick = {
+                            close()
+                            if (!openWebsite(option.home, option.title)) notify("无法打开来源网站。")
+                        })
+                        if (option == GalSource.TOUCHGAL) {
+                            DropdownMenuItem(text = { Text("授权设置") }, onClick = { close(); touchGalSettings = !touchGalSettings })
+                        }
+                        if (option != GalSource.TOUCHGAL || touchGalConfigured) {
+                            DropdownMenuItem(text = { Text(if (enabled) "停用" else "启用") }, onClick = {
+                                close()
+                                val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
+                                hiddenSources = next
+                                if (enabled && source == option) chooseSource(null)
+                                scope.launch {
+                                    val stored = withContext(Dispatchers.IO) { sourcePrefs.edit().putStringSet("hidden", next).commit() }
+                                    if (!stored) notify("无法保存来源设置。")
+                                }
+                            })
+                        }
                     }
                 }
                 if (option == GalSource.TOUCHGAL && touchGalSettings) CompositionLocalProvider(websiteOpener) {
@@ -810,6 +837,36 @@ internal fun GalgameWorkspace(
                     downloadQueueOpen = true
                 })
         }
+    }
+}
+
+@Composable
+private fun GalSourceChoice(title: String, status: String?, checked: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    MotionTextButton(onClick = onClick, enabled = enabled, modifier = modifier.semantics { selected = checked },
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, color = when {
+                !enabled -> colors.onSurfaceVariant
+                checked -> colors.primary
+                else -> colors.onSurface
+            })
+            if (status != null) Text(status, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        if (checked) Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp), tint = colors.primary)
+    }
+}
+
+@Composable
+private fun GalSourceActions(label: String, items: @Composable (close: () -> Unit) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val close = { open = false }
+    Box {
+        MotionIconButton(onClick = { open = true }, tooltip = label) {
+            Icon(Icons.Outlined.MoreHoriz, contentDescription = label, modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = close) { items(close) }
     }
 }
 

@@ -124,17 +124,18 @@ internal fun ReadingWorkLead(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val narrow = maxWidth < (if (compact) 249.dp else 318.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val coverWidth = when {
-            compact -> 44.dp
+            compact -> 56.dp
             !prominent || narrow -> 68.dp
             maxWidth < 440.dp -> 88.dp
             else -> 108.dp
-        }.coerceAtMost(maxWidth * .27f)
+        }.coerceAtMost(maxWidth * (if (compact) .33f else .27f))
         val cover: @Composable () -> Unit = {
             MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f)
                 .mangaCoverCard(8.dp, shadowRadius = 5.dp))
         }
         val information: @Composable () -> Unit = {
             Text(progress.manga.title, style = when {
+                compact && prominent -> browseTitleStyle(19.sp, 24.sp)
                 compact -> browseTitleStyle(17.sp, 21.sp)
                 prominent -> browseTitleStyle(24.sp, 30.sp)
                 else -> MaterialTheme.typography.titleLarge
@@ -150,16 +151,23 @@ internal fun ReadingWorkLead(
         }
         val actions: @Composable () -> Unit = {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                MotionButton(onClick = { onContinue(progress) }, enabled = active, shape = RoundedCornerShape(12.dp),
+                MotionButton(onClick = { onContinue(progress) }, enabled = active,
+                    shape = RoundedCornerShape(if (compact) 9.dp else 12.dp),
                     contentPadding = PaddingValues(horizontal = 13.dp, vertical = 5.dp)) {
                     Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
                     Text("继续阅读", Modifier.padding(start = 5.dp), maxLines = 1)
                 }
-                if (onDetails != null) MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }
+                if (onDetails != null) {
+                    if (compact) MotionIconButton(onClick = { onDetails(progress.manga) }, enabled = active,
+                        modifier = Modifier.size(44.dp), tooltip = "详情与目录") {
+                        Icon(Icons.Outlined.ViewList, "详情与目录", Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+                    } else MotionTextButton(onClick = { onDetails(progress.manga) }, enabled = active,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) { Text("详情", maxLines = 1) }
+                }
                 if (onHistory != null) MotionIconButton(onClick = onHistory, enabled = active,
                     modifier = Modifier.size(if (compact) 44.dp else 36.dp), tooltip = "章节记录") {
-                    Icon(Icons.Outlined.History, "章节记录", Modifier.size(17.dp))
+                    Icon(Icons.Outlined.History, "章节记录", Modifier.size(17.dp),
+                        tint = if (compact) colors.onSurfaceVariant else colors.onSurface)
                 }
             }
         }
@@ -232,7 +240,7 @@ internal fun LandscapeReadingHistory(
         }
     }
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 20.dp)) {
-        val libraryPaper = colors.surfaceContainerLow.copy(alpha = if (compact) .40f else .82f)
+        val libraryPaper = if (compact) colors.onSurface.copy(alpha = .025f) else colors.surfaceContainerLow.copy(alpha = .82f)
         Box(Modifier.weight(.38f).fillMaxHeight().background(libraryPaper, RoundedCornerShape(if (compact) 10.dp else 15.dp))
             .padding(horizontal = if (compact) 3.dp else 8.dp, vertical = if (compact) 2.dp else 5.dp)) {
             LazyColumn(Modifier.fillMaxSize().padding(end = if (compact) 2.dp else 8.dp), state = listState,
@@ -251,8 +259,9 @@ internal fun LandscapeReadingHistory(
                         val interaction = remember { MutableInteractionSource() }
                         var resumeKey by remember { mutableStateOf<Key?>(null) }
                         val select = { onSelect(record.historyBookKey()) }
+                        val rowSelection = if (compact) colors.onSurface.copy(alpha = .08f) else colors.primaryContainer
                         val selectionColor = animateColorAsState(
-                            if (chosen) colors.primaryContainer else colors.primaryContainer.copy(alpha = 0f),
+                            if (chosen) rowSelection else rowSelection.copy(alpha = 0f),
                             if (motion) tween(MangaMotion.Quick) else snap(), label = "history-row-selection")
                         val actions = if (!active) emptyList() else buildList {
                             add(DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(record) })
@@ -293,10 +302,11 @@ internal fun LandscapeReadingHistory(
                                             .mangaCoverCard(5.dp, shadowRadius = 2.dp))
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text(record.manga.title, style = MaterialTheme.typography.titleSmall,
-                                            color = if (chosen) colors.onPrimaryContainer else colors.onSurface,
+                                            color = if (chosen && !compact) colors.onPrimaryContainer else colors.onSurface,
+                                            fontWeight = if (chosen && compact) FontWeight.SemiBold else null,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(mangaNumberText(recentReadingLocation(record)), style = MaterialTheme.typography.labelSmall,
-                                            color = if (chosen) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                            color = if (chosen && !compact) colors.onPrimaryContainer else colors.onSurfaceVariant,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
@@ -317,7 +327,8 @@ internal fun LandscapeReadingHistory(
                     alpha = 1f - .16f * abs(displacement)
                 }) {
                     val summary: @Composable () -> Unit = {
-                        ReadingWorkLead(selectedRecord, repository, active, onContinue, onDetails, compact = compact)
+                        ReadingWorkLead(selectedRecord, repository, active, onContinue, onDetails,
+                            prominent = compact, compact = compact)
                     }
                     if (!compact) {
                         summary()

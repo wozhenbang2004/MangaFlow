@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +67,7 @@ internal fun KayoHomeOverview(
     overArtwork: Boolean = false,
     selectedModule: KayoHomeModule? = null,
 ) {
+    val quiet = overArtwork && useQuietLandscapeHeader()
     val latest = remember(items) {
         items.asSequence().filter { it.updatedAt > 0L && it.title.isNotBlank() }
             .groupBy(KayoHomeItem::module)
@@ -81,9 +83,10 @@ internal fun KayoHomeOverview(
         val widths = if (overArtwork) {
             val measure = rememberTextMeasurer()
             val style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+            val labelPadding = if (quiet) 16.dp else 22.dp
             KayoHomeModuleOrder.map { module ->
                 val textWidth = measure.measure(module.title, style, maxLines = 1).size.width
-                maxOf(48.dp, with(density) { textWidth.toDp() } + 22.dp)
+                maxOf(48.dp, with(density) { textWidth.toDp() } + labelPadding)
             }
         } else {
             val minWidth = 62.dp * fontScale
@@ -94,7 +97,11 @@ internal fun KayoHomeOverview(
         }
         val totalWidth = widths.fold(0.dp) { total, width -> total + width }
         val gapCount = KayoHomeModuleOrder.lastIndex
-        val gap = if (overArtwork) ((maxWidth - totalWidth) / gapCount).coerceIn(4.dp, 8.dp) else 0.dp
+        val gap = when {
+            quiet -> ((maxWidth - totalWidth) / gapCount).coerceIn(2.dp, 6.dp)
+            overArtwork -> ((maxWidth - totalWidth) / gapCount).coerceIn(4.dp, 8.dp)
+            else -> 0.dp
+        }
         val scrollState = rememberScrollState()
         val row = if (totalWidth + gap * gapCount > maxWidth) Modifier.fillMaxWidth().horizontalScroll(scrollState)
             else Modifier
@@ -111,7 +118,7 @@ internal fun KayoHomeOverview(
                         else -> "暂无活动"
                     }
                     KayoHomeModuleCell(module, caption, widths[index], showActivity, active, overArtwork,
-                        isCurrentWorkModule = module == selectedModule) { onOpenModule(module) }
+                        isCurrentWorkModule = module == selectedModule, quiet = quiet) { onOpenModule(module) }
                 }
             }
         }
@@ -127,6 +134,7 @@ private fun KayoHomeModuleCell(
     active: Boolean,
     overArtwork: Boolean,
     isCurrentWorkModule: Boolean,
+    quiet: Boolean,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -152,10 +160,15 @@ private fun KayoHomeModuleCell(
         val outline = HomeOverviewInk.copy(alpha = (if (accessibility.increaseContrast) .78f else .27f) * selection)
         val ink = if (accessibility.increaseContrast) HomeOverviewInk else lerp(HomeOverviewQuiet, HomeOverviewInk, selection)
         Box(hitArea, contentAlignment = Alignment.Center) {
-            Text(module.title, Modifier.background(fill, shape).border(1.dp, outline, shape)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-                color = ink, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+            val label = if (quiet && !solid) Modifier.padding(horizontal = 6.dp, vertical = 9.dp)
+                else Modifier.background(fill, shape).border(1.dp, outline, shape)
+                    .padding(horizontal = if (quiet) 6.dp else 10.dp, vertical = 6.dp)
+            Text(module.title, label, color = ink, style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (!quiet || isCurrentWorkModule) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (quiet && !solid && selection > 0f) Box(Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = 5.dp).size(14.dp, 1.5.dp)
+                .background(HomeOverviewInk.copy(alpha = .86f * selection), CircleShape))
         }
     } else {
         Column(hitArea.padding(horizontal = 3.dp, vertical = 5.dp),

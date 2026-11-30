@@ -372,7 +372,7 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                 .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title(query.order), Modifier.weight(1f, fill = false),
-                    style = if (compactLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                    style = if (compactLandscape) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
@@ -401,12 +401,12 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
         gridActions()
         if (onOpenRanking != null) MotionIconButton(onClick = onOpenRanking, enabled = active,
             modifier = Modifier.size(44.dp), tooltip = "番剧榜单") {
-            Icon(Icons.Outlined.Leaderboard, "番剧榜单", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+            Icon(Icons.Outlined.Leaderboard, "番剧榜单", Modifier.size(if (compactLandscape) 17.dp else 19.dp), tint = colors.onSurfaceVariant)
         }
         val filterLabel = if (restrictions.isBlank()) "筛选番剧" else "筛选 · $restrictions"
         MotionIconButton(onClick = onFilter, enabled = active, modifier = Modifier.size(44.dp), tooltip = filterLabel) {
             Icon(if (restrictions.isBlank()) Icons.Outlined.Tune else Icons.Outlined.FilterAlt,
-                filterLabel, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+                filterLabel, Modifier.size(if (compactLandscape) 17.dp else 19.dp), tint = colors.onSurfaceVariant)
         }
     }
     Column(Modifier.fillMaxWidth()) {
@@ -918,7 +918,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                         val year = quarter / 4
                         val name = animeSeasonLabel(AnimeSeason.entries[quarter % 4])
                         AnimeDialMark("$year", name, "$year 年$name" + if (quarter == current) "，本季" else "")
-                    }, onSelect = { selectQuarter(it + FirstAnimeQuarter) })
+                    }, onSelect = { selectQuarter(it + FirstAnimeQuarter) }, compact = datesFirst)
             } else {
                 val quarters = remember(center) { (center - 1..center + 1).filter { it / 4 in 1..9998 } }
                 val quarterLabels = remember(quarters) { quarters.map { animeDiscoverySeasonTitle(season.withAnimeQuarter(it)) } }
@@ -939,7 +939,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                     animationSpec = if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
                     shrinkTowards = Alignment.Bottom), label = "broadcast-week") {
                 if (weekdayList) AnimeDesktopWeekdays(today, calendar.weekday, enabled && inWeek, ::openWeek)
-                else if (useAnimeBroadcastDial) AnimeWeeklyDial(today, calendar, enabled && inWeek, ::openWeek)
+                else if (useAnimeBroadcastDial) AnimeWeeklyDial(today, calendar, enabled && inWeek, ::openWeek, compact = datesFirst)
                 else AnimeWeeklyDays(today, calendar.weekday, enabled && inWeek, ::openWeek)
             }
         }
@@ -952,7 +952,8 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                 val weekStart = today.animeWeekStart()
                 val end = weekStart.plusDays(6)
                 Text(if (inWeek) "本周番表" else "季度番单", Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    style = if (datesFirst) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold)
                 AnimeQuietLabel(if (inWeek)
                     "${weekStart.monthNumber}/${weekStart.dayOfMonth}–${end.monthNumber}/${end.dayOfMonth} · Bangumi"
                 else listOfNotNull(animeDiscoverySeasonTitle(season).takeIf { selected == null },
@@ -964,7 +965,7 @@ private fun AnimeBroadcastControls(activeTab: AnimeDiscoveryTab, today: LocalDat
                 onOpenFilters()
             }, enabled = enabled && seasonQuery != null, modifier = Modifier.size(44.dp)
                 .focusRequester(filterFocus).onFocusChanged { filterFocused = it.isFocused }, tooltip = "筛选季度番单") {
-                Icon(Icons.Outlined.Tune, "筛选季度番单", Modifier.size(19.dp))
+                Icon(Icons.Outlined.Tune, "筛选季度番单", Modifier.size(if (datesFirst) 17.dp else 19.dp))
             }
         }
         if (datesFirst) dates()
@@ -1051,7 +1052,8 @@ private fun AnimeBroadcastRail(labels: List<String>, selected: Int, selectionVis
 }
 
 @Composable
-private fun AnimeWeeklyDial(today: LocalDate, calendar: AnimeDiscoveryQuery, active: Boolean, onSelect: (Int) -> Unit) {
+private fun AnimeWeeklyDial(today: LocalDate, calendar: AnimeDiscoveryQuery, active: Boolean, onSelect: (Int) -> Unit,
+    compact: Boolean = false) {
     val weekStart = today.animeWeekStart()
     val days = remember(weekStart) { animeWeekdays.indices.map { weekStart.plusDays(it.toLong()) } }
     AnimeBroadcastDial("本周日期", "前一天", "后一天", noSelection = "当前显示全周",
@@ -1064,7 +1066,7 @@ private fun AnimeWeeklyDial(today: LocalDate, calendar: AnimeDiscoveryQuery, act
                 "${date.monthNumber}月${date.dayOfMonth}日 $weekday" + if (date == today) "，今天" else "")
         }, onSelect = { index ->
             if (localToday().animeWeekStart() == weekStart) onSelect(index + 1)
-        })
+        }, compact = compact)
 }
 
 @Composable

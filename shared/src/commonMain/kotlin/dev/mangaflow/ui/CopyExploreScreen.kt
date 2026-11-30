@@ -144,6 +144,8 @@ internal fun CopyExploreScreen(
         val wide = fitsDesktopIndex(maxWidth, 880.dp)
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val touchLandscape = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight * 1.08f
+        val compact = touchLandscape && isCompactLandscapeViewport(maxWidth, maxHeight)
+        val colors = MaterialTheme.colorScheme
         val filterLane = when {
             wide -> 214.dp * fontScale
             touchLandscape && maxHeight >= 190.dp + 26.dp * (fontScale - 1f) ->
@@ -156,15 +158,16 @@ internal fun CopyExploreScreen(
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .mangaHazeSource(backdrop).motionInputGate(active)
             .semantics { paneTitle = state.topic?.title ?: "拷贝分类与专题" }) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).heightIn(min = 52.dp),
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).heightIn(min = if (compact) 44.dp else 52.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 MotionIconButton(goBack, Modifier.size(44.dp), enabled = active,
                     tooltip = if (state.topic != null) "返回专题" else "返回") {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack,
-                        if (state.topic != null) "返回专题" else "返回", Modifier.size(21.dp))
+                        if (state.topic != null) "返回专题" else "返回", Modifier.size(if (compact) 17.dp else 21.dp),
+                        tint = if (compact) colors.onSurfaceVariant else colors.onSurface)
                 }
-                BodySourceMark("copy", "拷贝", Modifier.size(18.dp))
-                Spacer(Modifier.width(10.dp))
+                BodySourceMark("copy", "拷贝", Modifier.size(if (compact) 15.dp else 18.dp))
+                Spacer(Modifier.width(if (compact) 7.dp else 10.dp))
                 if (state.topic == null) MotionTabs(
                     selected = if (state.section == CopyExploreSection.CATALOG) 0 else 1,
                     labels = listOf("分类", "专题"),
@@ -174,9 +177,12 @@ internal fun CopyExploreScreen(
                             controller.selectSection(if (it == 0) CopyExploreSection.CATALOG else CopyExploreSection.TOPICS)
                         }
                     },
-                    modifier = Modifier.width(156.dp), controlHeight = 40.dp,
-                    fontSize = 13.sp, fullWidthIndicator = true,
-                ) else Text("专题", style = MaterialTheme.typography.titleSmall)
+                    modifier = Modifier.width(if (compact) 120.dp * fontScale.coerceAtMost(1.45f) else 156.dp),
+                    controlHeight = if (compact) 44.dp else 40.dp, fontSize = 13.sp,
+                    treatment = if (compact) MotionTabTreatment.Underline else MotionTabTreatment.Capsule,
+                    indicator = colors.onSurface.copy(alpha = if (compact) .58f else .10f),
+                    fullWidthIndicator = !compact,
+                ) else Text("专题", style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.weight(1f))
                 MotionIconButton(onClick = { if (active) controller.refresh() },
                     modifier = Modifier.size(44.dp),
@@ -184,29 +190,38 @@ internal fun CopyExploreScreen(
                     tooltip = "刷新当前内容") {
                     if (state.refreshing) MotionBusyIndicator(Modifier.size(18.dp)
                         .semantics { contentDescription = "正在刷新，保留当前内容" }, strokeWidth = 1.5.dp)
-                    else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(20.dp))
+                    else Icon(Icons.Outlined.Refresh, "刷新当前内容", Modifier.size(if (compact) 17.dp else 20.dp),
+                        tint = if (compact) colors.onSurfaceVariant else colors.onSurface)
                 }
             }
             if (state.section == CopyExploreSection.CATALOG && filterLane == null) {
                 CopyCatalogControls(state, controller, backdrop, active,
                     onDirectory = openDirectory)
             } else if (state.section == CopyExploreSection.TOPICS && state.topic == null && !wide) {
-                CatalogueKeywordField(topicQuery, { topicQuery = it }, "查找已加载专题",
-                    active, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
-                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                if (compact) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CatalogueKeywordField(topicQuery, { topicQuery = it }, "查找已加载专题", active,
+                        Modifier.weight(1f, fill = false).widthIn(max = 320.dp))
                     Text("已加载 ${state.topics.size} 个专题", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    Text("按拷贝原顺序", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else {
+                    CatalogueKeywordField(topicQuery, { topicQuery = it }, "查找已加载专题",
+                        active, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("已加载 ${state.topics.size} 个专题", style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        Text("按拷贝原顺序", style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant)
+                    }
                 }
             }
 
             Row(Modifier.weight(1f).fillMaxWidth()) {
             if (filterLane != null && state.section == CopyExploreSection.CATALOG) CopyFilterRail(state, controller,
                 enabled = active && !directoryOpen, onDirectory = openDirectory,
-                modifier = Modifier.width(filterLane).fillMaxHeight())
+                modifier = Modifier.width(filterLane).fillMaxHeight(), compact = compact)
             MotionTabContent(selected = state, modifier = Modifier.weight(1f).fillMaxHeight(),
                 contentKey = { it.contentKey }, order = {
                     if (it.section == CopyExploreSection.CATALOG) 0 else if (it.topic == null) 1 else 2
@@ -364,23 +379,29 @@ internal fun CopyExploreScreen(
 
 @Composable
 private fun CopyFilterRail(state: CopyExploreState, controller: CopyExploreController, enabled: Boolean,
-    onDirectory: () -> Unit, modifier: Modifier) {
+    onDirectory: () -> Unit, modifier: Modifier, compact: Boolean) {
     val selection = state.selection
     DesktopCatalogueSidebar(modifier) {
-        val themes = remember(state.directory.themes, selection.theme) {
-            (state.directory.themes.filter { copyConventionNumber(it) == null }.take(6) + listOfNotNull(selection.theme))
+        val themes = remember(state.directory.themes, selection.theme, compact) {
+            (state.directory.themes.filter { copyConventionNumber(it) == null }.take(if (compact) 3 else 6) +
+                listOfNotNull(selection.theme))
                 .distinctBy { it.path }
         }
+        val directory: @Composable () -> Unit = {
+            MotionTextButton(onClick = onDirectory, enabled = enabled,
+                contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(15.dp))
+                Text("全部题材与展会", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
+            }
+        }
         Column {
+            if (compact) directory()
             if (themes.isNotEmpty()) {
                 val choices = listOf<MangaTag?>(null) + themes
                 DesktopFilterOptions("题材", choices.map { it?.name ?: "全部" },
                     choices.indexOfFirst { it?.path == selection.theme?.path }, enabled) { controller.selectTheme(choices[it]) }
             } else DesktopFilterHeading("题材")
-            MotionTextButton(onClick = onDirectory, enabled = enabled, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(15.dp))
-                Text("全部题材与展会", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
-            }
+            if (!compact) directory()
         }
         if (state.directory.scopes.isNotEmpty()) {
             val scopes = listOf<MangaTag?>(null) + state.directory.scopes

@@ -7,6 +7,7 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.positionInRoot
@@ -45,13 +46,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
@@ -63,6 +68,31 @@ import kotlin.math.roundToInt
 internal val HeaderContentGap = 2.dp
 private val NavigationIconInk = DpSize(22.dp, 22.dp)
 private val NavigationMenuInk = HeaderInkCells(0.dp, listOf(NavigationIconInk))
+
+@Composable
+internal fun useQuietLandscapeHeader(): Boolean {
+    val window = LocalMangaWindow.current
+    return platformKind == PlatformKind.ANDROID && window.width > window.height * 1.10f
+}
+
+/** The navigation button keeps its existing hit box and focus bounds. Only its face is small. */
+@Composable
+internal fun QuietNavigationSlot(modifier: Modifier = Modifier, overArtwork: Boolean = false,
+    content: @Composable () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val accessibility = LocalPlatformAccessibilityPreferences.current
+    val solid = accessibility.increaseContrast || accessibility.reduceTransparency
+    val face = when {
+        overArtwork && solid -> Color(0xFF252933)
+        overArtwork -> Color(0xFF1A1D24).copy(alpha = .36f)
+        solid -> colors.surfaceVariant
+        else -> colors.onSurface.copy(alpha = .065f)
+    }
+    Box(modifier.size(44.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(28.dp).background(face, CircleShape))
+        content()
+    }
+}
 
 @Composable
 internal fun rememberHeaderActionInk(width: Dp, inset: Dp = 0.dp): HeaderInkCells = remember(width, inset) {
@@ -92,19 +122,28 @@ internal fun PageTitleHeader(
     leading: (@Composable () -> Unit)? = null,
     leadingWidth: Dp = 0.dp,
 ) {
+    val quiet = useQuietLandscapeHeader()
     BoxWithConstraints(modifier.fillMaxWidth().semantics { paneTitle = title }) {
-    val actionsRoom = (maxWidth - 44.dp - leadingWidth - if (leading != null) 30.dp else 20.dp)
-        .coerceAtLeast(44.dp)
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
-        if (leading != null) leading()
-        if (summary != null) Box(Modifier.weight(1f)) { summary() }
-        else Spacer(Modifier.weight(1f))
-        if (actions != null) HeaderGlassSurface(backdrop, Modifier.widthIn(max = actionsRoom), quietShadow = true, preferSource = false) {
-            Row(Modifier.horizontalScroll(rememberScrollState())) { actions() }
+        val gap = if (quiet) 6.dp else 10.dp
+        val gapCount = if (leading != null) 3 else 2
+        val reservedSummary = if (quiet && summary != null) minOf(maxWidth * .25f, 126.dp) else 0.dp
+        val actionsRoom = (maxWidth - 44.dp - leadingWidth - reservedSummary - gap * gapCount)
+            .coerceAtLeast(44.dp)
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(gap)) {
+            if (quiet) QuietNavigationSlot(content = navigation)
+            else HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
+            if (leading != null) leading()
+            if (summary != null) Box(Modifier.weight(1f)) { summary() }
+            else Spacer(Modifier.weight(1f))
+            if (actions != null) {
+                if (quiet) Row(Modifier.widthIn(max = actionsRoom).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically) { actions() }
+                else HeaderGlassSurface(backdrop, Modifier.widthIn(max = actionsRoom), quietShadow = true, preferSource = false) {
+                    Row(Modifier.horizontalScroll(rememberScrollState())) { actions() }
+                }
+            }
         }
-    }
     }
 }
 
@@ -126,12 +165,17 @@ internal fun SegmentedGlassHeader(
     overArtwork: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val actionInk = if (tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset)
+    val quiet = useQuietLandscapeHeader()
+    val actionInk = if (quiet || tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset)
     Column(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
         val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + actionsWidth
         val centerFits = maxWidth >= controlsWidth + (maxOf(44.dp, actionsWidth) + 8.dp) * 2
-        if (overArtwork) {
+        if (overArtwork || quiet) {
+            val menu: @Composable (Modifier) -> Unit = { placement ->
+                if (quiet) QuietNavigationSlot(placement, overArtwork, navigation)
+                else Box(placement.size(44.dp)) { navigation() }
+            }
             val controls: @Composable (Modifier) -> Unit = { placement ->
                 Column(placement.graphicsLayer {
                     alpha = controlsAlpha()
@@ -143,17 +187,17 @@ internal fun SegmentedGlassHeader(
             }
             if (stacked) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth()) {
-                    Box(Modifier.size(44.dp)) { navigation() }
+                    menu(Modifier)
                     Spacer(Modifier.weight(1f))
                     utilities(Modifier)
                 }
                 controls(Modifier.fillMaxWidth())
             } else if (centerFits) Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
-                Box(Modifier.align(Alignment.TopStart).size(44.dp)) { navigation() }
+                menu(Modifier.align(Alignment.TopStart))
                 controls(Modifier.align(Alignment.TopCenter).width(controlsWidth))
                 utilities(Modifier.align(Alignment.TopEnd))
             } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(44.dp)) { navigation() }
+                menu(Modifier)
                 Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
                     controls(Modifier.width(controlsWidth))
                 }

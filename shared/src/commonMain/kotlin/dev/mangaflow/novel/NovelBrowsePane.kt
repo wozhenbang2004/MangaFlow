@@ -247,6 +247,7 @@ internal fun NovelWorkspaceHeader(
         if (horizontalWorkspace || compactLandscape) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions, summary = {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val density = LocalDensity.current
+                val colors = MaterialTheme.colorScheme
                 val tabFont = if (compactLandscape) 12.sp else 14.sp
                 val labelWidth = maxOf(48.dp, with(density) { (tabFont.value * 2f).sp.toDp() } + 16.dp)
                 val minimum = labelWidth * NovelTab.entries.size
@@ -259,9 +260,15 @@ internal fun NovelWorkspaceHeader(
                 }
                 MotionTabs(
                     tab.ordinal, NovelTab.entries.map { it.label }, onSelect = { onTab(NovelTab.entries[it]) },
-                    modifier = if (available >= minimum) Modifier.fillMaxWidth()
-                        else Modifier.fillMaxWidth().horizontalScroll(scroll).width(minimum),
-                    treatment = MotionTabTreatment.Soft, selectionBackdrop = backdrop,
+                    modifier = when {
+                        available < minimum -> Modifier.fillMaxWidth().horizontalScroll(scroll).width(minimum)
+                        compactLandscape -> Modifier.width(minimum)
+                        else -> Modifier.fillMaxWidth()
+                    },
+                    treatment = if (compactLandscape) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
+                    selectionBackdrop = backdrop.takeUnless { compactLandscape },
+                    indicator = if (compactLandscape) colors.primary else colors.onSurface.copy(alpha = .10f),
+                    controlHeight = 44.dp.takeIf { compactLandscape },
                     fontSize = tabFont, selectedFontWeight = FontWeight.SemiBold,
                     unselectedFontWeight = FontWeight.Normal,
                 )
@@ -404,9 +411,10 @@ internal fun NovelBrowsePane(
                     actions = {
                         if (!compactLandscape) layoutControl?.invoke()
                         NovelSourceControl(sourceStatus, state.errors.isNotEmpty(), showSources,
-                            label = if (compactLandscape && layoutControl != null) "浏览选项" else "小说来源")
+                            label = if (compactLandscape && layoutControl != null) "浏览选项" else "小说来源",
+                            quiet = inlineSearch)
                         if (inlineSearch) MotionIconButton(onClick = { editing = true }, modifier = Modifier.size(44.dp),
-                            tooltip = "搜索轻小说") { Icon(Icons.Outlined.Search, "搜索轻小说", Modifier.size(20.dp)) }
+                            tooltip = "搜索轻小说") { Icon(Icons.Outlined.Search, "搜索轻小说", Modifier.size(17.dp)) }
                         else Box(Modifier.size(44.dp))
                     },
                 )
@@ -507,7 +515,7 @@ private fun NovelLandscapeSearchHeader(
             .motionInputGate(active),
         navigation = {
             MotionIconButton(onClose, Modifier.size(44.dp), tooltip = "退出搜索") {
-                Icon(Icons.Outlined.Close, "退出搜索", Modifier.size(19.dp))
+                Icon(Icons.Outlined.Close, "退出搜索", Modifier.size(17.dp))
             }
         },
         summary = {
@@ -535,18 +543,19 @@ private fun NovelLandscapeSearchHeader(
                 }
             }
         },
-        actions = { NovelSourceControl(sourceStatus, sourceFailed, onSources) },
+        actions = { NovelSourceControl(sourceStatus, sourceFailed, onSources, quiet = true) },
     )
 }
 
 @Composable
-private fun NovelSourceControl(status: String?, failed: Boolean, open: () -> Unit, label: String = "小说来源") {
+private fun NovelSourceControl(status: String?, failed: Boolean, open: () -> Unit, label: String = "小说来源", quiet: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     MotionIconButton(open, Modifier.size(44.dp).semantics {
         if (status != null) stateDescription = status
     }, tooltip = label) {
         Box {
-            Icon(Icons.Outlined.Tune, label, Modifier.size(20.dp))
+            Icon(Icons.Outlined.Tune, label, Modifier.size(if (quiet) 16.dp else 20.dp),
+                tint = if (quiet) colors.onSurfaceVariant else LocalContentColor.current)
             if (failed) Box(Modifier.align(Alignment.TopEnd).size(5.dp).background(colors.error, CircleShape))
         }
     }
@@ -740,14 +749,20 @@ private fun NovelBrowseResults(
 }
 
 @Composable
-private fun RowScope.NovelCompactBookCard(group: List<NovelBook>, names: Map<String, String>, includeChapter: Boolean) {
+private fun RowScope.NovelCompactBookCard(
+    group: List<NovelBook>,
+    names: Map<String, String>,
+    includeChapter: Boolean,
+    compactRail: Boolean = false,
+) {
     val book = group.first()
-    NovelCover(book, Modifier.size(39.dp, 58.dp).mangaCoverCard(5.dp, 2.dp), ContentScale.Fit)
+    NovelCover(book, Modifier.size(if (compactRail) 33.dp else 39.dp, if (compactRail) 48.dp else 58.dp)
+        .mangaCoverCard(5.dp, 2.dp), ContentScale.Fit)
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(book.title, style = browseTitleStyle(14.sp, 18.sp, FontWeight.SemiBold),
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         NovelCardNote(book, includeChapter)
-        NovelSourceMarks(group, names)
+        NovelSourceMarks(group, names, compactRail = compactRail)
     }
 }
 
@@ -836,15 +851,15 @@ private fun NovelLandscapeBrowse(
                             onDispose { if (focusTargets[key] === target) focusTargets.remove(key) }
                         }
                         val shape = RoundedCornerShape(9.dp)
-                        Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).focusRequester(target)
+                        Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 52.dp else 60.dp).focusRequester(target)
                             .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard) choose(key) }
                             .selectable(selected = chosen, interactionSource = interaction, indication = null,
                                 role = Role.Tab, onClick = { choose(key) })
                             .motionPress(interaction).clip(shape)
-                            .background(if (chosen) colors.onSurface.copy(alpha = .11f) else Color.Transparent)
+                            .background(if (chosen) colors.onSurface.copy(alpha = if (compact) .08f else .11f) else Color.Transparent)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            NovelCompactBookCard(group, names, includeChapter = true)
+                            NovelCompactBookCard(group, names, includeChapter = true, compactRail = compact)
                         }
                     }
                     if (groups.isNotEmpty() && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -1045,16 +1060,17 @@ private fun NovelCardNote(book: NovelBook, includeChapter: Boolean) {
 }
 
 @Composable
-private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>) {
+private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>, compactRail: Boolean = false) {
     val sources = books.distinctBy { it.sourceId }
     Row(
         Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         sources.take(2).forEach { book ->
-            ChapterSourceLogo(book.sourceId, names[book.sourceId] ?: book.sourceId, Modifier.size(14.dp), muted = true)
+            ChapterSourceLogo(book.sourceId, names[book.sourceId] ?: book.sourceId,
+                Modifier.size(if (compactRail) 11.dp else 14.dp), muted = true)
         }
-        if (sources.isNotEmpty()) Text(
+        if (sources.isNotEmpty() && (!compactRail || sources.size > 1)) Text(
             if (sources.size == 1) names[sources.first().sourceId] ?: sources.first().sourceId else "${sources.size} 源",
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
