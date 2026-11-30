@@ -57,9 +57,10 @@ internal fun htmlEvidenceEntry(entry: String, scripts: String) = evidenceHash(en
 
 internal fun galWebViewCore(base: String): String? = try {
     WebView.getCurrentWebViewPackage()?.let { provider ->
-        val pkg = provider.packageName?.takeIf { it.isNotBlank() } ?: return@let null
-        val version = provider.galVersionCode().takeIf { it > 0 } ?: return@let null
-        "$base · $pkg " + provider.versionName.orEmpty() + " ($version)"
+        val pkg = provider.packageName
+        val version = provider.galVersionCode()
+        if (!pkg.isNullOrBlank() && version > 0) "$base · $pkg " + provider.versionName.orEmpty() + " ($version)"
+        else null
     }
 } catch (_: RuntimeException) { null }
 
@@ -125,15 +126,18 @@ private suspend fun runtimeEvidence(context: Context, game: GalGame, runner: Gal
 
 private fun readPlayerResults(context: Context, group: String): Map<RuntimeCheck, PlayerObservation> {
     val prefs = context.getSharedPreferences(EvidencePrefs, Context.MODE_PRIVATE)
-    return buildMap { for (item in RuntimeCheck.entries) {
-        val slot = group + "/" + item.name
-        val value = prefs.getString(slot, null)
-        val result = PlayerResult.entries.firstOrNull { it.name == value } ?: continue
-        put(item, PlayerObservation(result, prefs.getLong("$slot/at", 0L), prefs.getString("$slot/session", null)))
-    } }
+    return buildMap {
+        for (item in RuntimeCheck.entries) {
+            val slot = group + "/" + item.name
+            val value = prefs.getString(slot, null)
+            val result = PlayerResult.entries.firstOrNull { it.name == value }
+            if (result != null) {
+                put(item, PlayerObservation(result, prefs.getLong("$slot/at", 0L), prefs.getString("$slot/session", null)))
+            }
+        }
+    }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalRuntimeEvidence(game: GalGame) {
     val runner = resolveGalRunner(game)
@@ -143,18 +147,24 @@ internal fun GalRuntimeEvidence(game: GalGame) {
     key(game.id, game.folderUri, game.androidEdition, game.engine, runner) {
         var expanded by remember { mutableStateOf(false) }
         MotionTextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起实玩记录" else "实玩记录") }
-        if (!expanded) return@key
-        var state by remember { mutableStateOf<EvidenceView?>(null) }
-        var message by remember { mutableStateOf<String?>(null) }
-        var results by remember { mutableStateOf(emptyMap<RuntimeCheck, PlayerObservation>()) }
-        var editing by remember { mutableStateOf<RuntimeCheck?>(null) }
-        var writing by remember { mutableStateOf(false) }
-        val scope = rememberCoroutineScope()
-        LaunchedEffect(context, lifecycle, game.lastRequestAt) {
-            state = null
-            message = null
-            editing = null
-            if (lifecycle != Lifecycle.State.RESUMED) return@LaunchedEffect
+        if (expanded) ExpandedGalRuntimeEvidence(context, game, runner, lifecycle)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExpandedGalRuntimeEvidence(context: Context, game: GalGame, runner: GalRunner, lifecycle: Lifecycle.State) {
+    var state by remember { mutableStateOf<EvidenceView?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var results by remember { mutableStateOf(emptyMap<RuntimeCheck, PlayerObservation>()) }
+    var editing by remember { mutableStateOf<RuntimeCheck?>(null) }
+    var writing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(context, lifecycle, game.lastRequestAt) {
+        state = null
+        message = null
+        editing = null
+        if (lifecycle == Lifecycle.State.RESUMED) {
             try {
                 val current = runtimeEvidence(context, game, runner)
                 val group = current.receipt?.evidenceGroup
@@ -165,71 +175,71 @@ internal fun GalRuntimeEvidence(game: GalGame) {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { message = "无法读取本机核心或设备记录。" }
         }
-        val current = state
-        val receipt = current?.receipt
-        val group = receipt?.evidenceGroup
-        if (current == null || current.problem != null || receipt == null || group == null) {
-            Text(current?.problem ?: message ?: "正在核对本机运行环境…", style = MaterialTheme.typography.bodySmall)
-            return@key
-        }
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(receipt.core + "\n" + Build.MODEL + " · Android " + Build.VERSION.RELEASE + " (" + Build.ID + ") · " + current.device.graphics.renderer,
-                style = MaterialTheme.typography.bodySmall)
-            val whenRun = (receipt.firstFrameAt ?: receipt.closedAt)?.let { DateFormat.getDateTimeInstance().format(Date(it)) }
-            Text(listOfNotNull("最近会话的发行版 " + receipt.editionId.takeLast(12), whenRun).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall)
-            Text("引擎回执 · " + (if (receipt.firstFrameAt == null) "未收到游戏首帧" else "已呈现游戏首帧") +
-                " · " + (receipt.saveResult ?: "等待退出回执"), style = MaterialTheme.typography.bodySmall)
-            Text("玩家实测", style = MaterialTheme.typography.labelLarge)
-            for (item in RuntimeCheck.entries) {
-                val observation = results[item]
-                val value = observation?.result ?: PlayerResult.UNTRIED
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(item.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    MotionTextButton(onClick = { editing = if (editing == item) null else item },
-                        modifier = Modifier.semantics { contentDescription = item.title + "，" + value.title },
-                        enabled = !writing && lifecycle == Lifecycle.State.RESUMED) { Text(value.title) }
-                }
-                if (editing == item) {
-                    if (observation != null && observation.at > 0) {
-                        val origin = if (observation.session == receipt.sessionId) "本次会话" else "同一组合的较早会话"
-                        Text("手动记录 · $origin · " + DateFormat.getDateTimeInstance().format(Date(observation.at)),
-                            style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (item == RuntimeCheck.LOAD && !receipt.previousClosedFrame) Text(
-                        "未收到同组合前次出帧并结束的回执。请按亲自退出、重开并读档的结果记录。",
+    }
+    val current = state
+    val receipt = current?.receipt
+    val group = receipt?.evidenceGroup
+    if (current == null || current.problem != null || receipt == null || group == null) {
+        Text(current?.problem ?: message ?: "正在核对本机运行环境…", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(receipt.core + "\n" + Build.MODEL + " · Android " + Build.VERSION.RELEASE + " (" + Build.ID + ") · " + current.device.graphics.renderer,
+            style = MaterialTheme.typography.bodySmall)
+        val whenRun = (receipt.firstFrameAt ?: receipt.closedAt)?.let { DateFormat.getDateTimeInstance().format(Date(it)) }
+        Text(listOfNotNull("最近会话的发行版 " + receipt.editionId.takeLast(12), whenRun).joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall)
+        Text("引擎回执 · " + (if (receipt.firstFrameAt == null) "未收到游戏首帧" else "已呈现游戏首帧") +
+            " · " + (receipt.saveResult ?: "等待退出回执"), style = MaterialTheme.typography.bodySmall)
+        Text("玩家实测", style = MaterialTheme.typography.labelLarge)
+        for (item in RuntimeCheck.entries) {
+            val observation = results[item]
+            val value = observation?.result ?: PlayerResult.UNTRIED
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(item.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                MotionTextButton(onClick = { editing = if (editing == item) null else item },
+                    modifier = Modifier.semantics { contentDescription = item.title + "，" + value.title },
+                    enabled = !writing && lifecycle == Lifecycle.State.RESUMED) { Text(value.title) }
+            }
+            if (editing == item) {
+                if (observation != null && observation.at > 0) {
+                    val origin = if (observation.session == receipt.sessionId) "本次会话" else "同一组合的较早会话"
+                    Text("手动记录 · $origin · " + DateFormat.getDateTimeInstance().format(Date(observation.at)),
                         style = MaterialTheme.typography.bodySmall)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PlayerResult.entries.forEach { choice ->
-                            FilterChip(selected = value == choice, enabled = !writing && lifecycle == Lifecycle.State.RESUMED,
-                                onClick = {
-                                writing = true
-                                message = null
-                                scope.launch {
-                                    try {
-                                        val verified = runtimeEvidence(context, game, runner)
-                                        check(verified.problem == null && verified.receipt?.sessionId == receipt.sessionId &&
-                                            verified.receipt?.evidenceGroup == group) { "会话或运行环境已变化，请重新展开实玩记录。" }
-                                        val mark = PlayerObservation(choice, System.currentTimeMillis(), receipt.sessionId)
-                                        withContext(Dispatchers.IO) {
-                                            val edit = context.getSharedPreferences(EvidencePrefs, Context.MODE_PRIVATE).edit()
-                                            val slot = group + "/" + item.name
-                                            if (choice == PlayerResult.UNTRIED) edit.remove(slot).remove("$slot/at").remove("$slot/session")
-                                            else edit.putString(slot, choice.name).putLong("$slot/at", mark.at).putString("$slot/session", mark.session)
-                                            check(edit.commit()) { "无法保存实测记录。" }
-                                        }
-                                        results = if (choice == PlayerResult.UNTRIED) results - item else results + (item to mark)
-                                        editing = null
-                                    } catch (cancelled: CancellationException) { throw cancelled }
-                                    catch (failure: Exception) { message = failure.message ?: "无法保存实测记录。" }
-                                    finally { writing = false }
-                                }
-                            }, label = { Text(if (choice == PlayerResult.PASS) item.observed else choice.title) })
-                        }
+                }
+                if (item == RuntimeCheck.LOAD && !receipt.previousClosedFrame) Text(
+                    "未收到同组合前次出帧并结束的回执。请按亲自退出、重开并读档的结果记录。",
+                    style = MaterialTheme.typography.bodySmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PlayerResult.entries.forEach { choice ->
+                        FilterChip(selected = value == choice, enabled = !writing && lifecycle == Lifecycle.State.RESUMED,
+                            onClick = {
+                            writing = true
+                            message = null
+                            scope.launch {
+                                try {
+                                    val verified = runtimeEvidence(context, game, runner)
+                                    check(verified.problem == null && verified.receipt?.sessionId == receipt.sessionId &&
+                                        verified.receipt?.evidenceGroup == group) { "会话或运行环境已变化，请重新展开实玩记录。" }
+                                    val mark = PlayerObservation(choice, System.currentTimeMillis(), receipt.sessionId)
+                                    withContext(Dispatchers.IO) {
+                                        val edit = context.getSharedPreferences(EvidencePrefs, Context.MODE_PRIVATE).edit()
+                                        val slot = group + "/" + item.name
+                                        if (choice == PlayerResult.UNTRIED) edit.remove(slot).remove("$slot/at").remove("$slot/session")
+                                        else edit.putString(slot, choice.name).putLong("$slot/at", mark.at).putString("$slot/session", mark.session)
+                                        check(edit.commit()) { "无法保存实测记录。" }
+                                    }
+                                    results = if (choice == PlayerResult.UNTRIED) results - item else results + (item to mark)
+                                    editing = null
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (failure: Exception) { message = failure.message ?: "无法保存实测记录。" }
+                                finally { writing = false }
+                            }
+                        }, label = { Text(if (choice == PlayerResult.PASS) item.observed else choice.title) })
                     }
                 }
             }
-            message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         }
+        message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
     }
 }

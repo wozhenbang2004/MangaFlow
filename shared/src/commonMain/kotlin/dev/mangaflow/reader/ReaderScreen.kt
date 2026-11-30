@@ -2862,7 +2862,8 @@ private fun ChapterPages(
             ) { index ->
                 val group = pagerItems.itemAt(index, groups) ?: return@HorizontalPager
                 val firstPage = pages.getOrNull(group.first) ?: return@HorizontalPager
-                val secondPage = group.second?.let { pages.getOrNull(it) ?: return@HorizontalPager }
+                val secondPage = group.second?.let { pages.getOrNull(it) }
+                if (group.second != null && secondPage == null) return@HorizontalPager
                 val replacements = LocalReaderPageRepair.current?.state?.replacements
                 key(sourceId, headers, firstPage, secondPage,
                     replacements?.get(group.first), group.second?.let { replacements?.get(it) }) {

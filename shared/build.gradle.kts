@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
 import java.util.zip.ZipFile
 
 plugins {
@@ -123,13 +124,19 @@ kotlin {
     jvm("desktop") {
         compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
     }
-    iosArm64()
+    val iosDevice = iosArm64()
     iosSimulatorArm64()
 
     targets.withType<org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget>().configureEach {
         binaries.framework {
             baseName = "MangaFlowShared"
             isStatic = true
+            if (target == iosDevice && buildType == NativeBuildType.RELEASE) {
+                // Kotlin/Native 2.4.21 exhausts the 8 GiB heap identifying redundant initializer calls.
+                linkTaskProvider.configure {
+                    toolOptions.freeCompilerArgs.add("-Xdisable-phases=RemoveRedundantCallsToStaticInitializersPhase")
+                }
+            }
         }
     }
 
