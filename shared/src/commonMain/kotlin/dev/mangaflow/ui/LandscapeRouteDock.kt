@@ -237,8 +237,8 @@ private fun DockRoute(
         val iconSize = if (primary) 19.dp else 17.dp
         val body = Modifier.motionPress(interaction, pressedScale = MangaMotion.IconPressScale,
             showKeyboardFocus = false, feedbackInk = ink).then(ground)
-            .background(darkInk.copy(alpha = (if (hovered) .08f else 0f) + .10f * mark.value), shape)
-            .then(if (showFocus) Modifier.border(2.dp, darkInk, shape) else Modifier)
+            .background(ink.copy(alpha = (if (hovered) .08f else 0f) + .10f * mark.value), shape)
+            .then(if (showFocus) Modifier.border(2.dp, ink, shape) else Modifier)
         val glyph: @Composable () -> Unit = { Icon(item.icon, null, Modifier.size(iconSize), tint = ink) }
         val title: @Composable () -> Unit = {
             Text(item.label, Modifier.clearAndSetSemantics { }, color = ink, style = caption,
