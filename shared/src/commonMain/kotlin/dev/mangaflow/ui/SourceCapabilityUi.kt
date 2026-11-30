@@ -10,6 +10,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -40,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,9 +91,16 @@ internal fun SourceCapabilityBrowseControls(
     val current by controller.controls.collectAsStateWithLifecycle()
     val browse by controller.state.collectAsStateWithLifecycle()
     val preparation = starters?.state?.collectAsStateWithLifecycle()?.value
-    val revision = current.sources.firstOrNull { it.id == current.selectedSource }?.revision
+    val selectedSource = current.sources.firstOrNull { it.id == current.selectedSource }
+    val revision = selectedSource?.revision
     val searching = inSearch || browse.isSearch
+    val compactHome = !searching && compactHomeToolbar
+    val window = LocalMangaWindow.current
+    val landscapeContext = compactHome && window.width > window.height
     val owner = listOf(current.selectedSource, revision, current.feedId, searching, browse.searchTarget)
+    var scopeMenuOpen by remember(owner) { mutableStateOf(false) }
+    var scopeMenuPresent by remember(owner) { mutableStateOf(false) }
+    var afterScopeMenu by remember(owner) { mutableStateOf<(() -> Unit)?>(null) }
     var feedPicker by remember(owner) { mutableStateOf(false) }
     var pendingFeed by remember(owner) { mutableStateOf<String?>(null) }
     var pendingOption by remember(owner) { mutableStateOf<Pair<Int, String>?>(null) }
@@ -119,7 +129,7 @@ internal fun SourceCapabilityBrowseControls(
     val modifiedFilters = visibleFilters.count { (index, filter) ->
         filter.normalize(current.options.getOrNull(index)) != filter.normalize()
     }
-    val sourceName = current.sources.firstOrNull { it.id == current.selectedSource }?.name ?: "全部来源"
+    val sourceName = selectedSource?.name ?: if (current.selectedSource == "*") "全部来源" else "当前来源"
     val hasFeeds = !searching && current.feeds.size > 1
     val tagProvider = current.sources.firstOrNull {
         it.id == "jmcomic" && (current.selectedSource == "*" || current.selectedSource == it.id)
@@ -137,7 +147,8 @@ internal fun SourceCapabilityBrowseControls(
     var hotTagsError by remember(tagProvider) { mutableStateOf<String?>(null) }
     var hotTagsRevision by remember(tagProvider) { mutableIntStateOf(0) }
     val present = feedPicker || filtersVisible || pendingFilter != null ||
-        filterIndex != null || failuresOpen || hotTagsOpen
+        filterIndex != null || failuresOpen || hotTagsOpen ||
+        landscapeContext && (scopeMenuOpen || scopeMenuPresent || afterScopeMenu != null)
     val reportPresence by rememberUpdatedState(onPresenceChange)
     SideEffect { reportPresence(present) }
     DisposableEffect(Unit) { onDispose { reportPresence(false) } }
@@ -145,12 +156,24 @@ internal fun SourceCapabilityBrowseControls(
         controller.controls.value.feedId == current.feedId &&
         controller.controls.value.sources.firstOrNull { it.id == current.selectedSource }?.revision == revision &&
         (inSearch || controller.state.value.isSearch) == searching && controller.state.value.searchTarget == browse.searchTarget
-    LaunchedEffect(active) {
+    LaunchedEffect(active, landscapeContext) {
+        if (!active || !landscapeContext) {
+            scopeMenuOpen = false
+            afterScopeMenu = null
+        }
         if (!active) {
             pendingFeed = null; pendingOption = null; pendingFilter = null
             pendingInspect = null; pendingTag = null
             feedPicker = false; filtersVisible = false; filterIndex = null
             failuresOpen = false; hotTagsOpen = false
+        }
+    }
+    // Keep the old anchor and its input gate until the popover has finished leaving.
+    LaunchedEffect(scopeMenuOpen, scopeMenuPresent, afterScopeMenu, active, landscapeContext) {
+        val action = afterScopeMenu ?: return@LaunchedEffect
+        if (!scopeMenuOpen && !scopeMenuPresent) {
+            afterScopeMenu = null
+            if (landscapeContext && currentOwner()) action()
         }
     }
     LaunchedEffect(filtersVisible, pendingFilter) {
@@ -175,7 +198,9 @@ internal fun SourceCapabilityBrowseControls(
     }
     val colors = MaterialTheme.colorScheme
     val controlColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)
-    val compactHome = !searching && compactHomeToolbar
+    val selectedPeriod = nativePeriods.indexOf(browse.period)
+    val hasPeriods = !searching && browse.mode == DiscoveryMode.RANKING && current.sources.isNotEmpty() &&
+        nativePeriods.size > 1 && selectedPeriod >= 0
     val status = when {
         failed.size == 1 -> failed.single().let { lane ->
             lane.sourceName + if (sourceAccountRequired(lane.error)) "需要登录" else "暂不可用"
@@ -186,7 +211,7 @@ internal fun SourceCapabilityBrowseControls(
         preparation?.running == true && current.sources.isEmpty() -> "正在准备来源"
         else -> null
     }
-    val fontScale = LocalMangaWindow.current.fontScale.coerceAtLeast(1f)
+    val fontScale = window.fontScale.coerceAtLeast(1f)
     val failureCount = failed.size.takeIf { it > 0 }?.toString().orEmpty()
     val statusWidth = (30.dp + 9.dp * failureCount.length * fontScale).coerceAtLeast(44.dp)
     val sourceControl: @Composable (Modifier) -> Unit = { placement ->
@@ -257,8 +282,70 @@ internal fun SourceCapabilityBrowseControls(
             }
         }
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (compactHome) BoxWithConstraints(Modifier.fillMaxWidth()) {
+    Column(if (landscapeContext) Modifier else Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (landscapeContext) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val caption = listOfNotNull(
+                sourceName,
+                if (hasPeriods) browse.period.label else selectedFeed?.title?.takeIf { hasFeeds && it != sourceName },
+                if (modifiedFilters > 0) "$modifiedFilters 项筛选" else null,
+            ).joinToString(" · ")
+            Box {
+                val disclosure by animateFloatAsState(if (scopeMenuOpen) 180f else 0f,
+                    if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "source-scope-disclosure")
+                SourceContextButton(onClick = { scopeMenuOpen = !scopeMenuOpen },
+                    enabled = active && (!present || scopeMenuOpen || scopeMenuPresent && afterScopeMenu == null),
+                    modifier = Modifier.semantics { stateDescription = if (scopeMenuOpen) "来源选项已展开" else "来源选项已收起" }) {
+                    if (current.selectedSource == "*") Icon(Icons.Outlined.Layers, null, Modifier.size(16.dp))
+                    else ChapterSourceLogo(current.selectedSource, sourceName, Modifier.size(16.dp))
+                    Text(caption, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(14.dp).graphicsLayer { rotationZ = disclosure })
+                }
+                val actions: List<ActionMenuEntry> = if (!scopeMenuOpen) emptyList() else buildList {
+                    if (current.sources.isNotEmpty()) {
+                        add(ActionMenuEntry("全部来源 · ${current.sources.size} 个", selected = current.selectedSource == "*") {
+                            afterScopeMenu = { controller.selectSource("*") }
+                        })
+                        current.sources.forEach { source ->
+                            add(ActionMenuEntry(source.name, selected = source.id == current.selectedSource) {
+                                afterScopeMenu = {
+                                    if (controller.controls.value.sources.any { it.id == source.id && it.revision == source.revision })
+                                        controller.selectSource(source.id)
+                                }
+                            })
+                        }
+                    }
+                    if (hasFeeds) add(ActionMenuEntry("分类与栏目", enabled = !current.loading, icon = Icons.Outlined.ViewModule) {
+                        afterScopeMenu = { feedPicker = true }
+                    })
+                    if (hasFilters) add(ActionMenuEntry(if (modifiedFilters > 0) "筛选与排序 · $modifiedFilters 项" else "筛选与排序",
+                        enabled = !current.loading, icon = Icons.Outlined.Tune) {
+                        afterScopeMenu = { filtersVisible = true }
+                    })
+                    if (hasPeriods) nativePeriods.forEach { period ->
+                        add(ActionMenuEntry("榜单周期 · ${period.label}", enabled = !current.loading,
+                            icon = Icons.Outlined.CalendarMonth, selected = period == browse.period) {
+                            afterScopeMenu = {
+                                if (controller.state.value.mode == DiscoveryMode.RANKING)
+                                    controller.selectDiscovery(DiscoveryMode.RANKING, period = period)
+                            }
+                        })
+                    }
+                    add(ActionMenuEntry("管理来源与账号", icon = Icons.Outlined.Settings) {
+                        afterScopeMenu = onSources
+                    })
+                }
+                key(owner) {
+                    AnchoredActionMenu(scopeMenuOpen && active, actions, onDismiss = { scopeMenuOpen = false },
+                        backdrop = backdrop, alignToStart = true, onPresenceChange = { scopeMenuPresent = it })
+                }
+            }
+            if (status != null) SourceContextButton(onClick = { failuresOpen = true }, enabled = active && !present) {
+                Icon(Icons.Outlined.Info, null, Modifier.size(15.dp))
+                Text(status, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        } else if (compactHome) BoxWithConstraints(Modifier.fillMaxWidth()) {
             val iconCount = (if (hasFeeds) 1 else 0) + (if (hasFilters) 1 else 0)
             val toolsWidth = 46.dp * iconCount + (if (status != null) statusWidth + 6.dp else 0.dp)
             if (maxWidth >= toolsWidth + 52.dp + 56.dp * fontScale) {
@@ -306,11 +393,11 @@ internal fun SourceCapabilityBrowseControls(
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("查看", style = MaterialTheme.typography.labelMedium)
         }
-        val selectedPeriod = nativePeriods.indexOf(browse.period)
-        if (!searching && browse.mode == DiscoveryMode.RANKING && !current.loading &&
-            nativePeriods.size > 1 && selectedPeriod >= 0) {
+        if (!landscapeContext && hasPeriods && !current.loading) {
             MotionTabs(selected = selectedPeriod, labels = nativePeriods.map { it.label },
-                onSelect = { if (active && !present) controller.selectDiscovery(DiscoveryMode.RANKING, period = nativePeriods[it]) },
+                onSelect = { index -> if (active && !present) nativePeriods.getOrNull(index)?.let { period ->
+                    controller.selectDiscovery(DiscoveryMode.RANKING, period = period)
+                } },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp).motionInputGate(active && !present),
                 controlHeight = 44.dp, fontSize = 12.sp, treatment = MotionTabTreatment.Capsule,
                 role = Role.RadioButton, selectedFontWeight = FontWeight.SemiBold,
@@ -532,6 +619,29 @@ internal fun SourceCapabilityBrowseControls(
 }
 
 private fun sourceAccountRequired(message: String?): Boolean = message?.contains("需要登录") == true
+
+/** Keep the painted surface small while retaining the full touch target over artwork. */
+@Composable
+private fun SourceContextButton(
+    onClick: () -> Unit,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val fontScale = LocalMangaWindow.current.fontScale.coerceAtLeast(1f)
+    val surface = if (access.increaseContrast || access.reduceTransparency) colors.surface
+        else colors.surface.copy(alpha = .95f)
+    MotionTextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp),
+        colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
+        contentPadding = PaddingValues(0.dp)) {
+        Row(Modifier.widthIn(max = 208.dp * fontScale).background(surface, RoundedCornerShape(10.dp))
+            .heightIn(min = 30.dp).padding(horizontal = 9.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically,
+            content = content)
+    }
+}
 
 /** Same quiet selected surface and press response as the adopted source-choice rows. */
 @Composable

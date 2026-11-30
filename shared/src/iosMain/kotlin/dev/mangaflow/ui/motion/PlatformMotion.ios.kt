@@ -34,7 +34,7 @@ private fun readAccessibilityPreferences() = PlatformAccessibilityPreferences(
 )
 
 @Composable
-internal actual fun rememberDesktopHistoryBack(): (() -> Unit)? = null
+internal actual fun rememberWindowHistoryBack(): (() -> Unit)? = null
 
 @Composable
 internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? = null

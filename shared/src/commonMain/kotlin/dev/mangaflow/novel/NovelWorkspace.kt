@@ -89,6 +89,7 @@ import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
+import dev.mangaflow.ui.withCutoutRoutes
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -150,6 +151,7 @@ internal fun NovelWorkspace(
     onArtworkVisibility: (Boolean) -> Unit = {},
     onSceneVisibility: (Boolean) -> Unit = {},
     onExitHomeResume: (() -> Unit)? = null,
+    onBrowseRoutesVisible: (Boolean) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val saveable = rememberSaveableStateHolder()
@@ -357,9 +359,11 @@ internal fun NovelWorkspace(
     }
     SideEffect {
         if (active) {
-            onNestedBackChange(historyConfirmation != null || saveConfirmation != null || problem != null ||
+            val localSurface = historyConfirmation != null || saveConfirmation != null || problem != null ||
                 discussion != null || trackingBook != null || personalSheet != null || sourceSheetOwner != null ||
-                reading != null || selection != null || browseBack != null || query.isNotEmpty() || tab != NovelTab.DISCOVER)
+                reading != null || selection != null || browseBack != null || query.isNotEmpty()
+            onBrowseRoutesVisible(!localSurface && !importing)
+            onNestedBackChange(localSurface || tab != NovelTab.DISCOVER)
             onFindAvailable(if (reading != null) documentResult?.isSuccess == true else detail != null)
         }
     }
@@ -834,7 +838,7 @@ private fun NovelPersonalPane(
     val featuredBookmark = library.bookmarks.firstOrNull().takeIf { showBookmarks }
     val featuredBook = latestReading?.book ?: featuredBookmark?.book ?: library.saved.firstOrNull().takeIf { tab == NovelTab.SHELF }
     BoxWithConstraints(Modifier.fillMaxSize()
-        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).withCutoutRoutes())) {
         val width = maxWidth
         val height = maxHeight
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)

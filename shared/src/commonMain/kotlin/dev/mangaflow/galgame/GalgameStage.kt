@@ -141,6 +141,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import dev.mangaflow.ui.destinationTabsWidth
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.LocalCutoutRoutes
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import coil3.compose.AsyncImage
@@ -775,7 +776,7 @@ private fun GalStageHeader(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Controls {
-                GalStageIcon("分区与工具", {
+                if (LocalCutoutRoutes.current == null) GalStageIcon("分区与工具", {
                     returnToTools = usingKeys()
                     searchHadKeyboardFocus = false
                     onNavigate()

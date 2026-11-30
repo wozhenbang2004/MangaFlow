@@ -65,6 +65,10 @@ import androidx.compose.ui.semantics.semantics
 import dev.chrisbanes.haze.HazeState
 import kotlin.math.roundToInt
 
+// The shell supplies this slot when the physical cutout owns the global menu.
+// Headers with their own local back action still receive their original navigation slot.
+internal val EdgeHostedNavigation: @Composable () -> Unit = {}
+
 internal val HeaderContentGap = 2.dp
 private val NavigationIconInk = DpSize(22.dp, 22.dp)
 private val NavigationMenuInk = HeaderInkCells(0.dp, listOf(NavigationIconInk))
@@ -123,16 +127,24 @@ internal fun PageTitleHeader(
     leadingWidth: Dp = 0.dp,
 ) {
     val quiet = useQuietLandscapeHeader()
+    val showMenu = navigation !== EdgeHostedNavigation
+    if (!showMenu && summary == null && leading == null && actions == null) {
+        Spacer(modifier.fillMaxWidth().height(0.dp))
+        return
+    }
     BoxWithConstraints(modifier.fillMaxWidth().semantics { paneTitle = title }) {
         val gap = if (quiet) 6.dp else 10.dp
         val gapCount = if (leading != null) 3 else 2
         val reservedSummary = if (quiet && summary != null) minOf(maxWidth * .25f, 126.dp) else 0.dp
-        val actionsRoom = (maxWidth - 44.dp - leadingWidth - reservedSummary - gap * gapCount)
+        val menuWidth = if (showMenu) 44.dp else 0.dp
+        val actionsRoom = (maxWidth - menuWidth - leadingWidth - reservedSummary - gap * gapCount)
             .coerceAtLeast(44.dp)
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(gap)) {
-            if (quiet) QuietNavigationSlot(content = navigation)
-            else HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
+            if (showMenu) {
+                if (quiet) QuietNavigationSlot(content = navigation)
+                else HeaderGlassSurface(backdrop, Modifier.size(44.dp), preferSource = false, ink = NavigationMenuInk) { navigation() }
+            }
             if (leading != null) leading()
             if (summary != null) Box(Modifier.weight(1f)) { summary() }
             else Spacer(Modifier.weight(1f))
@@ -185,7 +197,19 @@ internal fun SegmentedGlassHeader(
             val utilities: @Composable (Modifier) -> Unit = { placement ->
                 Box(placement.width(actionsWidth).graphicsLayer { alpha = controlsAlpha() }) { actions() }
             }
-            if (stacked) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (navigation === EdgeHostedNavigation) {
+                if (maxWidth < controlsWidth + actionsWidth + 6.dp) {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                        utilities(Modifier)
+                        controls(Modifier.fillMaxWidth())
+                    }
+                } else Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    controls(Modifier.width(controlsWidth))
+                    Spacer(Modifier.weight(1f))
+                    utilities(Modifier)
+                }
+            } else if (stacked) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth()) {
                     menu(Modifier)
                     Spacer(Modifier.weight(1f))

@@ -200,7 +200,9 @@ internal fun SiteRankingsScreen(
         .semantics { paneTitle = "漫画榜单" }, header = {
         Column {
             RankingCatalogueHeader("漫画榜单", backdrop,
-                navigation = { Box(Modifier.motionInputGate(contentReady)) { navigation() } },
+                navigation = if (navigation === EdgeHostedNavigation) navigation else {
+                    { Box(Modifier.motionInputGate(contentReady)) { navigation() } }
+                },
                 summary = sectionTabs,
                 actions = {
                     MotionIconButton(onClick = {

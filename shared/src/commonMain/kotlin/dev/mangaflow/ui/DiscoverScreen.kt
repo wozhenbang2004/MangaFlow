@@ -1165,6 +1165,7 @@ private fun DiscoveryPane(
 ) {
     val paneKey = browseContentKey(state)
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
+    var catalogueMenuPresent by remember(paneKey) { mutableStateOf(false) }
     var sourceHeaderHeight by remember(paneKey) { mutableStateOf(0) }
     val retainedGrid = remember(paneKey) {
         val saved = positions.remove(paneKey) ?: LazyGridState()
@@ -1289,7 +1290,7 @@ private fun DiscoveryPane(
     val sceneHasArt = remember(sceneWorks) { sceneWorks.any { it.coverUrl.isNotBlank() } }
     val pinnedCatalogue = wideStage && afterHeader >= sceneFloor
     val hasLandscapeStage = pinnedCatalogue && sceneHasArt
-    val showLandscapeStage = hasLandscapeStage && !openCatalogue && !sourceToolsPresent && !layoutPresent
+    val showLandscapeStage = hasLandscapeStage && !openCatalogue && !sourceToolsPresent && !layoutPresent && !catalogueMenuPresent
     val catalogueWidth = contentWidth
     val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(catalogueWidth)
     val indexed = fitsDesktopIndex(catalogueWidth)
@@ -1341,8 +1342,10 @@ private fun DiscoveryPane(
     val stageWindow = MangaWindowSize(contentWidth,
         if (compactLandscape) (maxHeight - safeBottom).coerceAtLeast(1.dp) else maxHeight, fontScale)
     val visibleWorks = if (showLandscapeStage) sceneWorks else featured
-    val selectedFeature = remember(visibleWorks, stageSelection) {
-        visibleWorks.firstOrNull { it.id == stageSelection } ?: visibleWorks.firstOrNull()
+    val selectedFeature = remember(visibleWorks, stageSelection, showLandscapeStage) {
+        visibleWorks.firstOrNull { it.id == stageSelection }
+            ?: visibleWorks.firstOrNull { !showLandscapeStage || it.coverUrl.isNotBlank() }
+            ?: visibleWorks.firstOrNull()
     }
     SideEffect {
         if ((artworkStage || embeddedArtworkStage || showLandscapeStage) && active &&
@@ -1370,11 +1373,16 @@ private fun DiscoveryPane(
         }, onMore = onMore)
     val sectionWidth = (catalogueWidth - inset * 2).coerceAtLeast(0.dp)
     val cellWidth = (sectionWidth - gap * (visibleColumns - 1)) / visibleColumns
-    // Keep the chosen column count on a short screen without turning the first row into
-    // posters taller than the viewport. The same work actions remain on the bounded tiles.
-    val compactRows = compactLandscape && !ranking
-    val compactCoverHeight = if (compactRows || ranking && androidLandscape)
-        (usableHeight * .245f).coerceIn(64.dp, 84.dp) else null
+    // Sparse short-window layouts have room for a jacket beside its caption. Denser
+    // shelves put the title below an intact jacket sized against the available height.
+    val compactRows = compactLandscape && !ranking && visibleColumns <= 2
+    val shelfWidth = if (androidLandscape && !ranking && columns != 1 && !compactRows)
+        minOf(cellWidth, (afterHeader * .72f).coerceIn(108.dp, 268.dp) * (2f / 3f)) else null
+    val compactCoverHeight = when {
+        compactRows && columns != 1 -> (afterHeader * .46f).coerceIn(86.dp, 136.dp)
+        compactRows || ranking && androidLandscape -> (usableHeight * .245f).coerceIn(64.dp, 84.dp)
+        else -> null
+    }
     val wideCards = desktop && !ranking && columns != 1 && cellWidth >= maxOf(292.dp, 112.dp + 122.dp * fontScale)
     val decodeSize = if (desktop && !ranking && columns != 1) LocalDensity.current.coverDecodeSize(
         if (wideCards) 96.dp else cellWidth, if (wideCards) 96f / 140f else 2f / 3f) else null
@@ -1774,6 +1782,13 @@ private fun DiscoveryPane(
                                     showSource = mixedSources, showMetrics = !adultProfile,
                                     compactCoverHeight = compactCoverHeight,
                                     onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }, onClick = { onOpen(manga) })
+                                else if (shelfWidth != null) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                                    CoverTile(manga, repository, modifier = Modifier.width(shelfWidth), dense = true,
+                                        narrow = visibleColumns >= 4, landscapeShelf = true,
+                                        showSource = mixedSources, showMetrics = !adultProfile,
+                                        showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
+                                        onLongClick = { onManage(manga) }, onRatings = { onRatings(manga) }) { onOpen(manga) }
+                                }
                                 else CoverTile(manga, repository, dense = true, narrow = visibleColumns >= 4,
                                     showSource = mixedSources, showMetrics = !adultProfile,
                                     showChapter = state.mode == DiscoveryMode.LATEST, placement = placement,
@@ -1809,7 +1824,36 @@ private fun DiscoveryPane(
         }
     }
     }
-    if (pinnedCatalogue) {
+    if (androidLandscape) {
+        val populated = state.items.isNotEmpty()
+        val gutter = discoverySceneGutter(contentWidth)
+        Column(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
+            // Keep the source popover's anchor mounted when the first page arrives.
+            // Its dismissal hands navigation back to the selected artwork.
+            LandscapeDiscoveryToolbar(
+                width = contentWidth, gutter = gutter,
+                title = when {
+                    sourceHeader != null || !populated -> null
+                    ranking -> state.audience.label + " · " + state.period.label
+                    state.mode == DiscoveryMode.LATEST -> "最近更新"
+                    else -> "全部作品"
+                },
+                leading = returnToStage.takeIf { openCatalogue && hasLandscapeStage }, source = sourceHeader,
+                onExplore = onExplore.takeUnless { ranking }, active = active,
+                tools = if (populated && (!ranking || adultProfile) && (openCatalogue || !sourceToolsPresent)) ({
+                    if (!ranking) DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
+                        compactGlyph = true, onPresenceChange = { layoutPresent = it })
+                    BrowseCacheStatus(state, backdrop, active, onRefresh = onRefresh, catalogueMenu = true,
+                        onPresenceChange = { catalogueMenuPresent = it })
+                }) else null,
+            )
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                if (populated) catalogue(true)
+                else LandscapeDiscoveryNotice(state, active, adultProfile, gutter, safeBottom,
+                    onRetrySourceFilters, onManageSources, onRetry, onMore, onRefresh)
+            }
+        }
+    } else if (pinnedCatalogue) {
         Column(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
             val headerRoom = (afterHeader - 78.dp * fontScale.coerceAtMost(1.5f)).coerceAtLeast(48.dp)
             Row(Modifier.fillMaxWidth().padding(horizontal = discoverySceneGutter(contentWidth)),
@@ -2724,6 +2768,7 @@ internal fun CoverTile(
     showMetrics: Boolean = true,
     onCoverReady: (() -> Unit)? = null,
     desktopCatalogue: Boolean = false,
+    landscapeShelf: Boolean = false,
     artwork: (@Composable (Modifier) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
@@ -2739,18 +2784,19 @@ internal fun CoverTile(
         .motionPress(interaction)) {
         val frame = BrowseTileCoverFrame
             .then(if (placement != null) Modifier.mangaSharedCover(manga.id, placement) else Modifier)
-            .mangaCoverCard(if (desktopCatalogue) 6.dp else BrowseTileCoverRadius,
-                shadowRadius = if (desktopCatalogue) 4.dp else if (narrow) 7.dp else 9.dp)
-        if (artwork == null) MangaCover(manga, repository, frame, onReady = onCoverReady)
+            .mangaCoverCard(if (desktopCatalogue || landscapeShelf) 6.dp else BrowseTileCoverRadius,
+                shadowRadius = if (desktopCatalogue || landscapeShelf) 4.dp else if (narrow) 7.dp else 9.dp)
+        if (artwork == null) MangaCover(manga, repository, frame,
+            scale = if (landscapeShelf) ContentScale.Fit else ContentScale.Crop, onReady = onCoverReady)
         else artwork(frame)
         if (desktopCatalogue) {
             DesktopCoverCaption(manga, narrow, showChapter, showSource, showMetrics, bodySources, onRatings)
             return@Column
         }
-        Column(BrowseTileCaption) {
+        Column(if (landscapeShelf) Modifier.fillMaxWidth().padding(top = 6.dp) else BrowseTileCaption) {
             val note = browseNoteColor()
-            CoverTileTitle(manga.title, dense, narrow)
-            if (showChapter) {
+            CoverTileTitle(manga.title, dense, narrow, reserveTwoLines = !landscapeShelf)
+            if (showChapter && (!landscapeShelf || manga.latestChapter.isNotBlank())) {
                 // Keep the figures on a common baseline even when one source omits a chapter.
                 val chapter = manga.latestChapter
                 val readingOrder = if (chapter.isBlank()) Modifier.clearAndSetSemantics {} else Modifier
@@ -2759,7 +2805,8 @@ internal fun CoverTile(
             SearchSourceMarks(bodySources, Modifier.fillMaxWidth())
             if (showSource) MangaBrowseSource(manga, BrowseTileFootnote, foreground = note)
             else if (showMetrics) MangaMetricBadges(manga, BrowseTileFootnote, foreground = note,
-                compact = true, showMore = false, plain = true, onExpand = onRatings)
+                compact = true, maxScores = if (landscapeShelf) 1 else Int.MAX_VALUE,
+                showMore = false, plain = true, onExpand = onRatings)
         }
     }
 }
@@ -2805,7 +2852,7 @@ private fun DesktopCoverCaption(manga: Manga?, narrow: Boolean, showChapter: Boo
 }
 
 @Composable
-private fun CoverTileTitle(title: String?, dense: Boolean, narrow: Boolean) {
+private fun CoverTileTitle(title: String?, dense: Boolean, narrow: Boolean, reserveTwoLines: Boolean = true) {
     val placeholder = if (title == null) Modifier.placeholderLines(MaterialTheme.colorScheme.onSurface.copy(alpha = .075f),
         .84f, .54f) else Modifier
     val style = when {
@@ -2814,7 +2861,7 @@ private fun CoverTileTitle(title: String?, dense: Boolean, narrow: Boolean) {
         else -> browseTitleStyle(17.sp, 23.sp)
     }
     Text(title.orEmpty(), modifier = placeholder, style = style, color = MaterialTheme.colorScheme.onSurface,
-        minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        minLines = if (reserveTwoLines) 2 else 1, maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable

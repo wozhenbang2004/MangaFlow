@@ -11,6 +11,7 @@ import android.view.ViewTreeObserver
 import android.view.Window
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
@@ -33,7 +34,10 @@ import dev.mangaflow.ui.platform.hideAndroidLandscapeSystemBars
 import java.util.WeakHashMap
 
 @Composable
-internal actual fun rememberDesktopHistoryBack(): (() -> Unit)? = null
+internal actual fun rememberWindowHistoryBack(): (() -> Unit)? {
+    val dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher ?: return null
+    return remember(dispatcher) { dispatcher::onBackPressed }
+}
 
 @Composable
 internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? = null

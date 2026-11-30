@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +25,8 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.storage.ScreenFitMode
 import dev.mangaflow.storage.ScreenFitState
 import dev.mangaflow.storage.ScreenFitStore
+
+internal val LocalCutoutRoutes = staticCompositionLocalOf<CutoutRailPlacement?> { null }
 
 internal val LocalScreenFit = staticCompositionLocalOf { ScreenFitState() }
 
@@ -47,7 +50,14 @@ internal fun screenFitViewportInsets(): WindowInsets = when (LocalScreenFit.curr
 /** Residual protection belongs to headers, list content padding and floating controls. */
 @Composable
 internal fun screenFitContentInsets(): WindowInsets =
-    WindowInsets.safeDrawing.exclude(screenFitViewportInsets())
+    WindowInsets.safeDrawing.withCutoutRoutes().exclude(screenFitViewportInsets())
+
+@Composable
+internal fun WindowInsets.withCutoutRoutes(): WindowInsets {
+    val rail = LocalCutoutRoutes.current ?: return this
+    val lane = if (rail.onLeft) WindowInsets(left = rail.laneWidth) else WindowInsets(right = rail.laneWidth)
+    return union(lane)
+}
 
 @Composable
 internal fun Modifier.screenFitViewport(): Modifier {

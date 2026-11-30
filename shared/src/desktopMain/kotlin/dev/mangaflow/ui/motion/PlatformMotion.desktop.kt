@@ -23,7 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal actual fun rememberDesktopHistoryBack(): (() -> Unit)? {
+internal actual fun rememberWindowHistoryBack(): (() -> Unit)? {
     val dispatcher = LocalNavigationEventDispatcherOwner.current?.navigationEventDispatcher ?: return null
     val input = remember(dispatcher) { DirectNavigationEventInput() }
     DisposableEffect(dispatcher, input) {

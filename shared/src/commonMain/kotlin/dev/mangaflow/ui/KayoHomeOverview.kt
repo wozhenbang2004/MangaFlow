@@ -1,6 +1,5 @@
 package dev.mangaflow.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
@@ -15,9 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,7 +24,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -42,8 +40,6 @@ import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
 
-private val DockInk = Color(0xFF202932)
-private val DockPaper = Color(0xFFF7F8F5)
 internal val KayoHomeModuleOrder = listOf(KayoHomeModule.MANGA, KayoHomeModule.ADULT, KayoHomeModule.NOVEL,
     KayoHomeModule.ANIME, KayoHomeModule.GALGAME)
 
@@ -63,9 +59,10 @@ internal fun rememberKayoHomeDockSize(): KayoHomeDockSize {
     return remember(density, measurer, style) {
         with(density) {
             val labels = KayoHomeModuleOrder.map { measurer.measure(it.title, style, maxLines = 1).size }
-            val widths = labels.map { maxOf(48.dp, it.width.toDp() + 10.dp) }
-            KayoHomeDockSize(widths.fold(6.dp) { width, cell -> width + cell }, widths.max() + 4.dp,
-                maxOf(48.dp, labels.maxOf { it.height }.toDp() + 28.dp))
+            val widest = labels.maxOf { it.width }.toDp()
+            val stripWidth = labels.fold(0.dp) { total, label -> total + maxOf(48.dp, label.width.toDp() + 36.dp) }
+            KayoHomeDockSize(stripWidth, maxOf(48.dp, widest + 10.dp),
+                maxOf(48.dp, labels.maxOf { it.height }.toDp() + 26.dp))
         }
     }
 }
@@ -88,7 +85,7 @@ internal fun KayoHomeOverview(
             .mapValues { (_, records) -> records.maxWithOrNull(compareBy<KayoHomeItem> { it.updatedAt }.thenBy { it.key }) }
     }
     val rail = layout == KayoHomeModuleLayout.RAIL
-    val inline = layout == KayoHomeModuleLayout.INLINE
+    val ink = LocalContentColor.current
     val content: @Composable () -> Unit = {
         KayoHomeModuleOrder.forEach { module -> key(module) {
             val item = latest[module]
@@ -103,7 +100,6 @@ internal fun KayoHomeOverview(
             }
             val interaction = remember { MutableInteractionSource() }
             val open: () -> Unit = { if (active) launchModule(module) }
-            val ink = if (inline) DockPaper else DockInk
             Box(Modifier.then(if (rail) Modifier.fillMaxWidth() else Modifier.widthIn(min = 48.dp))
                 .heightIn(min = 48.dp)
                 .then(kayoHomeFocusTarget("module:${module.name}", active, open, interaction = interaction))
@@ -117,10 +113,10 @@ internal fun KayoHomeOverview(
                     Text(module.title, Modifier.clearAndSetSemantics { }, color = ink, style = launcherLabelStyle(),
                         maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
-                if (inline) {
-                    Row(Modifier.padding(horizontal = 9.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+                if (!rail) {
+                    Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Icon(module.icon, null, Modifier.size(17.dp), tint = ink)
+                        Icon(module.icon, null, Modifier.size(15.dp), tint = ink)
                         caption()
                     }
                 } else {
@@ -138,9 +134,7 @@ internal fun KayoHomeOverview(
         Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).focusGroup().padding(vertical = 3.dp),
             horizontalAlignment = Alignment.CenterHorizontally) { content() }
     } else {
-        val surface = if (layout == KayoHomeModuleLayout.LAUNCHER) Modifier.background(DockPaper, RoundedCornerShape(20.dp))
-            else Modifier
-        Row(modifier.then(surface).horizontalScroll(rememberScrollState()).focusGroup().padding(horizontal = 3.dp),
+        Row(modifier.horizontalScroll(rememberScrollState()).focusGroup(),
             verticalAlignment = Alignment.CenterVertically) { content() }
     }
 }

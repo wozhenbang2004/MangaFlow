@@ -177,6 +177,7 @@ import dev.mangaflow.ui.HeaderGlassSurface
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
+import dev.mangaflow.ui.withCutoutRoutes
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.browseTitleStyle
@@ -391,7 +392,7 @@ internal fun NovelBrowsePane(
         else -> null
     }
 
-    val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val safe = WindowInsets.systemBars.union(WindowInsets.displayCutout).withCutoutRoutes()
     BoxWithConstraints(modifier.fillMaxSize()
         .onPreviewKeyEvent { event ->
             if (!desktop || event.key != Key.F6 || !searchActive || state.groups.isEmpty() ||
@@ -985,7 +986,7 @@ private fun NovelLandscapeBrowse(
             translationX = if (coverGallery) 0f else 12.dp.toPx() * remaining *
                 (if (rtl) -1f else 1f)
         }
-        val controlInsets = if (coverGallery) Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)
+        val controlInsets = if (coverGallery) Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).withCutoutRoutes()
             .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) else Modifier
         val catalogueWidth = novelCatalogueWidth(maxWidth)
         val columns = novelCatalogueColumns(catalogueWidth, layout, density.fontScale)

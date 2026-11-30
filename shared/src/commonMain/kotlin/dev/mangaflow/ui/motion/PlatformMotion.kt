@@ -35,9 +35,9 @@ internal fun rememberKeyboardNavigation(): () -> Boolean {
     }
 }
 
-/** Back from a desktop mouse or history key traverses the same handlers as Escape. */
+/** Dispatch a window back action through the same handlers as a system back gesture. */
 @Composable
-internal expect fun rememberDesktopHistoryBack(): (() -> Unit)?
+internal expect fun rememberWindowHistoryBack(): (() -> Unit)?
 
 @Composable
 internal expect fun rememberDesktopKeyboardFocus(): State<Boolean>?

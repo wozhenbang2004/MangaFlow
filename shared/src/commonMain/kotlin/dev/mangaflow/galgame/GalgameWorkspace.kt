@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -195,6 +196,7 @@ internal fun GalgameWorkspace(
     onHomeGameConsumed: () -> Unit = {},
     onExitToParent: () -> Unit = {},
     onNestedBackChange: (Boolean) -> Unit = {},
+    onBrowseRoutesVisible: (Boolean) -> Unit = {},
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
@@ -300,7 +302,9 @@ internal fun GalgameWorkspace(
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null && selectedOnlineDetail == null
     var stageBack by remember { mutableStateOf(false) }
-    val hasLocalBack = active && (!acceptsStageInput || stageBack || previousViews.isNotEmpty())
+    val allowsRoutes = acceptsStageInput && !stageBack
+    SideEffect { if (active) onBrowseRoutesVisible(allowsRoutes) }
+    val hasLocalBack = active && (!allowsRoutes || previousViews.isNotEmpty())
     val reportNestedBack by rememberUpdatedState(onNestedBackChange)
     DisposableEffect(hasLocalBack) {
         reportNestedBack(hasLocalBack)
