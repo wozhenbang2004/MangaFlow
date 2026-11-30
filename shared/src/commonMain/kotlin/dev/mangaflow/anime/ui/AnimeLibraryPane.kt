@@ -275,7 +275,7 @@ internal fun AnimeLibrary(
                 if (navigation != null) Box(Modifier.size(48.dp).motionInputGate(contentActive), contentAlignment = Alignment.Center) { navigation() }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     val tabs = Modifier.widthIn(max = 260.dp * scale).fillMaxWidth()
-                    if (iconNavigation) AnimeDestinationRail(animeLibraryDestinations, filter, contentActive,
+                    if (useLandscapeDestinationTabs()) AnimeDestinationRail(animeLibraryDestinations, filter, contentActive,
                         onSelect = { viewState.filter = it }, modifier = tabs)
                     else MotionTabs(filter, filterLabels, onSelect = { viewState.filter = it },
                         modifier = tabs.motionInputGate(contentActive),

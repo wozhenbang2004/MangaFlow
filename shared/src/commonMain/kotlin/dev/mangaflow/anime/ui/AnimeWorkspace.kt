@@ -268,7 +268,7 @@ private fun AnimeWorkspaceContent(
     val searchRouteActive = route.depth == 0 || searchingDetail
     val overlayVisible = downloadsVisible || sourcesVisible || sourceManagerVisible || trackingVisible || reviewsVisible ||
         storagePresent || storageModelsVisible || ratingUi.obscured || actionSubject != null ||
-        searchVersionChoice != null || searchProgressVisible
+        searchVersionChoice != null || searchProgressVisible || state.pendingPlayback != null
     val discoveryScene = discoveryStagePresent && route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME &&
         !discoveryCatalogue && !directoryDetailOpen
     val artworkVisible = active && discoveryScene && !playing && !overlayVisible && !searchExpanded && !searchPresent
@@ -284,7 +284,7 @@ private fun AnimeWorkspaceContent(
     val currentDestinationChange by rememberUpdatedState(onDestinationChange)
     val nestedBackChange by rememberUpdatedState(onNestedBackChange)
     val catalogueBack = route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue
-    val nestedBack = active && (playing || route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent || catalogueBack)
+    val nestedBack = active && (route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent || catalogueBack)
     LaunchedEffect(nestedBack) { nestedBackChange(nestedBack) }
     DisposableEffect(controller) { onDispose { nestedBackChange(false) } }
     LaunchedEffect(active, displayedDestination, navigationRequest, consumedNavigationRequest) {
@@ -702,16 +702,20 @@ private fun AnimeWorkspaceContent(
             active && it.subjectId == controller.state.value.detail?.subject?.id
         }
         when {
+            state.pendingPlayback != null -> controller.dismissPlaybackChoice()
+            reviewsVisible -> reviewsVisible = false
+            storageModelsVisible -> storageModelsVisible = false
+            storageVisible -> { storageDestination = null; storageVisible = false }
+            storagePresent || ratingUi.obscured -> Unit
             sourceManagerVisible -> sourceManagerVisible = false
             downloadsVisible -> downloadsVisible = false
             sourcesVisible -> dismissSources()
             trackingVisible -> trackingVisible = false
-            reviewsVisible -> reviewsVisible = false
             actionSubject != null -> { actionSubject = null; pendingWorkAction = null }
             searchVersionChoice != null -> searchVersionChoice = null
             searchProgressVisible -> searchProgressVisible = false
             searchExpanded -> closeSearch()
-            pendingSearchRestore != null -> Unit
+            searchPresent || pendingSearchRestore != null -> Unit
             playing && playerFullscreen -> setPlayerFullscreen(false)
             liveBrowse != null -> if (!liveBrowse.returnToResults()) closePlaybackBrowse(liveBrowse)
             playing -> closePlayback()
@@ -722,9 +726,7 @@ private fun AnimeWorkspaceContent(
         }
     }
 
-    LaunchedEffect(navigationRequest, active) {
-        if (!active || navigationRequest == 0 || navigationRequest == consumedNavigationRequest) return@LaunchedEffect
-        consumedNavigationRequest = navigationRequest
+    fun leaveWorkForDestination() {
         layoutFullscreen = false
         controller.closeDetail()
         pendingAssociation = null
@@ -746,10 +748,20 @@ private fun AnimeWorkspaceContent(
         reviewsVisible = false
         actionSubject = null
         pendingWorkAction = null
+    }
+    LaunchedEffect(navigationRequest, active) {
+        if (!active || navigationRequest == 0 || navigationRequest == consumedNavigationRequest) return@LaunchedEffect
+        consumedNavigationRequest = navigationRequest
+        sourceManagerVisible = requestedDestination == AnimeWorkspaceDestination.SOURCES
+        downloadsVisible = requestedDestination == AnimeWorkspaceDestination.DOWNLOADS
+        trackingVisible = requestedDestination == AnimeWorkspaceDestination.TRACKING
+        if (sourceManagerVisible || downloadsVisible || trackingVisible) {
+            // Tools cover the current page. Closing one must reveal its search, work, or player again.
+            reviewsVisible = false
+            return@LaunchedEffect
+        }
+        leaveWorkForDestination()
         when (requestedDestination) {
-            AnimeWorkspaceDestination.DOWNLOADS -> downloadsVisible = true
-            AnimeWorkspaceDestination.TRACKING -> trackingVisible = true
-            AnimeWorkspaceDestination.SOURCES -> sourceManagerVisible = true
             AnimeWorkspaceDestination.GENRES -> {
                 controller.sourceBrowse.closeTitle()
                 openTagSearch()
@@ -767,6 +779,7 @@ private fun AnimeWorkspaceContent(
             AnimeWorkspaceDestination.CALENDAR -> selectBroadcast()
             AnimeWorkspaceDestination.SEASON -> selectDiscovery(AnimeDiscoveryTab.SEASON)
             AnimeWorkspaceDestination.RANKING -> selectDiscovery(AnimeDiscoveryTab.RANKING)
+            else -> Unit
         }
     }
 
@@ -870,9 +883,10 @@ private fun AnimeWorkspaceContent(
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                             val compactHeader = useQuietLandscapeHeader() && maxWidth >= 272.dp
+                            val iconHeader = useLandscapeDestinationTabs()
                             val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
-                            val tabsWidth = if (compactHeader) minOf(headerRoom, 132.dp * fontScale.coerceAtMost(1.85f))
+                            val tabsWidth = if (iconHeader) minOf(headerRoom.coerceAtLeast(0.dp), destinationTabsWidth(animePrimaryLabels))
                                 else headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
                             val sceneHeader = shown.key == route.key && discoveryScene
                             val wideHeader = maxWidth >= 490.dp && maxHeight >= 198.dp && maxWidth >= maxHeight * 1.14f
@@ -903,23 +917,15 @@ private fun AnimeWorkspaceContent(
                                         else -> Unit
                                     }
                                 }
-                                if (compactHeader) {
+                                if (iconHeader) {
                                     val colors = MaterialTheme.colorScheme
                                     AnimeDestinationRail(animePrimaryDestinations, if (fromBroadcast) 1 else 0, rootActive, select,
                                         foreground = if (sceneHeader) AnimeStageInk else colors.onSurface,
                                         muted = if (sceneHeader) AnimeStageInk.copy(alpha = .72f) else colors.onSurfaceVariant,
-                                        solidGround = if (sceneHeader) AnimeStageGround else colors.surfaceVariant)
-                                } else if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
-                                    Modifier.width(tabsWidth).motionInputGate(rootActive))
-                                else if (sceneHeader) BrowseTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, backdrop,
-                                    Modifier.motionInputGate(rootActive), fontSize = animePrimaryTypeSize, overArtwork = true,
-                                    onSelect = select)
-                                else MotionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, onSelect = select,
-                                    modifier = Modifier.motionInputGate(rootActive),
-                                    treatment = if (discoveryHeader) MotionTabTreatment.Underline else MotionTabTreatment.Capsule,
-                                    selectionBackdrop = backdrop.takeUnless { discoveryHeader },
-                                    selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
-                                    controlHeight = 44.dp, fontSize = animePrimaryTypeSize)
+                                        solidGround = if (sceneHeader) AnimeStageGround else colors.surface)
+                                } else BrowseTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, backdrop,
+                                    Modifier.motionInputGate(rootActive), fontSize = animePrimaryTypeSize,
+                                    overArtwork = sceneHeader, onSelect = select)
                             }
                             Column {
                                 AnimeWorkspaceHeader(root = shown.depth == 0 && !directoryDetailOpen && !rankingPage && !cataloguePage,
@@ -1247,6 +1253,7 @@ private fun AnimeWorkspaceContent(
     AnimeSourceManager(sourceManagerVisible, state, controller, backdrop,
         onDismiss = { sourceManagerVisible = false }, onBrowse = { provider ->
             if (active) {
+                leaveWorkForDestination()
                 directoryOpen = false
                 tab = 0
                 controller.selectRankingProvider(provider)

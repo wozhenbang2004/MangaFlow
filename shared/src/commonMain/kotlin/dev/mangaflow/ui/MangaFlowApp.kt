@@ -26,8 +26,6 @@ import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
 import dev.mangaflow.novel.NovelSceneGround
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.SportsEsports
 
@@ -78,10 +76,10 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.selection.selectable
@@ -120,6 +118,7 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Bookmarks
@@ -132,7 +131,10 @@ import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -195,7 +197,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -239,13 +240,14 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 internal enum class KayoHomeModule(val title: String, val icon: ImageVector) {
     MANGA("漫画", Icons.AutoMirrored.Outlined.MenuBook),
     ADULT("成人漫", Icons.Outlined.AutoStories),
     ANIME("番剧", Icons.Outlined.Tv),
     GALGAME("Galgame", Icons.Outlined.SportsEsports),
-    NOVEL("轻小说", Icons.Outlined.Explore),
+    NOVEL("轻小说", Icons.AutoMirrored.Outlined.Article),
 }
 
 internal data class KayoHomeItem(
@@ -415,47 +417,102 @@ private val KayoHomeModule.section: Section
 private enum class Section(val title: String, val icon: ImageVector) {
     HOME("首页", Icons.Outlined.Home),
     DISCOVER("漫画", Icons.Outlined.Explore), ANIME("番剧", Icons.Outlined.Tv),
-    NOVEL("轻小说", Icons.AutoMirrored.Outlined.MenuBook),
+    NOVEL("轻小说", KayoHomeModule.NOVEL.icon),
     GALGAME("Galgame 游戏库", Icons.Outlined.SportsEsports),
     BOARDS("漫画榜单", Icons.Outlined.Leaderboard), LIBRARY("书架", Icons.Outlined.Bookmarks),
     DOWNLOADS("下载", Icons.Outlined.FileDownload), ACCOUNT("账号", Icons.Outlined.AccountCircle),
     SETTINGS("设置", Icons.Outlined.Settings),
 }
-/** Only committed root pages enter this trail. Reader, work details and anime own their inner routes. */
-private class DesktopSectionTrail(initial: SidebarDestination, private val home: SidebarDestination) {
-    private var pages by mutableStateOf(listOf(initial))
-    private var cursor by mutableIntStateOf(0)
+private data class RootPage(val profile: ContentProfile, val section: Section, val anime: AnimeWorkspaceDestination? = null) {
+    val module: KayoHomeModule? get() = when (section) {
+        Section.HOME, Section.SETTINGS -> null
+        Section.ANIME -> KayoHomeModule.ANIME
+        Section.NOVEL -> KayoHomeModule.NOVEL
+        Section.GALGAME -> KayoHomeModule.GALGAME
+        else -> if (profile == ContentProfile.RESTRICTED) KayoHomeModule.ADULT else KayoHomeModule.MANGA
+    }
+
+    fun encode() = listOf(profile.name, section.name, anime?.name.orEmpty()).joinToString("/")
+
+    companion object {
+        fun home(profile: ContentProfile) = if (kayoHomeAvailable) RootPage(ContentProfile.ORDINARY, Section.HOME)
+            else RootPage(profile, profile.homeSection(), AnimeWorkspaceDestination.HOME.takeIf { profile == ContentProfile.ANIME })
+
+        fun decode(value: String): RootPage? {
+            val parts = value.split('/')
+            if (parts.size != 3) return null
+            val profile = ContentProfile.entries.firstOrNull { it.name == parts[0] } ?: return null
+            val section = Section.entries.firstOrNull { it.name == parts[1] && it.availableIn(profile) } ?: return null
+            val anime = if (section == Section.ANIME) AnimeWorkspaceDestination.entries.firstOrNull {
+                it.name == parts[2] && it.desktopPage() == it
+            } ?: return null else null
+            return RootPage(profile, section, anime)
+        }
+    }
+}
+
+/** Only committed pages enter history. Each explicit module launch starts its own path at Home. */
+private class RootSectionTrail(initial: RootPage) {
+    private var pages by mutableStateOf(listOf(RootPage.home(initial.profile), initial).distinct())
+    private var cursor by mutableIntStateOf(pages.lastIndex)
     private var requested: Int? = null
 
-    fun target(step: Int): SidebarDestination? = pages.getOrNull(cursor + step)
-        ?: home.takeIf { step == -1 && cursor == 0 && pages.first() != home }
+    fun target(step: Int): RootPage? = pages.getOrNull(cursor + step)
 
-    fun request(step: Int): SidebarDestination? {
-        val index = cursor + step
+    fun request(step: Int): RootPage? {
         val destination = target(step) ?: return null
-        // A restored or directly opened section can still return to its own home. Only
-        // create that history entry when requested, preserving Forward to the restored page.
-        if (index < 0) {
-            pages = listOf(home) + pages.take(31)
-            cursor = 1
-            requested = 0
-        } else requested = index
+        requested = cursor + step
         return destination
     }
 
-    fun arrive(section: SidebarDestination) {
+    fun start(page: RootPage) {
+        pages = listOf(RootPage.home(page.profile), page).distinct()
+        cursor = pages.lastIndex
+        requested = null
+    }
+
+    fun arrive(page: RootPage, replaceAnimeTab: Boolean = false) {
+        val current = pages[cursor]
         val replay = requested
-        if (replay != null && pages.getOrNull(replay) == section) {
-            cursor = replay
-            requested = null
-        } else if (pages[cursor] != section) {
-            pages = (pages.take(cursor + 1) + section).takeLast(32)
-            cursor = pages.lastIndex
-            requested = null
+        when {
+            replay != null && pages.getOrNull(replay) == page -> cursor = replay
+            page == current -> return
+            page.section == Section.HOME -> start(page)
+            replaceAnimeTab && current.section == Section.ANIME && page.section == Section.ANIME ->
+                pages = pages.toMutableList().also { it[cursor] = page }
+            else -> {
+                val visited = pages.take(cursor + 1) + page
+                pages = if (visited.size <= 32) visited else listOf(visited.first()) + visited.takeLast(31)
+                cursor = pages.lastIndex
+            }
+        }
+        requested = null
+    }
+
+    fun moduleAt(page: RootPage): KayoHomeModule? {
+        if (page.section != Section.SETTINGS) return page.module
+        val previous = pages.take(cursor + 1).lastOrNull { it.section != Section.SETTINGS }
+        return previous?.takeIf { it.profile == page.profile }?.module ?: when (page.profile) {
+            ContentProfile.ANIME -> KayoHomeModule.ANIME
+            ContentProfile.GALGAME -> KayoHomeModule.GALGAME
+            ContentProfile.RESTRICTED -> KayoHomeModule.ADULT
+            ContentProfile.ORDINARY -> null
         }
     }
 
     fun cancelReplay() { requested = null }
+
+    companion object {
+        val saver = Saver<RootSectionTrail, ArrayList<String>>(
+            save = { trail -> ArrayList(listOf(trail.cursor.toString()) + trail.pages.map { it.encode() }) },
+            restore = { saved ->
+                val position = saved.firstOrNull()?.toIntOrNull()
+                val entries = saved.drop(1).mapNotNull { RootPage.decode(it) }
+                if (position == null || position !in entries.indices || entries.size != saved.size - 1) null
+                else RootSectionTrail(entries.first()).also { it.pages = entries; it.cursor = position }
+            },
+        )
+    }
 }
 
 private val Section.usesCatalogueVeil: Boolean
@@ -530,39 +587,46 @@ private fun AnimeWorkspaceDestination.sidebarEntry(): AnimeWorkspaceDestination?
     else -> this
 }
 
+private val SidebarDestination.isAppShortcut: Boolean
+    get() = module == null && anime == null && !experience && (section == Section.HOME || section == Section.SETTINGS)
+
 @Composable
 private fun DrawerDestinationLink(
     destination: SidebarDestination, profile: ContentProfile, selected: Boolean, enabled: Boolean,
-    modifier: Modifier, compact: Boolean = false, dense: Boolean = false, onSelect: (SidebarDestination) -> Unit,
+    modifier: Modifier, compact: Boolean = false, dense: Boolean = false, command: Boolean = false,
+    onSelect: (SidebarDestination) -> Unit,
 ) {
     val interactions = remember(destination) { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val selectedInk = if (highContrast) colors.onSurface else colors.primary
-    val shape = RoundedCornerShape(14.dp)
-    val fill = if (compact && selected) colors.primaryContainer else Color.Transparent
-    Row(modifier.heightIn(min = if (compact || dense) 48.dp else 50.dp).background(fill, shape)
-        .selectable(selected = selected, enabled = enabled, role = Role.Tab,
-            interactionSource = interactions, indication = null, onClick = { onSelect(destination) })
-        .motionPress(interactions, enabled = enabled, pressedScale = .985f)
-        .padding(horizontal = if (dense) 8.dp else if (compact) 5.dp else 14.dp, vertical = 6.dp),
+    val small = compact || dense || command || destination.module != null
+    val fill = if (selected && (compact || dense) && !command)
+        selectedInk.copy(alpha = if (highContrast) .20f else .10f) else Color.Transparent
+    val activate = { onSelect(destination) }
+    val action = if (command) {
+        Modifier.clickable(interactionSource = interactions, indication = null, enabled = enabled,
+            role = Role.Button, onClick = activate).then(if (selected) Modifier.semantics {
+                stateDescription = "当前页面"
+            } else Modifier)
+    } else Modifier.selectable(selected = selected, enabled = enabled, role = Role.Tab,
+        interactionSource = interactions, indication = null, onClick = activate)
+    Row(modifier.heightIn(min = if (small) 48.dp else 50.dp).clip(RoundedCornerShape(if (small) 10.dp else 14.dp))
+        .background(fill).then(action).motionPress(interactions, enabled = enabled, pressedScale = .985f)
+        .padding(horizontal = if (compact || dense || command) 8.dp else 12.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (compact) Arrangement.Center else Arrangement.Start) {
-        Box(Modifier.width(if (dense) 22.dp else if (compact) 20.dp else 26.dp), contentAlignment = Alignment.Center) {
-            if (dense && selected) Box(Modifier.size(22.dp).background(colors.primary.copy(alpha = .13f), CircleShape))
-            Icon(destination.icon, null, Modifier.size(if (dense) 16.dp else if (compact) 17.dp else 22.dp),
-                tint = if (selected) selectedInk else colors.onSurfaceVariant)
-        }
-        Spacer(Modifier.width(if (compact || dense) 6.dp else 11.dp))
-        Text(destination.title(profile),
-            style = when {
-                compact || dense -> MaterialTheme.typography.labelLarge
-                else -> MaterialTheme.typography.bodyLarge
-            },
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if ((compact || dense) && !selected && !highContrast)
-                colors.onSurfaceVariant else colors.onSurface,
+        Icon(destination.icon, null, Modifier.size(if (small) 19.dp else 22.dp),
+            tint = if (selected) selectedInk else if (highContrast) colors.onSurface else colors.onSurfaceVariant)
+        Spacer(Modifier.width(if (small) 8.dp else 11.dp))
+        Text(destination.title(profile), Modifier.weight(1f, fill = command && !compact),
+            style = if (small) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyLarge,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, color = colors.onSurface,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (command && selected) {
+            Spacer(Modifier.width(4.dp))
+            Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = selectedInk)
+        }
     }
 }
 
@@ -574,97 +638,117 @@ private fun LandscapeToolsPanel(
     onSelect: (SidebarDestination) -> Unit, onPanelPlaced: (LayoutCoordinates) -> Unit,
     onActionPlaced: (SidebarDestination, Rect) -> Unit,
 ) {
-    val initial = selection.takeIf { it in tools } ?: tools.firstOrNull() ?: currentModule
-    val initialFocus = remember(initial) { FocusRequester() }
+    val (shortcuts, commands) = remember(tools) { tools.partition { it.isAppShortcut } }
+    // Opening owns the landing target. A route chosen during dismissal must not reclaim focus.
+    val initial = remember {
+        selection.takeIf { it in tools } ?: currentModule?.takeIf { it in modules }
+            ?: commands.firstOrNull() ?: modules.firstOrNull() ?: shortcuts.firstOrNull()
+    }
+    val initialFocus = remember { FocusRequester() }
     val keyboardNavigation = rememberKeyboardNavigation()
-    LaunchedEffect(initialFocus, enabled) {
-        if (enabled && keyboardNavigation() && initial != null) {
-            withFrameNanos { }
-            if (keyboardNavigation()) runCatching { initialFocus.requestFocus() }
-        }
+    var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var landingRow by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    LaunchedEffect(enabled, viewport, landingRow) {
+        val port = viewport ?: return@LaunchedEffect
+        val row = landingRow ?: return@LaunchedEffect
+        if (!enabled) return@LaunchedEffect
+        withFrameNanos { }
+        if (!port.isAttached || !row.isAttached || scroll.isScrollInProgress) return@LaunchedEffect
+        val top = row.localToRoot(Offset.Zero).y - port.localToRoot(Offset.Zero).y
+        val end = top + row.size.height - port.size.height
+        val delta = when {
+            top < 0f || row.size.height >= port.size.height -> top
+            end > 0f -> end
+            else -> 0f
+        }.roundToInt()
+        if (delta != 0) scroll.scrollTo((scroll.value + delta).coerceIn(0, scroll.maxValue))
+        if (keyboardNavigation()) runCatching { initialFocus.requestFocus() }
     }
     fun target(destination: SidebarDestination) = Modifier
         .then(if (destination == initial) Modifier.focusRequester(initialFocus) else Modifier)
-        .onGloballyPositioned { onActionPlaced(destination, it.boundsInRoot()) }
+        .onGloballyPositioned {
+            if (destination == initial) landingRow = it
+            onActionPlaced(destination, it.boundsInRoot())
+        }
 
     val colors = MaterialTheme.colorScheme
-    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val title = currentModule?.let { it.title(profile) + "工具" } ?: "快捷工具"
+    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val contextTitle = currentModule?.let { "${it.title(profile)}工具" } ?: "快捷入口"
+    val hasBoth = modules.isNotEmpty() && commands.isNotEmpty()
     val safe = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
-    val motion = LocalMotionEnabled.current
-    val scope = rememberCoroutineScope()
-    val plate = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) colors else MangaLightColorScheme
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.BottomStart) {
-        val innerWidth = (maxWidth - 24.dp).coerceAtLeast(1.dp)
-        val gap = 4.dp
-        val minCell = 66.dp + 30.dp * (fontScale - 1f)
-        val visibleSlots = ((innerWidth + gap) / (minCell + gap)).toInt().coerceIn(1, tools.size.coerceAtLeast(1))
-        val overflow = visibleSlots < tools.size
-        val peek = if (overflow && innerWidth >= 160.dp) 18.dp else 0.dp
-        val toolWidth = ((innerWidth - peek - gap * (visibleSlots - 1)) / visibleSlots)
-            .coerceIn(48.dp, 108.dp * fontScale)
-        val stride = with(LocalDensity.current) { ((toolWidth + gap) * visibleSlots).roundToPx() }
-        fun turn(step: Int) {
-            scope.launch {
-                val destination = (scroll.value + step * stride).coerceIn(0, scroll.maxValue)
-                if (motion) scroll.animateScrollTo(destination, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
-                else scroll.scrollTo(destination)
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.TopStart) {
+        val split = hasBoth && maxWidth >= 284.dp + 125.dp * (scale - 1f)
+        val pinHeader = maxHeight >= 100.dp + 40.dp * scale
+        val stackShortcuts = shortcuts.size > 1 && maxWidth < 212.dp + 72.dp * (scale - 1f)
+        val groupGap = 12.dp
+        val title = if (modules.isEmpty()) contextTitle else "分区"
+        val pane = if (hasBoth) "分区与工具" else title
+        val groupHeading: @Composable (String, Modifier) -> Unit = { label, modifier ->
+            Text(label, modifier.padding(start = 8.dp).semantics { heading() },
+                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        val header: @Composable () -> Unit = {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (split) groupGap else 0.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (split) groupHeading(title, Modifier.weight(.92f))
+                Row(Modifier.weight(if (split) 1.08f else 1f), verticalAlignment = Alignment.CenterVertically) {
+                    groupHeading(if (split) contextTitle else title, Modifier.weight(1f))
+                    MotionIconButton(onClick = onClose, modifier = Modifier.size(48.dp), enabled = enabled, tooltip = "关闭菜单") {
+                        Icon(Icons.Outlined.Close, "关闭菜单", Modifier.size(18.dp))
+                    }
+                }
             }
         }
-        MaterialTheme(colorScheme = plate) {
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = maxHeight)
-                .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = title },
-                cornerRadius = 24.dp, role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
-                // At very large font sizes or in split screen the whole plate can still move vertically.
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 5.dp)) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium,
-                            color = plate.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (overflow) {
-                            MotionIconButton(onClick = { turn(-1) }, enabled = enabled && scroll.canScrollBackward,
-                                tooltip = "上一组工具") {
-                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一组工具", Modifier.size(17.dp))
-                            }
-                            MotionIconButton(onClick = { turn(1) }, enabled = enabled && scroll.canScrollForward,
-                                tooltip = "下一组工具") {
-                                Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一组工具", Modifier.size(17.dp))
-                            }
+        val moduleList: @Composable () -> Unit = {
+            val index = currentModule?.let(modules::indexOf) ?: -1
+            MotionNavigationColumn(index, modules.size, selectionVisible = index >= 0, routeMarker = true) { position, cell ->
+                val destination = modules[position]
+                key(destination) {
+                    DrawerDestinationLink(destination, profile, destination == currentModule, enabled,
+                        cell.fillMaxWidth().then(target(destination)), onSelect = onSelect)
+                }
+            }
+        }
+        val commandList: @Composable () -> Unit = {
+            commands.forEach { destination -> key(destination) {
+                DrawerDestinationLink(destination, profile, destination == selection, enabled,
+                    Modifier.fillMaxWidth().then(target(destination)), command = true, onSelect = onSelect)
+            } }
+        }
+        val shortcut: @Composable (SidebarDestination, Modifier) -> Unit = { destination, modifier ->
+            key(destination) {
+                DrawerDestinationLink(destination, profile, destination == selection, enabled,
+                    modifier.then(target(destination)), compact = shortcuts.size > 1 && !stackShortcuts,
+                    command = true, onSelect = onSelect)
+            }
+        }
+        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = maxHeight)
+            .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = pane },
+            cornerRadius = 18.dp, role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+                if (pinHeader) header()
+                // The command palette has one scroll owner, including at large text sizes and in split screen.
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false).onGloballyPositioned { viewport = it }.verticalScroll(scroll)) {
+                    if (!pinHeader) header()
+                    if (split) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(groupGap)) {
+                            Column(Modifier.weight(.92f).focusGroup()) { moduleList() }
+                            Column(Modifier.weight(1.08f).focusGroup().padding(vertical = 3.dp)) { commandList() }
                         }
-                        MotionIconButton(onClick = onClose, enabled = enabled, tooltip = "关闭快捷工具") {
-                            Icon(Icons.Outlined.Close, "关闭快捷工具", Modifier.size(18.dp))
-                        }
+                    } else {
+                        if (modules.isNotEmpty()) moduleList()
+                        if (hasBoth) groupHeading(contextTitle, Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp))
+                        if (commands.isNotEmpty()) Column(Modifier.fillMaxWidth().focusGroup()) { commandList() }
                     }
-                    Row(Modifier.fillMaxWidth().horizontalScroll(scroll).focusGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        tools.forEach { destination -> key(destination) {
-                            val selected = destination == selection
-                            val interaction = remember { MutableInteractionSource() }
-                            Column(Modifier.width(toolWidth).heightIn(min = 68.dp).then(target(destination))
-                                .selectable(selected = selected, enabled = enabled, role = Role.Tab,
-                                    interactionSource = interaction, indication = null, onClick = { onSelect(destination) })
-                                .motionPress(interaction, enabled = enabled).padding(horizontal = 2.dp, vertical = 3.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-                                horizontalAlignment = Alignment.CenterHorizontally) {
-                                Box(Modifier.size(34.dp).background(if (selected) plate.primary else plate.surfaceVariant,
-                                    CircleShape), contentAlignment = Alignment.Center) {
-                                    Icon(destination.icon, null, Modifier.size(19.dp), tint = if (selected) plate.onPrimary else plate.onSurface)
-                                }
-                                Text(destination.title(profile), style = MaterialTheme.typography.labelMedium,
-                                    color = plate.onSurface, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                        } }
-                    }
-                    if (modules.isNotEmpty()) {
-                        val moduleWidth = maxOf(78.dp + 36.dp * (fontScale - 1f), (innerWidth - gap * modules.lastIndex) / modules.size)
-                        HorizontalDivider(Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                            color = plate.outlineVariant.copy(alpha = .62f))
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).focusGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(gap)) {
-                            modules.forEach { destination -> key(destination) {
-                                DrawerDestinationLink(destination, profile, destination == currentModule, enabled,
-                                    Modifier.width(moduleWidth).then(target(destination)), compact = true, onSelect = onSelect)
-                            } }
+                    if (shortcuts.isNotEmpty()) {
+                        HorizontalDivider(Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            color = colors.outlineVariant.copy(alpha = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) 1f else .55f))
+                        if (stackShortcuts) Column(Modifier.fillMaxWidth().focusGroup()) {
+                            shortcuts.forEach { shortcut(it, Modifier.fillMaxWidth()) }
+                        } else Row(Modifier.fillMaxWidth().focusGroup()) {
+                            shortcuts.forEach { shortcut(it, Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -676,7 +760,7 @@ private fun LandscapeToolsPanel(
 /** A new reference owns the motion; cancellation cannot replay a stale destination. */
 private class DrawerAction(val target: DrawerValue, val destination: Section? = null,
     val profile: ContentProfile? = null, val animeDestination: AnimeWorkspaceDestination? = null,
-    val openExperience: Boolean = false) {
+    val openExperience: Boolean = false, val startBranch: Boolean = false) {
     var rootCommitted by mutableStateOf(false)
     var pickedRow: SidebarDestination? = null
 }
@@ -944,6 +1028,14 @@ private fun MangaFlowContent(
     val animeRequestedDestination = AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeRequestedDestinationName }
         ?: AnimeWorkspaceDestination.HOME
     var animeNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
+    val rootPage = RootPage(contentProfile, section, if (section == Section.ANIME)
+        AnimeWorkspaceDestination.entries.firstOrNull { it.name == animeDestinationName }?.desktopPage()
+            ?: AnimeWorkspaceDestination.HOME else null)
+    val rootTrail = rememberSaveable(saver = RootSectionTrail.saver) { RootSectionTrail(rootPage) }
+    // Anime reports after its workspace has resolved the requested or restored destination.
+    LaunchedEffect(contentProfile, section) {
+        if (section != Section.ANIME) rootTrail.arrive(rootPage)
+    }
     LaunchedEffect(restrictedMode, section) {
         if (restrictedMode && section == Section.LIBRARY && shelfSyncSource == null)
             model.services.adultShelfSync["jmcomic"]?.check()
@@ -988,14 +1080,10 @@ private fun MangaFlowContent(
     val displayedMetrics = if (restrictedMode) restrictedMetrics else metricState
     var drawerAction by remember { mutableStateOf<DrawerAction?>(null) }
     var homeRequest by remember { mutableStateOf<KayoHomeItem?>(null) }
-    var hasGlobalHomeOrigin by rememberSaveable { mutableStateOf(false) }
-    var homeUtilityEntry by rememberSaveable { mutableStateOf<String?>(null) }
     var homeReturnRequest by rememberSaveable { mutableIntStateOf(0) }
     fun goHome() {
         if (section != Section.HOME) homeReturnRequest++
         homeRequest = null
-        hasGlobalHomeOrigin = false
-        homeUtilityEntry = null
         if (animeMode) {
             model.services.anime.closePlayback()
             model.services.anime.closeDetail()
@@ -1005,8 +1093,6 @@ private fun MangaFlowContent(
     }
     fun openHomeModule(module: KayoHomeModule, item: KayoHomeItem? = null) {
         if (item != null && item.module != module) return
-        hasGlobalHomeOrigin = true
-        homeUtilityEntry = null
         val animeHistory = module == KayoHomeModule.ANIME && item?.canResume == false
         homeRequest = item.takeUnless { animeHistory }
         copyExploreOpen = false
@@ -1014,7 +1100,8 @@ private fun MangaFlowContent(
         model.cancelLibraryReading()
         drawerAction = DrawerAction(DrawerValue.Closed, module.section, module.profile,
             if (module != KayoHomeModule.ANIME) null
-            else if (animeHistory) AnimeWorkspaceDestination.HISTORY else AnimeWorkspaceDestination.HOME)
+            else if (animeHistory) AnimeWorkspaceDestination.HISTORY else AnimeWorkspaceDestination.HOME,
+            startBranch = true)
     }
     var experienceOpen by remember { mutableStateOf(false) }
     var drawerRootTransition by remember { mutableStateOf<Section?>(null) }
@@ -1036,7 +1123,6 @@ private fun MangaFlowContent(
             else -> null
         } else null
         val target = if (animeTarget != null) Section.ANIME else destination
-        if (section == Section.HOME) homeUtilityEntry = target.name
         val targetProfile = when {
             target == Section.ANIME -> ContentProfile.ANIME
             target == Section.GALGAME && galPlatformAvailable -> ContentProfile.GALGAME
@@ -1087,6 +1173,7 @@ private fun MangaFlowContent(
     var animeImmersive by remember { mutableStateOf(false) }
     var animeNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var novelNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
+    var galNestedBack by remember(section, contentProfile) { mutableStateOf(false) }
     var novelBackRequest by remember { mutableIntStateOf(0) }
     var novelSearchRequest by remember { mutableIntStateOf(0) }
     var novelFindRequest by remember { mutableIntStateOf(0) }
@@ -1265,6 +1352,11 @@ private fun MangaFlowContent(
                 destinationState.value = destinationSection.name
                 profileName = destinationProfile.name
             }
+            if (action.startBranch && reading == null && detail == null) {
+                val page = if (destinationSection == Section.ANIME)
+                    action.animeDestination?.desktopPage() ?: AnimeWorkspaceDestination.HOME else null
+                rootTrail.start(RootPage(destinationProfile, destinationSection, page))
+            }
             action.animeDestination?.let {
                 animeRequestedDestinationName = it.name
                 animeNavigationRequest++
@@ -1370,16 +1462,17 @@ private fun MangaFlowContent(
     val animeWorkspaceTabs = section == Section.ANIME &&
         (animeDestinationName == AnimeWorkspaceDestination.HOME.name ||
             animeDestinationName == AnimeWorkspaceDestination.CALENDAR.name)
-    val profileSections = remember(contentProfile, section, desktop, useKayoNavigation, animeWorkspaceTabs) {
+    val owningModule = rootTrail.moduleAt(rootPage)
+    val profileSections = remember(contentProfile, section, owningModule, desktop, useKayoNavigation, animeWorkspaceTabs) {
         if (useKayoNavigation) buildList {
             if (section != Section.HOME) add(SidebarDestination(Section.HOME))
             when {
-                section == Section.HOME -> {
+                section == Section.HOME || section == Section.SETTINGS && owningModule == null -> {
                     add(SidebarDestination(Section.LIBRARY))
                     add(SidebarDestination(Section.DOWNLOADS))
                     if (desktop) add(SidebarDestination(Section.ACCOUNT))
                 }
-                section == Section.NOVEL || contentProfile == ContentProfile.GALGAME -> Unit
+                owningModule == KayoHomeModule.NOVEL || contentProfile == ContentProfile.GALGAME -> Unit
                 contentProfile == ContentProfile.ANIME -> {
                     animeSidebarGroups.flatMap(AnimeSidebarGroup::destinations).forEach { destination ->
                         val inWorkspaceTabs = animeWorkspaceTabs && (destination.anime == AnimeWorkspaceDestination.HOME ||
@@ -1416,7 +1509,7 @@ private fun MangaFlowContent(
             it.section == Section.DISCOVER || it.anime == AnimeWorkspaceDestination.HOME
         }
     }
-    val currentModule = moduleShortcuts.firstOrNull { it.section == section && it.module?.profile == contentProfile }
+    val currentModule = moduleShortcuts.firstOrNull { it.module == owningModule }
     val highlightedSection = when {
         animeMode && section == Section.ANIME -> SidebarDestination(Section.ANIME, animeDestination)
         !useKayoNavigation && !restrictedMode && section == Section.ACCOUNT -> SidebarDestination(Section.LIBRARY)
@@ -1458,18 +1551,6 @@ private fun MangaFlowContent(
     }
     val desktopSelection = pendingSidebarDestination ?: if (section == Section.ACCOUNT) SidebarDestination(Section.ACCOUNT)
         else highlightedSection
-    val desktopTrail = if (desktop) remember(contentProfile) {
-        val initial = if (section == Section.ANIME) AnimeWorkspaceDestination.entries
-            .firstOrNull { it.name == animeDestinationName }?.desktopPage() ?: AnimeWorkspaceDestination.HOME else null
-        val home = if (kayoHomeAvailable && contentProfile == ContentProfile.ORDINARY) SidebarDestination(Section.HOME)
-            else if (animeMode) SidebarDestination(Section.ANIME, AnimeWorkspaceDestination.HOME)
-            else SidebarDestination(contentProfile.homeSection())
-        DesktopSectionTrail(SidebarDestination(section, initial), home)
-    } else null
-    // Anime reports its committed root from inside the workspace after its restore/request finishes.
-    if (desktopTrail != null && section != Section.ANIME) LaunchedEffect(desktopTrail, section) {
-        desktopTrail.arrive(SidebarDestination(section))
-    }
     CopyShelfSyncOverlay(
         model = model, snapshot = copyShelfSyncSnapshot,
         visible = copySyncOpen && account.profile != null && !restrictedMode,
@@ -1535,7 +1616,7 @@ private fun MangaFlowContent(
             focus.clearFocus(force = true)
             drawerAction = DrawerAction(DrawerValue.Closed,
                 destination = profile.homeSection().takeIf { profile == ContentProfile.ANIME || profile == ContentProfile.GALGAME },
-                profile = profile)
+                profile = profile, startBranch = true)
         }
     }
     val requestProfile: (ContentProfile) -> Unit = commitProfile
@@ -1623,14 +1704,15 @@ private fun MangaFlowContent(
             onSourceChanged = { profileSourceChanged(id) }, initiallyShowLogin = sourceDetailsLogin)
     }
     val openDesktopSearch: () -> Unit = {
-        desktopTrail?.cancelReplay()
+        rootTrail.cancelReplay()
         if (galMode) {
             if (section != Section.GALGAME) changeSection(Section.GALGAME)
             galSearchRequest++
         } else if (animeMode) {
             if (section != Section.ANIME) changeSection(Section.ANIME)
             animeSearchRequest++
-        } else if (section == Section.NOVEL) {
+        } else if (owningModule == KayoHomeModule.NOVEL) {
+            if (section != Section.NOVEL) changeSection(Section.NOVEL)
             novelSearchRequest++
         } else {
             // The regular reader/detail close paths retain their own positions and cancellation.
@@ -1707,13 +1789,14 @@ private fun MangaFlowContent(
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
     val landscapeToolScroll = key(contentProfile, landscapeDestinations) { rememberScrollState() }
-    val commandSlots = maxOf(landscapeDestinations.size.coerceIn(3, 6), moduleShortcuts.size)
-    val drawerWidth by remember(window, compactLandscape, landscapeLauncher, commandSlots) { derivedStateOf {
+    val hasModuleCommands = moduleShortcuts.isNotEmpty() && landscapeDestinations.any { !it.isAppShortcut }
+    val drawerWidth by remember(window, compactLandscape, landscapeLauncher, hasModuleCommands) { derivedStateOf {
         val size = window.value
         val maxWidth = (size.width - 24.dp).coerceAtLeast(1.dp)
         if (landscapeLauncher) {
-            val slot = 81.dp + 32.dp * (size.fontScale.coerceAtLeast(1f) - 1f)
-            (32.dp + slot * commandSlots).coerceAtMost(minOf(maxWidth, size.width * .80f, 620.dp))
+            val growth = size.fontScale.coerceAtLeast(1f) - 1f
+            val width = if (hasModuleCommands) 382.dp + 112.dp * growth else 232.dp + 76.dp * growth
+            width.coerceAtMost(minOf(maxWidth, size.width * .84f))
         } else if (compactLandscape) {
             val toolWidth = 348.dp + 48.dp * (size.fontScale - 1f)
             toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 416.dp))
@@ -1751,7 +1834,11 @@ private fun MangaFlowContent(
         if (!canSelectDrawer() || drawerAction?.pickedRow == destination) return@selectDrawer
         val module = destination.module
         if (module != null && destination in moduleShortcuts) {
-            desktopTrail?.cancelReplay()
+            rootTrail.cancelReplay()
+            if (destination == currentModule && section == module.section) {
+                drawerAction = DrawerAction(DrawerValue.Closed).also { it.pickedRow = destination }
+                return@selectDrawer
+            }
             if (animeMode && module != KayoHomeModule.ANIME) {
                 model.services.anime.closePlayback()
                 model.services.anime.closeDetail()
@@ -1765,7 +1852,7 @@ private fun MangaFlowContent(
                 drawerAction = DrawerAction(DrawerValue.Closed).also { it.pickedRow = destination }
                 return@selectDrawer
             }
-            desktopTrail?.cancelReplay()
+            rootTrail.cancelReplay()
             if (destination.experience) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
             else if (destination.anime != null) navigateAnime(destination.anime)
             else changeSection(destination.section)
@@ -1794,17 +1881,30 @@ private fun MangaFlowContent(
         recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
         sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
     val desktopShortcutsActive = desktop && !drawerVisible && !rootHandoff && !shellOverlayOpen
-    val previousSection = desktopTrail?.target(-1)
-    val nextSection = desktopTrail?.target(1)
+    val previousSection = rootTrail.target(-1)
+    val nextSection = rootTrail.target(1)
     val animeOwnsBack = section == Section.ANIME && (animeNestedBack || animeImmersive)
     val novelOwnsBack = section == Section.NOVEL && novelNestedBack
+    val galOwnsBack = section == Section.GALGAME && galNestedBack
     val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
-        section == Section.DISCOVER && searchExpanded || previousSection != null ||
-        (hasGlobalHomeOrigin && section != Section.HOME)
-    val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack && !novelOwnsBack &&
+        galOwnsBack || section == Section.DISCOVER && searchExpanded || previousSection != null
+    val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack && !novelOwnsBack && !galOwnsBack &&
         (section != Section.DISCOVER || !searchExpanded) && nextSection != null
-    val openDesktopRoot: (SidebarDestination) -> Unit = { destination ->
-        destination.anime?.let(navigateAnime) ?: changeSection(destination.section)
+    fun revisitRoot(step: Int) {
+        val page = rootTrail.request(step) ?: return
+        if (page.section == Section.HOME) {
+            goHome()
+        } else {
+            homeRequest = null
+            copyExploreOpen = false
+            copyExploreReturnManga = null
+            if (animeMode && page.section != Section.ANIME) {
+                model.services.anime.closePlayback()
+                model.services.anime.closeDetail()
+            }
+            model.cancelLibraryReading()
+            drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime)
+        }
     }
     val desktopBack: () -> Unit = {
         when {
@@ -1818,14 +1918,10 @@ private fun MangaFlowContent(
                 browseActions.suspendBrowseSearch()
                 focus.clearFocus(force = true)
             }
-            else -> {
-                val target = desktopTrail?.request(-1)
-                if (target != null) openDesktopRoot(target)
-                else if (hasGlobalHomeOrigin && section != Section.HOME) goHome()
-            }
+            else -> revisitRoot(-1)
         }
     }
-    val desktopForward: () -> Unit = { desktopTrail?.request(1)?.let(openDesktopRoot) }
+    val desktopForward: () -> Unit = { revisitRoot(1) }
     val desktopBackAction = desktopBack.takeIf { desktopShortcutsActive && canReturnDesktop }
     val windowHistoryBack = rememberDesktopHistoryBack()
     val desktopHistoryBack = when {
@@ -1845,7 +1941,7 @@ private fun MangaFlowContent(
                     if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                     return@navigate
                 }
-                desktopTrail?.cancelReplay()
+                rootTrail.cancelReplay()
                 if (destination.experience) {
                     if (floating) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
                     else experienceOpen = true
@@ -1964,7 +2060,7 @@ private fun MangaFlowContent(
         drawerContent = {
             val useGlassTools = useKayoNavigation || !desktop
             val closeLabel = if (useKayoNavigation) "关闭工具" else "关闭导航"
-            val panelRadius = if (compactLandscape) 20.dp else 26.dp
+            val panelRadius = if (landscapeLauncher) 18.dp else if (compactLandscape) 20.dp else 26.dp
             val panelInset = if (compactLandscape) 6.dp else 10.dp
             ModalDrawerSheet(
                 modifier = Modifier.width(drawerWidth).onSizeChanged { measuredDrawerWidth = it.width.toFloat() }
@@ -2157,12 +2253,12 @@ private fun MangaFlowContent(
                     onDispose { if (backPreviews[current.key] === currentBack) backPreviews.remove(current.key) }
                 }
                 MotionBackHandler(
-                    enabled = current.key == frame.key && !drawerVisible && libraryOpening == null &&
-                        !recentReadingOpen && authorWorks == null &&
-                        (if (desktop) desktopBackAction != null && (section != Section.ANIME || current !is Frame.Root)
+                    enabled = current.key == frame.key && !drawerVisible && !rootHandoff && libraryOpening == null &&
+                        !shellOverlayOpen && !galOwnsBack &&
+                        (if (desktop) desktopBackAction != null && (current !is Frame.Root || !animeOwnsBack)
                          else reading != null || detail != null || copyExploreOpen || novelOwnsBack ||
-                             (section != Section.HOME && section != Section.DISCOVER && section != Section.ANIME) ||
-                             (hasGlobalHomeOrigin && section != Section.HOME && !animeOwnsBack)),
+                             previousSection != null && !animeOwnsBack &&
+                                 !(current is Frame.Root && section == Section.DISCOVER && searchExpanded)),
                     state = currentBack,
                 ) {
                     when {
@@ -2171,9 +2267,7 @@ private fun MangaFlowContent(
                         detail != null -> model.closeDetail()
                         copyExploreOpen -> backFromCopyExplore()
                         novelOwnsBack -> novelBackRequest++
-                        homeUtilityEntry == section.name ||
-                            hasGlobalHomeOrigin && (section == contentProfile.homeSection() || section == Section.NOVEL) -> goHome()
-                        else -> changeSection(Section.DISCOVER)
+                        else -> revisitRoot(-1)
                     }
                 }
                 CompositionLocalProvider(LocalMangaCoverTransition provides
@@ -2438,7 +2532,7 @@ private fun MangaFlowContent(
                             mutableIntStateOf(with(chromeDensity) { (48.dp + chromeTopInset).roundToPx() })
                         }
                         val discoveryTabFontSize = if (landscapeTools) 12.sp else 14.sp
-                        val discoveryTabsWidth = if (landscapeTools) DiscoveryModeHitWidth * discoveryModes.size + 8.dp
+                        val discoveryTabsWidth = if (landscapeTools) destinationTabsWidth(discoveryLabels) + 8.dp
                         else with(chromeDensity) {
                             val labelSlot = maxOf(52.dp, discoveryTabFontSize.toDp() * 2 + 24.dp)
                             labelSlot * discoveryModes.size + 8.dp
@@ -2528,7 +2622,7 @@ private fun MangaFlowContent(
                             translationY = ((1f - rootOpacity.value) / (1f - MangaMotion.RootEntryAlpha))
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
                         }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
-                            val discoveryTabHeight = if (landscapeTools) discoveryModeRailHeight() else with(chromeDensity) {
+                            val discoveryTabHeight = if (landscapeTools) destinationTabsHeight() else with(chromeDensity) {
                                 val lines = if (!artworkChrome && fontScale > 1.3f) 2.6f else 1.3f
                                 maxOf(44.dp, discoveryTabFontSize.toDp() * lines + 16.dp)
                             }
@@ -2578,7 +2672,8 @@ private fun MangaFlowContent(
                                             rootActive && !shellOverlayOpen && libraryOpening == null, openNavigation,
                                             interaction = homeInteraction)
                                     } else Modifier
-                                    MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus).then(target),
+                                    MotionIconButton(modifier = Modifier.size(if (current.section == Section.HOME) 48.dp else 44.dp)
+                                        .focusRequester(toolsFocus).then(target),
                                         tooltip = description, interactionSource = homeInteraction,
                                         onClick = openNavigation) {
                                         Icon(if (useKayoNavigation) Icons.Outlined.Apps else Icons.Outlined.Menu,
@@ -2643,10 +2738,10 @@ private fun MangaFlowContent(
                                                     }
                                                 }
                                             },
-                                            moduleBar = { layout, selectedModule ->
+                                            moduleBar = { layout ->
                                                 KayoHomeOverview(homeRecords.recent, active = homeActive, loading = homeRecords.loading,
                                                     unavailable = homeRecords.unavailable,
-                                                    layout = layout, selectedModule = selectedModule,
+                                                    layout = layout,
                                                     onOpenModule = { module -> if (homeActive) openHomeModule(module) })
                                             },
                                             navigation = if (desktopNavigationVisible) null else navigation)
@@ -2759,6 +2854,7 @@ private fun MangaFlowContent(
                                         onFindAvailable = { novelFindAvailable = it },
                                         homeResumeBookKey = homeRequest?.takeIf { it.module == KayoHomeModule.NOVEL }?.targetId,
                                         onHomeResumeConsumed = { if (homeRequest?.module == KayoHomeModule.NOVEL) homeRequest = null },
+                                        onExitHomeResume = { revisitRoot(-1) },
                                     )
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
@@ -2767,6 +2863,8 @@ private fun MangaFlowContent(
                                         modifier = Modifier.fillMaxSize(),
                                         homeGameId = homeRequest?.takeIf { it.module == KayoHomeModule.GALGAME }?.targetId,
                                         onHomeGameConsumed = { if (homeRequest?.module == KayoHomeModule.GALGAME) homeRequest = null },
+                                        onExitToParent = { revisitRoot(-1) },
+                                        onNestedBackChange = { galNestedBack = it },
                                     )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
@@ -2781,7 +2879,8 @@ private fun MangaFlowContent(
                                         onDestinationChange = {
                                             if (it != AnimeWorkspaceDestination.SOURCES) animeDestinationName = it.name
                                             it.desktopPage()?.let { page ->
-                                                desktopTrail?.arrive(SidebarDestination(Section.ANIME, page))
+                                                if (current.key == frame.key) rootTrail.arrive(
+                                                    RootPage(ContentProfile.ANIME, Section.ANIME, page), replaceAnimeTab = !desktop)
                                             }
                                         },
                                         onNestedBackChange = { animeNestedBack = it },

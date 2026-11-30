@@ -177,8 +177,9 @@ internal fun Modifier.motionPress(
     enabled: Boolean = true,
     pressedScale: Float = MangaMotion.SurfacePressScale,
     showKeyboardFocus: Boolean = true,
+    feedbackInk: Color = MaterialTheme.colorScheme.onSurface,
 ): Modifier = motionPressFeedback(interaction, enabled, pressedScale, icon = false,
-    showKeyboardFocus = showKeyboardFocus)
+    showKeyboardFocus = showKeyboardFocus, feedbackColor = feedbackInk)
 
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */
@@ -232,6 +233,7 @@ private fun Modifier.motionPressFeedback(
     pressedScale: Float,
     icon: Boolean,
     showKeyboardFocus: Boolean = true,
+    feedbackColor: Color = MaterialTheme.colorScheme.onSurface,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
     val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
@@ -245,7 +247,6 @@ private fun Modifier.motionPressFeedback(
         (showKeyboardFocus || accessibility.increaseContrast || accessibility.touchExploration)
     val keyboardFocused = keyboard && feedbackEnabled && showKeyboardFocus && LocalMotionKeyboardFocus.current &&
         interaction.collectIsFocusedAsState().value
-    val feedbackColor = MaterialTheme.colorScheme.onSurface
     var down by remember(interaction) { mutableStateOf(false) }
     var directPress by remember(interaction) { mutableStateOf(false) }
     var cancelledContact by remember(interaction) { mutableStateOf(false) }

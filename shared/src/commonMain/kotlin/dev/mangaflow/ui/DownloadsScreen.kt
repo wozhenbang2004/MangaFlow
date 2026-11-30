@@ -1460,22 +1460,17 @@ private fun ChapterPreparationRow(
             if (failed && state.error.isNotBlank()) Text(state.error, style = MaterialTheme.typography.bodySmall,
                 color = colors.error)
         }
-        Box(Modifier.width(if (failed || retryPresent) 44.dp else 0.dp).height(44.dp)) {
+        Box(Modifier.width(if (failed || retryPresent) 48.dp else 0.dp).height(48.dp)) {
             if (failed) MotionIconButton(onClick = { retryMenu = !retryMenu }, enabled = active,
-                modifier = Modifier.size(44.dp), tooltip = "选择重试线路") {
+                modifier = Modifier.size(48.dp), tooltip = "选择重试线路") {
                 Icon(Icons.Outlined.Refresh, "选择 ${state.chapter.title} 的重试线路", Modifier.size(20.dp), tint = colors.error)
             }
-            CompactGlassPopover(visible = retryMenu && failed && active, backdrop = backdrop,
-                onDismiss = { retryMenu = false }, onPresenceChange = { retryPresent = it }, maximumWidth = 240.dp) {
-                CompactMenuAction(Icons.Outlined.Refresh, "原线路重试", enabled = failed && active && state.route != null) {
-                    retryMenu = false
-                    onRetry()
-                }
-                CompactMenuAction(Icons.Outlined.Refresh, "使用当前设置重试", enabled = failed && active) {
-                    retryMenu = false
-                    onRetryUsingLatestRoute()
-                }
-            }
+            AnchoredActionMenu(retryMenu && failed && active, listOf(
+                ActionMenuEntry("原线路重试", enabled = failed && active && state.route != null,
+                    icon = Icons.Outlined.Refresh, onClick = onRetry),
+                ActionMenuEntry("使用当前设置重试", enabled = failed && active,
+                    icon = Icons.Outlined.Tune, onClick = onRetryUsingLatestRoute),
+            ), onDismiss = { retryMenu = false }, backdrop = backdrop, onPresenceChange = { retryPresent = it })
         }
         MotionIconButton(onClick = onCancel, enabled = active && !committing, modifier = Modifier.size(44.dp),
             tooltip = if (committing) "加入下载后可暂停" else if (failed) "移除准备记录" else "取消准备") {

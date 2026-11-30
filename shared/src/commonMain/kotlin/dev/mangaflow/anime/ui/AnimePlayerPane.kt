@@ -191,7 +191,7 @@ internal fun AnimePlayerPane(
     val fillVideo = fullscreen || playback.inPictureInPicture
     val desktop = platformKind == PlatformKind.DESKTOP
     val playerWindow = LocalMangaWindow.current
-    val iconNavigation = useQuietLandscapeHeader()
+    val iconNavigation = useLandscapeDestinationTabs()
     val compactVideoWorkspace = platformKind == PlatformKind.ANDROID &&
         isCompactLandscapeViewport(playerWindow.width, playerWindow.height)
     val headerOverVideo = fillVideo || desktop || compactVideoWorkspace

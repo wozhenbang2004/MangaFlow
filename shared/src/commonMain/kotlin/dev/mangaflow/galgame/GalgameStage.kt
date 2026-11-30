@@ -123,6 +123,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -137,10 +138,11 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import dev.mangaflow.ui.destinationTabsWidth
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.screenFitContentInsets
-import dev.mangaflow.ui.useQuietLandscapeHeader
+import dev.mangaflow.ui.useLandscapeDestinationTabs
 import coil3.compose.AsyncImage
 import coil3.decode.DataSource
 import coil3.compose.rememberAsyncImagePainter
@@ -266,6 +268,8 @@ internal fun GalgameStage(
     onRetryEmpty: (() -> Unit)? = null,
     onClearFilters: (() -> Unit)? = null,
     discoverySource: String? = null,
+    onStageBackChange: (Boolean) -> Unit = {},
+    onControllerBack: () -> Unit = {},
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -291,6 +295,12 @@ internal fun GalgameStage(
     val recent = view == GalView.RECENT
     var discoveryCatalogue by rememberSaveable { mutableStateOf(false) }
     val galleryOpen = discover && discoveryCatalogue && !showSearch
+    val hasStageBack = active && (galleryOpen || showSearch)
+    val reportStageBack by rememberUpdatedState(onStageBackChange)
+    DisposableEffect(hasStageBack) {
+        reportStageBack(hasStageBack)
+        onDispose { if (hasStageBack) reportStageBack(false) }
+    }
     val scenic = !showSearch && !galleryOpen && (discover || view == GalView.STAGE || games.size == 1 && !recent)
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val highContrast = accessibility.increaseContrast
@@ -447,13 +457,13 @@ internal fun GalgameStage(
         val gridColumns = ((gridWidth - gridGutter * 2 + gridGap) / (gridMinWidth + gridGap)).toInt().coerceAtLeast(1)
         val safeBottom = contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
 
-        ObserveGalController(enabled && !showSearch) { action ->
+        ObserveGalController(enabled) { action ->
+            if (showSearch) {
+                if (action == GalControllerAction.BACK) closeSearch()
+                return@ObserveGalController
+            }
             when (action) {
-                GalControllerAction.BACK -> when {
-                    galleryOpen -> setDiscoveryCatalogue(false)
-                    view != GalView.STAGE && !discover -> onView(GalView.STAGE)
-                    else -> onNavigate()
-                }
+                GalControllerAction.BACK -> if (galleryOpen) setDiscoveryCatalogue(false) else onControllerBack()
                 GalControllerAction.CONFIRM -> selectedAction(stagePrimary)
                 else -> if (!draggingShelf && current != null) {
                     val from = games.indexOfFirst { it.id == (pendingGameId ?: current.id) }.coerceAtLeast(0)
@@ -669,9 +679,20 @@ private fun GalStageHeader(
 ) {
     val searchFocus = remember { FocusRequester() }
     val searchTrigger = remember { FocusRequester() }
+    val toolsTrigger = remember { FocusRequester() }
+    val usingKeys = rememberKeyboardNavigation()
+    val window = LocalWindowInfo.current
+    var returnToTools by remember(view) { mutableStateOf(false) }
+    LaunchedEffect(active, view) {
+        if (active && returnToTools) {
+            returnToTools = false
+            withFrameNanos { }
+            if (usingKeys() && window.isWindowFocused) runCatching { toolsTrigger.requestFocus() }
+        }
+    }
     val input = LocalInputModeManager.current
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
-    val iconNavigation = wide || useQuietLandscapeHeader()
+    val iconNavigation = wide || useLandscapeDestinationTabs()
     val tabSize = if (compactLandscape) 11.sp else 12.sp
     val glyphSize = if (short) 17.dp else 20.dp
     val tabWidths = if (iconNavigation) emptyList() else measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
@@ -679,9 +700,7 @@ private fun GalStageHeader(
     val labelGallery = onToggleGallery != null && availableWidth >= 720.dp + 132.dp * (scale - 1f)
     val controlsWidth = 144.dp + (if (sourceTools == null) 0.dp else 48.dp) +
         (if (labelGallery) 112.dp * scale else if (onToggleGallery != null) 48.dp else 0.dp)
-    val naturalRailWidth = if (iconNavigation) {
-        48.dp * GalViews.size + 16.dp + 48.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-    } else galCompactTabsWidth(tabWidths)
+    val naturalRailWidth = if (iconNavigation) destinationTabsWidth(GalViewLabels) else galCompactTabsWidth(tabWidths)
     val railWidth = minOf(naturalRailWidth, (availableWidth - side * 2 - controlsWidth - 12.dp).coerceAtLeast(0.dp))
     val inlineTabs = !showSearch && railWidth >= (if (iconNavigation) 152.dp else naturalRailWidth)
     val fixedSearchWidth = wide && !compactLandscape && availableWidth >= 520.dp
@@ -707,8 +726,8 @@ private fun GalStageHeader(
     fun Tabs() {
         val currentIndex = GalViews.indexOf(view).coerceAtLeast(0)
         if (iconNavigation) {
-            GalgameIconRail(currentIndex, GalViewLabels, GalViewIcons, { if (active) onView(GalViews[it]) },
-                foreground = ink, muted = ink.copy(alpha = .76f))
+            GalgameIconRail(currentIndex, GalViewLabels, GalViewIcons, { onView(GalViews[it]) },
+                enabled = active, foreground = ink, muted = ink.copy(alpha = .76f))
             return
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -756,7 +775,12 @@ private fun GalStageHeader(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Controls {
-                GalStageIcon("分区与工具", onNavigate, enabled = active, focusColor = ink) {
+                GalStageIcon("分区与工具", {
+                    returnToTools = usingKeys()
+                    searchHadKeyboardFocus = false
+                    onNavigate()
+                }, enabled = active,
+                    modifier = Modifier.focusRequester(toolsTrigger), focusColor = ink) {
                     Icon(Icons.Outlined.Apps, "分区与工具", Modifier.size(glyphSize), tint = ink)
                 }
                 if (inlineTabs) Box(Modifier.width(railWidth)) { Tabs() }

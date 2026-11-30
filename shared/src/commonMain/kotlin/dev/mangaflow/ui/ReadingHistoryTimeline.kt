@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -54,9 +53,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalMotionEnabled
-import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
@@ -129,7 +126,7 @@ internal fun ReadingHistoryTimeline(
             if (owner == null) landing = null else if (dayKey != owner.key) dayKey = owner.key
         }
     }
-    fun rememberVisit(record: ReadingProgress, control: HistoryControl, withKeyboard: Boolean = keyboard()) {
+    fun rememberVisit(record: ReadingProgress, control: HistoryControl, withKeyboard: Boolean) {
         returnBook = record.historyBookKey()
         returnControl = control.name
         restoreKeyboard = withKeyboard
@@ -212,16 +209,16 @@ internal fun ReadingHistoryTimeline(
                         val restore = destination.takeIf { landing == record.historyBookKey() && restoreKeyboard }
                         HistoryCoverCard(record, day.label.takeIf { days.size == 1 }, repository, backdrop,
                             cardWidth, coverHeight, active, restore, returnControl,
-                            onRead = {
-                                rememberVisit(record, HistoryControl.COVER)
+                            onRead = { control, usingKeys ->
+                                rememberVisit(record, control, usingKeys)
                                 onContinue(record)
                             },
-                            onChapters = {
-                                rememberVisit(record, HistoryControl.CHAPTERS)
+                            onChapters = { control, usingKeys ->
+                                rememberVisit(record, control, usingKeys)
                                 onChapters(record.manga)
                             },
-                            onDetails = onDetails?.let { open -> { usingKeys: Boolean ->
-                                rememberVisit(record, HistoryControl.MENU, usingKeys)
+                            onDetails = onDetails?.let { open -> { control: HistoryControl, usingKeys: Boolean ->
+                                rememberVisit(record, control, usingKeys)
                                 open(record.manga)
                             } },
                             onRemove = { onRemove(record.manga.id) })
@@ -237,11 +234,11 @@ internal fun ReadingHistoryTimeline(
 private fun HistoryCoverCard(
     record: ReadingProgress, singleDay: String?, repository: MangaRepository, backdrop: HazeState,
     width: Dp, coverHeight: Dp, active: Boolean, focus: FocusRequester?, restoreControl: String,
-    onRead: () -> Unit, onChapters: () -> Unit, onDetails: ((Boolean) -> Unit)?, onRemove: () -> Unit,
+    onRead: (HistoryControl, Boolean) -> Unit, onChapters: (HistoryControl, Boolean) -> Unit,
+    onDetails: ((HistoryControl, Boolean) -> Unit)?, onRemove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val access = LocalPlatformAccessibilityPreferences.current
     val location = recentReadingLocation(record)
     val fraction = detailReadingFraction(record)
     var menuOpen by remember { mutableStateOf(false) }
@@ -254,17 +251,19 @@ private fun HistoryCoverCard(
     fun target(control: HistoryControl) = if (focus != null && restoreControl == control.name)
         Modifier.focusRequester(focus) else Modifier
     LaunchedEffect(active) { if (!active) menuOpen = false }
-    val context = if (active && platformKind == PlatformKind.DESKTOP) listOfNotNull(
-        DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories, onClick = onRead),
-        DesktopMenuAction("章节记录", icon = Icons.Outlined.History, onClick = onChapters),
-        onDetails?.let { open -> DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { open(keyboard()) } },
-        DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = onRemove),
+    val menuKeyboard = menuOpen && menuUsesKeyboard
+    val menuControl = if (menuOpen) HistoryControl.MENU else HistoryControl.COVER
+    val context = if (active && (menuOpen || platformKind == PlatformKind.DESKTOP)) listOfNotNull(
+        ActionMenuEntry("继续阅读", icon = Icons.Outlined.AutoStories) { onRead(menuControl, menuKeyboard || keyboard()) },
+        ActionMenuEntry("章节记录", icon = Icons.Outlined.History) { onChapters(menuControl, menuKeyboard || keyboard()) },
+        onDetails?.let { open -> ActionMenuEntry("详情与目录", icon = Icons.Outlined.ViewList) { open(menuControl, menuKeyboard || keyboard()) } },
+        ActionMenuEntry("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = onRemove),
     ) else emptyList()
-    DesktopContextMenuArea(context) {
+    DesktopContextMenuArea(context, backdrop) {
         Column(Modifier.width(width).then(target(HistoryControl.COVER))
             .combinedClickable(enabled = active, role = Role.Button, interactionSource = interaction, indication = null,
                 onClickLabel = "从保存的位置继续阅读", onLongClickLabel = "阅读记录操作",
-                onLongClick = ::openMenu, onClick = onRead)
+                onLongClick = ::openMenu, onClick = { onRead(HistoryControl.COVER, keyboard()) })
             .motionPress(interaction, enabled = active, pressedScale = .985f)
             .semantics { contentDescription = record.manga.title + "，" + location }
             .padding(2.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -278,25 +277,8 @@ private fun HistoryCoverCard(
                     Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
                 }
                 Box(Modifier.align(Alignment.TopEnd)) {
-                    MotionIconButton(onClick = ::openMenu, enabled = active,
-                        modifier = Modifier.size(48.dp).then(target(HistoryControl.MENU)),
-                        tooltip = "阅读记录操作") {
-                        Box(Modifier.size(26.dp).background(colors.surface.copy(alpha =
-                            if (access.increaseContrast || access.reduceTransparency) 1f else .92f), CircleShape),
-                            contentAlignment = Alignment.Center) {
-                            Icon(Icons.Outlined.MoreHoriz, "阅读记录操作", Modifier.size(17.dp), tint = colors.onSurface)
-                        }
-                    }
-                    CompactGlassPopover(menuOpen && active, backdrop, onDismiss = { menuOpen = false }, maximumWidth = 200.dp) {
-                        if (onDetails != null) CompactMenuAction(Icons.Outlined.ViewList, "详情与目录") {
-                            menuOpen = false
-                            onDetails(menuUsesKeyboard)
-                        }
-                        CompactMenuAction(Icons.Outlined.DeleteOutline, "移除阅读记录", destructive = true) {
-                            menuOpen = false
-                            onRemove()
-                        }
-                    }
+                    ArtworkMoreButton("阅读记录操作", menuOpen, active, ::openMenu, target(HistoryControl.MENU))
+                    AnchoredActionMenu(menuOpen && active, context, onDismiss = { menuOpen = false }, backdrop = backdrop)
                 }
             }
             Text(record.manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
@@ -305,7 +287,7 @@ private fun HistoryCoverCard(
             val chapterInteraction = remember { MutableInteractionSource() }
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(target(HistoryControl.CHAPTERS))
                 .clickable(enabled = active, role = Role.Button, interactionSource = chapterInteraction, indication = null,
-                    onClickLabel = "查看各章保存的页码", onClick = onChapters)
+                    onClickLabel = "查看各章保存的页码", onClick = { onChapters(HistoryControl.CHAPTERS, keyboard()) })
                 .motionPress(chapterInteraction, enabled = active, pressedScale = .98f),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Icon(Icons.Outlined.History, "章节记录", Modifier.size(15.dp), tint = colors.onSurfaceVariant)

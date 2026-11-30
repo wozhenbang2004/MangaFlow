@@ -34,9 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
@@ -45,8 +43,6 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -121,7 +117,7 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.screenFitContentInsets
-import dev.mangaflow.ui.useQuietLandscapeHeader
+import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlin.math.roundToInt
 
 private val DetailSceneNight = Color(0xFF171B25)
@@ -617,63 +613,36 @@ private fun GalDetailTabs(
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val ink = LocalContentColor.current
     Column(Modifier.fillMaxWidth()) {
-        if (!landscape && useQuietLandscapeHeader()) {
-            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) }, slot = 48.dp,
-                foreground = ink, muted = ink.copy(alpha = .70f))
+        if (landscape || useLandscapeDestinationTabs()) {
+            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) },
+                enabled = active, foreground = ink, muted = ink.copy(alpha = .70f))
         } else {
             val compact = LocalGalCompactDetail.current
-            val density = LocalDensity.current
-            val tabSize = if (landscape) 13.sp else if (compact) 11.sp else 12.sp
-            val minSlot = if (landscape) 48.dp else if (compact) 40.dp else 44.dp
-            val slotWidth = maxOf(minSlot, measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max())
+            val tabSize = if (compact) 11.sp else 12.sp
+            val naturalWidth = maxOf(if (compact) 40.dp else 44.dp,
+                measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max()) * tabs.size
             val scroll = rememberScrollState()
+            val density = LocalDensity.current
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val showMenu = landscape && maxWidth < slotWidth * tabs.size
-                val viewport = (maxWidth - if (showMenu) 48.dp else 0.dp).coerceAtLeast(0.dp)
-                val railWidth = maxOf(viewport, slotWidth * tabs.size)
+                val viewport = maxWidth
+                val railWidth = maxOf(viewport, naturalWidth)
                 val cell = railWidth / tabs.size
-                LaunchedEffect(selected, viewport, cell) {
+                LaunchedEffect(selected, viewport, cell, scroll.maxValue) {
                     val target = with(density) {
                         val left = (cell * selected).roundToPx()
                         val right = (cell * (selected + 1)).roundToPx()
-                        when {
-                            left < scroll.value -> left
-                            right > scroll.value + viewport.roundToPx() -> right - viewport.roundToPx()
-                            else -> scroll.value
-                        }.coerceAtLeast(0)
+                        scroll.value.coerceIn((right - viewport.roundToPx()).coerceIn(0, left), left)
+                            .coerceIn(0, scroll.maxValue)
                     }
                     if (target != scroll.value) scroll.scrollTo(target)
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f).horizontalScroll(scroll)) {
-                        MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
-                            modifier = Modifier.width(railWidth).focusGroup(), foreground = ink,
-                            muted = ink.copy(alpha = if (highContrast) .94f else .70f),
-                            treatment = MotionTabTreatment.Underline, indicator = ink,
-                            selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
-                            controlHeight = if (compact && !landscape) 44.dp else 48.dp)
-                    }
-                    if (showMenu) {
-                        var expanded by remember { mutableStateOf(false) }
-                        LaunchedEffect(active) { if (!active) expanded = false }
-                        Box {
-                            MotionIconButton(onClick = { expanded = true }, enabled = active, tooltip = "全部资料栏目") {
-                                Icon(Icons.Outlined.ExpandMore, "全部资料栏目", Modifier.size(18.dp))
-                            }
-                            DropdownMenu(expanded = expanded && active, onDismissRequest = { expanded = false }) {
-                                for (section in tabs) {
-                                    DropdownMenuItem(text = { Text(section.title) }, leadingIcon = {
-                                        Icon(section.icon, null, Modifier.size(18.dp))
-                                    }, trailingIcon = {
-                                        if (tab == section) Icon(Icons.Outlined.Check, "已选中", Modifier.size(16.dp))
-                                    }, onClick = {
-                                        expanded = false
-                                        onSelectTab(section)
-                                    })
-                                }
-                            }
-                        }
-                    }
+                Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
+                    MotionTabs(selected, labels, { onSelectTab(tabs[it]) }, enabled = active,
+                        modifier = Modifier.width(railWidth).focusGroup(), foreground = ink,
+                        muted = ink.copy(alpha = if (highContrast) .94f else .70f),
+                        treatment = MotionTabTreatment.Underline, indicator = ink,
+                        selectedFontWeight = FontWeight.Bold, fontSize = tabSize,
+                        controlHeight = if (compact) 44.dp else 48.dp)
                 }
             }
         }

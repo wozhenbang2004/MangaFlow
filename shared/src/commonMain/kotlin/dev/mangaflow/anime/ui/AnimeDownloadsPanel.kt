@@ -85,7 +85,7 @@ internal fun AnimeDownloadsPanel(visible: Boolean, controller: AnimeController, 
 @Composable
 internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScreenState, backdrop: HazeState,
     onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier = Modifier,
-    iconNavigation: Boolean = useQuietLandscapeHeader()) {
+    iconNavigation: Boolean = useLandscapeDestinationTabs()) {
     val downloads by controller.downloads.state.collectAsStateWithLifecycle()
     val enhancement by controller.enhancements.state.collectAsStateWithLifecycle()
     var filter by rememberSaveable { mutableIntStateOf(0) }

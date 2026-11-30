@@ -186,6 +186,7 @@ internal fun MotionTabs(
     tooltips: List<String>? = null,
     selectionBackdrop: HazeState? = null,
     scrubPosition: State<Float?>? = null,
+    enabled: Boolean = true,
     itemContent: (@Composable (index: Int, selected: Boolean, color: Color) -> Unit)? = null,
 ) {
     if (labels.isEmpty()) return
@@ -197,6 +198,9 @@ internal fun MotionTabs(
     val feedback = rememberFeelFeedback()
     val accessibility = if (inGlassGroup) LocalGlassAccessibilitySettings.current else null
     val surface = MaterialTheme.colorScheme.surface
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val pageTabs = treatment == MotionTabTreatment.Underline
+    val contactInk = if (pageTabs) foreground else MaterialTheme.colorScheme.onSurface
     val groupTint = when {
         !inGlassGroup -> indicator
         accessibility?.increaseContrast == true -> lerp(surface, foreground, .36f)
@@ -206,10 +210,11 @@ internal fun MotionTabs(
     }
     val inactiveInk = when {
         accessibility?.increaseContrast == true -> foreground
-        inGlassGroup -> foreground.copy(alpha = .90f)
+        inGlassGroup && treatment != MotionTabTreatment.Underline -> foreground.copy(alpha = .90f)
         else -> muted
     }
-    val movingGroupFill = inGlassGroup && !compact && scrubPosition == null && treatment != MotionTabTreatment.Underline
+    val movingGroup = enabled && inGlassGroup && !compact && scrubPosition == null
+    val movingGroupFill = movingGroup && treatment != MotionTabTreatment.Underline
     val selectionInteractions = remember(labels.size) { List(labels.size) { MutableInteractionSource() } }
     val groupPresses = if (movingGroupFill) selectionInteractions.map { it.collectIsPressedAsState() } else emptyList()
     val tabWidths = remember(labels.size) { mutableStateMapOf<Int, Int>() }
@@ -233,7 +238,7 @@ internal fun MotionTabs(
     }
     val frame = modifier.fillMaxWidth().height(height)
         .clip(if (compact) RectangleShape else RoundedCornerShape(14.dp)).background(track)
-    val selectionInk = if (movingGroupFill) Modifier else {
+    val selectionInk = if (movingGroup) Modifier else {
         val latest = rememberUpdatedState(index)
         val left = remember { Animatable(index.toFloat()) }
         val right = remember { Animatable(index + 1f) }
@@ -310,7 +315,7 @@ internal fun MotionTabs(
                 val pillSize = Size(width, h)
                 val radius = CornerRadius(indicatorCornerRadius?.toPx()
                     ?: if (treatment == MotionTabTreatment.Soft) 10.dp.toPx() else h / 2)
-                val tint = if (inGlassGroup) groupTint
+                val tint = if (inGlassGroup && !pageTabs) groupTint
                 else when (treatment) {
                     MotionTabTreatment.Underline, MotionTabTreatment.Soft -> indicator
                     MotionTabTreatment.Capsule -> if (underline || compact) foreground.copy(alpha = .065f) else indicator
@@ -320,8 +325,10 @@ internal fun MotionTabs(
             }
         }
     }
-    GlassTabRail(frame, if (movingGroupFill) selectionBackdrop else null, labels, index, selectionVisible,
-        groupTint, selectionAlpha, pressedIndex = if (selectionVisible) groupPresses.indexOfFirst { it.value }
+    GlassTabRail(frame, if (movingGroup) selectionBackdrop else null, labels, index, selectionVisible,
+        if (movingGroupFill) groupTint else indicator, selectionAlpha,
+        underlineWidths = labelWidths.takeIf { movingGroup && !movingGroupFill },
+        underlineHeight = indicatorHeight ?: 2.dp, pressedIndex = if (selectionVisible) groupPresses.indexOfFirst { it.value }
             .takeIf { it >= 0 } else null,
         onDetent = { feedback.perform(FeelEvent.Selection) }, onSelect = onSelect) { rowFrame, preview ->
         Row(rowFrame.then(selectionInk).padding(horizontal = if (compact) 10.dp else 0.dp).selectableGroup(),
@@ -333,9 +340,10 @@ internal fun MotionTabs(
                 val emphasized = selectionVisible && i == (preview ?: index)
                 val interaction = selectionInteractions[i]
                 val pressed = if (movingGroupFill) groupPresses[i].value else interaction.collectIsPressedAsState().value
-                val focused = inGlassGroup && (movingGroupFill || platformKind != PlatformKind.DESKTOP) &&
-                    motionFocusVisible(interaction.collectIsFocusedAsState().value)
-                val hovered = inGlassGroup && interaction.collectIsHoveredAsState().value
+                // Ordinary desktop tabs draw hover and keyboard focus above their contents in motionPress.
+                val localFeedback = movingGroupFill || !desktop && (inGlassGroup || pageTabs)
+                val focused = enabled && localFeedback && motionFocusVisible(interaction.collectIsFocusedAsState().value)
+                val hovered = enabled && (localFeedback || inGlassGroup) && interaction.collectIsHoveredAsState().value
                 val pressAlpha = animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
                     if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
                 val labelColor by animateColorAsState(if (emphasized) foreground else inactiveInk,
@@ -347,9 +355,10 @@ internal fun MotionTabs(
                 val tab = if (compact) Modifier.onSizeChanged { tabWidths[i] = it.width }
                     else Modifier.weight(1f)
                 Box(tab.height(height).selectable(
-                    selected = isSelected, role = role, interactionSource = interaction, indication = null,
+                    selected = isSelected, enabled = enabled, role = role, interactionSource = interaction, indication = null,
                     onClick = { if (!isSelected) feedback.perform(FeelEvent.Selection); onSelect(i) },
-                ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction)).drawBehind {
+                ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction, enabled,
+                    showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
                     val touchAlpha = if (!movingGroupFill || !isSelected) pressAlpha.value else 0f
                     if (touchAlpha > 0f || focused) {
                         val x = if (movingGroupFill) GlassTabHorizontalInset.toPx() else 0f
@@ -359,8 +368,13 @@ internal fun MotionTabs(
                         val pill = CornerRadius(area.height / 2f)
                         if (touchAlpha > 0f) drawRoundRect(foreground.copy(alpha = touchAlpha), start, area,
                             cornerRadius = if (movingGroupFill) pill else CornerRadius(10.dp.toPx()))
-                        if (focused) drawRoundRect(foreground.copy(alpha = .72f), start, area,
-                            cornerRadius = pill, style = Stroke(1.dp.toPx()))
+                        if (focused) {
+                            val stroke = 1.5.dp.toPx()
+                            if (area.width > stroke && area.height > stroke) drawRoundRect(foreground,
+                                start + Offset(stroke / 2f, stroke / 2f), Size(area.width - stroke, area.height - stroke),
+                                cornerRadius = if (movingGroupFill) pill else CornerRadius(10.dp.toPx()),
+                                style = Stroke(stroke))
+                        }
                     }
                 }.then(if (compact) Modifier.widthIn(min = labelWidth + 6.dp).padding(horizontal = 3.dp) else Modifier),
                     contentAlignment = Alignment.Center) {
@@ -371,7 +385,7 @@ internal fun MotionTabs(
                             textAlign = TextAlign.Center,
                             fontWeight = if (emphasized) selectedFontWeight else unselectedFontWeight,
                             maxLines = if (wrapLabels) 2 else 1, overflow = TextOverflow.Ellipsis)
-                    DesktopIconTooltip(tooltips?.getOrNull(i), interaction, tooltips != null)
+                    DesktopIconTooltip(tooltips?.getOrNull(i), interaction, enabled && tooltips != null)
                 }
             }
         }

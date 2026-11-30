@@ -100,6 +100,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -109,9 +110,7 @@ import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionNavigationColumn
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionSwap
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.delay
@@ -738,9 +737,17 @@ private fun desktopTabContentWidth(labels: List<String>): Dp {
 internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier, minimumWidth: Dp? = null) {
     if (labels.isEmpty()) return
-    val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val minimum = minimumWidth ?: desktopTabContentWidth(labels)
+    SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
+        BrowseTabs(selected, labels, modifier = Modifier.width(rail), onSelect = onSelect)
+    }
+}
+
+/** Equal hit areas stay in place as pages change. A narrow pane reveals the selected cell. */
+@Composable
+internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modifier: Modifier, enabled: Boolean = true,
+    content: @Composable (Dp) -> Unit) {
+    if (tabCount == 0) return
     val scroll = rememberScrollState()
     val motion = LocalMotionEnabled.current
     BoxWithConstraints(modifier) {
@@ -748,21 +755,19 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
         val rail = maxOf(minimum, viewport)
         val overflow = rail > viewport
         val density = LocalDensity.current
-        if (overflow) LaunchedEffect(selected, viewport, rail, density, labels.size) {
-            val slot = rail / labels.size
-            val leading = with(density) { (slot * selected.coerceIn(labels.indices)).roundToPx() }
-            val trailing = with(density) { (slot * (selected.coerceIn(labels.indices) + 1) - viewport).roundToPx() }
-            val target = scroll.value.coerceIn(trailing.coerceAtMost(leading), leading).coerceAtLeast(0)
+        if (enabled && overflow) LaunchedEffect(selected, viewport, rail, density, tabCount, motion, scroll.maxValue) {
+            val slot = rail / tabCount
+            val index = selected.coerceIn(0, tabCount - 1)
+            val leading = with(density) { (slot * index).roundToPx() }
+            val trailing = with(density) { (slot * (index + 1) - viewport).roundToPx() }
+            val target = scroll.value.coerceIn(trailing.coerceAtMost(leading), leading).coerceIn(0, scroll.maxValue)
             if (target != scroll.value) {
                 if (motion) scroll.animateScrollTo(target) else scroll.scrollTo(target)
             }
         }
-        Box(if (overflow) Modifier.fillMaxWidth().horizontalScroll(scroll) else Modifier) {
-            MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
-                fullWidthIndicator = true, controlHeight = 36.dp, fontSize = 14.sp,
-                track = colors.surfaceContainerLow, foreground = if (contrast) colors.onSurface else colors.primary,
-                indicator = if (contrast) colors.primaryContainer else colors.surfaceContainerHighest,
-                selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
+        val scrollable = if (overflow) Modifier.fillMaxWidth().horizontalScroll(scroll, enabled = enabled) else Modifier
+        Box(scrollable.focusGroup()) {
+            content(rail)
         }
     }
 }
@@ -781,7 +786,7 @@ internal fun DesktopDiscoveryHeader(
         returnFocus = true
         onLeaveSearch()
     }
-    val tabContentWidth = desktopTabContentWidth(tabLabels)
+    val tabContentWidth = destinationTabsWidth(tabLabels)
     BoxWithConstraints(modifier.fillMaxWidth().semantics { paneTitle = if (editingSearch) "搜索漫画" else title }
         .onKeyEvent { event ->
             if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
@@ -817,10 +822,8 @@ internal fun DesktopDiscoveryHeader(
                         else HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) { navigation() }
                     }
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        if (overArtwork) BrowseTabs(selectedTab, tabLabels, backdrop, Modifier.width(tabContentWidth),
-                            overArtwork = true, onSelect = onSelectTab)
-                        else DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
-                            Modifier.width(tabContentWidth), minimumWidth = tabContentWidth)
+                        DiscoveryModeRail(DiscoveryMode.entries.getOrNull(selectedTab) ?: DiscoveryMode.RECOMMENDED,
+                            tabLabels, overArtwork, Modifier.width(tabContentWidth)) { onSelectTab(it.ordinal) }
                     }
                     val controls: @Composable () -> Unit = {
                         Row(verticalAlignment = Alignment.CenterVertically) {

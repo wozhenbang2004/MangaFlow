@@ -162,6 +162,8 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DestinationTabs
+import dev.mangaflow.ui.GlassTabChoice
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.DesktopVerticalScrollbar
@@ -191,14 +193,13 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionTabs
-import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.platform.softwareBitmap
-import dev.mangaflow.ui.useQuietLandscapeHeader
+import dev.mangaflow.ui.SectionTabViewport
+import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
@@ -282,78 +283,35 @@ internal fun NovelWorkspaceHeader(
     compactLandscape: Boolean = false,
     horizontalWorkspace: Boolean = false,
 ) {
-    val window = LocalMangaWindow.current
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val platform = platformKind
-        val inline = (platform == PlatformKind.ANDROID || platform == PlatformKind.DESKTOP) && window.height < 440.dp &&
-            maxWidth > window.height * 1.25f && maxWidth >= 560.dp && window.fontScale <= 1.3f
-        val tabs: @Composable (Modifier) -> Unit = { area ->
-            BrowseTabs(tab.ordinal, NovelTab.entries.map { it.label }, backdrop, area) { onTab(NovelTab.entries[it]) }
-        }
-        val iconRail = horizontalWorkspace || compactLandscape || platform == PlatformKind.ANDROID && useQuietLandscapeHeader()
-        if (iconRail) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions,
+    if (horizontalWorkspace || compactLandscape || useLandscapeDestinationTabs()) {
+        PageTitleHeader("轻小说", backdrop, onNavigation, modifier = modifier, actions = actions,
             summary = { NovelDestinationRail(tab, onTab) })
-        else if (inline) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions,
-            summary = { tabs(Modifier.fillMaxWidth()) })
-        else Column {
-            PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions)
-            tabs(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()))
+    } else Column(modifier.fillMaxWidth()) {
+        PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions)
+        val labels = NovelDestinations.map(GlassTabChoice::label)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val minimum = maxOf(48.dp, 28.dp * scale + 14.dp) * labels.size
+        SectionTabViewport(tab.ordinal, labels.size, minimum, Modifier.fillMaxWidth()) { width ->
+            BrowseTabs(tab.ordinal, labels, backdrop, Modifier.width(width)) { onTab(NovelTab.entries[it]) }
         }
     }
 }
 
+private val NovelDestinations = NovelTab.entries.map { tab ->
+    val icon = when (tab) {
+        NovelTab.DISCOVER -> Icons.Outlined.Explore
+        NovelTab.LATEST -> Icons.Outlined.NewReleases
+        NovelTab.POPULAR -> Icons.Outlined.Leaderboard
+        NovelTab.SHELF -> Icons.Outlined.CollectionsBookmark
+        NovelTab.HISTORY -> Icons.Outlined.History
+        NovelTab.DOWNLOADS -> Icons.Outlined.Download
+    }
+    GlassTabChoice(tab.label, icon)
+}
+
 @Composable
 private fun NovelDestinationRail(selected: NovelTab, onTab: (NovelTab) -> Unit) {
-    val tabs = NovelTab.entries
-    val colors = MaterialTheme.colorScheme
-    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val motion = LocalMotionEnabled.current
-    val labelSize = 11.sp
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val available = maxWidth
-        val slot = maxOf(44.dp, with(density) { (labelSize.value * 2).sp.toDp() } + 12.dp)
-        val railWidth = slot * tabs.size
-        val height = maxOf(48.dp, with(density) { 14.sp.toDp() } + 32.dp)
-        val scroll = rememberScrollState()
-        if (available < railWidth) LaunchedEffect(selected, available, slot, motion) {
-            val start = with(density) { (slot * selected.ordinal).roundToPx() }
-            val end = with(density) { (slot * (selected.ordinal + 1) - available).roundToPx() }
-            val destination = scroll.value.coerceIn(end.coerceAtMost(start).coerceAtLeast(0), start)
-            if (motion) scroll.animateScrollTo(destination, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
-            else scroll.scrollTo(destination)
-        }
-        val rail = if (available < railWidth) Modifier.fillMaxWidth().horizontalScroll(scroll).width(railWidth)
-            else Modifier.width(railWidth)
-        val foreground = colors.onSurface
-        MotionTabs(
-            selected.ordinal, tabs.map(NovelTab::label), { onTab(tabs[it]) }, modifier = rail,
-            foreground = foreground, muted = if (highContrast) foreground else colors.onSurfaceVariant,
-            treatment = MotionTabTreatment.Soft, indicatorHeight = height - 6.dp,
-            indicator = foreground.copy(alpha = if (highContrast) .25f else .12f),
-            controlHeight = height, fontSize = labelSize,
-            itemContent = { index, active, ink ->
-                val tab = tabs[index]
-                val icon = when (tab) {
-                    NovelTab.DISCOVER -> Icons.Outlined.Explore
-                    NovelTab.LATEST -> Icons.Outlined.NewReleases
-                    NovelTab.POPULAR -> Icons.Outlined.Leaderboard
-                    NovelTab.SHELF -> Icons.Outlined.CollectionsBookmark
-                    NovelTab.HISTORY -> Icons.Outlined.History
-                    NovelTab.DOWNLOADS -> Icons.Outlined.Download
-                }
-                Column(Modifier.fillMaxWidth().height(height).padding(top = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.height(24.dp), contentAlignment = Alignment.Center) {
-                        Icon(icon, tab.label, Modifier.size(if (active) 20.dp else 17.dp), tint = ink)
-                    }
-                    if (active) Text(tab.label, Modifier.clearAndSetSemantics {},
-                        color = ink, fontSize = labelSize, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            },
-        )
-    }
+    DestinationTabs(NovelDestinations, selected.ordinal, { onTab(NovelTab.entries[it]) }, Modifier.fillMaxWidth())
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -377,10 +335,12 @@ internal fun NovelBrowsePane(
     searchRequest: Int = 0,
     resultQuery: String = query,
     onSceneVisibility: (NovelSceneVisibility) -> Unit = {},
+    onSearchRequestHandled: (Int) -> Unit = {},
+    onBrowseBackChange: ((() -> Unit)?) -> Unit = {},
+    active: Boolean = true,
 ) {
     val backdrop = rememberHazeState()
     var editing by rememberSaveable { mutableStateOf(false) }
-    var consumedSearchRequest by rememberSaveable { mutableStateOf(0) }
     var sourcesOpen by remember { mutableStateOf(false) }
     var searchPresent by remember { mutableStateOf(editing) }
     var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
@@ -405,9 +365,9 @@ internal fun NovelBrowsePane(
     var catalogueOpen by rememberSaveable { mutableStateOf(false) }
     val layout = if (tab == NovelTab.LATEST) updatesLayout else discoveryLayout
     LaunchedEffect(searchRequest) {
-        if (searchRequest > 0 && searchRequest != consumedSearchRequest) {
-            consumedSearchRequest = searchRequest
+        if (searchRequest > 0) {
             editing = true
+            onSearchRequestHandled(searchRequest)
         }
     }
     LaunchedEffect(Unit) { savedFeaturedFocus = null }
@@ -450,7 +410,24 @@ internal fun NovelBrowsePane(
         val coverGallery = canShowCovers && !catalogueOpen
         val drawUnderHeader = coverGallery && state.groups.isNotEmpty()
         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        BackHandler(inlineSearch && editing && !imeVisible && !sourcesOpen) { finishEditing() }
+        val catalogueBack = canShowCovers && catalogueOpen
+        val localBack = active && (sourcesOpen || editing || searchActive || catalogueBack)
+        val latestBack by rememberUpdatedState<() -> Unit> {
+            when {
+                sourcesOpen -> sourcesOpen = false
+                editing -> finishEditing()
+                searchActive -> onQuery("")
+                catalogueBack -> catalogueOpen = false
+                else -> Unit
+            }
+        }
+        val reportBack by rememberUpdatedState(onBrowseBackChange)
+        DisposableEffect(localBack) {
+            if (localBack) reportBack { latestBack() }
+            onDispose { if (localBack) reportBack(null) }
+        }
+        BackHandler(active && !sourcesOpen && !imeVisible &&
+            (inlineSearch && editing || !editing && (searchActive || catalogueBack))) { latestBack() }
         PublishNovelSceneVisibility(
             hasBackdrop = horizontalWorkspace,
             unobstructed = !editing && !sourcesOpen && (if (inlineSearch) !imeVisible else !searchPresent),
@@ -550,7 +527,7 @@ internal fun NovelBrowsePane(
                 }
             }
             if (!inlineSearch) ExpandingSearchBar(
-                expanded = editing, query = query, active = !sourcesOpen,
+                expanded = editing, query = query, active = active && !sourcesOpen,
                 backdrop = backdrop, onExpandedChange = { editing = it }, onPresenceChange = { searchPresent = it },
                 onForegroundState = { searchForeground = it }, onQuery = onQuery, onSearch = { editing = false },
                 modifier = Modifier.fillMaxSize().windowInsetsPadding(safe).padding(top = 2.dp),

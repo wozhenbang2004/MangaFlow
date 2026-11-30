@@ -43,7 +43,6 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -246,6 +245,20 @@ private class KayoHomeFocusMemory {
 }
 private val LocalKayoHomeFocusMemory = compositionLocalOf<KayoHomeFocusMemory?> { null }
 
+@Composable
+internal fun rememberHomeModuleLauncher(onOpenModule: (KayoHomeModule) -> Unit): (KayoHomeModule) -> Unit {
+    val focus = LocalKayoHomeFocusMemory.current
+    val open by rememberUpdatedState(onOpenModule)
+    val feedback = rememberFeelFeedback()
+    return remember(focus, feedback) {
+        { module ->
+            focus?.record?.invoke("module:${module.name}")
+            feedback.perform(FeelEvent.Confirm)
+            open(module)
+        }
+    }
+}
+
 /** Associates existing clickable controls with one semantic identity; it adds no focus target. */
 @Composable
 internal fun kayoHomeFocusTarget(id: String, enabled: Boolean, onActivate: () -> Unit,
@@ -313,7 +326,7 @@ internal fun KayoHomeScreen(
     mangaRepository: MangaRepository,
     artworkRequest: @Composable (KayoHomeItem) -> ImageRequest? = { null },
     loading: Boolean = false,
-    moduleBar: @Composable (KayoHomeModuleLayout, KayoHomeModule?) -> Unit,
+    moduleBar: @Composable (KayoHomeModuleLayout) -> Unit,
     navigation: (@Composable () -> Unit)? = null,
     active: Boolean = true,
     returnRequest: Int = 0,
@@ -361,9 +374,10 @@ internal fun KayoHomeScreen(
         .firstOrNull { it.index == pager.settledPage }?.key as? String
     fun canOpenWork(key: String): Boolean =
         homeActive && pendingButtonKey == null && !pager.isScrollInProgress && settledKey() == key
-    fun openWork(key: String) {
+    fun openWork(key: String, source: String = "work:$key") {
         if (!canOpenWork(key)) return
         val item = currentEntries.firstOrNull { it.key == key } ?: return
+        savedFocus = source
         feedback.perform(FeelEvent.Confirm)
         latestOpen(item)
     }
@@ -471,12 +485,14 @@ internal fun KayoHomeScreen(
                     focusMemory.confirmedCover = null
                 }
             }
-            if (openAfterArrival) openWork(id)
+            if (openAfterArrival) openWork(id, "cover:$id")
         }
     }
     fun confirmCover(id: String) {
-        if (!homeActive || focusMemory.focusedId != "cover:$id") return
-        if (pendingButtonKey == id) focusMemory.confirmedCover = "cover:$id" else openWork(id)
+        if (!homeActive) return
+        if (pendingButtonKey == id) {
+            if (focusMemory.focusedId == "cover:$id") focusMemory.confirmedCover = "cover:$id"
+        } else openWork(id, "cover:$id")
     }
     fun focusCover(work: String, from: String): Boolean {
         if (currentKeys.size < 2 || work !in currentKeys) return false
@@ -551,8 +567,11 @@ internal fun KayoHomeScreen(
             (inset.getTop(this) + inset.getBottom(this)).toDp()
         }).coerceAtLeast(1.dp)
         val compactLandscape = landscape && (safeHeight < 440.dp || safeWidth < 760.dp)
-        // In a short window a five-item vertical dock consumes nearly its entire height.
-        val horizontalModules = compactLandscape && entries.isNotEmpty() && safeWidth >= 336.dp
+        val dockSize = rememberKayoHomeDockSize()
+        val railWidthBudget = maxOf(48.dp, safeWidth * .22f)
+        val railFits = dockSize.railWidth <= railWidthBudget &&
+            dockSize.cellHeight * KayoHomeModuleOrder.size + 6.dp <= safeHeight - 8.dp
+        val horizontalModules = compactLandscape && entries.isNotEmpty() && (safeWidth >= 336.dp || !railFits)
         val dockedModules = landscape && entries.isNotEmpty() && !horizontalModules
         val moduleLayout = when {
             entries.isEmpty() -> KayoHomeModuleLayout.LAUNCHER
@@ -606,9 +625,7 @@ internal fun KayoHomeScreen(
                     else -> 0
                 }
                 fun focusModule(): Boolean {
-                    val current = currentEntries.firstOrNull { it.key == stageKey }?.module
-                    return focusMemory.request(savedModuleFocus) ||
-                        current?.let { focusMemory.request("module:${it.name}") } == true || focusMemory.request(HomeDefaultFocus)
+                    return focusMemory.request(savedModuleFocus) || focusMemory.request(HomeDefaultFocus)
                 }
                 fun focusPreview() = stageKey?.let { focusCover(it, from) || focusAction(it, from) } == true
                 fun focusPrimary() = stageKey?.let { focusAction(it, from) } == true
@@ -667,7 +684,14 @@ internal fun KayoHomeScreen(
             safeWidth >= 600.dp -> 26.dp
             else -> 16.dp
         }
-        val dockWidth = if (compactLandscape) 48.dp else 52.dp
+        val dockWidth = minOf(dockSize.railWidth, railWidthBudget)
+        val showClock = landscape && safeWidth >= 520.dp && density.fontScale <= 1.6f
+        val headerGap = if (compactLandscape) 8.dp else 12.dp
+        val utilitiesWidth = (if (showClock) 24.dp + 40.dp * density.fontScale else 0.dp) +
+            (if (navigation != null) 48.dp else 0.dp)
+        val stripLimit = safeWidth - gutter * 2 - utilitiesWidth - (if (utilitiesWidth > 0.dp) headerGap else 0.dp) -
+            (if (stripInHeader) 100.dp + headerGap else 0.dp)
+        val moduleWidth = minOf(dockSize.stripWidth, stripLimit.coerceAtLeast(48.dp))
         val contentStart = if (dockedModules) gutter + dockWidth + (safeWidth * .024f).coerceIn(12.dp, 38.dp) else gutter
         val cardHeight = when {
             compactLandscape -> (safeHeight * .14f).coerceIn(38.dp, 54.dp)
@@ -677,7 +701,8 @@ internal fun KayoHomeScreen(
         val shelfInset = if (compactLandscape) 3.dp else 7.dp
         val topGap = if (landscape) (safeHeight * .035f).coerceIn(2.dp, 28.dp) else 0.dp
         val shelfHeight = maxOf(48.dp, cardHeight) + shelfInset * 2
-        val headerHeight = topGap + if (stripInHeader) shelfHeight else 48.dp
+        val headerControlsHeight = if (horizontalModules) dockSize.cellHeight else 48.dp
+        val headerHeight = topGap + if (stripInHeader) maxOf(shelfHeight, headerControlsHeight) else headerControlsHeight
         val contentWidth = (safeWidth - contentStart - gutter).coerceAtLeast(1.dp)
         // The filmstrip shares the leading edge with the primary action, leaving the illustrated side clear.
         val stripWidth = (contentWidth * (1f - HomeJacketShare) - gutter * .35f)
@@ -687,7 +712,8 @@ internal fun KayoHomeScreen(
         val footerHeight = if (stripBelow && entries.size > 1) stripBottom + shelfHeight + lowerGap else 0.dp
         val selectedKey = settledKey()?.takeIf { it in keys } ?: keys.getOrNull(pager.settledPage)
         val previewKey = pendingButtonKey?.takeIf { it in keys } ?: keys.getOrNull(pager.currentPage) ?: selectedKey
-        val selectedModule = entries.firstOrNull { it.key == previewKey }?.module
+        val headerClearsCover = horizontalModules && !stripInHeader &&
+            moduleWidth + headerGap + utilitiesWidth <= contentWidth * (1f - HomeJacketShare)
         val sceneGlass = rememberHazeState()
         val solid = access.increaseContrast || access.reduceTransparency
         CompositionLocalProvider(LocalContentColor provides HomeTitle, LocalKayoHomeFocusMemory provides focusMemory,
@@ -703,7 +729,7 @@ internal fun KayoHomeScreen(
                     ) { index ->
                         val item = pages.itemAt(index, entries) ?: return@HorizontalPager
                         KayoHomeWork(item, mangaRepository, artworkRequest, landscape, compactLandscape,
-                            contentStart, gutter, safeWidth, safeHeight, headerHeight, footerHeight, horizontalModules && !stripInHeader, sceneGlass,
+                            contentStart, gutter, safeWidth, safeHeight, headerHeight, footerHeight, headerClearsCover, sceneGlass,
                             drawGlassSource = active && pager.currentPage == index, active = canOpenWork(item.key),
                             pageOffset = { (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f) },
                             onOpen = { openWork(item.key) })
@@ -721,30 +747,34 @@ internal fun KayoHomeScreen(
                 stage(Modifier.fillMaxSize())
                 Box(Modifier.matchParentSize().windowInsetsPadding(inset)) {
                     if (dockedModules) {
-                        KayoHomeModuleDock(sceneGlass, solid, dockWidth,
+                        KayoHomeDockSurface(sceneGlass, solid,
                             Modifier.align(Alignment.CenterStart).padding(start = gutter).width(dockWidth)
                                 .heightIn(max = (safeHeight - 8.dp).coerceAtLeast(1.dp))) {
-                            moduleBar(moduleLayout, selectedModule)
+                            moduleBar(moduleLayout)
                         }
                     }
                     Row(Modifier.align(if (horizontalModules) Alignment.TopStart else Alignment.TopEnd)
                         .then(if (stripInHeader) Modifier.fillMaxWidth() else Modifier)
                         .padding(start = gutter, end = gutter, top = topGap),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 6.dp else 12.dp)) {
+                        horizontalArrangement = Arrangement.spacedBy(headerGap)) {
                         if (horizontalModules) {
-                            val moduleWidth = 48.dp * KayoHomeModuleOrder.size + 6.dp
-                            KayoHomeModuleDock(sceneGlass, solid, 48.dp, Modifier.width(moduleWidth)) {
-                                moduleBar(moduleLayout, selectedModule)
+                            KayoHomeDockSurface(sceneGlass, solid, Modifier.width(moduleWidth)) {
+                                moduleBar(moduleLayout)
                             }
                         }
                         if (stripInHeader) {
                             BoxWithConstraints(Modifier.weight(1f)) { covers(maxWidth) }
                         }
-                        if (safeWidth >= 520.dp && density.fontScale <= 1.6f) KayoHomeClock(active && windowFocused)
-                        if (navigation != null) {
-                            if (useQuietLandscapeHeader()) QuietNavigationSlot(overArtwork = true, content = navigation)
-                            else navigation()
+                        if (showClock || navigation != null) {
+                            KayoHomeDockSurface(sceneGlass, solid || entries.isEmpty(), Modifier) {
+                                Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (showClock) KayoHomeClock(active && windowFocused)
+                                    if (navigation != null) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                        navigation()
+                                    }
+                                }
+                            }
                         }
                     }
                     if (entries.size > 1 && !stripInHeader) {
@@ -755,7 +785,7 @@ internal fun KayoHomeScreen(
             } else {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(inset)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { if (entries.isNotEmpty()) moduleBar(moduleLayout, selectedModule) }
+                        Box(Modifier.weight(1f)) { if (entries.isNotEmpty()) moduleBar(moduleLayout) }
                         navigation?.invoke()
                     }
                     covers(safeWidth)
@@ -767,14 +797,15 @@ internal fun KayoHomeScreen(
 }
 
 @Composable
-private fun KayoHomeModuleDock(backdrop: HazeState, solid: Boolean, diameter: Dp, modifier: Modifier,
+private fun KayoHomeDockSurface(backdrop: HazeState, solid: Boolean, modifier: Modifier,
     content: @Composable () -> Unit) {
     Box(modifier) {
-        if (solid) Box(Modifier.matchParentSize().background(HomePaper, CircleShape))
-        else LiquidGlassSurface(backdrop, Modifier.matchParentSize(), cornerRadius = diameter / 2,
+        val radius = 20.dp
+        if (solid) Box(Modifier.matchParentSize().background(HomePaper, RoundedCornerShape(radius)))
+        else LiquidGlassSurface(backdrop, Modifier.matchParentSize(), cornerRadius = radius,
             role = GlassSurfaceRole.ARTWORK, surfaceColor = HomePaper, contentColor = HomeNight,
             elevation = 0.dp, preferSource = true) {}
-        KayoHomeFeedbackInk(HomeNight, content)
+        CompositionLocalProvider(LocalContentColor provides HomeNight) { KayoHomeFeedbackInk(HomeNight, content) }
     }
 }
 
@@ -901,11 +932,13 @@ private fun KayoHomeCoverRail(
                 Modifier.size(width = maxOf(48.dp, cardWidth), height = maxOf(48.dp, cardHeight))
                     .then(kayoHomeFocusTarget("cover:${item.key}", active, onActivate = { onActivate(item.key) },
                         onKeyboardFocus = { onSelect(item.key) }, interaction = interaction))
-                    .selectable(selected = selected, enabled = active, role = Role.Tab,
-                        interactionSource = interaction, indication = null, onClick = { onSelect(item.key) })
+                    .selectable(selected = selected, enabled = active, role = Role.Button,
+                        interactionSource = interaction, indication = null, onClick = {
+                            if (selected && previewed) onActivate(item.key) else onSelect(item.key)
+                        })
                     .semantics {
-                        contentDescription = item.title
-                        if (pending) stateDescription = "切换中"
+                        contentDescription = if (selected && previewed) "${item.title}，${item.actionLabel}" else "预览${item.title}"
+                        if (pending) stateDescription = "正在切换预览"
                     }.motionPress(interaction, enabled = active, pressedScale = .96f, showKeyboardFocus = false),
                 contentAlignment = Alignment.Center,
             ) {
@@ -970,16 +1003,13 @@ private fun KayoHomeClock(running: Boolean) {
             delay(60_000L - now % 60_000L)
         }
     }
-    val solid = LocalPlatformAccessibilityPreferences.current.increaseContrast ||
-        LocalPlatformAccessibilityPreferences.current.reduceTransparency
-    Text(time, Modifier.background(HomePaper.copy(alpha = if (solid) 1f else .90f), CircleShape)
-        .padding(horizontal = 10.dp, vertical = 3.dp), color = HomeNight, maxLines = 1,
+    Text(time, Modifier.padding(horizontal = 10.dp), color = HomeNight, maxLines = 1,
         style = MaterialTheme.typography.labelMedium)
 }
 
 @Composable
 private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boolean, headerHeight: Dp, gutter: Dp,
-    moduleBar: @Composable (KayoHomeModuleLayout, KayoHomeModule?) -> Unit) {
+    moduleBar: @Composable (KayoHomeModuleLayout) -> Unit) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val scheme = MaterialTheme.colorScheme
     val sky = lerp(HomePaper, scheme.primary, .16f)
@@ -1022,7 +1052,7 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
                     if (showBusy) MotionBusyIndicator(Modifier.size(15.dp).semantics { contentDescription = "正在读取最近作品" },
                         color = HomeNight, strokeWidth = 1.5.dp)
                 }
-                KayoHomeFeedbackInk(HomeNight) { moduleBar(KayoHomeModuleLayout.LAUNCHER, null) }
+                KayoHomeFeedbackInk(HomeNight) { moduleBar(KayoHomeModuleLayout.LAUNCHER) }
             }
         }
     }
@@ -1238,7 +1268,7 @@ private fun KayoHomeCaption(item: KayoHomeItem, modifier: Modifier, room: Dp, wi
     val localTime = remember(item.updatedAt) { item.updatedAt.takeIf { it > 0L }?.let(::kayoHomeActivityTime) }
     val detail = item.detail?.takeIf { localTime != null && it.isNotBlank() }
     val context = when {
-        !centered && !showDetail && detail != null -> detail
+        !centered && !showDetail && detail != null -> "${item.module.title}  ·  $detail"
         localTime != null -> "${item.module.title}  ·  $localTime"
         else -> item.detail ?: item.module.title
     }

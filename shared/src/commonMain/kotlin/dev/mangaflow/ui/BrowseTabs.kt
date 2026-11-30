@@ -1,35 +1,19 @@
 package dev.mangaflow.ui
 
-import dev.mangaflow.ui.platform.*
-
-import dev.mangaflow.platform.*
-
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.TextUnit
@@ -42,51 +26,23 @@ import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 
 private val BrowseTabSize = 14.sp
-internal val DiscoveryModeHitWidth = 44.dp
-private val DiscoveryModeCaptionSize = 10.sp
-
-@Composable
-internal fun discoveryModeRailHeight(): Dp = with(LocalDensity.current) {
-    maxOf(44.dp, 29.dp + DiscoveryModeCaptionSize.toDp() * 1.3f)
+private val DiscoveryDestinationIcons = DiscoveryMode.entries.map { mode ->
+    when (mode) {
+        DiscoveryMode.RECOMMENDED -> Icons.Outlined.Explore
+        DiscoveryMode.RANKING -> Icons.Outlined.Leaderboard
+        DiscoveryMode.LATEST -> Icons.Outlined.NewReleases
+    }
 }
 
-/** Destination glyphs share one fixed rail while the active pane owns the viewport. */
 @Composable
 internal fun DiscoveryModeRail(selected: DiscoveryMode, labels: List<String>, overArtwork: Boolean,
     modifier: Modifier, onSelect: (DiscoveryMode) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface
-    val secondary = when {
-        highContrast -> foreground
-        overArtwork -> DiscoverySceneMuted
-        else -> colors.onSurfaceVariant
-    }
-    val modes = DiscoveryMode.entries
-    val railHeight = discoveryModeRailHeight()
-    MotionTabs(selected.ordinal, labels, onSelect = { onSelect(modes[it]) }, modifier = modifier,
-        foreground = foreground, muted = secondary, indicator = Color.Transparent,
-        controlHeight = railHeight, treatment = MotionTabTreatment.Underline,
-        fontSize = DiscoveryModeCaptionSize, tooltips = labels,
-        itemContent = { index, active, ink ->
-            val icon = when (modes[index]) {
-                DiscoveryMode.RECOMMENDED -> Icons.Outlined.Explore
-                DiscoveryMode.RANKING -> Icons.Outlined.Leaderboard
-                DiscoveryMode.LATEST -> Icons.Outlined.NewReleases
-            }
-            Column(Modifier.height(railHeight), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.height(28.dp), contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(26.dp).background(
-                        if (active) foreground.copy(alpha = if (highContrast) .24f else .12f) else Color.Transparent,
-                        CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(icon, labels[index], Modifier.size(18.dp), tint = ink)
-                    }
-                }
-                if (active) Text(labels[index], Modifier.clearAndSetSemantics { }, color = foreground,
-                    fontSize = DiscoveryModeCaptionSize, lineHeight = 13.sp, fontWeight = FontWeight.Medium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        })
+    val choices = remember(labels) { labels.zip(DiscoveryDestinationIcons, ::GlassTabChoice) }
+    DestinationTabs(choices, selected.ordinal, { onSelect(DiscoveryMode.entries[it]) }, modifier,
+        foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface,
+        muted = if (overArtwork) DiscoverySceneMuted else colors.onSurfaceVariant,
+        solidGround = if (overArtwork) DiscoverySceneBase else colors.surface)
 }
 
 @Composable
@@ -109,13 +65,12 @@ internal fun rememberBrowseTabInk(labels: List<String>, fontSize: TextUnit = Bro
 
 /** Keep the compact toolbar geometry while sharing interruptible, draw-time tab motion. */
 @Composable
-internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState, modifier: Modifier = Modifier,
-    fontSize: TextUnit = BrowseTabSize, indicatorHeight: Dp? = null,
+internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState? = null, modifier: Modifier = Modifier,
+    fontSize: TextUnit = BrowseTabSize,
     overArtwork: Boolean = false, quiet: Boolean = false, onSelect: (Int) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val foreground = if (overArtwork) DiscoverySceneInk else colors.onSurface
-    val understated = overArtwork || quiet
     MotionTabs(
         selected = selected,
         labels = labels,
@@ -123,17 +78,16 @@ internal fun BrowseTabs(selected: Int, labels: List<String>, backdrop: HazeState
         modifier = modifier,
         foreground = foreground,
         muted = when {
-            highContrast && quiet -> foreground
-            overArtwork -> DiscoverySceneMuted.copy(alpha = if (quiet) .94f else .80f)
+            highContrast -> foreground
+            overArtwork -> DiscoverySceneMuted
             else -> colors.onSurfaceVariant
         },
-        indicator = if (understated) foreground.copy(alpha = if (quiet && !highContrast) .68f else .88f)
-            else colors.onSurface.copy(alpha = .10f),
+        indicator = if (highContrast) foreground else foreground.copy(alpha = if (quiet) .76f else .92f),
         controlHeight = 44.dp,
-        treatment = if (understated) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
-        selectionBackdrop = if (understated) null else backdrop,
+        treatment = MotionTabTreatment.Underline,
+        selectionBackdrop = if (quiet || overArtwork) null else backdrop,
         fontSize = fontSize,
-        indicatorHeight = if (quiet) 1.5.dp else if (overArtwork) 2.dp else indicatorHeight,
+        indicatorHeight = if (quiet && !highContrast) 1.5.dp else 2.dp,
         selectedFontWeight = FontWeight.SemiBold,
         unselectedFontWeight = FontWeight.Normal,
     )

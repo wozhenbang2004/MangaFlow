@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
@@ -48,6 +49,8 @@ internal fun GlassTabRail(
     selectionVisible: Boolean,
     color: Color,
     opacity: State<Float>,
+    underlineWidths: List<Float>?,
+    underlineHeight: Dp,
     pressedIndex: Int?,
     onDetent: () -> Unit,
     onSelect: (Int) -> Unit,
@@ -59,7 +62,7 @@ internal fun GlassTabRail(
     }
     val motion = LocalMotionEnabled.current
     val access = LocalGlassAccessibilitySettings.current
-    val useLens = motion && !access.reduceTransparency && !access.increaseContrast &&
+    val useLens = underlineWidths == null && motion && !access.reduceTransparency && !access.increaseContrast &&
         !LocalTouchExplorationEnabled.current
     val index = rememberUpdatedState(selected)
     val front = remember(labels) { Animatable(selected.toFloat()) }
@@ -151,17 +154,29 @@ internal fun GlassTabRail(
     Box(modifier.then(gesture)) {
         Box(Modifier.matchParentSize().layout { measurable, bounds ->
             val slot = bounds.maxWidth.toFloat() / labels.size
-            val rest = (slot - 2 * GlassTabHorizontalInset.toPx()).coerceAtLeast(0f)
             val stretch = abs(travel.value)
-            val width = (rest + slot * .53f * stretch + 3.dp.toPx() * pressure.value)
-                .roundToInt().coerceIn(0, bounds.maxWidth)
-            val height = ((bounds.maxHeight - 2 * GlassTabVerticalInset.toPx()) * (1f - .16f * stretch) - 2.dp.toPx() * pressure.value)
+            val extent = if (underlineWidths == null) {
+                (slot - 2 * GlassTabHorizontalInset.toPx()) + slot * .53f * stretch + 3.dp.toPx() * pressure.value
+            } else {
+                val position = leading.value.coerceIn(0f, labels.lastIndex.toFloat())
+                val first = position.toInt()
+                val a = underlineWidths[first]
+                val b = underlineWidths[(first + 1).coerceAtMost(labels.lastIndex)]
+                val rest = (a + (b - a) * (position - first) + 4.dp.toPx())
+                    .coerceAtMost((slot - 6.dp.toPx()).coerceAtLeast(1f))
+                rest * (1f + .35f * stretch)
+            }
+            val width = extent.roundToInt().coerceIn(0, bounds.maxWidth)
+            val height = (if (underlineWidths != null) underlineHeight.toPx()
+                else (bounds.maxHeight - 2 * GlassTabVerticalInset.toPx()) * (1f - .16f * stretch) - 2.dp.toPx() * pressure.value)
                 .roundToInt().coerceIn(0, bounds.maxHeight)
             val thumb = measurable.measure(Constraints.fixed(width, height))
             layout(bounds.maxWidth, bounds.maxHeight) {
                 val center = leading.value + .5f - .24f * travel.value
                 val x = (slot * center - width / 2f).roundToInt().coerceIn(0, bounds.maxWidth - width)
-                thumb.placeRelative(x, (bounds.maxHeight - height) / 2)
+                val y = if (underlineWidths == null) (bounds.maxHeight - height) / 2
+                    else (bounds.maxHeight - height - 5.dp.roundToPx()).coerceAtLeast(0)
+                thumb.placeRelative(x, y)
             }
         }.drawBehind {
             drawRoundRect(color, cornerRadius = CornerRadius(size.height / 2f),

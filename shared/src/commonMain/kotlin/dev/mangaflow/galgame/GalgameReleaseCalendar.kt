@@ -71,7 +71,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
-import dev.mangaflow.ui.useQuietLandscapeHeader
+import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -263,9 +263,9 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
             fun Tabs(modifier: Modifier) {
                 val views = GalCalendarView.entries
                 val labels = views.map(GalCalendarView::title)
-                if (useQuietLandscapeHeader()) {
+                if (useLandscapeDestinationTabs()) {
                     GalgameIconRail(view.ordinal, labels, views.map(GalCalendarView::icon), { view = views[it] },
-                        modifier = modifier, slot = 44.dp)
+                        modifier = modifier)
                 } else {
                     MotionTabs(view.ordinal, labels, { view = views[it] }, modifier = modifier, compact = !inlineTabs,
                         treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,

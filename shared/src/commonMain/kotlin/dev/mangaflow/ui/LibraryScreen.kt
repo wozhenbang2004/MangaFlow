@@ -136,6 +136,7 @@ import dev.mangaflow.account.AdultShelfSyncState
 import dev.mangaflow.account.CopyShelfMetadata
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.Manga
+import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.sources.BodySourceInfo
 import dev.mangaflow.storage.ReadingProgress
@@ -278,7 +279,7 @@ fun LibraryScreen(
         storedCollections.filter { sourceIncluded(it.manga.sourceId) }
     }
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
-    var managedId by remember { mutableStateOf<String?>(null) }
+    var managedBook by remember { mutableStateOf<Pair<String, String>?>(null) }
     var chapterHistoryManga by remember { mutableStateOf<Manga?>(null) }
     var draggedFavorite by remember { mutableStateOf<Manga?>(null) }
     var dragPoint by remember { mutableStateOf(Offset.Unspecified) }
@@ -414,7 +415,7 @@ fun LibraryScreen(
     }
     LaunchedEffect(active, showHistory, shelfScope) {
         if (!active) { libraryActionsOpen = false; pendingLibraryTool = null }
-        managedId = null
+        managedBook = null
         draggedFavorite = null
         dragPoint = Offset.Unspecified
         trashBounds = null
@@ -472,8 +473,16 @@ fun LibraryScreen(
     } else null
     val splitHistory = !coverHistory && visibleHistory.isNotEmpty() && (phoneHistory ||
         desktop && maxWidth >= 720.dp * historyFontScale && maxHeight - headerPadding > 300.dp)
+    managedBook?.let { owner ->
+        LaunchedEffect(owner, showHistory, splitHistory, coverHistory, visibleHistory, visibleFavorites) {
+            val hasAnchor = if (showHistory) !splitHistory && !coverHistory && visibleHistory.any {
+                it.manga.sourceId == owner.first && it.manga.id == owner.second
+            } else visibleFavorites.any { it.sourceId == owner.first && it.id == owner.second }
+            if (!hasAnchor && managedBook == owner) managedBook = null
+        }
+    }
     val collectionActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
-        chapterHistoryManga == null && managedId == null && opening?.loading != true
+        chapterHistoryManga == null && managedBook == null && opening?.loading != true
     val warmCovers = collectionActive && ordinaryCovers && draggedFavorite == null
     Box(Modifier.fillMaxSize().mangaHazeSource(backdrop)
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)) {
@@ -533,12 +542,13 @@ fun LibraryScreen(
                                     modifier = Modifier.padding(top = 10.dp, bottom = 2.dp).semantics { heading() })
                             }
                             items(books, key = { "history-${it.manga.id}" }, contentType = { "reading-history" }) { progress ->
+                                val bookKey = progress.manga.sourceId to progress.manga.id
                                 val historyActions = listOf(
                                     DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(progress) },
                                     DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(progress.manga) },
                                     DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { chapterHistoryManga = progress.manga },
                                     DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { removeHistoryWithUndo(progress.manga.id) })
-                                DesktopContextMenuArea(historyActions) {
+                                DesktopContextMenuArea(historyActions, backdrop) {
                                 Box {
                                 SwipeToRemove(enabled = !desktop, onRemove = { removeHistoryWithUndo(progress.manga.id) }, label = "删除阅读记录",
                                     modifier = Modifier.animateItem(
@@ -547,16 +557,15 @@ fun LibraryScreen(
                                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {
                                     Box(Modifier.padding(end = if (desktop) 40.dp else 0.dp)) {
                                     ContinueRow(progress, repository, onContinue,
-                                        onManage = { onCancelOpen(); managedId = progress.manga.id },
-                                        onHistory = { onCancelOpen(); managedId = null; chapterHistoryManga = progress.manga },
+                                        onManage = { onCancelOpen(); managedBook = bookKey },
+                                        onHistory = { onCancelOpen(); managedBook = null; chapterHistoryManga = progress.manga },
                                         namedHistory = adultProfile)
                                     }
-                                    RecordActionsMenu(managedId == progress.manga.id,
-                                        onDismiss = { managedId = null },
-                                        onDetails = { onDetails(progress.manga) })
+                                    AnchoredActionMenu(active && showHistory && managedBook == bookKey, historyActions,
+                                        onDismiss = { managedBook = null }, backdrop = backdrop)
                                 }
                                 if (desktop) Box(Modifier.align(Alignment.CenterEnd)) {
-                                    DesktopMoreButton(historyActions, "阅读记录操作")
+                                    DesktopMoreButton(historyActions, "阅读记录操作", backdrop = backdrop)
                                 }
                                 }
                                 }
@@ -762,7 +771,8 @@ fun LibraryScreen(
                                 var bookMenuOpen by remember(manga.id) { mutableStateOf(false) }
                                 val desktopTools = desktop && (hovered || cardFocused || bookMenuOpen)
                                 val coverKey = remember(manga.id, coverPlacement) { MangaCoverKey(manga.id, coverPlacement) }
-                                val shareArtwork = managedId == manga.id || desktopTools || coverRoute?.selected == coverKey
+                                val bookKey = manga.sourceId to manga.id
+                                val shareArtwork = managedBook == bookKey || desktopTools || coverRoute?.selected == coverKey
                                 val openBookDetails = {
                                     onCancelOpen()
                                     coverRoute?.select?.invoke(coverKey)
@@ -777,9 +787,10 @@ fun LibraryScreen(
                                         !local && addBook != null -> DesktopMenuAction("加入本机收藏", icon = Icons.Outlined.BookmarkAdd) { addBook(manga) }
                                         else -> null
                                     },
-                                    if (remote) DesktopMenuAction("移出站点收藏", icon = Icons.Outlined.BookmarkRemove, destructive = true) { removeSiteBook(manga) } else null,
+                                    if (remote) DesktopMenuAction("移出站点收藏", icon = Icons.Outlined.BookmarkRemove,
+                                        enabled = siteVisible && siteShelf?.busy == false, destructive = true) { removeSiteBook(manga) } else null,
                                 ).filterNotNull()
-                                DesktopContextMenuArea(bookActions) {
+                                DesktopContextMenuArea(bookActions, backdrop) {
                                 Column(Modifier.fillMaxWidth().then(if (desktop) Modifier
                                     .hoverable(interaction).onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
                                     else Modifier).animateItem(
@@ -798,7 +809,7 @@ fun LibraryScreen(
                                             deleteArmed = dragged && trashArmed,
                                             onDragStart = { point ->
                                                 onCancelOpen()
-                                                managedId = null
+                                                managedBook = null
                                                 if (allowLocalRemoval) { draggedFavorite = manga; dragPoint = point }
                                             },
                                             onDragMove = { if (ownsFavoriteDrag(manga)) dragPoint = it },
@@ -836,6 +847,14 @@ fun LibraryScreen(
                                             ShelfLocalAddition(local, active, desktopTools) { addBook(manga) }
                                         }
                                     }
+                                    if (phoneLandscape) Box(Modifier.align(Alignment.BottomStart)) {
+                                        ArtworkMoreButton("书架作品操作", managedBook == bookKey, active && !dragged, onClick = {
+                                            onCancelOpen()
+                                            managedBook = bookKey
+                                        })
+                                        AnchoredActionMenu(active && !showHistory && managedBook == bookKey, bookActions,
+                                            onDismiss = { managedBook = null }, backdrop = backdrop, alignToStart = true)
+                                    }
                                     if (desktopTools) Row(Modifier.align(Alignment.TopEnd).padding(4.dp),
                                         verticalAlignment = Alignment.CenterVertically) {
                                         Surface(shape = RoundedCornerShape(10.dp),
@@ -845,7 +864,7 @@ fun LibraryScreen(
                                                     modifier = Modifier.size(32.dp)) {
                                                     Icon(Icons.AutoMirrored.Outlined.MenuBook, "详情与目录", Modifier.size(17.dp))
                                                 }
-                                                DesktopMoreButton(bookActions, "书架作品操作", onExpandedChange = { bookMenuOpen = it })
+                                                DesktopMoreButton(bookActions, "书架作品操作", backdrop = backdrop, onExpandedChange = { bookMenuOpen = it })
                                             }
                                         }
                                     }
@@ -856,8 +875,8 @@ fun LibraryScreen(
                                             .combinedClickable(interactionSource = interaction, indication = null,
                                                 enabled = active,
                                                 onClickLabel = if (hasContinuation) "继续阅读" else "开始阅读",
-                                                onLongClickLabel = "详情与目录",
-                                                onLongClick = { onCancelOpen(); managedId = manga.id },
+                                                onLongClickLabel = "书架作品操作",
+                                                onLongClick = { onCancelOpen(); managedBook = bookKey },
                                                 onClick = { onOpen(manga) })
                                             .motionPress(interaction, pressedScale = .99f, enabled = active)
                                             .padding(start = 1.dp, end = 1.dp,
@@ -893,13 +912,8 @@ fun LibraryScreen(
                                             if (adultProfile && !remote) MangaBrowseSource(manga,
                                                 Modifier.padding(top = 3.dp))
                                         }
-                                        if (remote) CloudFavoriteActionsMenu(managedId == manga.id,
-                                            onDismiss = { managedId = null }, onDetails = openBookDetails,
-                                            onRemove = { removeSiteBook(manga) },
-                                            removeEnabled = siteVisible && siteShelf?.busy == false, removeLabel = "移出站点收藏")
-                                        else RecordActionsMenu(managedId == manga.id,
-                                            onDismiss = { managedId = null },
-                                            onDetails = openBookDetails)
+                                        if (!phoneLandscape) AnchoredActionMenu(active && !showHistory && managedBook == bookKey, bookActions,
+                                            onDismiss = { managedBook = null }, backdrop = backdrop)
                                     }
                                 }
                                 }
@@ -939,7 +953,7 @@ fun LibraryScreen(
             val destination = shelfOptions.getOrNull(index)?.first ?: UnifiedShelfScope.LOCAL.name
             if (active && (destination != scopeName || showHistory)) {
                 onCancelOpen()
-                managedId = null
+                managedBook = null
                 scopeName = destination
                 showHistory = false
             }

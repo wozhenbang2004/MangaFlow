@@ -668,10 +668,10 @@ fun DetailScreen(
                 if (keyboardInput()) moveFocus = if (returnToComments && commentsAvailable) commentsFocus else chaptersFocus
             }
         }
-        LaunchedEffect(moveFocus, panelOpen, panelPresent, toolbarSections, modalCatalogue, fixedDetail, active) {
-            val target = moveFocus
-            val attached = target === panelFocus || !toolbarSections || !modalCatalogue || !panelPresent
-            if (target != null && attached && fixedDetail && active && (target === panelFocus) == panelOpen) {
+        LaunchedEffect(moveFocus, panelOpen, panelPresent, toolbarSections, fixedDetail, active) {
+            val target = moveFocus ?: return@LaunchedEffect
+            val attached = if (target === panelFocus) panelOpen else !panelPresent
+            if (attached && fixedDetail && active) {
                 withFrameNanos { }
                 if (keyboardInput()) runCatching { target.requestFocus() }
                 if (moveFocus === target) moveFocus = null
@@ -823,10 +823,8 @@ fun DetailScreen(
         // Floating controls sample the final composed scene through the existing Haze source.
         val toolbarWidth = Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxWidth()
         val browseSections: @Composable () -> Unit = {
-            DetailStageSections(chapters.size, commentsAvailable, active && !modalOpen, compactLandscape,
-                toolbarSections, activeSection.takeIf { panelOpen }, chaptersFocus, commentsFocus) { target ->
-                if (panelOpen && activeSection == target) closePanel() else openSection(target)
-            }
+            if (!panelPresent) DetailStageSections(chapters.size, commentsAvailable, active, compactLandscape,
+                toolbarSections, chaptersFocus, commentsFocus, onSelect = openSection)
         }
         Box(Modifier.fillMaxSize().clipToBounds().mangaHazeSource(readingBackdrop)
             .background(if (fixedDetail) sceneBase else informationTone)) {
@@ -1234,23 +1232,21 @@ private fun LandscapeWorkScene(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DetailStageSections(chapters: Int, comments: Boolean, enabled: Boolean, compact: Boolean, iconsOnly: Boolean,
-    selected: Int?, chaptersFocus: FocusRequester, commentsFocus: FocusRequester, onSelect: (Int) -> Unit) {
+    chaptersFocus: FocusRequester, commentsFocus: FocusRequester, onSelect: (Int) -> Unit) {
     val ink = DetailForeground
-    val shape = RoundedCornerShape(50)
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val shape = RoundedCornerShape(10.dp)
     val action: @Composable (Int, String, ImageVector, FocusRequester) -> Unit = { target, name, icon, focus ->
         val interaction = remember { MutableInteractionSource() }
         val focused by interaction.collectIsFocusedAsState()
-        val chosen = selected == target
-        val verb = if (chosen) "收起" else "打开"
+        val showFocus = enabled && motionFocusVisible(focused)
         val label = if (target == 0 && chapters > 0) "$name，$chapters 章" else name
         Box(Modifier.focusRequester(focus).sizeIn(minWidth = 48.dp, minHeight = 48.dp).clickable(interactionSource = interaction,
-            indication = null, enabled = enabled, role = Role.Button, onClickLabel = "$verb$name", onClick = { onSelect(target) })
-            .motionPress(interaction, enabled = enabled, pressedScale = .975f)
-            .semantics(mergeDescendants = true) { stateDescription = if (chosen) "已展开" else "已收起" },
+            indication = null, enabled = enabled, role = Role.Button, onClickLabel = "打开$name", onClick = { onSelect(target) })
+            .motionPress(interaction, enabled = enabled, pressedScale = .975f),
             contentAlignment = if (iconsOnly) Alignment.Center else Alignment.CenterStart) {
-            Row(Modifier.background(ink.copy(alpha = if (chosen) .18f else .07f), shape)
-                .border(if (enabled && motionFocusVisible(focused)) 2.dp else 1.dp,
-                    ink.copy(alpha = if (enabled && motionFocusVisible(focused)) 1f else .35f), shape)
+            Row(Modifier.background(ink.copy(alpha = .07f), shape)
+                .then(if (showFocus || contrast) Modifier.border(if (showFocus) 2.dp else 1.dp, ink, shape) else Modifier)
                 .padding(horizontal = if (iconsOnly) 8.dp else if (compact) 11.dp else 14.dp,
                     vertical = if (iconsOnly) 8.dp else if (compact) 6.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1335,25 +1331,12 @@ private fun ArtworkToolbar(
                         LaunchedEffect(active) { if (!active) toolsOpen = false }
                         ArtworkAction(Icons.Outlined.MoreHoriz, "作品操作", backdrop, 0f, tint, glassTone,
                             onClick = { toolsOpen = !toolsOpen }, enabled = active, compactLandscape = compactLandscape)
-                        CompactGlassPopover(visible = toolsOpen && active, backdrop = backdrop,
-                            onDismiss = { toolsOpen = false }, maximumWidth = 208.dp) {
-                            if (groupWorkInfo) CompactMenuAction(Icons.Outlined.Info, "作品资料") {
-                                toolsOpen = false
-                                onIntroduction()
-                            }
-                            if (coverFailed) CompactMenuAction(Icons.Outlined.Refresh, "重新加载封面") {
-                                toolsOpen = false
-                                onRetryCover()
-                            }
-                            onOpenRatings?.let { open -> CompactMenuAction(Icons.Outlined.StarOutline, "各站评分") {
-                                toolsOpen = false
-                                open()
-                            } }
-                            onOpenTracking?.let { open -> CompactMenuAction(Icons.Outlined.CloudSync, "漫画账号进度") {
-                                toolsOpen = false
-                                open()
-                            } }
-                        }
+                        AnchoredActionMenu(toolsOpen && active, buildList {
+                            if (groupWorkInfo) add(ActionMenuEntry("作品资料", icon = Icons.Outlined.Info, onClick = onIntroduction))
+                            if (coverFailed) add(ActionMenuEntry("重新加载封面", icon = Icons.Outlined.Refresh, onClick = onRetryCover))
+                            onOpenRatings?.let { add(ActionMenuEntry("各站评分", icon = Icons.Outlined.StarOutline, onClick = it)) }
+                            onOpenTracking?.let { add(ActionMenuEntry("漫画账号进度", icon = Icons.Outlined.CloudSync, onClick = it)) }
+                        }, onDismiss = { toolsOpen = false }, backdrop = backdrop)
                     }
                 }
             }
@@ -1880,8 +1863,19 @@ private fun DetailSections(
     val measurer = rememberTextMeasurer()
     val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)
     val headingSize = if (compactLandscape) 14.sp else 15.sp
+    val headingStyle = MaterialTheme.typography.labelLarge.copy(fontSize = headingSize, fontWeight = FontWeight.SemiBold)
+    val labelWidth by remember(measurer, density, labels, headingStyle) { derivedStateOf {
+        with(density) { labels.maxOf { measurer.measure(it, headingStyle, maxLines = 1).size.width }.toDp() }
+    } }
     val countInk = if (compactLandscape) mangaMetricValueStyle(10.sp, 14.sp)
         else mangaMetricValueStyle(12.sp, 16.sp)
+    val counts = listOf(chapterCount.takeIf { it > 0 }?.toString(), commentCount?.takeIf { it.isNotBlank() })
+    val countWidths by remember(counts, measurer, density, countInk) { derivedStateOf {
+        with(density) {
+            counts.map { count -> if (count == null) 0.dp else measurer.measure(count, countInk, maxLines = 1).size.width.toDp() }
+        }
+    } }
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(active)
         .padding(horizontal = if (compactLandscape) 8.dp else 16.dp).padding(bottom = 2.dp)) {
         val availableWidth = maxWidth
@@ -1908,38 +1902,37 @@ private fun DetailSections(
                 else snap(),
             label = "detail-section-actions-width",
         )
-        // Keep targets full size when a split-phone window cannot fit both groups.
-        // Base the decision on the widest actual section, not its animating width.
-        val stack = availableWidth < touchSize * labels.size + chapterActionsWidth + 16.dp
-        val preferredTabsWidth = ((if (commentsAvailable) 164f else 82f) * scale).dp
-        val tabWidth = preferredTabsWidth.coerceAtMost(if (stack) availableWidth
-            else (availableWidth - actionsWidth - 16.dp).coerceAtLeast(0.dp))
+        // Reserve the wider section's tools so neither destination moves when the other one opens.
+        val minimumTabsWidth = maxOf(touchSize, labelWidth + 8.dp) * labels.size
+        val preferredTabsWidth = maxOf(minimumTabsWidth, 82.dp * scale * labels.size)
+        val headerRoom = (availableWidth - if (onClose == null) 0.dp else touchSize).coerceAtLeast(0.dp)
+        val inlineRoom = (headerRoom - chapterActionsWidth - 8.dp).coerceAtLeast(0.dp)
+        val stack = inlineRoom < minimumTabsWidth
+        val tabWidth = minOf(preferredTabsWidth, if (stack) headerRoom else inlineRoom)
         val tabs: @Composable () -> Unit = {
-            if (!commentsAvailable) Row(Modifier.width(tabWidth).height(touchSize),
+            if (!commentsAvailable) Row(Modifier.width(tabWidth).heightIn(min = touchSize),
                 horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
-                    fontSize = headingSize, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                Text("章节", Modifier.semantics { heading() }, color = DetailForeground, style = headingStyle, maxLines = 1)
                 if (chapterCount > 0) Text(chapterCount.toString(), color = DetailSecondary,
                     style = countInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            } else MotionTabs(if (comments) 1 else 0, labels, { index -> if (active) onSelect(index) },
-                modifier = Modifier.width(tabWidth),
-                foreground = DetailForeground, muted = DetailSecondary,
-                track = Color.Transparent, indicator = DetailForeground.copy(alpha = .85f),
-                compact = !compactSource || tabWidth >= 140.dp * scale, controlHeight = touchSize, fontSize = 13.sp,
-                treatment = MotionTabTreatment.Underline,
-                itemContent = { index, chosen, color ->
-                    val count = if (index == 0) chapterCount.takeIf { it > 0 }?.toString() else commentCount
-                    Row(Modifier.semantics(mergeDescendants = true) {
+            } else SectionTabViewport(selected, labels.size, minimumTabsWidth, Modifier.width(tabWidth)) { rail ->
+                MotionTabs(selected, labels, onSelect, Modifier.width(rail), enabled = active, controlHeight = touchSize,
+                    foreground = DetailForeground, muted = if (contrast) DetailForeground else DetailSecondary,
+                    indicator = DetailForeground.copy(alpha = if (contrast) 1f else .85f),
+                    treatment = MotionTabTreatment.Underline, fontSize = headingSize, tooltips = labels) { index, chosen, color ->
+                    val count = counts[index]
+                    Row(Modifier.clearAndSetSemantics {
                         contentDescription = listOfNotNull(labels[index], count).joinToString("，")
                     }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(labels[index], color = color, fontSize = headingSize,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                        Text(labels[index], color = color, style = headingStyle,
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        count?.let { Text(it, Modifier.weight(1f, fill = false),
-                            color = if (compactLandscape) DetailSecondary else color.copy(alpha = .80f), style = countInk,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        if (count != null && rail / labels.size >= labelWidth + countWidths[index] + 8.dp) {
+                            Text(count, color = if (contrast) color else DetailSecondary, style = countInk, maxLines = 1)
+                        }
                     }
-                })
+                }
+            }
         }
         val tools: @Composable () -> Unit = {
             MotionSwap(comments, Modifier.width(actionsWidth).height(touchSize), scaleContent = false) { showingComments ->
@@ -1971,32 +1964,8 @@ private fun DetailSections(
                 }
             }
         }
-        if (landscapeTools) {
-            val sectionName = if (comments) "评论" else "章节"
-            val count = if (comments) commentCount else chapterCount.takeIf { it > 0 }?.toString()
-            val sectionHeading: @Composable (Modifier) -> Unit = { placement ->
-                Row(placement.clearAndSetSemantics {
-                    heading()
-                    contentDescription = listOfNotNull(sectionName, count).joinToString("，")
-                }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(sectionName, color = DetailForeground, fontSize = headingSize, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (count != null) Text(count, Modifier.weight(1f, fill = false), style = countInk,
-                        color = DetailSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            val switchSection: @Composable () -> Unit = {
-                if (commentsAvailable) {
-                    val destination = if (comments) "查看章节" else "查看评论"
-                    val icon = if (comments) Icons.AutoMirrored.Outlined.MenuBook else Icons.Outlined.Forum
-                    MotionIconButton(onClick = { onSelect(if (comments) 0 else 1) }, enabled = active,
-                        modifier = Modifier.size(touchSize).semantics { stateDescription = "当前显示$sectionName" },
-                        tooltip = destination) {
-                        Icon(icon, destination, Modifier.size(16.dp), tint = DetailSecondary)
-                    }
-                }
-            }
-            val close: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
                 if (onClose != null) {
                     val label = if (comments) "收起评论" else "收起目录"
                     MotionIconButton(onClick = onClose, enabled = active, tooltip = label,
@@ -2004,38 +1973,13 @@ private fun DetailSections(
                         Icon(Icons.Outlined.Close, label, Modifier.size(19.dp), tint = DetailForeground)
                     }
                 }
-            }
-            val switchWidth = if (commentsAvailable) touchSize else 0.dp
-            val headingRoom = availableWidth - chapterActionsWidth - switchWidth - if (onClose == null) 0.dp else touchSize
-            if (headingRoom >= 6.dp + with(density) { headingSize.toDp() * 2 }) {
-                Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
-                    close()
-                    sectionHeading(Modifier.weight(1f).padding(end = 6.dp))
-                    switchSection()
+                tabs()
+                if (!stack) {
+                    Spacer(Modifier.weight(1f))
                     tools()
                 }
-            } else {
-                Column(Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
-                        close()
-                        sectionHeading(Modifier.weight(1f))
-                        switchSection()
-                    }
-                    if (actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
-                }
             }
-        } else if (stack) {
-            Column(Modifier.fillMaxWidth()) {
-                tabs()
-                if (actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
-            }
-        } else {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                tabs()
-                Spacer(Modifier.weight(1f))
-                tools()
-            }
+            if (stack && actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
         }
     }
 }

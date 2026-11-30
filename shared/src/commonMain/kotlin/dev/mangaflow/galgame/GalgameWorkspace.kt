@@ -34,18 +34,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -65,6 +69,7 @@ import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.ui.isCompactLandscapeViewport
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -132,9 +137,15 @@ private val galEditorSaver = Saver<GalEditor?, String>(
 )
 
 private data class GalDetailVisit(val game: GalOnlineGame, val openingTab: GalDetailTab, val serial: Int,
-    val state: GalWorkVisitState = GalWorkVisitState())
+    val state: GalWorkVisitState = GalWorkVisitState(), val returnToDownloads: Boolean = false)
 
 private data class GalLaunchIssue(val game: GalGame, val runner: GalRunner, val result: GalLaunchResult)
+private val galSelectionSaver = mapSaver<SnapshotStateMap<String, String>>(
+    save = { it.toMap() },
+    restore = { saved -> mutableStateMapOf<String, String>().apply {
+        saved.forEach { (view, id) -> if (id is String) put(view, id) }
+    } },
+)
 private data class GalBrowseRequest(val sources: List<GalSource>, val query: String)
 private data class GalBrowseBatch(
     val request: GalBrowseRequest,
@@ -153,7 +164,23 @@ internal fun GalgameWorkspace(
     active: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    GalgameWorkspace(library, onNavigate, searchRequest, active, modifier, homeGameId = null)
+    GalgameWorkspace(library, onNavigate, searchRequest, active, modifier, homeGameId = null,
+        onExitToParent = {}, onNestedBackChange = {})
+}
+
+@Deprecated("Use the workspace overload that reports nested navigation", level = DeprecationLevel.HIDDEN)
+@Composable
+internal fun GalgameWorkspace(
+    library: GalGameLibrary,
+    onNavigate: () -> Unit,
+    searchRequest: Int,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    homeGameId: String? = null,
+    onHomeGameConsumed: () -> Unit = {},
+) {
+    GalgameWorkspace(library, onNavigate, searchRequest, active, modifier, homeGameId, onHomeGameConsumed,
+        onExitToParent = {}, onNestedBackChange = {})
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -166,11 +193,25 @@ internal fun GalgameWorkspace(
     modifier: Modifier = Modifier,
     homeGameId: String? = null,
     onHomeGameConsumed: () -> Unit = {},
+    onExitToParent: () -> Unit = {},
+    onNestedBackChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     var viewName by rememberSaveable { mutableStateOf(GalView.DISCOVER.name) }
     val view = GalView.entries.firstOrNull { it.name == viewName } ?: GalView.DISCOVER
+    var previousViews by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    fun selectView(target: GalView) {
+        if (target.name == viewName) return
+        val seen = previousViews.indexOf(target.name)
+        previousViews = ArrayList(if (seen >= 0) previousViews.take(seen) else previousViews + viewName)
+        viewName = target.name
+    }
+    fun previousView() {
+        val previous = previousViews.lastOrNull() ?: return
+        previousViews = ArrayList(previousViews.dropLast(1))
+        viewName = previous
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var discoverQuery by rememberSaveable { mutableStateOf("") }
     val sourcePrefs = remember(context) { preferences(context, "galgame_discovery_v1") }
@@ -210,16 +251,23 @@ internal fun GalgameWorkspace(
         discardDetails(0)
         detailHistory = listOf(GalDetailVisit(game, tab, nextDetailSerial++))
     }
+    fun closeDetail(closing: GalDetailVisit) {
+        if (detailHistory.lastOrNull() !== closing) return
+        discardDetails(detailHistory.lastIndex)
+        if (closing.returnToDownloads) downloadQueueOpen = true
+    }
     fun openRelatedDetail(game: GalOnlineGame) {
         val existing = detailHistory.indexOfLast { it.game.stageId == game.stageId }
-        if (existing >= 0) discardDetails(existing + 1)
+        val queueEntry = detailHistory.indexOfLast { it.returnToDownloads }
+        if (existing >= 0 && existing >= queueEntry) discardDetails(existing + 1)
         else detailHistory = detailHistory + GalDetailVisit(game, GalDetailTab.OVERVIEW, nextDetailSerial++)
     }
     var refresh by remember { mutableStateOf(0) }
     var refreshSource by remember { mutableStateOf<GalSource?>(null) }
     var browseBatch by remember { mutableStateOf<GalBrowseBatch?>(null) }
     var selectedDiscoverId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val librarySelections = rememberSaveable(saver = galSelectionSaver) { mutableStateMapOf<String, String>() }
+    val selectedId = librarySelections[view.name]
     var importing by rememberSaveable { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var editor by rememberSaveable(stateSaver = galEditorSaver) { mutableStateOf<GalEditor?>(null) }
@@ -251,6 +299,14 @@ internal fun GalgameWorkspace(
     val acceptsStageInput = active && !importing && editor == null && launchIssue == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null && selectedOnlineDetail == null
+    var stageBack by remember { mutableStateOf(false) }
+    val hasLocalBack = active && (!acceptsStageInput || stageBack || previousViews.isNotEmpty())
+    val reportNestedBack by rememberUpdatedState(onNestedBackChange)
+    DisposableEffect(hasLocalBack) {
+        reportNestedBack(hasLocalBack)
+        onDispose { if (hasLocalBack) reportNestedBack(false) }
+    }
+    BackHandler(acceptsStageInput && !stageBack && previousViews.isNotEmpty(), onBack = ::previousView)
     val acceptsHomeGame = acceptsStageInput && !working && library.loaded
     val consumeHomeGame by rememberUpdatedState(onHomeGameConsumed)
 
@@ -259,10 +315,11 @@ internal fun GalgameWorkspace(
         if (!acceptsHomeGame) return@LaunchedEffect
         // Home opens a library preview; starting the runner is still an explicit stage action.
         if (library.items.orEmpty().any { it.id == id && !it.hidden }) {
+            previousViews = arrayListOf()
             viewName = GalView.STAGE.name
             query = ""
             libraryFilter = GalLibraryFilter()
-            selectedId = id
+            librarySelections[GalView.STAGE.name] = id
         }
         consumeHomeGame()
     }
@@ -387,10 +444,10 @@ internal fun GalgameWorkspace(
                 else if (save { library.saveBatch(games) }) {
                     notify("已导入 ${games.size} 部游戏。")
                     importing = false
-                    viewName = GalView.LIBRARY.name
+                    selectView(GalView.LIBRARY)
                     libraryFilter = GalLibraryFilter()
                     query = ""
-                    selectedId = games.first().id
+                    librarySelections[GalView.LIBRARY.name] = games.first().id
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -428,10 +485,10 @@ internal fun GalgameWorkspace(
                 val game = load()
                 appPickerOpen = false
                 importing = false
-                viewName = GalView.LIBRARY.name
+                selectView(GalView.LIBRARY)
                 libraryFilter = GalLibraryFilter()
                 query = ""
-                selectedId = game.id
+                librarySelections[GalView.LIBRARY.name] = game.id
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -595,12 +652,12 @@ internal fun GalgameWorkspace(
     val websiteOpener = LocalGalWebsiteOpener provides ::openWebsite
     Box(modifier.fillMaxSize()) {
         GalgameStage(stageItems, selected, view, if (discover) discoverQuery else query, working || (!discover && !library.loaded),
-            onNavigate = onNavigate, onView = { viewName = it.name },
+            onNavigate = onNavigate, onView = ::selectView,
             onQuery = { if (discover) discoverQuery = it.take(160) else query = it.take(160) },
             onImport = {
                 if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else importing = true
             },
-            onSelect = { if (discover) selectedDiscoverId = onlineById[it]?.main?.stageId else selectedId = it },
+            onSelect = { if (discover) selectedDiscoverId = onlineById[it]?.main?.stageId else librarySelections[view.name] = it },
             onPlay = { game ->
                 val online = onlineById[game.id]?.main.takeIf { discover }
                 if (online != null) openDetail(online) else openLocalOrDetail(game, launch = true)
@@ -619,6 +676,8 @@ internal fun GalgameWorkspace(
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !discover && !library.loaded,
             discoverySource = source?.name,
+            onStageBackChange = { stageBack = it },
+            onControllerBack = { if (previousViews.isEmpty()) onExitToParent() else previousView() },
             onClearFilters = if (filtersHideResults && library.loaded && !library.unreadable)
                 ({ libraryFilter = clearFilter }) else null,
             primaryLabel = { game ->
@@ -665,9 +724,10 @@ internal fun GalgameWorkspace(
                 val tabUiState = rememberSaveableStateHolder()
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
-                        active = active && editor == null && launchIssue == null && website == null && !working,
+                        active = active && editor == null && launchIssue == null && website == null &&
+                            !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && !working,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
-                        onDismiss = { discardDetails(detailHistory.lastIndex.coerceAtLeast(0)) }, onOpen = ::openSourcePage,
+                        onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
                         onRelatedWork = ::openRelatedDetail,
                         onDownload = { owner, item -> library.downloads.startGame(item, owner) { registerArchive(owner, it) } },
                         onPrepare = { owner, downloadKey, password ->
@@ -693,26 +753,27 @@ internal fun GalgameWorkspace(
         }
     }
 
-    if (sourcePickerOpen) GalPanel("线上来源", { sourcePickerOpen = false }) {
+    val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
+    if (showSourcePicker) GalPanel("线上来源", { sourcePickerOpen = false }) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             GalSourceChoice("全部来源", null, source == null, enabled = true, modifier = Modifier.weight(1f)) {
                 chooseSource(null)
                 sourcePickerOpen = false
             }
-            MotionIconButton(onClick = { sourcePickerOpen = false; downloadQueueOpen = true }, tooltip = "下载记录") {
+            MotionIconButton(onClick = { downloadQueueOpen = true }, tooltip = "下载记录") {
                 Icon(Icons.Outlined.Download, contentDescription = "下载记录", modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             GalSourceActions("更多浏览工具") { close ->
                 DropdownMenuItem(text = { Text("刷新当前来源") }, onClick = { close(); retryDiscover() })
                 DropdownMenuItem(text = { Text("鲲站筛选") }, onClick = {
-                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER
+                    close(); discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER
                 })
                 DropdownMenuItem(text = { Text("发行日历") }, onClick = {
-                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.CALENDAR
+                    close(); discoveryTool = GalDiscoveryTool.CALENDAR
                 })
                 DropdownMenuItem(text = { Text("NextMoe 榜单") }, onClick = {
-                    close(); sourcePickerOpen = false; discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS
+                    close(); discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS
                 })
             }
         }
@@ -783,13 +844,13 @@ internal fun GalgameWorkspace(
         }
     }
 
-    if (libraryToolsOpen) GalPanel("游戏库", { libraryToolsOpen = false }) {
-        MotionTextButton(onClick = { libraryToolsOpen = false; downloadQueueOpen = true }) { Text("下载记录") }
+    if (libraryToolsOpen && !downloadQueueOpen && visit == null) GalPanel("游戏库", { libraryToolsOpen = false }) {
+        MotionTextButton(onClick = { downloadQueueOpen = true }) { Text("下载记录") }
         GalLibraryTools(library, libraryFilter, { libraryFilter = it }, enabled = library.loaded && !library.unreadable && !working)
     }
 
     if (importing) GalPanel("添加游戏", { importing = false }, dismissEnabled = !working) {
-        MotionTextButton(onClick = { importing = false; viewName = GalView.DISCOVER.name }, enabled = !working) { Text("从线上来源找游戏") }
+        MotionTextButton(onClick = { importing = false; selectView(GalView.DISCOVER) }, enabled = !working) { Text("从线上来源找游戏") }
         Text("选择解压后的游戏目录，漫流会查找启动文件和可以使用的插画。")
         MotionButton(onClick = { chooseFolder() }, enabled = !working) { Text("选择游戏目录") }
         if (platformKind == PlatformKind.DESKTOP) MotionTextButton(onClick = { batchFolderPicker.launch(null) }, enabled = !working) {
@@ -854,7 +915,7 @@ internal fun GalgameWorkspace(
                     if (origin != null) openDetail(origin, GalDetailTab.EDITIONS) else {
                         chooseSource(null)
                         discoverQuery = game.title
-                        viewName = GalView.DISCOVER.name
+                        selectView(GalView.DISCOVER)
                     }
                 }) { Text("查找资源与其他版本") }
             } },
@@ -880,9 +941,9 @@ internal fun GalgameWorkspace(
                                     protectGalCoreSwitch(context, existing.copy(runner = prior))
                             }
                             if (save { library.save(game) }) {
-                                viewName = GalView.STAGE.name
+                                selectView(GalView.STAGE)
                                 query = ""
-                                selectedId = game.id
+                                librarySelections[GalView.STAGE.name] = game.id
                                 editor = null
                             }
                         } catch (cancelled: CancellationException) {
@@ -901,7 +962,7 @@ internal fun GalgameWorkspace(
                     scope.launch {
                         try {
                             if (save { library.remove(current.game.id) }) {
-                                if (selectedId == current.game.id) selectedId = null
+                                librarySelections.filterValues { it == current.game.id }.keys.forEach { librarySelections.remove(it) }
                                 editor = null
                             }
                         } finally {
@@ -933,11 +994,12 @@ internal fun GalgameWorkspace(
             }
         }
     } }
-    if (downloadQueueOpen) GalDownloadQueue(library, onDismiss = { downloadQueueOpen = false }, onViewWork = { work ->
+    if (downloadQueueOpen && editor == null && website == null) GalDownloadQueue(library, onDismiss = { downloadQueueOpen = false }, onViewWork = { work ->
         downloadQueueOpen = false
-        openDetail(galDirectCatalog.firstOrNull { it.stageId == work.stageId }?.let(::galAuthorGameForDevice) ?: work, GalDetailTab.EDITIONS)
+        val edition = galDirectCatalog.firstOrNull { it.stageId == work.stageId }?.let(::galAuthorGameForDevice) ?: work
+        detailHistory = detailHistory + GalDetailVisit(edition, GalDetailTab.EDITIONS, nextDetailSerial++, returnToDownloads = true)
     }, onPlay = { game -> downloadQueueOpen = false; openLocalOrDetail(game, launch = true) },
-        onEdit = { game -> downloadQueueOpen = false; editor = GalEditor(game) },
+        onEdit = { game -> editor = GalEditor(game) },
         onPrepare = { owner, key, password -> library.downloads.prepare(key, password) { registerArchive(owner, it) } },
         onInstallApk = ::addDownloadedApk)
     website?.let { page ->
@@ -946,7 +1008,6 @@ internal fun GalgameWorkspace(
                 onDownload = { item -> library.downloads.startGame(item, null) { registerArchive(null, it) } },
                 onShowDownloads = {
                     website = null
-                    sourcePickerOpen = false
                     touchGalSettings = false
                     runtimePanelOpen = false
                     downloadQueueOpen = true

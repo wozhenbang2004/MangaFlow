@@ -65,7 +65,7 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.copyText
-import dev.mangaflow.ui.useQuietLandscapeHeader
+import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -382,8 +382,8 @@ private fun GalWorkReviewSection(game: GalOnlineGame, forum: GalOnlineGame?) {
     }
     var tab by rememberSaveable(game.stageId, forum.stageId) { mutableStateOf(0) }
     val labels = listOf("评分与时长", "玩家评价", "讨论")
-    if (useQuietLandscapeHeader()) GalgameIconRail(tab, labels,
-        listOf(Icons.Outlined.Schedule, Icons.Outlined.StarOutline, Icons.Outlined.Forum), { tab = it }, slot = 44.dp)
+    if (useLandscapeDestinationTabs()) GalgameIconRail(tab, labels,
+        listOf(Icons.Outlined.Schedule, Icons.Outlined.StarOutline, Icons.Outlined.Forum), { tab = it })
     else MotionTabs(tab, labels, { tab = it }, compact = true, treatment = MotionTabTreatment.Underline)
     when (tab) {
         1 -> GalKungalReviews(forum)

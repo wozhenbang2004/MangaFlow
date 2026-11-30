@@ -549,7 +549,7 @@ private fun CloudAccountItem(
                     MotionSwap(feedbackPhase, Modifier.size(44.dp)) { phase ->
                         when (phase) {
                             1 -> Icon(Icons.Outlined.Check, "已加入本机书架", Modifier.size(17.dp), tint = colors.onSurfaceVariant)
-                            2 -> MotionIconButton(onClick = onManage, enabled = canManage,
+                            2 -> MotionIconButton(onClick = onAdd, enabled = canManage,
                                 modifier = Modifier.size(44.dp), tooltip = "加入本机书架") {
                                 Icon(Icons.Outlined.BookmarkAdd, "加入本机书架", Modifier.size(17.dp))
                             }
@@ -560,15 +560,13 @@ private fun CloudAccountItem(
                 if (grid) LiquidGlassSurface(backdrop, Modifier, cornerRadius = 16.dp, role = GlassSurfaceRole.NAVIGATION) { control() }
                 else control()
             }
-            CompactGlassPopover(managed && canManage, backdrop, maximumWidth = 192.dp, onDismiss = onDismiss) {
-                CompactMenuAction(Icons.Outlined.BookmarkAdd, "加入本机书架") { onDismiss(); if (canManage) onAdd() }
-            }
+            AnchoredActionMenu(managed && canManage, actions, onDismiss, backdrop)
         }
     }
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
     // Adapt CoverTile's source geometry/press/shared-cover path, with account-owned metadata.
-    Box(modifier) { DesktopContextMenuArea(actions) {
+    Box(modifier) { DesktopContextMenuArea(actions, backdrop) {
         if (grid) Box {
             Column(Modifier.fillMaxWidth()
                 .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,

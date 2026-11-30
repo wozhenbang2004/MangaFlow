@@ -1569,7 +1569,7 @@ private fun DiscoverArtworkStrip(
                 val actions = if (active && platformKind == PlatformKind.DESKTOP) desktopActions(work) else emptyList()
                 // The scene is one directional track. Secondary actions use the native-style
                 // context menu without inserting an extra focus stop on every small jacket.
-                if (sceneSelection) DesktopContextMenuArea(actions, tile)
+                if (sceneSelection) DesktopContextMenuArea(actions, content = tile)
                 else DesktopBrowseActions(actions, active, tile)
             }
         }
