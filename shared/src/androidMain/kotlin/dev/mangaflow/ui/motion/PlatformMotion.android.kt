@@ -33,6 +33,9 @@ import dev.mangaflow.ui.platform.hideAndroidLandscapeSystemBars
 import java.util.WeakHashMap
 
 @Composable
+internal actual fun rememberDesktopHistoryBack(): (() -> Unit)? = null
+
+@Composable
 internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? = null
 
 @Composable

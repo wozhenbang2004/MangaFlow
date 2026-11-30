@@ -56,9 +56,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -112,6 +114,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -120,6 +123,8 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
@@ -151,9 +156,13 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntOffset
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -192,6 +201,8 @@ import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.BackHandler
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -240,6 +251,9 @@ internal val DetailLine: Color @Composable get() = MaterialTheme.colorScheme.onS
 private data class DetailSectionPlacement(
     val modifier: Modifier,
     val bottomPadding: Dp,
+    val interactive: Boolean = true,
+    val closeFocus: FocusRequester? = null,
+    val onClose: (() -> Unit)? = null,
     val onSearch: () -> Unit = {},
 )
 
@@ -305,7 +319,8 @@ fun DetailScreen(
     val current = detail?.manga ?: manga
     // Layout parity is independent of provider capability; restricted metadata actions
     // still use the same explicit profile gates as the catalogue and introduction.
-    val artworkFirst = platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP
+    val window = LocalMangaWindow.current
+    val artworkFirst = platformKind != PlatformKind.IOS || window.width > window.height
     var batchChapterIds by remember(current.id) { mutableStateOf<Set<String>?>(null) }
     var pendingDownload by remember(current.id) { mutableStateOf<Chapter?>(null) }
     var pendingDownloadAnchor by remember(current.id) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
@@ -332,6 +347,7 @@ fun DetailScreen(
     }
     val resume = progress?.takeIf { it.manga.id == manga.id && it.chapterId.isNotBlank() }
     val copyProgress = cloudProgress?.takeIf { it.mangaId == current.id && it.owner != null }
+    var landscapePanelChoice by rememberSaveable(manga.id) { mutableStateOf<Boolean?>(null) }
     var section by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     var handledFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     var chapterLocateRevision by rememberSaveable(manga.id) { mutableIntStateOf(0) }
@@ -351,6 +367,7 @@ fun DetailScreen(
     LaunchedEffect(active, desktopFindRequest) {
         if (active && desktopFindRequest > 0 && desktopFindRequest != handledFindRequest) {
             handledFindRequest = desktopFindRequest
+            landscapePanelChoice = true
             section = 0
             commentFilterOpen = false
             onDesktopFindHandled(desktopFindRequest)
@@ -393,22 +410,25 @@ fun DetailScreen(
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val opaqueInformation = accessibility.reduceTransparency || accessibility.increaseContrast
     val dockDensity = LocalDensity.current
-    val window = LocalMangaWindow.current
     val landscapeTools = artworkFirst && window.width > window.height
     val compactLandscape = landscapeTools && isCompactLandscapeViewport(window.width, window.height)
     var measuredDockHeight by remember(current.id, dockDensity, compactLandscape) { mutableIntStateOf(0) }
     val requestedCoverWidth = with(dockDensity) { (window.width * .5f).roundToPx() }.coerceIn(320, 1024)
     // Resize the artwork continuously, but do not restart Coil for every window pixel.
     // Round decode requests upward so the existing detail requirement is never reduced.
-    val coverDecodeWidth = if (platformKind == PlatformKind.DESKTOP || artworkFirst)
+    val bookDecodeWidth = if (platformKind == PlatformKind.DESKTOP || artworkFirst)
         ((requestedCoverWidth + 127) / 128 * 128).coerceAtMost(1024) else requestedCoverWidth
+    val stagePixels = with(dockDensity) { window.width.roundToPx() }.coerceIn(320, 2048)
+    val coverDecodeWidth = if (landscapeTools) (stagePixels + 127) / 128 * 128 else bookDecodeWidth
+    val coverDecodeHeight = bookDecodeWidth * 3 / 2
     val coverIdentity = repository?.let { mangaCoverIdentity(current, it) }
     val coverKey = coverIdentity?.cacheKey ?: current.coverUrl
-    val coverRequest = remember(context, current.coverUrl, current.sourceUrl, current.id, coverIdentity, coverRetry, coverDecodeWidth) {
+    val coverRequest = remember(context, current.coverUrl, current.sourceUrl, current.id, coverIdentity, coverRetry,
+        coverDecodeWidth, coverDecodeHeight) {
         ImageRequest.Builder(imagePlatformContext(context)).data(coverIdentity?.url ?: current.coverUrl)
             .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeManga(current.id).sourceId)
             .softwareBitmap()
-            .size(coverDecodeWidth, coverDecodeWidth * 3 / 2)
+            .size(coverDecodeWidth, coverDecodeHeight)
             .httpHeaders(NetworkHeaders.Builder().apply {
                 coverIdentity?.headers?.forEach { (name, value) -> set(name, value) }
             }.build())
@@ -448,16 +468,19 @@ fun DetailScreen(
     }
 
     // Both layouts keep one catalogue/comment implementation and the same saved section state.
-    val sectionPane: @Composable (Modifier, Dp, () -> Unit) -> Unit = { paneModifier, paneBottomPadding, openMobileSearch ->
-        Column(paneModifier) {
+    val sectionPane: @Composable (DetailSectionPlacement) -> Unit = { placement ->
+        val paneActive = active && placement.interactive
+        val paneTools = landscapeTools || placement.onClose != null
+        val paneBottomPadding = placement.bottomPadding
+        Column(placement.modifier.motionInputGate(paneActive)) {
             DetailSections(
-                selected = activeSection,
-                active = active,
-                compactLandscape = compactLandscape, landscapeTools = landscapeTools,
+                selected = activeSection, onClose = placement.onClose, closeFocus = placement.closeFocus,
+                active = paneActive,
+                compactLandscape = compactLandscape, landscapeTools = paneTools,
                 commentsAvailable = commentsAvailable, sourceComments = sourceCommentsContent != null,
                 chapterCount = chapters.size, commentCount = commentCount,
                 onSelect = { target ->
-                    if (active && target != activeSection && (target == 0 || commentsAvailable)) {
+                    if (paneActive && target != activeSection && (target == 0 || commentsAvailable)) {
                         if (target == 1) {
                             // Do not restore a previously scrolled comment position on a new visit.
                             // The pane may still be transitioning, so also notify its own list state.
@@ -494,10 +517,10 @@ fun DetailScreen(
                             onLocate = { chapterLocateRevision++ },
                             onLocateSources = onManageSources,
                             loading = loading, error = error,
-                            active = active && targetSection == activeSection,
+                            active = paneActive && targetSection == activeSection,
                             onScrollTarget = { catalogGrid = it },
                             onRetry = onRetry, onRead = onRead,
-                            onDownload = { chapter, anchor -> if (active) {
+                            onDownload = { chapter, anchor -> if (paneActive) {
                                 pendingDownloadAnchor = anchor
                                 pendingDownload = chapter
                             } },
@@ -513,9 +536,9 @@ fun DetailScreen(
                             onCancelSourceSelection = onCancelSourceSelection,
                             sourceLoading = sourceLoading, sourceError = sourceError,
                             desktopFindRequest = handledFindRequest,
-                            onOpenMobileSearch = openMobileSearch, landscapeTools = landscapeTools,
+                            onOpenMobileSearch = placement.onSearch, landscapeTools = paneTools,
                             onBatchDownload = { scoped ->
-                                if (active) batchChapterIds = scoped.mapTo(linkedSetOf(), Chapter::id)
+                                if (paneActive) batchChapterIds = scoped.mapTo(linkedSetOf(), Chapter::id)
                             },
                         )
                         else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -523,7 +546,7 @@ fun DetailScreen(
                                 Modifier.widthIn(max = 736.dp).fillMaxSize() else Modifier.fillMaxSize()
                             if (sourceCommentsContent != null) {
                                 sourceCommentsContent(discussionWidth, paneBottomPadding, commentsOpenRevision,
-                                    active && targetSection == activeSection)
+                                    paneActive && targetSection == activeSection)
                             } else if (commentsAvailable) Box(discussionWidth) {
                                 CommunityPanel(
                                     mangaId = current.id, sources = reviews, loading = reviewsLoading,
@@ -532,7 +555,7 @@ fun DetailScreen(
                                     onRelink = onReviewRelink, loadReplies = loadReplies,
                                     onScrollTarget = { commentsList = it }, backdrop = readingBackdrop,
                                     captureBackdrop = false,
-                                    active = active && targetSection == activeSection, bottomPadding = paneBottomPadding,
+                                    active = paneActive && targetSection == activeSection, bottomPadding = paneBottomPadding,
                                     filterOpen = commentFilterOpen, onFilterDismiss = { commentFilterOpen = false },
                                     onFilterChanged = { commentFilterChanged = it },
                                 )
@@ -546,7 +569,7 @@ fun DetailScreen(
     val currentSectionPane by rememberUpdatedState(sectionPane)
     val placeSection = remember(current.id) {
         movableContentOf<DetailSectionPlacement> { placement ->
-            currentSectionPane(placement.modifier, placement.bottomPadding, placement.onSearch)
+            currentSectionPane(placement)
         }
     }
 
@@ -555,7 +578,7 @@ fun DetailScreen(
         intrinsic.width.isFinite() && intrinsic.width > 0f && intrinsic.height.isFinite() && intrinsic.height > 0f)
         intrinsic.width / intrinsic.height else null
     val panoramic = coverAspect != null && coverAspect >= 1.16f
-    val workColors = if (panoramic && !opaqueInformation) LandscapeWorkColors else MaterialTheme.colorScheme
+    val workColors = if (opaqueInformation) MaterialTheme.colorScheme else LandscapeWorkColors
     val sceneBase = workColors.background
     var fixedSceneFrame by remember(current.id) { mutableStateOf(false) }
     Box(Modifier.fillMaxSize().drawBehind {
@@ -571,7 +594,8 @@ fun DetailScreen(
         val androidEditorial = platformKind == PlatformKind.ANDROID && !adultProfile
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val imeBottom = WindowInsets.ime.getBottom(density)
-        val directoryKeyboard = platformKind != PlatformKind.DESKTOP && activeSection == 0 && imeBottom > 0
+        val keyboardVisible = platformKind != PlatformKind.DESKTOP && imeBottom > 0
+        val directoryKeyboard = keyboardVisible && activeSection == 0
         val sceneWidth = maxWidth
         // Retain the largest real dock clearance: condensing must not move the last chapter rows.
         val bottomInset = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
@@ -582,9 +606,9 @@ fun DetailScreen(
         val availableHeight = (maxHeight - statusInset).coerceAtLeast(0.dp)
         // The keyboard may shorten the actual catalogue, but must not move it to a different
         // layout as the user types. A real split-screen resize has no IME inset to add back.
-        val unobscuredHeight = if (directoryKeyboard) maxOf(maxHeight,
+        val unobscuredHeight = if (keyboardVisible) maxOf(maxHeight,
             minOf(window.height, maxHeight + with(density) { imeBottom.toDp() })) else maxHeight
-        val stageBottomInset = if (directoryKeyboard) WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+        val stageBottomInset = if (keyboardVisible) WindowInsets.navigationBars.union(WindowInsets.displayCutout)
             .exclude(screenFitViewportInsets()).asPaddingValues().calculateBottomPadding() else bottomInset
         val stageHeight = unobscuredHeight - statusInset - stageBottomInset
         val androidLandscape = platformKind == PlatformKind.ANDROID && maxWidth > unobscuredHeight
@@ -594,16 +618,68 @@ fun DetailScreen(
             else -> 18.dp
         }
         val largeText = (fontScale - 1f).coerceIn(0f, 1f)
-        val minimumWork = 184.dp + 48.dp * largeText
-        val minimumCatalogue = 228.dp + 42.dp * largeText
+        val minimumCatalogue = 288.dp + 64.dp * largeText
         val landscapeScene = sceneWidth > unobscuredHeight && artworkFirst
-        val fixedDetail = landscapeScene && sceneWidth >= minimumWork + minimumCatalogue &&
-            stageHeight >= 200.dp + 40.dp * largeText
-        // A book owns the leading half of the window. The catalogue grows to a
-        // comfortable reading width, leaving ultrawide space to the illustration.
-        val catalogueWidth = (sceneWidth * (if (compactLandscape) .43f else .40f))
-            .coerceIn(minimumCatalogue, (sceneWidth - minimumWork).coerceIn(minimumCatalogue, 624.dp))
-        val artworkWidth = (sceneWidth - catalogueWidth).coerceAtLeast(0.dp)
+        val fixedDetail = landscapeScene && sceneWidth >= 320.dp && stageHeight >= 194.dp + 22.dp * largeText
+        val modalCatalogue = compactLandscape || sceneWidth < 900.dp + 110.dp * largeText || stageHeight < 440.dp
+        val panelOpen = fixedDetail && (landscapePanelChoice ?: !modalCatalogue)
+        val catalogueWidth = if (modalCatalogue) {
+            (sceneWidth * .66f).coerceIn(minimumCatalogue.coerceAtMost(sceneWidth), (530.dp + 84.dp * largeText).coerceAtMost(sceneWidth))
+        } else {
+            (sceneWidth * .32f).coerceIn(minimumCatalogue, 496.dp + 48.dp * largeText)
+        }
+        val panelReveal by animateFloatAsState(if (panelOpen) 1f else 0f,
+            animationSpec = if (motion) spring(dampingRatio = 1f, stiffness = 410f) else snap(),
+            label = "detail-catalogue-reveal")
+        val reveal = if (motion) panelReveal.coerceIn(0f, 1f) else if (panelOpen) 1f else 0f
+        val panelPresent = fixedDetail && (panelOpen || reveal > .001f)
+        val artworkWidth = if (fixedDetail && !modalCatalogue) sceneWidth - catalogueWidth * reveal else sceneWidth
+        val modalOpen = fixedDetail && modalCatalogue && panelOpen
+        val toolbarSections = fixedDetail && (stageHeight / fontScale < 250.dp || artworkWidth / fontScale < 330.dp)
+        val keyboardInput = rememberKeyboardNavigation()
+        val focus = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        val chaptersFocus = remember(current.id) { FocusRequester() }
+        val commentsFocus = remember(current.id) { FocusRequester() }
+        val panelFocus = remember(current.id) { FocusRequester() }
+        var moveFocus by remember(current.id) { mutableStateOf<FocusRequester?>(null) }
+        var returnToComments by rememberSaveable(current.id) { mutableStateOf(false) }
+        val openSection: (Int) -> Unit = { destination ->
+            if (active && (destination == 0 || commentsAvailable)) {
+                if (destination == 1 && activeSection != 1) {
+                    commentsOpenRevision++
+                    commentsList?.requestScrollToItem(0)
+                }
+                returnToComments = destination == 1
+                section = destination
+                commentFilterOpen = false
+                dockHidden = false
+                dockTravel[0] = 0f
+                landscapePanelChoice = true
+                if (keyboardInput()) moveFocus = panelFocus
+            }
+        }
+        val closePanel: () -> Unit = {
+            if (active) {
+                commentFilterOpen = false
+                keyboard?.hide()
+                focus.clearFocus()
+                landscapePanelChoice = false
+                if (keyboardInput()) moveFocus = if (returnToComments && commentsAvailable) commentsFocus else chaptersFocus
+            }
+        }
+        LaunchedEffect(moveFocus, panelOpen, panelPresent, toolbarSections, modalCatalogue, fixedDetail, active) {
+            val target = moveFocus
+            val attached = target === panelFocus || !toolbarSections || !modalCatalogue || !panelPresent
+            if (target != null && attached && fixedDetail && active && (target === panelFocus) == panelOpen) {
+                withFrameNanos { }
+                if (keyboardInput()) runCatching { target.requestFocus() }
+                if (moveFocus === target) moveFocus = null
+            }
+        }
+        BackHandler(active && panelOpen && !fullIntroduction && !fullRatings && batchChapterIds == null && pendingDownload == null) {
+            closePanel()
+        }
         // The safe-area matte follows the measured scene even when screen-fit adds padding.
         SideEffect { fixedSceneFrame = fixedDetail }
         val compactHero = availableHeight < 600.dp
@@ -724,7 +800,7 @@ fun DetailScreen(
             // Opening the chapter catalogue from comments goes to the collapsed
             // chapter header; tapping its ordinary tab restores the prior hero.
             contentsRequestedWhileInComments = fromComments
-            section = 0
+            if (fixedDetail) openSection(0) else section = 0
             if (resume != null) chapterLocateRevision++
             dockHidden = false
             if (!fixedDetail && !fromComments) collapseChapterHeader() else contentsJump?.cancel()
@@ -732,13 +808,13 @@ fun DetailScreen(
         val dock: @Composable (Modifier, Boolean) -> Unit = { dockModifier, permanent ->
             DetailReadingDock(mangaId = current.id, backdrop = readingBackdrop,
                 resume = resume, firstChapter = chapters.firstOrNull(), loading = loading,
-                hidden = !permanent && (dockHidden || directoryKeyboard), collapseProgress = { dockCollapse }, active = active,
+                hidden = !permanent && (dockHidden || directoryKeyboard), collapseProgress = { dockCollapse }, active = active && !modalOpen,
                 persistent = permanent, modifier = dockModifier, compactLandscape = compactLandscape,
                 scenePrimary = permanent && fixedDetail,
                 onHeightChanged = { if (!permanent) measuredDockHeight = maxOf(measuredDockHeight, it) },
                 onContinue = onContinue, onRead = onRead, onRestart = onRestart,
                 onContents = openContents.takeIf {
-                    if (landscapeTools) !fixedDetail && !collapsedHero else !fixedDetail || activeSection != 0
+                    if (fixedDetail) !panelOpen || activeSection != 0 else !landscapeTools || !collapsedHero
                 },
                 preferredResumeChapter = preferredResumeChapter, onContinuePreferred = onContinuePreferred,
                 cloudProgress = copyProgress, onAdoptCloudProgress = onAdoptCloudProgress,
@@ -746,7 +822,13 @@ fun DetailScreen(
         }
         // Floating controls sample the final composed scene through the existing Haze source.
         val toolbarWidth = Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxWidth()
-        Box(Modifier.fillMaxSize().mangaHazeSource(readingBackdrop)
+        val browseSections: @Composable () -> Unit = {
+            DetailStageSections(chapters.size, commentsAvailable, active && !modalOpen, compactLandscape,
+                toolbarSections, activeSection.takeIf { panelOpen }, chaptersFocus, commentsFocus) { target ->
+                if (panelOpen && activeSection == target) closePanel() else openSection(target)
+            }
+        }
+        Box(Modifier.fillMaxSize().clipToBounds().mangaHazeSource(readingBackdrop)
             .background(if (fixedDetail) sceneBase else informationTone)) {
             if (fixedDetail) {
                 val sceneAccent by animateColorAsState(
@@ -754,24 +836,38 @@ fun DetailScreen(
                     animationSpec = if (motion) tween(420, easing = MangaMotion.EnterEasing) else snap(),
                     label = "work-scene-colour",
                 )
-                val bottomClearance = if (directoryKeyboard) 0.dp else bottomInset
-                Row(Modifier.fillMaxSize()) {
-                    MaterialTheme(colorScheme = workColors) {
-                        LandscapeWorkScene(
-                            manga = current, cover = coverPainter, coverAspect = coverAspect, panoramic = panoramic,
-                            sceneColor = if (opaqueInformation) sceneBase else sceneAccent,
-                            opaque = opaqueInformation, compact = compactLandscape,
-                            gutter = stageGutter, topClearance = toolbarClearance,
-                            bottomClearance = bottomClearance,
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        ) { position -> if (!directoryKeyboard) dock(position, true) }
+                val bottomClearance = if (keyboardVisible) 0.dp else bottomInset
+                MaterialTheme(colorScheme = workColors) {
+                    LandscapeWorkScene(
+                        manga = current, cover = coverPainter, coverAspect = coverAspect, panoramic = panoramic,
+                        sceneColor = if (opaqueInformation) sceneBase else sceneAccent,
+                        opaque = opaqueInformation, compact = compactLandscape,
+                        gutter = stageGutter, topClearance = toolbarClearance, bottomClearance = bottomClearance,
+                        modifier = Modifier.align(Alignment.CenterStart).width(artworkWidth).fillMaxHeight()
+                            .motionInputGate(active && !modalOpen),
+                        readAction = { position -> if (!directoryKeyboard || !modalCatalogue) dock(position, true) },
+                        browseActions = { if (!toolbarSections) browseSections() },
+                    )
+                }
+                if (panelPresent) {
+                    if (modalCatalogue) {
+                        val outside = remember { MutableInteractionSource() }
+                        Box(Modifier.matchParentSize()
+                            .then(if (active && panelOpen) Modifier.clickable(interactionSource = outside, indication = null,
+                                onClick = closePanel) else Modifier).clearAndSetSemantics { })
                     }
-                    // The catalogue inherits the user's reading theme. Its scroll,
-                    // keyboard, comments and source controls never move the artwork.
+                    val sheet = RoundedCornerShape(topStart = if (modalCatalogue) 22.dp else 0.dp,
+                        bottomStart = if (modalCatalogue) 22.dp else 0.dp)
+                    val panelEdge = MaterialTheme.colorScheme.outline.copy(alpha = if (opaqueInformation) .85f else .38f)
                     placeSection(DetailSectionPlacement(
-                        Modifier.width(catalogueWidth).fillMaxHeight().background(informationTone)
+                        Modifier.align(Alignment.CenterEnd).width(catalogueWidth).fillMaxHeight()
+                            .offset { IntOffset((catalogueWidth.roundToPx() * (1f - reveal)).roundToInt(), 0) }
+                            .clip(sheet).background(informationTone).drawBehind {
+                                val x = if (layoutDirection == LayoutDirection.Ltr) 0f else size.width
+                                drawLine(panelEdge, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                            }.semantics { paneTitle = if (activeSection == 1) "作品评论" else "章节目录" }
                             .padding(top = statusInset + if (compactLandscape) 2.dp else 8.dp),
-                        bottomClearance + 12.dp,
+                        bottomClearance + 12.dp, interactive = panelOpen, closeFocus = panelFocus, onClose = closePanel,
                     ))
                 }
             } else {
@@ -852,7 +948,7 @@ fun DetailScreen(
                             collapseChapterHeader()
                         }
                         if (artworkFirst) placeSection(pane)
-                        else sectionPane(pane.modifier, pane.bottomPadding, pane.onSearch)
+                        else sectionPane(pane)
                     }
                 }
             }
@@ -955,11 +1051,12 @@ fun DetailScreen(
         val toolbar: @Composable () -> Unit = {
             ArtworkToolbar(header, compact = fixedDetail || collapsedHero, fixedArtwork = fixedDetail,
                 compactLandscape = compactLandscape,
-                groupWorkInfo = fixedDetail && artworkWidth - stageGutter * 2 < 232.dp,
+                groupWorkInfo = fixedDetail && artworkWidth - stageGutter * 2 < (if (toolbarSections) 328.dp else 232.dp),
+                quickSections = { if (toolbarSections) browseSections() },
                 manga = current, backdrop = readingBackdrop, favorite = isFavorite,
                 coverFailed = coverFailed, active = active,
                 coverLight = if (fixedDetail) workColors.surface.luminance() > .5f else lightDetail,
-                onBack = onBack, onIntroduction = { fullIntroduction = true },
+                onBack = if (panelOpen) closePanel else onBack, onIntroduction = { fullIntroduction = true },
                 onOpenRatings = if (ratingsInToolbar) ({ fullRatings = true }) else null,
                 onOpenTracking = onOpenTracking?.takeUnless { adultProfile },
                 onToggleFavorite = { changed ->
@@ -967,10 +1064,18 @@ fun DetailScreen(
                 },
                 onRetryCover = { coverFailed = false; coverRetry++ })
         }
-        if (fixedDetail) Box(Modifier.width(artworkWidth).align(Alignment.TopStart)
+        if (fixedDetail) {
+            val lightBars = sceneBase.luminance() > .5f
+            // Keep platform glyphs readable across both surfaces without tinting the artwork.
+            if (statusInset > 0.dp) Spacer(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(statusInset).background(sceneBase))
+            if (!keyboardVisible && bottomInset > 0.dp) Spacer(Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth().height(bottomInset).background(sceneBase))
+            SystemBarAppearance(lightBars, lightBars, active)
+        }
+        if (fixedDetail && !(modalCatalogue && panelPresent)) Box(Modifier.width(artworkWidth).align(Alignment.TopStart)
             .padding(horizontal = (stageGutter - 8.dp).coerceAtLeast(0.dp))) {
             MaterialTheme(colorScheme = workColors) { toolbar() }
-        } else Box(toolbarWidth.align(Alignment.TopCenter)) { toolbar() }
+        } else if (!fixedDetail) Box(toolbarWidth.align(Alignment.TopCenter)) { toolbar() }
         if (!fixedDetail) Box(Modifier.fillMaxWidth().align(Alignment.BottomCenter)
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Bottom))
             .padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.BottomStart) {
@@ -1014,7 +1119,7 @@ fun DetailScreen(
     }
 }
 
-/** Use the source image once: wide art can fill the stage and a book cover keeps its full composition. */
+/** Wide artwork fills the stage. A book cover keeps its full composition using the same source request. */
 @Composable
 private fun LandscapeWorkScene(
     manga: Manga,
@@ -1029,6 +1134,7 @@ private fun LandscapeWorkScene(
     bottomClearance: Dp,
     modifier: Modifier,
     readAction: @Composable (Modifier) -> Unit,
+    browseActions: @Composable () -> Unit,
 ) {
     BoxWithConstraints(modifier.clipToBounds().background(sceneColor)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -1039,17 +1145,20 @@ private fun LandscapeWorkScene(
         val ratio = coverAspect ?: 2f / 3f
         val tight = width < 252.dp + 62.dp * (scale - 1f).coerceAtMost(1f)
         val inset = gutter.coerceAtMost(width * .065f)
+        val posterWidth = minOf(width * .50f, height * .88f * ratio)
+        val posterMargin = (width * .045f).coerceIn(inset, maxOf(inset, 46.dp))
         val copyWidth = when {
             !hasCover || tight -> width - inset * 2
             panoramic -> (width * .64f - inset).coerceAtLeast(136.dp)
-            else -> (width - minOf(height * ratio, width * .52f) - inset * 1.5f).coerceAtLeast(120.dp)
-        }.coerceIn(1.dp, (width - inset * 2).coerceAtLeast(1.dp))
+            else -> (width - posterWidth - posterMargin - inset * 2).coerceAtLeast(120.dp)
+        }.coerceIn(1.dp, minOf(640.dp, width - inset * 2).coerceAtLeast(1.dp))
         val titleSize = when {
             clearRoom < 116.dp -> 17.sp
             tight || copyWidth / scale < 150.dp -> 20.sp
-            compact -> 26.sp
-            copyWidth / scale < 245.dp -> 31.sp
-            else -> 44.sp
+            compact -> 28.sp
+            copyWidth / scale < 245.dp -> 32.sp
+            copyWidth / scale < 440.dp -> 42.sp
+            else -> 52.sp
         }
         val byline = listOf(manga.authors.firstOrNull(String::isNotBlank).orEmpty(),
             manga.status.trim().ifBlank { manga.latestChapter.trim() }).filter(String::isNotBlank).joinToString(" · ")
@@ -1067,7 +1176,8 @@ private fun LandscapeWorkScene(
                     Text(summary, style = MaterialTheme.typography.bodyMedium, color = DetailSecondary,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                readAction(Modifier.widthIn(max = 270.dp).fillMaxWidth())
+                readAction(Modifier.widthIn(max = if (compact) 260.dp else 308.dp).fillMaxWidth())
+                browseActions()
             }
         }
         val art: @Composable (Modifier, ContentScale) -> Unit = { placement, contentScale ->
@@ -1086,13 +1196,12 @@ private fun LandscapeWorkScene(
                 titleBlock(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = inset))
             }
         } else {
-            if (hasCover) {
-                val posterWidth = minOf(width * .52f, height * ratio)
-                val frame = if (panoramic) Modifier.matchParentSize()
-                    else Modifier.align(Alignment.CenterEnd).size(posterWidth, posterWidth / ratio)
-                art(frame, if (panoramic) ContentScale.Crop else ContentScale.Fit)
+            if (hasCover && !panoramic && !opaque) {
+                Image(cover, null, Modifier.matchParentSize().graphicsLayer { alpha = .15f },
+                    contentScale = ContentScale.Crop, alignment = Alignment.CenterEnd)
             }
-            if (panoramic) {
+            if (hasCover && panoramic) art(Modifier.matchParentSize(), ContentScale.Crop)
+            if (hasCover && (panoramic || !opaque)) {
                 Box(Modifier.matchParentSize().drawWithCache {
                     // Only the text side receives a backing. The far side keeps
                     // the original chroma and contrast, even on a bright cover.
@@ -1107,6 +1216,10 @@ private fun LandscapeWorkScene(
                     onDrawBehind { drawRect(fade) }
                 })
             }
+            if (hasCover && !panoramic) {
+                art(Modifier.align(Alignment.CenterEnd).padding(end = posterMargin).size(posterWidth, posterWidth / ratio)
+                    .clip(RoundedCornerShape(if (compact) 6.dp else 10.dp)), ContentScale.Fit)
+            }
             // Align the copy and the real continuation to the lower leading
             // corner, independently of the chapter catalogue and comments on the trailing side.
             val lowerGutter = (height * .07f).coerceIn(8.dp, 42.dp)
@@ -1118,6 +1231,45 @@ private fun LandscapeWorkScene(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailStageSections(chapters: Int, comments: Boolean, enabled: Boolean, compact: Boolean, iconsOnly: Boolean,
+    selected: Int?, chaptersFocus: FocusRequester, commentsFocus: FocusRequester, onSelect: (Int) -> Unit) {
+    val ink = DetailForeground
+    val shape = RoundedCornerShape(50)
+    val action: @Composable (Int, String, ImageVector, FocusRequester) -> Unit = { target, name, icon, focus ->
+        val interaction = remember { MutableInteractionSource() }
+        val focused by interaction.collectIsFocusedAsState()
+        val chosen = selected == target
+        val verb = if (chosen) "收起" else "打开"
+        val label = if (target == 0 && chapters > 0) "$name，$chapters 章" else name
+        Box(Modifier.focusRequester(focus).sizeIn(minWidth = 48.dp, minHeight = 48.dp).clickable(interactionSource = interaction,
+            indication = null, enabled = enabled, role = Role.Button, onClickLabel = "$verb$name", onClick = { onSelect(target) })
+            .motionPress(interaction, enabled = enabled, pressedScale = .975f)
+            .semantics(mergeDescendants = true) { stateDescription = if (chosen) "已展开" else "已收起" },
+            contentAlignment = if (iconsOnly) Alignment.Center else Alignment.CenterStart) {
+            Row(Modifier.background(ink.copy(alpha = if (chosen) .18f else .07f), shape)
+                .border(if (enabled && motionFocusVisible(focused)) 2.dp else 1.dp,
+                    ink.copy(alpha = if (enabled && motionFocusVisible(focused)) 1f else .35f), shape)
+                .padding(horizontal = if (iconsOnly) 8.dp else if (compact) 11.dp else 14.dp,
+                    vertical = if (iconsOnly) 8.dp else if (compact) 6.dp else 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(icon, if (iconsOnly) label else null, Modifier.size(if (compact) 15.dp else 17.dp), tint = ink)
+                if (!iconsOnly) {
+                    Text(name, color = ink, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (target == 0 && chapters > 0) Text(chapters.toString(), color = ink.copy(alpha = .8f),
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+            if (iconsOnly) DesktopIconTooltip(label, interaction, enabled = enabled)
+        }
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(if (iconsOnly) 0.dp else 8.dp)) {
+        action(0, "章节", Icons.AutoMirrored.Outlined.MenuBook, chaptersFocus)
+        if (comments) action(1, "评论", Icons.Outlined.Forum, commentsFocus)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ArtworkToolbar(
@@ -1126,6 +1278,7 @@ private fun ArtworkToolbar(
     fixedArtwork: Boolean,
     compactLandscape: Boolean,
     groupWorkInfo: Boolean,
+    quickSections: @Composable () -> Unit,
     manga: Manga,
     backdrop: HazeState,
     favorite: Boolean,
@@ -1151,7 +1304,7 @@ private fun ArtworkToolbar(
             if (compact || header.collapsedFraction > .9f) lightSurface else coverLight
         }
     }
-    SystemBarAppearance(lightStatusBars, lightSurface, active)
+    if (!fixedArtwork) SystemBarAppearance(lightStatusBars, lightSurface, active)
     Row(Modifier.fillMaxWidth()
         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .heightIn(min = if (compactLandscape) 48.dp else 56.dp).motionInputGate(active)
@@ -1168,6 +1321,7 @@ private fun ArtworkToolbar(
             }
         }
         if (fixedArtwork) {
+            quickSections()
             Spacer(Modifier.weight(1f))
             Box(contentAlignment = Alignment.Center) {
                 LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = if (compactLandscape) 8.dp else 5.dp),
@@ -1719,6 +1873,7 @@ private fun DetailSections(
     onManageSources: () -> Unit,
     commentsAvailable: Boolean,
     sourceComments: Boolean = false,
+    onClose: (() -> Unit)? = null, closeFocus: FocusRequester? = null,
 ) {
     val labels = if (commentsAvailable) listOf("章节", "评论") else listOf("章节")
     val density = LocalDensity.current
@@ -1841,10 +1996,20 @@ private fun DetailSections(
                     }
                 }
             }
+            val close: @Composable () -> Unit = {
+                if (onClose != null) {
+                    val label = if (comments) "收起评论" else "收起目录"
+                    MotionIconButton(onClick = onClose, enabled = active, tooltip = label,
+                        modifier = Modifier.size(touchSize).then(if (closeFocus == null) Modifier else Modifier.focusRequester(closeFocus))) {
+                        Icon(Icons.Outlined.Close, label, Modifier.size(19.dp), tint = DetailForeground)
+                    }
+                }
+            }
             val switchWidth = if (commentsAvailable) touchSize else 0.dp
-            val headingRoom = availableWidth - chapterActionsWidth - switchWidth
+            val headingRoom = availableWidth - chapterActionsWidth - switchWidth - if (onClose == null) 0.dp else touchSize
             if (headingRoom >= 6.dp + with(density) { headingSize.toDp() * 2 }) {
                 Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
+                    close()
                     sectionHeading(Modifier.weight(1f).padding(end = 6.dp))
                     switchSection()
                     tools()
@@ -1852,6 +2017,7 @@ private fun DetailSections(
             } else {
                 Column(Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
+                        close()
                         sectionHeading(Modifier.weight(1f))
                         switchSection()
                     }

@@ -8,6 +8,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.navigationevent.DirectNavigationEventInput
+import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import java.awt.AWTEvent
 import java.awt.KeyEventDispatcher
 import java.awt.KeyboardFocusManager
@@ -19,6 +21,17 @@ import java.beans.PropertyChangeListener
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+@Composable
+internal actual fun rememberDesktopHistoryBack(): (() -> Unit)? {
+    val dispatcher = LocalNavigationEventDispatcherOwner.current?.navigationEventDispatcher ?: return null
+    val input = remember(dispatcher) { DirectNavigationEventInput() }
+    DisposableEffect(dispatcher, input) {
+        dispatcher.addInput(input)
+        onDispose { dispatcher.removeInput(input) }
+    }
+    return remember(input) { input::backCompleted }
+}
 
 @Composable
 internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? {

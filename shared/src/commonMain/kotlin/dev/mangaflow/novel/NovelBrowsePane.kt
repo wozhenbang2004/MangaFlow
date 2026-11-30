@@ -135,6 +135,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -907,11 +908,13 @@ private fun NovelLandscapeBrowse(
 ) {
     val groups = state.groups
     var manualKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var openedCard by rememberSaveable { mutableStateOf<String?>(null) }
     val selected = groups.firstOrNull { group -> group.any { novelResultKey(it) == manualKey } } ?: groups.firstOrNull()
     val selectedKey = selected?.firstOrNull()?.let(::novelResultKey)
     val restoringSelected = featuredFocusRequest != null && selected?.any {
         novelResultKey(it) == featuredFocusRequest
     } == true
+    val restoreCard = restoringSelected && openedCard == featuredFocusRequest
     val feedback = rememberFeelFeedback()
     val input = LocalInputModeManager.current
     val keyboardMode = LocalDesktopKeyboardFocus.current
@@ -966,6 +969,21 @@ private fun NovelLandscapeBrowse(
         }
     }
     val window = LocalWindowInfo.current
+    LaunchedEffect(restoreCard, grid, selectedKey, window.isWindowFocused) {
+        if (!restoreCard || selectedKey == null || !window.isWindowFocused) return@LaunchedEffect
+        if (input.inputMode == InputMode.Keyboard && keyboardMode?.value != false) {
+            val index = groups.indexOfFirst { novelResultKey(it.first()) == selectedKey }
+            if (index >= 0) {
+                val visible = snapshotFlow { grid.layoutInfo.visibleItemsInfo }.first { it.isNotEmpty() }
+                if (visible.none { it.key == selectedKey }) grid.scrollToItem(index)
+                val target = snapshotFlow { focusTargets[selectedKey] }.filterNotNull().first()
+                withFrameNanos {}
+                if (window.isWindowFocused && input.inputMode == InputMode.Keyboard && keyboardMode?.value != false &&
+                    focusTargets[selectedKey] === target) runCatching { target.requestFocus() }
+            }
+        }
+        onFeaturedFocusHandled()
+    }
     LaunchedEffect(focusRequest, grid, groups.isEmpty(), window.isWindowFocused) {
         if (focusRequest <= 0 || groups.isEmpty() || !window.isWindowFocused) return@LaunchedEffect
         val target = snapshotFlow {
@@ -1001,8 +1019,8 @@ private fun NovelLandscapeBrowse(
                 val book = selected.first()
                 NovelWorkPreview(book, names[book.sourceId] ?: book.sourceId, compact,
                     area.semantics { paneTitle = "当前作品" }, headerClearance, bottomClearance,
-                    controls = controlInsets, restoreFocus = restoringSelected, onFocusHandled = onFeaturedFocusHandled,
-                    onOpen = { manualKey = selectedKey; onOpen(selectedKey, selected) })
+                    controls = controlInsets, restoreFocus = restoringSelected && !restoreCard, onFocusHandled = onFeaturedFocusHandled,
+                    onOpen = { openedCard = null; manualKey = selectedKey; onOpen(selectedKey, selected) })
             }
         }
         val contents: LazyGridScope.() -> Unit = {
@@ -1018,8 +1036,15 @@ private fun NovelLandscapeBrowse(
                 }
                 val choice = Modifier.focusRequester(target)
                     .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard && keyboardMode?.value != false) choose(key) }
+                    .semantics { onClick(label = if (chosen) "打开章节目录" else "预览作品", action = null) }
                     .selectable(chosen, interactionSource = interaction, indication = null, role = Role.Tab,
-                        onClick = { choose(key) })
+                        onClick = {
+                            if (chosen) {
+                                openedCard = key
+                                manualKey = key
+                                onOpen(key, group)
+                            } else choose(key)
+                        })
                     .motionPress(interaction)
                 val emphasis = animateFloatAsState(if (chosen) 1f else 0f,
                     if (motion && !contrast) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
@@ -1102,7 +1127,7 @@ internal fun NovelWorkPreview(
     controls: Modifier = Modifier,
     restoreFocus: Boolean = false,
     onFocusHandled: () -> Unit = {},
-    actionLabel: String = "查看详情",
+    actionLabel: String = "打开目录",
     progressLabel: String? = null,
     onOpen: () -> Unit,
 ) {
@@ -1206,7 +1231,8 @@ private fun NovelStageCaption(
 }
 
 @Composable
-internal fun NovelCoverStage(book: NovelBook, modifier: Modifier = Modifier, topInset: Dp = 0.dp, bottomInset: Dp = 0.dp) {
+internal fun NovelCoverStage(book: NovelBook, modifier: Modifier = Modifier, topInset: Dp = 0.dp, bottomInset: Dp = 0.dp,
+    centerCover: Boolean = false) {
     val density = LocalDensity.current
     val access = LocalPlatformAccessibilityPreferences.current
     BoxWithConstraints(modifier) {
@@ -1214,7 +1240,8 @@ internal fun NovelCoverStage(book: NovelBook, modifier: Modifier = Modifier, top
         val decodeWidth = with(density) { coverDecodeSize(maxWidth, 1f).width }.coerceAtMost(if (lowRam) 960 else 1408)
         val decodeHeight = with(density) { coverDecodeSize(maxHeight, 1f).height }.coerceAtMost(if (lowRam) 704 else 1024)
         NovelFeaturedScene(book, decodeWidth, decodeHeight, maxWidth / maxHeight.coerceAtLeast(1.dp),
-            maxWidth * .42f, (maxWidth * .025f).coerceIn(6.dp, 30.dp), topInset, bottomInset,
+            if (centerCover) minOf(maxWidth * .92f, 300.dp) else maxWidth * .42f,
+            (maxWidth * .025f).coerceIn(6.dp, 30.dp), topInset, bottomInset, centerCover,
             LocalMotionEnabled.current, access.reduceTransparency || access.increaseContrast, Modifier.matchParentSize())
     }
 }
@@ -1229,6 +1256,7 @@ private fun NovelFeaturedScene(
     padding: Dp,
     topInset: Dp,
     bottomInset: Dp,
+    centerCover: Boolean,
     motion: Boolean,
     opaque: Boolean,
     modifier: Modifier,
@@ -1282,12 +1310,12 @@ private fun NovelFeaturedScene(
     Box(modifier.drawWithCache {
         val rtl = layoutDirection == LayoutDirection.Rtl
         val field = Brush.radialGradient(listOf(sceneColor, colors.surface),
-            center = Offset(size.width * (if (rtl) .19f else .81f), size.height * .48f),
+            center = Offset(size.width * (if (centerCover) .5f else if (rtl) .19f else .81f), size.height * .48f),
             radius = (size.width * .88f).coerceAtLeast(1f))
         onDrawBehind { drawRect(field) }
     }) {
         if (image != null) {
-            val wide = !opaque && ratio >= 1.42f && ratio / viewportRatio in .75f..1.28f
+            val wide = !centerCover && !opaque && ratio >= 1.42f && ratio / viewportRatio in .75f..1.28f
             if (wide) {
                 Image(image, null, Modifier.fillMaxSize().graphicsLayer { alpha = artworkOpacity },
                     contentScale = ContentScale.Crop)
@@ -1302,8 +1330,8 @@ private fun NovelFeaturedScene(
                     )
                     onDrawBehind { drawRect(veil) }
                 })
-            } else BoxWithConstraints(Modifier.matchParentSize().padding(top = topInset, end = padding, bottom = bottomInset),
-                contentAlignment = Alignment.CenterEnd) {
+            } else BoxWithConstraints(Modifier.matchParentSize().padding(top = topInset, end = if (centerCover) 0.dp else padding, bottom = bottomInset),
+                contentAlignment = if (centerCover) Alignment.Center else Alignment.CenterEnd) {
                 val coverHeight = minOf(maxHeight * .88f, posterWidth / ratio).coerceAtLeast(1.dp)
                 Image(image, null, Modifier.size(coverHeight * ratio, coverHeight)
                     .mangaCoverCard(9.dp, 8.dp).graphicsLayer { alpha = artworkOpacity },

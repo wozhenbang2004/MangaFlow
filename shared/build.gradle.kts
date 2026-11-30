@@ -223,6 +223,7 @@ kotlin {
             implementation(files(optionalOnnxApi.flatMap { it.archiveFile }))
         }
         desktopMain.dependencies {
+            implementation("org.jetbrains.androidx.navigationevent:navigationevent-compose:1.1.0")
             implementation("net.lingala.zip4j:zip4j:2.11.5")
             implementation("org.apache.commons:commons-compress:1.28.0")
             implementation("org.tukaani:xz:1.10")

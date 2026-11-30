@@ -9,6 +9,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.Orientation
@@ -56,6 +58,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -144,6 +148,7 @@ private val animeDetailDestinations = listOf(
     GlassTabChoice("相关", Icons.Outlined.CollectionsBookmark),
 )
 private val animeDetailTabs = animeDetailDestinations.map(GlassTabChoice::label)
+private enum class AnimeDetailDockTarget { PLAY, SOURCES }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -162,6 +167,7 @@ internal fun AnimeDetailPane(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     onHeroCollapsed: (Boolean) -> Unit = {},
+    onInspectorBack: ((() -> Unit)?) -> Unit = {},
     contentTopPadding: Dp = 0.dp,
 ) {
     val subject = detail.subject
@@ -186,6 +192,20 @@ internal fun AnimeDetailPane(
     val canMatchCommentWork = supportsMetadataLink && entry?.metadataAutoMatchDisabled != true && !state.libraryReadUnavailable
     val checkingCommentWork = canMatchCommentWork && currentDiscussion.subjectId == subject.id && currentDiscussion.workReferencePending
     var detailTab by rememberSaveable(subject.id, "detail-sections") { mutableIntStateOf(0) }
+    var inspectorOpen by rememberSaveable(subject.id, "landscape-inspector") { mutableStateOf(false) }
+    var visitedCatalogue by rememberSaveable(subject.id, "visited-catalogue") { mutableStateOf(false) }
+    var lastCatalogueFocus by rememberSaveable(subject.id, "catalogue-focus") { mutableStateOf<String?>(null) }
+    var returnEpisodeFocus by rememberSaveable(subject.id, "return-episode-focus") { mutableStateOf<String?>(null) }
+    var returnDockFocus by rememberSaveable(subject.id, "return-dock-focus") { mutableStateOf<AnimeDetailDockTarget?>(null) }
+    var focusEpisode by remember(subject.id) { mutableStateOf<String?>(null) }
+    var focusPanelHeader by remember(subject.id) { mutableStateOf(false) }
+    var returnSectionFocus by remember(subject.id) { mutableStateOf<Int?>(null) }
+    val sectionFocus = remember(subject.id) { animeDetailDestinations.map { FocusRequester() } }
+    val dismissFocus = remember(subject.id) { FocusRequester() }
+    val playFocus = remember(subject.id) { FocusRequester() }
+    val sourceFocus = remember(subject.id) { FocusRequester() }
+    val touchExploration = LocalTouchExplorationEnabled.current
+    val keyboardNavigation = rememberKeyboardNavigation()
     var discussionFilter by remember(subject.id) { mutableStateOf(false) }
     var discussionFilterChanged by remember(subject.id) { mutableStateOf(false) }
     var discussionChecksPresent by remember(subject.id) { mutableStateOf(false) }
@@ -284,6 +304,7 @@ internal fun AnimeDetailPane(
     var episodeSearch by rememberSaveable(subject.id) { mutableStateOf(false) }
     var locateRevision by rememberSaveable(subject.id) { mutableIntStateOf(0) }
     var appliedLocate by rememberSaveable(subject.id) { mutableIntStateOf(0) }
+    var locateTargetId by rememberSaveable(subject.id) { mutableStateOf<String?>(null) }
     val (main, extra) = remember(detail.episodes, native) {
         if (native) detail.episodes to emptyList() else detail.episodes.partition { it.kind == AnimeEpisodeKind.MAIN }
     }
@@ -374,7 +395,7 @@ internal fun AnimeDetailPane(
         val desktop = platformKind == PlatformKind.DESKTOP
         val catalogueMinimum = 258.dp + 64.dp * (fontScale - 1f).coerceAtMost(1.5f)
         val workMinimum = 232.dp + 48.dp * (fontScale - 1f).coerceAtMost(1.5f)
-        // The full work image and the independently scrolling inspector share a single viewport.
+        // Leave enough room to keep the play action available beside an open inspector.
         // A short desktop window uses the same composition as a landscape phone.
         val splitStage = usableWidth >= workMinimum + catalogueMinimum && usableWidth >= maxHeight * 1.12f &&
             safeHeight >= 128.dp + 26.dp * fontScale
@@ -390,7 +411,7 @@ internal fun AnimeDetailPane(
             .coerceAtMost(620.dp * fontScale) else minOf(maxWidth, 1400.dp)
         val iconNavigation = quietHeader || splitStage
         val narrowInspector = compactLandscape || splitStage && sectionWidth < 398.dp * fontScale
-        val commentToolsMinimum = if (iconNavigation) 44.dp * (animeDetailDestinations.size + 3) + 36.dp * fontScale + 24.dp
+        val commentToolsMinimum = if (iconNavigation) 44.dp * (animeDetailDestinations.size + if (splitStage) 4 else 3) + 36.dp * fontScale + 24.dp
             else 568.dp * fontScale
         val separateCommentTools = sectionWidth < commentToolsMinimum
         val collapsingHero = !splitStage
@@ -416,6 +437,7 @@ internal fun AnimeDetailPane(
             savedEpisode?.let { episodeTab = if (native || it.kind == AnimeEpisodeKind.MAIN) 0 else 1 }
             episodeQuery = ""
             episodeSearch = false
+            locateTargetId = savedProgress?.episodeId
             locateRevision++
             contentsRequested = true
             selectDetailTab(0)
@@ -428,6 +450,77 @@ internal fun AnimeDetailPane(
                     contentsRequested = false
                 }
             } else if (!collapsingHero) contentsRequested = false
+        }
+        fun enterSection(index: Int) {
+            if (!active || inspectorOpen || index !in animeDetailDestinations.indices) return
+            val keys = keyboardNavigation()
+            returnDockFocus = null
+            returnEpisodeFocus = null
+            selectDetailTab(index)
+            inspectorOpen = true
+            if (index == 0) {
+                val initial = !visitedCatalogue && search.isEmpty()
+                val wanted = if (initial) {
+                    val offered = first?.let { candidate -> detail.episodes.firstOrNull { it.id == candidate.id && it.subjectId == subject.id } }
+                    if (savedProgress?.completed == true) offered ?: savedEpisode else savedEpisode ?: offered
+                } else episodes.firstOrNull { it.id == lastCatalogueFocus }
+                if (wanted != null && (initial || keys)) {
+                    episodeTab = if (native || wanted.kind == AnimeEpisodeKind.MAIN) 0 else 1
+                    locateTargetId = wanted.id
+                    locateRevision++
+                    if (keys) focusEpisode = wanted.id
+                }
+                visitedCatalogue = true
+            }
+            if (keys && focusEpisode == null) focusPanelHeader = true
+        }
+        fun leaveSection() {
+            if (!active || !inspectorOpen || statusPresent || discussionChecksPresent || episodeMenuOwner != null) return
+            returnSectionFocus = detailTab.takeIf { keyboardNavigation() }
+            focusEpisode = null
+            focusPanelHeader = false
+            inspectorOpen = false
+            selectDetailTab(0)
+        }
+        val reportInspectorBack by rememberUpdatedState(onInspectorBack)
+        val dismissInspector by rememberUpdatedState(::leaveSection)
+        DisposableEffect(subject.id, splitStage, inspectorOpen, active) {
+            if (splitStage && inspectorOpen && active) reportInspectorBack { dismissInspector() }
+            onDispose { if (splitStage && inspectorOpen && active) reportInspectorBack(null) }
+        }
+        LaunchedEffect(active, inspectorOpen, splitStage) {
+            if (active && splitStage && inspectorOpen && returnEpisodeFocus != null) {
+                val exact = episodes.firstOrNull { it.id == returnEpisodeFocus }
+                returnEpisodeFocus = null
+                if (keyboardNavigation() && detailTab == 0) {
+                    if (exact != null) {
+                        locateTargetId = exact.id
+                        locateRevision++
+                        focusEpisode = exact.id
+                    } else focusPanelHeader = true
+                }
+            }
+        }
+        fun rememberDockTarget(target: AnimeDetailDockTarget) {
+            returnEpisodeFocus = null
+            returnDockFocus = target.takeIf { splitStage && keyboardNavigation() }
+        }
+        LaunchedEffect(active, splitStage, showDock) {
+            val target = returnDockFocus
+            if (active && splitStage && target != null) {
+                returnDockFocus = null
+                if (showDock && keyboardNavigation()) {
+                    // A refreshed source or a disabled play button may no longer be composed.
+                    runCatching { (if (target == AnimeDetailDockTarget.PLAY) playFocus else sourceFocus).requestFocus() }
+                }
+            }
+        }
+        LaunchedEffect(inspectorOpen, detailTab, episodes, focusEpisode, active) {
+            if (splitStage && active && inspectorOpen && focusEpisode != null &&
+                (detailTab != 0 || episodes.none { it.id == focusEpisode })) {
+                focusEpisode = null
+                if (keyboardNavigation()) focusPanelHeader = true
+            }
         }
         val dockTravel = with(density) { 96.dp.toPx() }
         val dockCollapse by remember(header, subject.id, detailTab, wide, dockTravel) {
@@ -447,9 +540,13 @@ internal fun AnimeDetailPane(
                 AnimeDetailPlayAction(subject.id, control, backdrop = backdrop, active = dockActive,
                     persistent = wide, compactLandscape = compactLandscape || splitStage,
                     collapseProgress = { dockCollapse }, modifier = dockModifier,
+                    playFocus = playFocus.takeIf { splitStage }, sourceFocus = sourceFocus.takeIf { splitStage },
                     onHeightChanged = { measuredDock = maxOf(measuredDock, it) },
                     onWorkSources = if (opensSources && first == null) null else ({
-                        if (dockActive && controller.state.value.detail?.subject?.id == subject.id) onSources(null)
+                        if (dockActive && controller.state.value.detail?.subject?.id == subject.id) {
+                            rememberDockTarget(AnimeDetailDockTarget.SOURCES)
+                            onSources(null)
+                        }
                     }),
                     onLines = stockFirst?.takeUnless { opensSources || state.resolving || state.playbackTarget != null }?.let { target ->
                         {
@@ -458,7 +555,10 @@ internal fun AnimeDetailPane(
                             if (dockActive && current != null && !latest.resolving && latest.playbackTarget == null) {
                                 val previous = latest.library.firstOrNull { it.subject.id == subject.id }?.resume
                                 val episode = detailPlayEpisode(controller, latest, current, previous)
-                                if (episode != null && episode.id == target.id) onSources(episode)
+                                if (episode != null && episode.id == target.id) {
+                                    rememberDockTarget(AnimeDetailDockTarget.SOURCES)
+                                    onSources(episode)
+                                }
                             }
                         }
                     },
@@ -473,8 +573,10 @@ internal fun AnimeDetailPane(
                         val liveProgress = latest.library.firstOrNull { it.subject.id == subject.id }?.resume
                         if (offeredSavedLine && control.mode == AnimeDetailPlayMode.PLAY) {
                             if (liveProgress != null && savedProgress != null && liveProgress.episodeId == savedProgress.episodeId &&
-                                liveProgress.assetId == savedProgress.assetId && !liveProgress.completed)
+                                liveProgress.assetId == savedProgress.assetId && !liveProgress.completed) {
+                                rememberDockTarget(AnimeDetailDockTarget.PLAY)
                                 controller.resumeSavedEpisode(subject.id, liveProgress)
+                            }
                             return@play
                         }
                         val liveEpisode = detailPlayEpisode(controller, latest, liveDetail, liveProgress)
@@ -484,7 +586,10 @@ internal fun AnimeDetailPane(
                             liveProgress?.localDownloadId != savedProgress?.localDownloadId) return@play
                         when (control.mode) {
                             AnimeDetailPlayMode.WAIT -> Unit
-                            AnimeDetailPlayMode.SOURCES, AnimeDetailPlayMode.UPCOMING -> onSources(liveEpisode)
+                            AnimeDetailPlayMode.SOURCES, AnimeDetailPlayMode.UPCOMING -> {
+                                rememberDockTarget(AnimeDetailDockTarget.PLAY)
+                                onSources(liveEpisode)
+                            }
                             AnimeDetailPlayMode.PLAY, AnimeDetailPlayMode.FIND -> {
                                 val liveOffline = detailOfflineProgress(latest, subject.id, liveEpisode, liveProgress)
                                 if (liveOffline != null) {
@@ -500,8 +605,12 @@ internal fun AnimeDetailPane(
                                     if ((resumeCheckpoint != null) != (liveCheckpoint != null)) return@play
                                     val exactEpisode = liveEpisode?.id ?: liveOffline?.episodeId ?: return@play
                                     controller.dismissNotice()
+                                    rememberDockTarget(AnimeDetailDockTarget.PLAY)
                                     controller.resumeEpisode(subject.id, exactEpisode)
-                                } else liveEpisode?.let(onPlay)
+                                } else liveEpisode?.let { episode ->
+                                    rememberDockTarget(AnimeDetailDockTarget.PLAY)
+                                    onPlay(episode)
+                                }
                             }
                         }
                     })
@@ -579,12 +688,33 @@ internal fun AnimeDetailPane(
                     onClick = { discussionFilter = !discussionFilter })
             }
         }
+        val combinedEpisodeTools = splitStage && compactHero && (main.isEmpty() || extra.isEmpty())
+        fun toggleEpisodeSearch() {
+            episodeSearch = !episodeSearch
+            if (!episodeSearch) episodeQuery = ""
+        }
+        val episodeTools: @Composable (Boolean, Boolean) -> Unit = { enabled, includeLocate ->
+            AnimeDetailCatalogueTools(backdrop, enabled, detail.episodes.size > 1 || episodeSearch,
+                episodeSearch, episodeReversed, onLocate = if (includeLocate && savedProgress != null) ::locateSavedEpisode else null,
+                onSearch = ::toggleEpisodeSearch, onReverse = { episodeReversed = !episodeReversed })
+        }
         val sectionPane: @Composable (Modifier) -> Unit = { paneModifier ->
             Column(paneModifier) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (compactLandscape) 0.dp else 4.dp)
                     .heightIn(min = if (compactLandscape) 44.dp else 48.dp)
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
+                    if (splitStage) {
+                        MotionIconButton(onClick = ::leaveSection, modifier = Modifier.size(44.dp).focusRequester(dismissFocus),
+                            enabled = active && inspectorOpen && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
+                            tooltip = "收起侧栏") { Icon(Icons.Outlined.Close, "收起侧栏", Modifier.size(18.dp)) }
+                        LaunchedEffect(focusPanelHeader, inspectorOpen, active) {
+                            if (focusPanelHeader && inspectorOpen && active) {
+                                focusPanelHeader = false
+                                if (keyboardNavigation()) dismissFocus.requestFocus()
+                            }
+                        }
+                    }
                     Box(Modifier.weight(1f)) {
                         if (iconNavigation) AnimeDestinationRail(animeDetailDestinations, detailTab,
                             active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
@@ -596,6 +726,12 @@ internal fun AnimeDetailPane(
                             MotionTabs(detailTab, animeDetailTabs, ::selectDetailTab, controlHeight = 48.dp,
                                 fontSize = 13.sp, fullWidthIndicator = true)
                         }
+                    }
+                    if (combinedEpisodeTools && detailTab == 0) {
+                        val enabled = active && inspectorOpen && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null
+                        if (detail.episodes.isNotEmpty() && state.detailError != null)
+                            AnimeDetailRefreshNotice(state.detailError, backdrop, enabled, controller::retryCurrentDetail)
+                        episodeTools(enabled, true)
                     }
                     if (stackedStage && showDock && toolbarOwnsPlay)
                         placePlayDock(Modifier.padding(start = 8.dp).width(230.dp * fontScale))
@@ -612,7 +748,7 @@ internal fun AnimeDetailPane(
                 }
                 MotionTabContent(detailTab, Modifier.weight(1f).fillMaxWidth(), soft = true) { target ->
                     sections.SaveableStateProvider(target) {
-                        val paneOwnsContent = active && target == detailTab && !statusPresent && episodeMenuOwner == null
+                        val paneOwnsContent = active && (!splitStage || inspectorOpen) && target == detailTab && !statusPresent && episodeMenuOwner == null
                         val paneActive = paneOwnsContent && !discussionChecksPresent
                         when (target) {
                             2 -> if (workReferenceId == null) {
@@ -832,12 +968,6 @@ internal fun AnimeDetailPane(
                                 }
                             }
                             else -> Column(Modifier.fillMaxSize()) {
-                                var episodeToolsOpen by remember(subject.id) { mutableStateOf(false) }
-                                LaunchedEffect(paneActive) { if (!paneActive) episodeToolsOpen = false }
-                                fun toggleEpisodeSearch() {
-                                    episodeSearch = !episodeSearch
-                                    if (!episodeSearch) episodeQuery = ""
-                                }
                                 val sourceRow: @Composable (Modifier) -> Unit = { rowModifier ->
                                     AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                         sourceSearchInProgress, hasSourceIssues, paneActive, rowModifier,
@@ -845,7 +975,7 @@ internal fun AnimeDetailPane(
                                         onOpen = { onSources(first) }, onManage = { onSources(null) })
                                 }
                                 if (hasStandaloneSource && !compactCatalogue) sourceRow(Modifier.padding(horizontal = horizontal))
-                                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
+                                if (!combinedEpisodeTools) Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
                                     .motionInputGate(paneActive),
                                     verticalAlignment = Alignment.CenterVertically) {
                                     if (iconNavigation && main.isNotEmpty() && extra.isNotEmpty()) AnimeDestinationRail(
@@ -866,23 +996,7 @@ internal fun AnimeDetailPane(
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
                                         enabled = paneActive, onClick = ::locateSavedEpisode)
-                                    if (narrowInspector && (detail.episodes.size > 1 || episodeSearch)) Box {
-                                        MotionIconButton(onClick = { episodeToolsOpen = true }, enabled = paneActive,
-                                            modifier = Modifier.size(44.dp), tooltip = "集数选项") {
-                                            Icon(Icons.Outlined.MoreHoriz, "集数选项", Modifier.size(17.dp),
-                                                tint = colors.onSurfaceVariant)
-                                        }
-                                        CompactGlassPopover(episodeToolsOpen && paneActive, backdrop,
-                                            onDismiss = { episodeToolsOpen = false }, maximumWidth = 188.dp) {
-                                            CompactMenuAction(if (episodeSearch) Icons.Outlined.Close else Icons.Outlined.Search,
-                                                if (episodeSearch) "关闭集数查找" else "查找集数", onClick = {
-                                                    episodeToolsOpen = false
-                                                    toggleEpisodeSearch()
-                                                })
-                                            CompactMenuAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
-                                                onClick = { episodeToolsOpen = false; episodeReversed = !episodeReversed })
-                                        }
-                                    } else if (detail.episodes.size > 1 || episodeSearch) {
+                                    if (narrowInspector) episodeTools(paneActive, false) else if (detail.episodes.size > 1 || episodeSearch) {
                                         DetailAction(if (episodeSearch) Icons.Outlined.Close else Icons.Outlined.Search,
                                             if (episodeSearch) "关闭集数查找" else "查找集数", selected = episodeSearch,
                                             enabled = paneActive, onClick = ::toggleEpisodeSearch)
@@ -950,8 +1064,8 @@ internal fun AnimeDetailPane(
                                         var locatedId by remember(position) { mutableStateOf<String?>(null) }
                                         val landingInk = MaterialTheme.colorScheme.onPrimaryContainer
                                         LaunchedEffect(locateRevision, selectedTab, episodes, columns, paneActive, prefix, position, locateMotion) {
-                                            if (!paneActive || locateRevision == appliedLocate || search.isNotEmpty()) return@LaunchedEffect
-                                            val index = episodes.indexOfFirst { it.id == savedProgress?.episodeId }
+                                            if (!paneActive || locateRevision == appliedLocate) return@LaunchedEffect
+                                            val index = episodes.indexOfFirst { it.id == (locateTargetId ?: savedProgress?.episodeId) }
                                             if (index < 0) return@LaunchedEffect
                                             appliedLocate = locateRevision
                                             val row = prefix + index / columns
@@ -1014,17 +1128,38 @@ internal fun AnimeDetailPane(
                                                     items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
                                                         Row(fixedRailItem, horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 5.dp else 8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
+                                                                val tileFocus = remember(episode.id) { FocusRequester() }
+                                                                LaunchedEffect(paneActive, focusEpisode == episode.id) {
+                                                                    if (splitStage && paneActive && focusEpisode == episode.id) {
+                                                                        focusEpisode = null
+                                                                        if (keyboardNavigation() && !tileFocus.requestFocus()) focusPanelHeader = true
+                                                                    }
+                                                                }
+                                                                fun activateEpisode(sources: Boolean) {
+                                                                    val latest = controller.state.value
+                                                                    if (!active || target != detailTab || splitStage && !inspectorOpen ||
+                                                                        latest.resolving || latest.playbackTarget != null) return
+                                                                    val current = latest.detail?.takeIf { it.subject.id == subject.id }
+                                                                        ?.episodes?.firstOrNull { it.id == episode.id && it.subjectId == subject.id } ?: return
+                                                                    returnDockFocus = null
+                                                                    returnEpisodeFocus = current.id.takeIf { splitStage && keyboardNavigation() }
+                                                                    if (sources) onSources(current) else onPlay(current)
+                                                                }
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
                                                                     episode.id == savedEpisode?.id,
                                                                     state.episodeProgress[episode.id]?.takeIf { it.subjectId == subject.id },
                                                                     controller.episodeAvailability(episode.id, state),
                                                                     sources = { animeEpisodeSources(episode.id,
                                                                         controller.confirmedPlaybackLines(episode.id, state), controller, state) },
-                                                                    backdrop = backdrop, active = active && target == detailTab,
+                                                                    backdrop = backdrop, active = active && target == detailTab && (!splitStage || inspectorOpen) &&
+                                                                        !statusPresent && !discussionChecksPresent && (episodeMenuOwner == null || episodeMenuOwner == episode.id),
                                                                     libraryAvailable = !state.libraryReadUnavailable,
-                                                                    onPlay = { onPlay(episode) }, onSources = { onSources(episode) },
+                                                                    onPlay = { activateEpisode(false) }, onSources = { activateEpisode(true) },
                                                                     onCompleted = { controller.setEpisodeCompleted(episode.id, episode.id !in completed) },
                                                                     listRow = listRows || stackedStage, railCard = wide,
+                                                                    primaryModifier = if (splitStage) Modifier.onFocusChanged {
+                                                                        if (it.isFocused && keyboardNavigation()) lastCatalogueFocus = episode.id
+                                                                    }.focusRequester(tileFocus) else Modifier,
                                                                     onMenuPresenceChange = { present -> if (present) episodeMenuOwner = episode.id
                                                                         else if (episodeMenuOwner == episode.id) episodeMenuOwner = null },
                                                                     modifier = Modifier.weight(1f).then(if (episode.id == locatedId) Modifier.drawWithContent {
@@ -1067,15 +1202,33 @@ internal fun AnimeDetailPane(
                 }
             }
         }
-        if (splitStage) Row(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f).fillMaxHeight()) {
-                AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
-                    viewportHeight, compact = compactHero, active = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
-                    collapsed = false, play = if (showDock) placePlayDock else null, follow = follow,
-                    artworkPane = true, bottomInset = bottomInset, safeStart = safeStart)
+        if (splitStage) Box(Modifier.fillMaxSize()) {
+            val edge = if (compactHero) 8.dp else 16.dp
+            val commandWidth = 62.dp + 30.dp * fontScale.coerceAtMost(2f)
+            val trailing = safeEnd + edge + if (inspectorOpen) sectionWidth else commandWidth
+            val controlsActive = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null
+            AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
+                viewportHeight, compact = compactHero, active = controlsActive,
+                collapsed = false, play = if (showDock) placePlayDock else null, follow = follow,
+                artworkPane = true, bottomInset = bottomInset, safeStart = safeStart,
+                trailingControls = trailing, expandedInspector = inspectorOpen)
+            Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(top = contentTopPadding + 4.dp,
+                bottom = bottomInset + edge, end = safeEnd + edge), contentAlignment = Alignment.CenterEnd) {
+                if (!inspectorOpen) AnimeDetailHubCommands(animeDetailDestinations, backdrop, controlsActive,
+                    sectionFocus, returnSectionFocus, keyboardNavigation, { returnSectionFocus = null },
+                    ::enterSection, Modifier.width(commandWidth))
+                val travel = with(density) { 20.dp.roundToPx() } * if (direction == LayoutDirection.Ltr) 1 else -1
+                val animate = motion && !touchExploration
+                AnimatedVisibility(inspectorOpen,
+                    enter = fadeIn(if (animate) tween(MangaMotion.Quick) else snap()) +
+                        slideInHorizontally(if (animate) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap()) { travel },
+                    exit = fadeOut(if (animate) tween(MangaMotion.Quick) else snap()) +
+                        slideOutHorizontally(if (animate) tween(MangaMotion.Quick) else snap()) { travel }) {
+                    sectionPane(Modifier.width(sectionWidth).fillMaxHeight().clip(RoundedCornerShape(if (compactHero) 14.dp else 20.dp))
+                        .background(colors.surface).motionInputGate(inspectorOpen && active)
+                        .semantics { paneTitle = animeDetailTabs[detailTab] })
+                }
             }
-            sectionPane(Modifier.width(sectionWidth + safeEnd).fillMaxHeight()
-                .background(colors.surface).padding(top = contentTopPadding, end = safeEnd))
         } else Box(Modifier.windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
             .widthIn(max = if (stackedStage) 1400.dp else 1080.dp).fillMaxSize()
             .then(if (stackedStage) Modifier.onGloballyPositioned(dockTransfer::recordPage) else Modifier)) {
@@ -1714,6 +1867,7 @@ private fun AnimeEpisodeCell(
     modifier: Modifier = Modifier,
     listRow: Boolean = false,
     railCard: Boolean = false,
+    primaryModifier: Modifier = Modifier,
 ) {
     var menuVisible by remember(episode.id) { mutableStateOf(false) }
     var menuMounted by remember(episode.id) { mutableStateOf(false) }
@@ -1763,14 +1917,14 @@ private fun AnimeEpisodeCell(
         val openMenu = { if (active && !menuMounted) { menuMounted = true; menuVisible = true } }
         if (listRow) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
-                active && !menuMounted, selectEpisode, selectSources, modifier = Modifier.weight(1f), listRow = true,
+                active && !menuMounted, selectEpisode, selectSources, modifier = Modifier.weight(1f).then(primaryModifier), listRow = true,
                 onMore = openMenu, titleFirst = true)
             MotionIconButton(onClick = openMenu, enabled = active && !menuMounted,
                 modifier = Modifier.size(44.dp), tooltip = "本集操作") {
                 Icon(Icons.Outlined.MoreHoriz, "本集操作", Modifier.size(18.dp))
             }
         } else AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
-            active && !menuMounted, selectEpisode, selectSources, onMore = openMenu)
+            active && !menuMounted, selectEpisode, selectSources, modifier = primaryModifier, onMore = openMenu)
         if (menuMounted) CompactGlassPopover(menuVisible, backdrop,
             onDismiss = { menuVisible = false; sourcesAfterMenu = false },
             onPresenceChange = { present ->

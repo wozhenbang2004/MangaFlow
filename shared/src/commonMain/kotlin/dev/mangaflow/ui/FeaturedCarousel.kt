@@ -90,6 +90,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -109,6 +110,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
@@ -747,7 +749,7 @@ private fun allowSelectedArtwork(workId: String, visible: Boolean): Boolean {
             admitted = workId
         }
     }
-    return admitted == workId
+    return visible && admitted == workId
 }
 
 @Composable
@@ -777,6 +779,7 @@ internal fun rememberFeaturedArtwork(
     val context = LocalContext.current
     val motion = LocalMotionEnabled.current && animateDecode
     val identity = sourceIdentity ?: mangaCoverIdentity(manga, repository)
+    if (identity.url.isBlank()) return FeaturedArtwork(emptyArtwork, ready = false)
     var decoded by remember(manga.id, identity) { mutableStateOf<Image?>(null) }
     var deliveredPainter by remember(manga.id, identity) { mutableStateOf<Painter?>(null) }
     var previewShown by remember(manga.id, identity) { mutableStateOf(false) }
@@ -843,6 +846,21 @@ internal val DiscoverySceneInk = Color(0xFFFDFBF8)
 internal val DiscoverySceneMuted = Color(0xFFD2CED4)
 internal fun discoverySceneGutter(width: Dp): Dp = (width * .038f).coerceIn(18.dp, 44.dp)
 
+/** A landscape scene owns its rail and catalogue entry. Embedded portrait galleries use neither. */
+internal class DiscoveryArtworkScene(
+    val height: Dp,
+    val bottomInset: Dp,
+    val foreground: Modifier,
+    val rail: LazyListState,
+    val context: String,
+    val extendedRail: Boolean,
+    val railTail: (@Composable (beforePage: () -> Unit) -> Unit)?,
+    val catalogueLabel: String,
+    val catalogueStatus: String?,
+    val catalogueButton: Modifier,
+    val onBrowseCatalogue: () -> Unit,
+)
+
 @Composable
 internal fun DiscoverArtworkStage(
     works: List<Manga>,
@@ -860,16 +878,14 @@ internal fun DiscoverArtworkStage(
     embedded: Boolean = false,
     showSource: Boolean = false,
     surroundingChrome: Dp = 0.dp,
-    landscapeSceneHeight: Dp? = null,
-    sceneBottomInset: Dp = 0.dp,
-    sceneForeground: Modifier = Modifier,
-    catalogueButton: Modifier = Modifier,
-    onBrowseCatalogue: (() -> Unit)? = null,
+    scene: DiscoveryArtworkScene? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val access = LocalPlatformAccessibilityPreferences.current
-    val standalone = landscapeSceneHeight != null
+    val standalone = scene != null
+    val sceneBottomInset = scene?.bottomInset ?: 0.dp
+    val showRail = !standalone || works.size > 1 || scene?.railTail != null
     val landscape = standalone || window.width > window.height * 1.12f
     val shape = when {
         platformKind == PlatformKind.DESKTOP && window.width >= 1000.dp && window.height >= 480.dp -> DiscoverStageShape.Desktop
@@ -917,7 +933,7 @@ internal fun DiscoverArtworkStage(
     }
     val sourceRoom = if (showSource && !compactPhone) 25.dp else 0.dp
     val compactStripSpacing = if (compactPhone) 7.dp else 0.dp
-    val stageHeight = landscapeSceneHeight ?: maxOf(desiredHeight, chromeClearance + posterStripHeight + compactStripSpacing +
+    val stageHeight = scene?.height ?: maxOf(desiredHeight, chromeClearance + posterStripHeight + compactStripSpacing +
         (captionRoom + sourceRoom) * window.fontScale)
     if (selected == null) {
         Box(Modifier.fillMaxWidth().height(stageHeight).padding(top = chromeClearance), contentAlignment = Alignment.Center) {
@@ -976,13 +992,13 @@ internal fun DiscoverArtworkStage(
     val sceneArtwork = standalone && !opaqueScene && (decoded.ready || decoded.hasPreview)
     val fittedJacket = sceneArtwork && !fullScene && ratio < 1.15f
     val artworkInk = standalone || fullScene
-    val iconCatalogue = standalone && (short || window.width < 810.dp || window.fontScale > 1.3f)
+    val iconCatalogue = standalone && (window.width < 620.dp || window.fontScale > 1.45f)
     val sceneInk = DiscoverySceneInk
     // Composite a small, consistently dark surface only under ink. Even a white
     // patch of artwork behind it stays readable; the surrounding scene is untouched.
     val sceneShade = lerp(Color(0xFF12151B), pigment, .08f).copy(alpha = .88f)
     val featureHeight = stageHeight - chromeClearance - sceneBottomInset -
-        (if (!standalone || works.size > 1) posterStripHeight else 0.dp) - 14.dp
+        (if (showRail) posterStripHeight else 0.dp) - 14.dp
     val tightCaption = if (standalone) featureHeight < 122.dp * window.fontScale else tightPhone
     val showMeta = window.fontScale <= 1.35f && if (standalone)
         featureHeight >= 138.dp * window.fontScale else !short
@@ -999,17 +1015,33 @@ internal fun DiscoverArtworkStage(
     val subtitleInk = if (artworkInk) DiscoverySceneMuted else colors.onSurfaceVariant
     val chapter = selected.latestChapter.trim()
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
+    val context = scene?.context.orEmpty()
+    val contextAboveTitle = context.isNotEmpty() && featureHeight >= 122.dp * window.fontScale
     val catalogueAction: @Composable () -> Unit = {
-        if (onBrowseCatalogue != null) {
-            if (iconCatalogue) MotionIconButton(onClick = onBrowseCatalogue, enabled = visibleAction,
-                modifier = catalogueButton.size(48.dp), tooltip = "全部作品") {
-                Icon(Icons.Outlined.GridView, "全部作品", Modifier.size(18.dp), tint = DiscoverySceneInk)
-            } else dev.mangaflow.ui.motion.MotionTextButton(onClick = onBrowseCatalogue, enabled = visibleAction,
-                modifier = catalogueButton.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp),
-                colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = DiscoverySceneInk)) {
-                Icon(Icons.Outlined.GridView, null, Modifier.size(16.dp))
+        if (scene != null) {
+            val backing = lerp(DiscoverySceneBase, DiscoverySceneInk, if (access.increaseContrast) .24f else .13f)
+            val description = listOfNotNull(scene.catalogueLabel, scene.catalogueStatus).joinToString("，")
+            val glyph: @Composable (Dp) -> Unit = { size ->
+                Box(Modifier.size(size)) {
+                    Icon(Icons.Outlined.GridView, if (iconCatalogue) description else null,
+                        Modifier.fillMaxSize(), tint = DiscoverySceneInk)
+                    if (scene.catalogueStatus != null) Box(Modifier.align(Alignment.TopEnd).size(7.dp)
+                        .background(DiscoverySceneInk, RoundedCornerShape(4.dp)).border(1.dp, backing, RoundedCornerShape(4.dp)))
+                }
+            }
+            if (iconCatalogue) MotionIconButton(onClick = scene.onBrowseCatalogue, enabled = visibleAction,
+                modifier = scene.catalogueButton.size(48.dp), tooltip = description) {
+                Box(Modifier.size(38.dp).background(backing, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    glyph(18.dp)
+                }
+            } else dev.mangaflow.ui.motion.MotionTextButton(onClick = scene.onBrowseCatalogue, enabled = visibleAction,
+                modifier = scene.catalogueButton.heightIn(min = 48.dp).semantics {
+                    scene.catalogueStatus?.let { stateDescription = it }
+                }, contentPadding = PaddingValues(horizontal = 12.dp),
+                colors = androidx.compose.material3.ButtonDefaults.textButtonColors(containerColor = backing, contentColor = DiscoverySceneInk)) {
+                glyph(16.dp)
                 Spacer(Modifier.width(5.dp))
-                Text("全部作品", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                Text(scene.catalogueLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
             }
         }
     }
@@ -1019,11 +1051,15 @@ internal fun DiscoverArtworkStage(
                 .background(sceneShade, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 6.dp) else Modifier,
                 verticalArrangement = Arrangement.spacedBy(actionSpacing)) {
+                if (contextAboveTitle) Text(context, color = subtitleInk, style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(selected.title, Modifier.semantics { heading() },
                     color = if (artworkInk) sceneInk else colors.onSurface,
                     style = titleStyle, maxLines = if (tightCaption) 1 else 2, overflow = TextOverflow.Ellipsis)
                 if (showSource && !compactPhone) MangaBrowseSource(selected, foreground = subtitleInk)
-                if (showMeta && (supporting.isNotEmpty() || chapter.isNotEmpty())) {
+                if (showMeta && (scene?.extendedRail != true || context.isEmpty()) &&
+                    (!contextAboveTitle || featureHeight >= 174.dp * window.fontScale) &&
+                    (supporting.isNotEmpty() || chapter.isNotEmpty())) {
                     Text(listOf(supporting, chapter).filter(String::isNotBlank).joinToString(" · "),
                         color = subtitleInk,
                         style = if (compactPhone) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodyMedium,
@@ -1046,7 +1082,10 @@ internal fun DiscoverArtworkStage(
                             else MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                catalogueAction()
+                if (!showRail) catalogueAction()
+                if (context.isNotEmpty() && !contextAboveTitle && showRail) Text(context, Modifier.weight(1f),
+                    color = subtitleInk, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (onRatings != null) key(selected.id) {
                     MotionIconButton(onClick = { onRatings(selected) }, enabled = visibleAction, modifier = Modifier.size(48.dp)) {
                         Box(if (fullScene) Modifier.size(30.dp).background(sceneShade, RoundedCornerShape(15.dp))
@@ -1079,7 +1118,7 @@ internal fun DiscoverArtworkStage(
     val strip: @Composable () -> Unit = {
         DiscoverArtworkStrip(works, selected.id, repository, posterStripHeight, visibleAction,
             onSelect, openWork, desktopActions, onArtwork = artworkInk, compact = compactPhone,
-            sceneSelection = standalone)
+            scene = scene)
     }
 
     val reverseScene = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -1174,8 +1213,17 @@ internal fun DiscoverArtworkStage(
             }
         }) {
             if (fullScene || sceneArtwork) {
+                val railClearance = if (scene?.extendedRail == true && showRail)
+                    posterStripHeight + sceneBottomInset + 8.dp else 0.dp
+                // A portrait jacket keeps its entire composition. Its own artwork also
+                // supplies the wide field, using the same decoded painter as the jacket.
+                if (fittedJacket && !MangaHazeRuntime.isLowRamDevice) {
+                    Image(decoded.painter, null, Modifier.fillMaxSize().graphicsLayer {
+                        alpha = .18f * artworkArrival.value
+                    }, alignment = BiasAlignment(0f, -.45f), contentScale = ContentScale.Crop)
+                }
                 val framing = if (fullScene) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
-                    .fillMaxWidth(if (fittedJacket) .55f else .69f).fillMaxHeight()
+                    .fillMaxWidth(if (fittedJacket) .55f else .69f).fillMaxHeight().padding(bottom = railClearance)
                 Image(decoded.painter, null,
                     framing.then(if (standalone) Modifier else Modifier.mangaSharedCover(selected.id, placement))
                         .graphicsLayer {
@@ -1198,11 +1246,14 @@ internal fun DiscoverArtworkStage(
                     if (chromeClearance > 0.dp) Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()
                         .height((chromeClearance + 8.dp).coerceAtMost(stageHeight * .32f))
                         .background(Brush.verticalGradient(listOf(paper.copy(alpha = .64f), Color.Transparent))))
+                    if (fullScene && railClearance > 0.dp) Box(Modifier.align(Alignment.BottomCenter)
+                        .fillMaxWidth().height(railClearance)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, paper.copy(alpha = .78f)))))
                 }
             }
         }
         val gutter = if (standalone) discoverySceneGutter(window.width) else 0.dp
-        Column(Modifier.fillMaxSize().then(sceneForeground).padding(start = gutter, end = gutter,
+        Column(Modifier.fillMaxSize().then(scene?.foreground ?: Modifier).padding(start = gutter, end = gutter,
             top = chromeClearance, bottom = sceneBottomInset + if (standalone) 5.dp else 0.dp),
             verticalArrangement = Arrangement.spacedBy(if (compactPhone) 4.dp else if (short) 6.dp else 12.dp)) {
             if (railAbove) strip()
@@ -1229,9 +1280,31 @@ internal fun DiscoverArtworkStage(
                         .padding(top = if (standalone) 3.dp else 0.dp, bottom = if (standalone) 6.dp else 0.dp))
                 }
             }
-            if (!railAbove && (!standalone || works.size > 1)) {
-                Box(if (standalone) Modifier.fillMaxWidth(if (short) .63f else .56f) else Modifier.fillMaxWidth()) {
-                    strip()
+            if (!railAbove && showRail) {
+                if (scene == null) strip()
+                else Row(Modifier.fillMaxWidth(if (scene.extendedRail) 1f else if (short) .70f else .62f)
+                    .focusGroup(), horizontalArrangement = Arrangement.spacedBy(if (compactPhone) 7.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    catalogueAction()
+                    Box(Modifier.weight(1f)) { strip() }
+                    if (scene.extendedRail && platformKind == PlatformKind.DESKTOP && works.size > 1) {
+                        val index = remember(sceneKeys, selected.id) { sceneKeys.indexOf(selected.id) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            for (step in listOf(-1, 1)) {
+                                val next = sceneKeys.getOrNull(index + step)
+                                val label = if (step < 0) "上一部作品" else "下一部作品"
+                                MotionIconButton(onClick = {
+                                    if (currentWork == selected.id && next != null) {
+                                        selectSceneWork(next)
+                                        selectionFeedback.perform(FeelEvent.Selection)
+                                    }
+                                }, enabled = next != null && visibleAction, tooltip = label) {
+                                    Icon(if (step < 0) Icons.AutoMirrored.Outlined.ArrowBack else Icons.AutoMirrored.Outlined.ArrowForward,
+                                        label, Modifier.size(18.dp), tint = sceneInk)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1318,7 +1391,7 @@ internal fun MangaCataloguePreview(
     }
 }
 
-/** A bounded horizontal strip can live inside the vertical catalogue without a second vertical scroller. */
+/** Touch and focus select a work. Only deliberate confirmation opens it. */
 @Composable
 private fun DiscoverArtworkStrip(
     works: List<Manga>,
@@ -1331,15 +1404,17 @@ private fun DiscoverArtworkStrip(
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     onArtwork: Boolean,
     compact: Boolean,
-    sceneSelection: Boolean,
+    scene: DiscoveryArtworkScene?,
 ) {
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
-    val state = rememberLazyListState()
+    val state = scene?.rail ?: rememberLazyListState()
+    val sceneSelection = scene != null
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
     val restoreTarget = remember { FocusRequester() }
     var returnFocusId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pageFocusRequest by remember(state) { mutableIntStateOf(0) }
     var heldConfirmKey by remember(active) { mutableStateOf<Key?>(null) }
     var focusedTileId by remember { mutableStateOf<String?>(null) }
     // A touch may also move focus before the parent publishes its selected ID.
@@ -1353,16 +1428,24 @@ private fun DiscoverArtworkStrip(
         }
     }
     val keyOrder = remember(works) { works.map(Manga::id) }
-    LaunchedEffect(selectedId, keyOrder, active, height, motion) {
+    val currentOrder by rememberUpdatedState(keyOrder)
+    var keepRestoredOffset by remember(state) {
+        mutableStateOf(sceneSelection && (state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset != 0))
+    }
+    LaunchedEffect(selectedId, state, active, height, motion, pageFocusRequest) {
         if (!active) return@LaunchedEffect
-        val restoreId = returnFocusId?.takeIf { it in keyOrder && input.inputMode == InputMode.Keyboard }
+        val restoreId = returnFocusId?.takeIf { it in currentOrder && input.inputMode == InputMode.Keyboard }
         if (restoreId == null) returnFocusId = null
         val targetId = restoreId ?: selectedId
-        val index = keyOrder.indexOf(targetId)
-        if (index < 0) return@LaunchedEffect
+        if (keepRestoredOffset) {
+            keepRestoredOffset = false
+            if (restoreId == null) return@LaunchedEffect
+        }
         snapshotFlow { state.layoutInfo.viewportSize.width }.collectLatest { width ->
             if (width <= 0) return@collectLatest
             withFrameNanos { }
+            val index = currentOrder.indexOf(targetId)
+            if (index < 0) return@collectLatest
             val layout = state.layoutInfo
             val item = layout.visibleItemsInfo.firstOrNull { it.key == targetId }
             val animate = motion && restoreId == null
@@ -1409,7 +1492,7 @@ private fun DiscoverArtworkStrip(
             var armedKey by remember(work.id, active) { mutableStateOf<Key?>(null) }
             val focused = active && tileHasFocus && input.inputMode == InputMode.Keyboard
             Box(Modifier.width((height * (2f / 3f)).coerceAtLeast(48.dp))) {
-                DesktopBrowseActions(if (active) desktopActions(work) else emptyList(), active) {
+                val tile: @Composable () -> Unit = {
                     val keyboard = Modifier
                         .then(if (returnFocusId == work.id) Modifier.focusRequester(restoreTarget) else Modifier)
                         .onFocusChanged {
@@ -1480,6 +1563,27 @@ private fun DiscoverArtworkStrip(
                             contentAlignment = Alignment.Center) {
                             if (onArtwork) Box(Modifier.width(20.dp).height(2.dp)
                                 .background(Color.White, RoundedCornerShape(1.dp)))
+                        }
+                    }
+                }
+                val actions = if (active && platformKind == PlatformKind.DESKTOP) desktopActions(work) else emptyList()
+                // The scene is one directional track. Secondary actions use the native-style
+                // context menu without inserting an extra focus stop on every small jacket.
+                if (sceneSelection) DesktopContextMenuArea(actions, tile)
+                else DesktopBrowseActions(actions, active, tile)
+            }
+        }
+        scene?.railTail?.let { tail ->
+            item(contentType = "discovery-page") {
+                Box(Modifier.height(height), contentAlignment = Alignment.Center) {
+                    tail {
+                        // Leave a keyboard user on the last real jacket as the page arrives.
+                        // The next directional press can enter the new works even at the final
+                        // page, where the load button disappears.
+                        if (active && input.inputMode == InputMode.Keyboard) currentOrder.lastOrNull()?.let { last ->
+                            returnFocusId = last
+                            pageFocusRequest++
+                            if (selectedId != last) onSelect(last)
                         }
                     }
                 }

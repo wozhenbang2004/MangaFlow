@@ -105,7 +105,6 @@ import androidx.compose.material.icons.outlined.StarOutline
 import dev.mangaflow.ui.motion.MotionButton as Button
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
@@ -298,10 +297,10 @@ fun DiscoverScreen(
     val browse = if (!state.isSearch) state else backgroundState
     val browseKey = browseContentKey(browse)
     val featuredIds = rememberFeaturedIds(browse, adultProfile)
-    var stageSelection by rememberSaveable { mutableStateOf<String?>(null) }
-    var landscapeCatalogueOpen by rememberSaveable(adultProfile) { mutableStateOf(false) }
-    var adultStageSelections by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var sceneSelections by rememberSaveable(adultProfile) { mutableStateOf(arrayListOf<String>()) }
+    var catalogueModes by rememberSaveable(adultProfile) { mutableStateOf(arrayListOf<String>()) }
     val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
+    val railPositions = rememberSaveable(adultProfile, saver = BrowseListPositionsSaver) { LinkedHashMap<String, LazyListState>() }
     var actionsManga by remember { mutableStateOf<Manga?>(null) }
     var ratingsManga by remember { mutableStateOf<Manga?>(null) }
     val sourceFan = remember { MetricSourceFanState() }
@@ -351,16 +350,13 @@ fun DiscoverScreen(
             })
             // Header clearance travels with the list; neither source controls nor
             // the outgoing ranking's last offset constrain the scroll viewport.
-            DiscoveryPane(pane, positions, repository,
+            DiscoveryPane(pane, positions, railPositions, repository,
                 featuredIds = featuredIds,
-                stageSelection = if (adultProfile) adultStageSelections.chunked(2)
-                    .firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1) else stageSelection,
+                stageSelection = sceneSelections.chunked(2).firstOrNull { it.firstOrNull() == paneKey }?.getOrNull(1),
                 onSelectFeatured = { id ->
                     if (selectedPane) {
-                        if (adultProfile) {
-                            val retained = adultStageSelections.chunked(2).filterNot { it.firstOrNull() == paneKey }
-                            adultStageSelections = ArrayList(listOf(paneKey, id) + retained.take(11).flatten())
-                        } else stageSelection = id
+                        val retained = sceneSelections.chunked(2).filterNot { it.firstOrNull() == paneKey }
+                        sceneSelections = ArrayList(listOf(paneKey, id) + retained.take(23).flatten())
                     }
                 },
                 columns = (if (pane.mode == DiscoveryMode.LATEST) updateColumns else discoverColumns).let {
@@ -374,11 +370,15 @@ fun DiscoverScreen(
                 prepareNextPage = prepareNextPage,
                 onManageSources = onManageSources, onExplore = onExplore,
                 sourceHeader = sourceHeader, onRetrySourceFilters = onRetrySourceFilters.takeIf { selectedPane },
+                sourceToolsPresent = sourceToolsOwner == paneKey,
                 adultProfile = adultProfile,
                 onManage = { actionsManga = it }, onRatings = { ratingsManga = it },
                 desktopActions = desktopActions,
-                openCatalogue = landscapeCatalogueOpen,
-                onCatalogueChange = { if (selectedPane) landscapeCatalogueOpen = it },
+                openCatalogue = pane.mode.name in catalogueModes,
+                onCatalogueChange = { open ->
+                    if (selectedPane) catalogueModes = ArrayList(if (open) catalogueModes + pane.mode.name
+                        else catalogueModes - pane.mode.name)
+                },
                 onArtworkVisibility = { shown -> if (selectedPane) reportArtwork(shown) },
                 topPadding = if (selectedPane) contentTopPadding else exitTopPadding)
         }
@@ -483,7 +483,7 @@ internal fun DiscoverySearchResults(
             else if (matches.isNotEmpty()) sourceChoices = matches
         }
     }
-    val positions = rememberSaveable(saver = SearchPositionsSaver) { LinkedHashMap<String, LazyListState>() }
+    val positions = rememberSaveable(saver = BrowseListPositionsSaver) { LinkedHashMap<String, LazyListState>() }
     if (maxHeight <= 0.dp) return
     val retainedResults = remember(searchKey) {
         val saved = positions.remove(searchKey) ?: LazyListState()
@@ -1050,6 +1050,7 @@ private fun rememberFeaturedIds(state: BrowseState, adultProfile: Boolean): List
 private fun DiscoveryPane(
     state: BrowseState,
     positions: LinkedHashMap<String, LazyGridState>,
+    railPositions: LinkedHashMap<String, LazyListState>,
     repository: MangaRepository,
     featuredIds: List<String>,
     stageSelection: String?,
@@ -1067,6 +1068,7 @@ private fun DiscoveryPane(
     onExplore: (() -> Unit)?,
     sourceHeader: (@Composable () -> Unit)?,
     onRetrySourceFilters: (() -> Unit)?,
+    sourceToolsPresent: Boolean,
     adultProfile: Boolean,
     onOpen: (Manga) -> Unit,
     onManage: (Manga) -> Unit,
@@ -1078,7 +1080,6 @@ private fun DiscoveryPane(
     topPadding: Dp,
 ) {
     val paneKey = browseContentKey(state)
-    var previewId by rememberSaveable(paneKey) { mutableStateOf<String?>(null) }
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
     var sourceHeaderHeight by remember(paneKey) { mutableStateOf(0) }
     val retainedGrid = remember(paneKey) {
@@ -1188,24 +1189,24 @@ private fun DiscoveryPane(
             }
         }
     }
-    val afterHeader = (maxHeight - topPadding - safeBottom).coerceAtLeast(0.dp)
-    val sourceAllowance = if (sourceHeader == null) 0.dp else with(LocalDensity.current) {
-        sourceHeaderHeight.toDp().coerceAtLeast(48.dp)
+    // Ranking sources publish independent lists. Walking the rail uses the same provider
+    // order as the complete ranking, and never reassigns a shared cross-provider position.
+    val sceneWorks = when {
+        !wideStage -> emptyList()
+        recommended -> featured
+        adultProfile && ranking -> remember(booksBySource) { booksBySource.values.flatten() }
+        else -> displayedBooks
     }
-    // The short Android rail reserves one title line and a full touch target each
-    // for the work action and the catalogue icon. Source controls use their measured height.
-    val sceneFloor = if (compactLandscape) 144.dp + 36.dp * (fontScale - 1f)
-        else (if (androidLandscape) 152.dp else 138.dp) + 52.dp * (fontScale - 1f)
-    val hasLandscapeStage = recommended && wideStage && featured.isNotEmpty() &&
-        afterHeader >= sceneFloor + sourceAllowance
-    val showLandscapeStage = hasLandscapeStage && !openCatalogue
-    val scaleExtra = (fontScale - 1f).coerceIn(0f, 1f)
-    val previewWidth = if (wideStage && !showLandscapeStage && displayedBooks.isNotEmpty() &&
-        afterHeader >= 166.dp + 45.dp * scaleExtra + sourceAllowance)
-        MangaLayout.landscapeLeadingWidth(contentWidth, 170.dp + 42.dp * scaleExtra,
-            342.dp + 118.dp * scaleExtra, 440.dp, .33f) else null
-    val catalogueWidth = contentWidth - (previewWidth ?: 0.dp)
-    val pinnedCatalogue = hasLandscapeStage || previewWidth != null
+    val afterHeader = (maxHeight - topPadding - safeBottom).coerceAtLeast(0.dp)
+    // The catalogue contains the actual source/filter/layout controls. On the stage only
+    // the artwork, selected work and a single rail need vertical room.
+    val sceneFloor = if (compactLandscape) 153.dp + 46.dp * (fontScale - 1f)
+        else 167.dp + 52.dp * (fontScale - 1f)
+    val sceneHasArt = remember(sceneWorks) { sceneWorks.any { it.coverUrl.isNotBlank() } }
+    val pinnedCatalogue = wideStage && afterHeader >= sceneFloor
+    val hasLandscapeStage = pinnedCatalogue && sceneHasArt
+    val showLandscapeStage = hasLandscapeStage && !openCatalogue && !sourceToolsPresent && !layoutPresent
+    val catalogueWidth = contentWidth
     val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(catalogueWidth)
     val indexed = fitsDesktopIndex(catalogueWidth)
     val gap = if (desktop && indexed) 18.dp else if (desktop) 12.dp else if (columns == 4) 8.dp else 10.dp
@@ -1240,7 +1241,7 @@ private fun DiscoveryPane(
             onCatalogueChange(open)
         }
     }
-    LaunchedEffect(restoreFocus, active, hasLandscapeStage) {
+    LaunchedEffect(restoreFocus, active, hasLandscapeStage, openCatalogue) {
         val target = restoreFocus
         if (target != null && active && hasLandscapeStage) {
             withFrameNanos { }
@@ -1248,19 +1249,20 @@ private fun DiscoveryPane(
             if (restoreFocus === target) restoreFocus = null
         }
     }
-    // The recommendation and its catalogue reuse the same query and retained grid position.
-    // A short horizontal window still gets the compact catalogue when it cannot
-    // fit the scene's title, actions and rail together.
+    // The stage and catalogue reuse the same query. Neither mounts the other's scrollable.
     val showFeatured = !wideStage && !androidLandscape && recommended && (!adultProfile || scopedGallery) &&
         (featured.isNotEmpty() || state.loading)
     val artworkStage = showFeatured && !adultProfile && supportsArtworkStage
     val embeddedArtworkStage = supportsArtworkStage && scopedGallery && showFeatured
     val stageWindow = MangaWindowSize(contentWidth,
         if (compactLandscape) (maxHeight - safeBottom).coerceAtLeast(1.dp) else maxHeight, fontScale)
-    val selectedFeature = featured.firstOrNull { it.id == stageSelection } ?: featured.firstOrNull()
+    val visibleWorks = if (showLandscapeStage) sceneWorks else featured
+    val selectedFeature = remember(visibleWorks, stageSelection) {
+        visibleWorks.firstOrNull { it.id == stageSelection } ?: visibleWorks.firstOrNull()
+    }
     SideEffect {
         if ((artworkStage || embeddedArtworkStage || showLandscapeStage) && active &&
-            selectedFeature != null && featured.none { it.id == stageSelection })
+            selectedFeature != null && selectedFeature.id != stageSelection)
             onSelectFeatured(selectedFeature.id)
     }
     BackHandler(active && hasLandscapeStage && openCatalogue && !layoutPresent) { switchCatalogue(false) }
@@ -1304,10 +1306,11 @@ private fun DiscoveryPane(
         else -> 12.dp
     }
     val returnToStage: @Composable () -> Unit = {
+        val label = "返回${state.mode.label}封面"
         if (hasLandscapeStage) MotionIconButton(onClick = { switchCatalogue(false) },
             enabled = active && !layoutPresent, modifier = Modifier.size(48.dp).focusRequester(returnEntry),
-            tooltip = "返回精选") {
-            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回精选", Modifier.size(if (compactLandscape) 16.dp else 19.dp),
+            tooltip = label) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, label, Modifier.size(if (compactLandscape) 16.dp else 19.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -1345,7 +1348,6 @@ private fun DiscoveryPane(
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    returnToStage()
                     Text(title, Modifier.semantics { heading() }, style = browseTitleStyle(22.sp, 28.sp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
@@ -1362,7 +1364,6 @@ private fun DiscoveryPane(
             }
         } else Layout(modifier = Modifier.fillMaxWidth(), content = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                returnToStage()
                 Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                     Text(title, color = colors.onSurface, style = if (compactLandscape) browseTitleStyle(19.sp, 23.sp)
                         else MaterialTheme.typography.titleLarge.copy(
@@ -1428,68 +1429,76 @@ private fun DiscoveryPane(
     }
     if (showLandscapeStage) {
         val sceneWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
-        val gutter = discoverySceneGutter(sceneWindow.width)
-        Box(Modifier.fillMaxSize()) {
-            DiscoverArtworkStage(featured, selectedFeature, repository,
-                sceneWindow, 0.dp, topPadding + sourceAllowance,
-                active = active, visible = true, onSelect = onSelectFeatured, onOpen = onOpen,
-                onRatings = null, desktopActions = desktopActions,
-                showSource = aggregateAdult, landscapeSceneHeight = sceneWindow.height, sceneBottomInset = safeBottom,
-                sceneForeground = horizontalSafety, catalogueButton = Modifier.focusRequester(catalogueEntry),
-                onBrowseCatalogue = { switchCatalogue(true) },
-            )
-            if (sourceHeader != null) DiscoverySceneSourceBar(
-                horizontalSafety.padding(start = gutter, end = gutter, top = topPadding)
-                    .widthIn(max = maxOf(365.dp + 130.dp * scaleExtra, contentWidth * .50f))
-                    .onSizeChanged { sourceHeaderHeight = it.height },
-                sourceHeader,
-            )
+        val rail = remember(paneKey) {
+            val restored = railPositions.remove(paneKey) ?: LazyListState()
+            railPositions[paneKey] = restored
+            while (railPositions.size > 24) railPositions.remove(railPositions.keys.first())
+            restored
         }
-        return@BoxWithConstraints
-    }
-    val previewBooks = remember(previewWidth != null, displayedBooks) {
-        if (previewWidth != null) displayedBooks.associateBy(Manga::id) else emptyMap()
-    }
-    // Switching layout, refreshing a source and scrolling the grid never perform a work action.
-    // Keep the current jacket while a row scrolls. Once it leaves the viewport, the next
-    // fully visible work becomes the preview. Keyboard and mouse can inspect any visible row.
-    LaunchedEffect(grid, previewBooks, active, layoutPresent) {
-        if (previewBooks.isEmpty() || !active || layoutPresent) return@LaunchedEffect
-        snapshotFlow {
-            if (grid.isScrollInProgress) return@snapshotFlow null
-            val info = grid.layoutInfo
-            var first: String? = null
-            var firstComplete: String? = null
-            for (item in info.visibleItemsInfo) {
-                val id = item.key as? String ?: continue
-                val top = item.offset.y
-                val bottom = top + item.size.height
-                if (id !in previewBooks || bottom <= info.viewportStartOffset || top >= info.viewportEndOffset) continue
-                if (id == previewId) return@snapshotFlow id
-                if (first == null) first = id
-                if (firstComplete == null && top >= info.viewportStartOffset && bottom <= info.viewportEndOffset)
-                    firstComplete = id
-            }
-            firstComplete ?: first
-        }.collect { id -> if (id != null) previewId = id }
-    }
-    val selectionTint = MaterialTheme.colorScheme.primary.copy(alpha =
-        if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .19f else .075f)
-    val catalogueHover = rememberPreviewHover(paneKey, previewWidth != null && active && !layoutPresent,
-        canPreview = { id -> !grid.isScrollInProgress && grid.layoutInfo.visibleItemsInfo.any { it.key == id } },
-        select = { previewId = it })
-    val inspectWork: (String) -> Modifier = { id ->
-        if (previewWidth == null || !active || layoutPresent) Modifier else Modifier
-            .drawBehind {
-                if (previewId == id) drawRoundRect(selectionTint, cornerRadius = CornerRadius(6.dp.toPx()))
-            }
-            .then(catalogueHover?.observe(id) ?: Modifier)
-            .onFocusChanged {
-                if (it.hasFocus && inputMode.inputMode == InputMode.Keyboard) {
-                    catalogueHover?.candidate = null
-                    previewId = id
+        val contextLine = remember(selectedFeature, booksBySource, state.period, ranking, recommended, adultProfile) {
+            selectedFeature?.let { work ->
+                val source = if (adultProfile) work.sourceName.ifBlank { sourceDisplayName(work.sourceId) } else ""
+                val detail = when {
+                    ranking -> {
+                        val rank = if (adultProfile) booksBySource[work.sourceId]?.indexOfFirst { it.id == work.id }
+                            ?.takeIf { it >= 0 }?.plus(1) else work.rank
+                        listOfNotNull(state.period.label, rank?.let { "第${it}名" }).joinToString(" · ")
+                    }
+                    !recommended -> work.latestChapter
+                    else -> ""
                 }
+                listOf(source, detail).filter(String::isNotBlank).joinToString(" · ")
+            }.orEmpty()
+        }
+        val catalogueLabel = when (state.mode) {
+            DiscoveryMode.RECOMMENDED -> "全部作品"
+            DiscoveryMode.RANKING -> "完整榜单"
+            DiscoveryMode.LATEST -> "更新清单"
+        }
+        val filtersFailed = onRetrySourceFilters != null
+        val sourceIssue = remember(adultProfile, state.searchSources, filtersFailed) {
+            val failed = if (adultProfile) state.searchSources.values.filter { it.error != null } else emptyList()
+            when (failed.size) {
+                0 -> "来源筛选未载入".takeIf { adultProfile && filtersFailed }
+                1 -> "查看${failed.single().sourceName}的来源状态"
+                else -> "查看${failed.size}个异常来源"
             }
+        }
+        // A failed provider may need its own sign-in. Healthy providers retain their
+        // independent page cursors; the catalogue exposes the existing per-provider recovery.
+        val sourceRecovery = sourceIssue != null && (recommended || !state.hasMore)
+        val railTail: (@Composable (beforePage: () -> Unit) -> Unit)? = if (sourceRecovery ||
+            state.error != null || !recommended && (state.hasMore || state.loadingMore)) ({ beforePage ->
+            val busy = state.loadingMore || state.refreshing
+            val label = when {
+                busy -> "正在载入"
+                sourceRecovery -> sourceIssue.orEmpty()
+                state.error != null -> "载入失败，重试"
+                else -> "加载更多${state.mode.label}作品"
+            }
+            MotionIconButton(onClick = {
+                when {
+                    busy -> Unit
+                    sourceRecovery -> switchCatalogue(true)
+                    state.error != null -> onRetry()
+                    else -> { beforePage(); onMore() }
+                }
+            }, enabled = active && !state.loading && !busy, modifier = Modifier.size(48.dp), tooltip = label) {
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label },
+                    color = DiscoverySceneInk, strokeWidth = 2.dp)
+                else Icon(if (sourceRecovery) Icons.Outlined.Info else if (state.error != null) Icons.Outlined.Refresh
+                    else Icons.AutoMirrored.Outlined.ArrowForward, label, Modifier.size(20.dp), tint = DiscoverySceneInk)
+            }
+        }) else null
+        DiscoverArtworkStage(sceneWorks, selectedFeature, repository,
+            sceneWindow, 0.dp, topPadding, active = active, visible = true,
+            onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null, desktopActions = desktopActions,
+            scene = DiscoveryArtworkScene(sceneWindow.height, safeBottom, horizontalSafety, rail,
+                contextLine, extendedRail = !recommended, railTail = railTail, catalogueLabel = catalogueLabel,
+                catalogueStatus = sourceIssue,
+                catalogueButton = Modifier.focusRequester(catalogueEntry), onBrowseCatalogue = { switchCatalogue(true) }),
+        )
+        return@BoxWithConstraints
     }
     val loadingLabel = if (ranking) "正在加载${state.period.label}" else "正在加载漫画"
     val catalogue: @Composable (Boolean) -> Unit = { pinnedHeader ->
@@ -1625,7 +1634,7 @@ private fun DiscoveryPane(
                         }
                         itemsIndexed(sourceItems, key = { _, manga -> manga.id },
                             contentType = { _, _ -> "source-ranking-book" }) { index, manga ->
-                            Box(Modifier.then(inspectWork(manga.id)).animateItem(fadeInSpec = null, fadeOutSpec = null,
+                            Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                                 placementSpec = bookPlacement)) {
                                 DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
                                     RankRow(manga.copy(rank = index + 1), repository, state.period, paneKey, rankGutter,
@@ -1637,7 +1646,7 @@ private fun DiscoveryPane(
                     }
                 } else {
                     itemsIndexed(state.items, key = { _, manga -> manga.id }, contentType = { _, _ -> "ranking-book" }) { index, manga ->
-                        Box(Modifier.then(inspectWork(manga.id)).animateItem(fadeInSpec = null, fadeOutSpec = null,
+                        Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                             placementSpec = bookPlacement)
                             .rankingRowEntrance(index - firstEntranceIndex)) {
                             DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
@@ -1650,7 +1659,7 @@ private fun DiscoveryPane(
                 }
             } else {
                 items(displayedBooks, key = Manga::id, contentType = { "browse-book" }) { manga ->
-                    Box(Modifier.then(inspectWork(manga.id)).animateItem(fadeInSpec = null, fadeOutSpec = null,
+                    Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                         placementSpec = bookPlacement)
                         .padding(bottom = afterCover)) {
                         DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
@@ -1717,26 +1726,18 @@ private fun DiscoveryPane(
     }
     }
     if (pinnedCatalogue) {
-        val preview = previewBooks[previewId] ?: displayedBooks.firstOrNull()
-        val transition = LocalMangaCoverTransition.current
-        Row(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
-            if (previewWidth != null && preview != null) {
-                val placement = "catalogue-preview-$paneKey"
-                MangaCataloguePreview(preview, repository, placement, active && !layoutPresent,
-                    Modifier.width(previewWidth).fillMaxHeight(), bottomInset = safeBottom) {
-                    transition?.select?.invoke(MangaCoverKey(preview.id, placement))
-                    onOpen(preview)
-                }
-            }
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                val headerRoom = (afterHeader - 78.dp * fontScale.coerceAtMost(1.5f)).coerceAtLeast(48.dp)
-                Column(Modifier.fillMaxWidth().heightIn(max = headerRoom)
-                    .verticalScroll(rememberScrollState(), enabled = active && !layoutPresent).padding(horizontal = inset),
+        Column(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
+            val headerRoom = (afterHeader - 78.dp * fontScale.coerceAtMost(1.5f)).coerceAtLeast(48.dp)
+            Row(Modifier.fillMaxWidth().padding(horizontal = discoverySceneGutter(contentWidth)),
+                horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
+                returnToStage()
+                Column(Modifier.weight(1f).heightIn(max = headerRoom)
+                    .verticalScroll(rememberScrollState(), enabled = active && !layoutPresent),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     sourceHeader?.invoke()
                     if (ranking) {
-                        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(if (adultProfile) state.period.label else state.audience.label + " · " + state.period.label,
                                 Modifier.weight(1f).semantics { heading() },
                                 style = browseTitleStyle(if (compactLandscape) 17.sp else 20.sp, if (compactLandscape) 22.sp else 26.sp),
@@ -1751,11 +1752,11 @@ private fun DiscoveryPane(
                             if (adultProfile) null else "热度与评分")
                     }
                 }
-                Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
-                    catalogue(true)
-                    if (desktop) DesktopVerticalScrollbar(grid,
-                        Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
-                }
+            }
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+                catalogue(true)
+                if (desktop) DesktopVerticalScrollbar(grid,
+                    Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
             }
         }
     } else Box(Modifier.fillMaxSize().then(horizontalSafety)) {
@@ -1764,22 +1765,6 @@ private fun DiscoveryPane(
             Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
     }
     }
-    }
-}
-
-@Composable
-private fun DiscoverySceneSourceBar(modifier: Modifier, content: @Composable () -> Unit) {
-    val base = MaterialTheme.colorScheme
-    MaterialTheme(colorScheme = base.copy(surface = DiscoverySceneBase, background = DiscoverySceneBase,
-        onSurface = DiscoverySceneInk, onBackground = DiscoverySceneInk, onSurfaceVariant = DiscoverySceneMuted,
-        surfaceContainer = Color(0xFF242934), surfaceContainerLow = Color(0xFF1C202A),
-        surfaceContainerHigh = Color(0xFF2A2F3A), surfaceContainerHighest = Color(0xFF323946),
-        primary = DiscoverySceneInk, onPrimary = DiscoverySceneBase,
-        primaryContainer = Color(0xFF353D4B), onPrimaryContainer = DiscoverySceneInk,
-        outline = DiscoverySceneMuted.copy(alpha = .70f), outlineVariant = Color(0xFF363B46))) {
-        CompositionLocalProvider(LocalContentColor provides DiscoverySceneInk) {
-            Box(modifier.fillMaxWidth()) { content() }
-        }
     }
 }
 
@@ -2837,7 +2822,7 @@ private val BrowsePositionsSaver = listSaver<LinkedHashMap<String, LazyGridState
 )
 
 
-private val SearchPositionsSaver = listSaver<LinkedHashMap<String, LazyListState>, Any>(
+private val BrowseListPositionsSaver = listSaver<LinkedHashMap<String, LazyListState>, Any>(
     save = { positions -> positions.entries.flatMap { (key, state) ->
         listOf(key, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
     } },

@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,11 +14,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -34,10 +36,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
@@ -88,10 +93,21 @@ internal fun KayoHomeOverview(
             }
         }
         if (dock) {
-            // This is normally 5 × 48dp. In a shallow resized window focus can still reveal every entry.
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 3.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                KayoHomeModuleOrder.forEach { cell(it) }
+            val slot = selectedModule?.let(KayoHomeModuleOrder::indexOf) ?: -1
+            val targetOffset = 48.dp * slot.coerceAtLeast(0)
+            val marker = if (LocalMotionEnabled.current) animateDpAsState(targetOffset,
+                tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing), label = "kayo-home-current-module") else null
+            val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+            Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 3.dp)) {
+                if (slot >= 0) {
+                    val shape = RoundedCornerShape(12.dp)
+                    Box(Modifier.align(Alignment.TopCenter).offset { IntOffset(0, ((marker?.value ?: targetOffset) + 7.dp).roundToPx()) }
+                        .size(34.dp).background(DockInk.copy(alpha = .13f), shape)
+                        .border(if (contrast) 2.dp else 1.dp, DockInk.copy(alpha = if (contrast) 1f else .48f), shape))
+                }
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    KayoHomeModuleOrder.forEach { cell(it) }
+                }
             }
         } else {
             Row(Modifier.horizontalScroll(rememberScrollState()),
@@ -120,10 +136,7 @@ private fun KayoHomeModuleCell(module: KayoHomeModule, caption: String, active: 
     Box(hitArea, contentAlignment = Alignment.Center) {
         when {
             dock -> {
-                Box(Modifier.size(32.dp).then(if (current) Modifier.background(DockInk, CircleShape) else Modifier),
-                    contentAlignment = Alignment.Center) {
-                    Icon(module.icon, null, Modifier.size(18.dp), tint = if (current) DockPaper else DockInk)
-                }
+                Icon(module.icon, null, Modifier.size(19.dp), tint = DockInk)
                 DesktopIconTooltip(label, interaction, active)
             }
             launcher -> {

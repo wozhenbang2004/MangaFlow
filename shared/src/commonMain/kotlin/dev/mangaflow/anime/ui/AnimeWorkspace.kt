@@ -189,6 +189,7 @@ private fun AnimeWorkspaceContent(
     }
     val directoryDetailOpen = directoryOpen && sourceBrowseState.selectedTitle != null
     val detailState = rememberSaveableStateHolder()
+    val detailInspectorBack = remember { mutableStateMapOf<String, () -> Unit>() }
     val detailScrolls = remember { mutableMapOf<String, LazyListState>() }
     val detailHistory = remember(controller) { mutableStateListOf<AnimeDetailVisit>() }
     val searchScroll = rememberLazyListState()
@@ -714,7 +715,7 @@ private fun AnimeWorkspaceContent(
             playing && playerFullscreen -> setPlayerFullscreen(false)
             liveBrowse != null -> if (!liveBrowse.returnToResults()) closePlaybackBrowse(liveBrowse)
             playing -> closePlayback()
-            route.depth == 1 -> returnFromDetail()
+            route.depth == 1 -> detailInspectorBack[route.key]?.invoke() ?: returnFromDetail()
             directoryOpen -> returnFromDirectory()
             catalogueBack -> discoveryCatalogue = false
             baseDestination != AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
@@ -882,6 +883,7 @@ private fun AnimeWorkspaceContent(
                                 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f)
                             }
                             val returnLabel = when {
+                                shown.depth == 1 && detailInspectorBack.containsKey(shown.key) -> "返回作品封面"
                                 shown.depth == 0 && directoryDetailOpen -> "返回片源目录"
                                 cataloguePage -> "返回发现"
                                 rankingPage -> "返回发现"
@@ -936,7 +938,7 @@ private fun AnimeWorkspaceContent(
                                                 cataloguePage -> if (rootActive) discoveryCatalogue = false
                                                 rankingPage -> if (rootActive) selectDiscovery(AnimeDiscoveryTab.HOME)
                                                 shown.depth == 0 -> returnFromDirectory()
-                                                else -> returnFromDetail()
+                                                else -> back()
                                             }
                                         }, enabled = active && shown.key == route.key && !searchExpanded && !searchPresent &&
                                             !overlayVisible && (!(rankingPage || cataloguePage) || rootActive),
@@ -1006,6 +1008,10 @@ private fun AnimeWorkspaceContent(
                                         onTag = { owner, label -> searchDetailTag(shownDetail.subject.id, owner, label) },
                                         onOpenSourceRelated = ::openSourceRelated, onSources = ::showSources,
                                         onTracking = { trackingVisible = true }, modifier = Modifier.fillMaxSize(),
+                                        onInspectorBack = { dismiss ->
+                                            if (dismiss == null) detailInspectorBack.remove(shown.key)
+                                            else detailInspectorBack[shown.key] = dismiss
+                                        },
                                         onHeroCollapsed = { heroCollapsed = it }, contentTopPadding = headerInset,
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
                                 }

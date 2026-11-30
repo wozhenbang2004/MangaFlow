@@ -19,11 +19,14 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -136,6 +139,12 @@ internal fun GalOnlinePanel(
     }
     val anchor = visitState.details[initial.stageId] ?: initial
     val game = visitState.details[chosen.stageId] ?: chosen
+    val stagedWork = remember(game, catalogOrigins) {
+        val confirmed = catalogOrigins.filter(game::sameGalWork)
+        val artwork = game.artwork?.takeIf(String::isNotBlank) ?: confirmed.firstNotNullOfOrNull { it.artwork?.takeIf(String::isNotBlank) }
+        val cover = game.cover?.takeIf(String::isNotBlank) ?: confirmed.firstNotNullOfOrNull { it.cover?.takeIf(String::isNotBlank) }
+        if (artwork == game.artwork && cover == game.cover) game else game.copy(artwork = artwork, cover = cover)
+    }
     val stored = library.onlineEntry(game)
     val device = currentGalDownloadPlatform
     val prelinked = (listOf(anchor) + catalogOrigins.filterNot(anchor::galCatalogIdentityConflict)).distinctBy(GalOnlineGame::stageId)
@@ -156,19 +165,21 @@ internal fun GalOnlinePanel(
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
     val primary = playable.firstOrNull()
     val configurable = installed.firstOrNull { it.folderUri != null && !it.hasGalLaunchTarget() }
-    val singleFile = if (game.source == GalSource.AUTHOR && canSave && tab != GalDetailTab.EDITIONS)
+    val singleFile = if (game.source == GalSource.AUTHOR && canSave)
         game.directFiles.singleOrNull(GalDirectDownload::isUsable) else null
     val primaryAction = when {
         primary != null -> GalWorkAction.PLAY
         configurable != null -> GalWorkAction.CONFIGURE
         game.browserPlayable -> GalWorkAction.WEB
         singleFile != null && library.downloads.gameState(singleFile.key) == null -> GalWorkAction.DOWNLOAD
-        tab != GalDetailTab.EDITIONS && device != null && (game.source in galReleaseListSources ||
+        device != null && (game.source in galReleaseListSources ||
             game.directFiles.any(GalDirectDownload::isUsable) || editionCatalog.remote ||
             editionCatalog.editions.isNotEmpty() || installed.isNotEmpty()) -> GalWorkAction.EDITIONS
         else -> GalWorkAction.SOURCE
     }
     val acceptsDetailInput = active && entity == null
+    fun stageAction(editionsVisible: Boolean) =
+        if (editionsVisible && primaryAction == GalWorkAction.EDITIONS) GalWorkAction.SOURCE else primaryAction
 
     CompositionLocalProvider(
         LocalMotionKeyboardFocus provides true,
@@ -179,45 +190,42 @@ internal fun GalOnlinePanel(
             }
         },
     ) {
-        GalWorkDetailLayout(game, tab, { tabName = it.name }, onDismiss, acceptsDetailInput, detailLoading, state, modifier,
-            actions = {
+        GalWorkDetailLayout(stagedWork, initial.stageId, initialTab, tab, { tabName = it.name }, onDismiss,
+            acceptsDetailInput, detailLoading, state, modifier,
+            primary = { editionsVisible, openEditions ->
+                val action = stageAction(editionsVisible)
                 val compact = LocalGalCompactDetail.current
-                val glyph = if (compact) 17.dp else 24.dp
-                Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 2.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    key(game.stageId, primaryAction, primary?.id, singleFile?.key) {
-                        MotionButton(onClick = {
-                            when (primaryAction) {
-                                GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
-                                GalWorkAction.CONFIGURE -> configurable?.let(onEdit)
-                                GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
-                                GalWorkAction.EDITIONS -> tabName = GalDetailTab.EDITIONS.name
-                                GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
-                                    onDownload(game, file)
-                                    tabName = GalDetailTab.EDITIONS.name
-                                }
+                key(game.stageId, action, primary?.id, configurable?.id, singleFile?.key) {
+                    MotionButton(onClick = {
+                        when (action) {
+                            GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
+                            GalWorkAction.CONFIGURE -> configurable?.let(onEdit)
+                            GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
+                            GalWorkAction.EDITIONS -> openEditions()
+                            GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
+                                onDownload(game, file)
+                                openEditions()
                             }
-                        }, enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
-                            contentPadding = if (compact) PaddingValues(horizontal = 11.dp, vertical = 5.dp)
-                                else ButtonDefaults.ContentPadding) {
-                            Icon(primaryAction.icon, null, modifier = Modifier.size(if (compact) 15.dp else 18.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(if (primaryAction == GalWorkAction.PLAY && primary != null) primary.playLabel() else primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                         }
+                    }, enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
+                        contentPadding = if (compact) PaddingValues(horizontal = 14.dp, vertical = 5.dp)
+                            else ButtonDefaults.ContentPadding) {
+                        Icon(action.icon, null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (action == GalWorkAction.PLAY && primary != null) primary.playLabel() else action.title,
+                            maxLines = 1, style = MaterialTheme.typography.labelLarge)
                     }
-                    if (primaryAction != GalWorkAction.SOURCE && primaryAction != GalWorkAction.WEB) {
-                        val label = if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页"
-                        MotionIconButton(onClick = { onOpen(game) }, enabled = acceptsDetailInput, tooltip = label) {
-                            Icon(Icons.Outlined.Language, contentDescription = label, modifier = Modifier.size(glyph))
-                        }
-                    }
-                    val libraryAction = if (stored == null) "加入游戏库" else "编辑库记录"
-                    MotionIconButton(onClick = { if (stored == null) onSave(game) else onEdit(stored) },
-                        enabled = acceptsDetailInput && canSave, tooltip = libraryAction) {
-                        Icon(if (stored == null) Icons.Outlined.BookmarkAdd else Icons.Outlined.Edit,
-                            contentDescription = libraryAction, modifier = Modifier.size(glyph))
-                    }
+                }
+            },
+            secondary = { asMenu, editionsVisible ->
+                val action = stageAction(editionsVisible)
+                key(game.stageId) {
+                    GalDetailTools(asMenu, acceptsDetailInput, canSave,
+                        originLabel = if (action == GalWorkAction.WEB || action == GalWorkAction.SOURCE) null
+                            else if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页",
+                        onOrigin = { onOpen(game) }, stored = stored != null,
+                        onLibrary = { if (stored == null) onSave(game) else onEdit(stored) })
                 }
             }) {
             when (tab) {
@@ -242,8 +250,12 @@ internal fun GalOnlinePanel(
                             val label = listOfNotNull(version.title, folder?.takeIf { it.isNotBlank() && it != version.title }).joinToString(" · ")
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.weight(1f)) {
-                                    if (ready && version.id != primary?.id) {
-                                        MotionTextButton(onClick = { onPlayInstalled(version) }, enabled = acceptsDetailInput) { Text(label) }
+                                    if (ready) {
+                                        MotionTextButton(onClick = { onPlayInstalled(version) }, enabled = acceptsDetailInput) {
+                                            Icon(Icons.Outlined.PlayArrow, "启动此版本", Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(label)
+                                        }
                                     } else Text(label, style = MaterialTheme.typography.bodyMedium)
                                 }
                                 if (version.id != stored?.id) MotionIconButton(onClick = { onEdit(version) },
@@ -294,6 +306,53 @@ internal fun GalOnlinePanel(
     }
     entity?.let { destination ->
         GalKungalEntityPage(destination, onWork = { work -> entity = null; onRelatedWork(work) }, onDismiss = { entity = null })
+    }
+}
+
+@Composable
+private fun GalDetailTools(
+    asMenu: Boolean,
+    active: Boolean,
+    canSave: Boolean,
+    originLabel: String?,
+    onOrigin: () -> Unit,
+    stored: Boolean,
+    onLibrary: () -> Unit,
+) {
+    val libraryLabel = if (stored) "编辑库记录" else "加入游戏库"
+    val libraryIcon = if (stored) Icons.Outlined.Edit else Icons.Outlined.BookmarkAdd
+    val glyph = if (LocalGalCompactDetail.current) 18.dp else 21.dp
+    if (asMenu && originLabel != null) {
+        var expanded by remember { mutableStateOf(false) }
+        LaunchedEffect(active) { if (!active) expanded = false }
+        Box {
+            MotionIconButton(onClick = { expanded = true }, enabled = active, tooltip = "更多作品操作") {
+                Icon(Icons.Outlined.MoreHoriz, "更多作品操作", Modifier.size(glyph))
+            }
+            DropdownMenu(expanded = active && expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(text = { Text(originLabel) }, leadingIcon = { Icon(Icons.Outlined.Language, null) },
+                    onClick = {
+                        expanded = false
+                        onOrigin()
+                    })
+                DropdownMenuItem(text = { Text(libraryLabel) }, leadingIcon = { Icon(libraryIcon, null) },
+                    enabled = canSave, onClick = {
+                        expanded = false
+                        onLibrary()
+                    })
+            }
+        }
+    } else {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (originLabel != null) {
+                MotionIconButton(onClick = onOrigin, enabled = active, tooltip = originLabel) {
+                    Icon(Icons.Outlined.Language, originLabel, Modifier.size(glyph))
+                }
+            }
+            MotionIconButton(onClick = onLibrary, enabled = active && canSave, tooltip = libraryLabel) {
+                Icon(libraryIcon, libraryLabel, Modifier.size(glyph))
+            }
+        }
     }
 }
 

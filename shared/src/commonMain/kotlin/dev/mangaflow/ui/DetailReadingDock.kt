@@ -345,8 +345,11 @@ internal fun DetailActionDock(
                             }
                             Spacer(Modifier.width(lerp(if (compactLandscape) 8.dp else 12.dp, 6.dp, collapse)))
                             Column(Modifier.weight(1f).clearAndSetSemantics {}) {
-                                val compact = if (content.title == content.compactTitle) 0f
-                                    else ((collapse - .32f) / .36f).coerceIn(0f, 1f)
+                                val compact = when {
+                                    content.title == content.compactTitle -> 0f
+                                    scenePrimary && width / fontScale < 150.dp -> 1f
+                                    else -> ((collapse - .32f) / .36f).coerceIn(0f, 1f)
+                                }
                                 val titleStyle = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = (if (compactLandscape) 14f - 2f * collapse else 16f - 4f * collapse).sp,
                                     lineHeight = (if (compactLandscape) 19f - 2f * collapse else 22f - 5f * collapse).sp,
@@ -393,14 +396,13 @@ internal fun DetailActionDock(
                     if (scenePrimary && canActivate) {
                         val focused by interaction.collectIsFocusedAsState()
                         val shape = RoundedCornerShape(cornerRadius)
-                        // A paper-backed cover and a dark panorama need opposite
-                        // reading buttons. Keep the same progress marks and actions.
-                        val buttonColors = if (colors.background.luminance() > .5f) MangaDarkColorScheme
-                            else LandscapeReadColors
+                        val buttonColors = LandscapeReadColors
+                        val outline = buttonColors.onSurface.copy(alpha = if (colors.surface.luminance() > .5f) .58f else .18f)
                         val focusRing = if (enabled && motionFocusVisible(focused))
                             Modifier.border(2.dp, buttonColors.onSurface, shape) else Modifier
                         MaterialTheme(colorScheme = buttonColors) {
-                            Box(surfaceModifier.background(buttonColors.surface, shape).then(focusRing)) {
+                            Box(surfaceModifier.background(buttonColors.surface, shape)
+                                .border(1.dp, outline, shape).then(focusRing)) {
                                 actionContent()
                             }
                         }

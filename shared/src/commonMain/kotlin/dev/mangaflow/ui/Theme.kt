@@ -29,7 +29,7 @@ fun mangaMetricValueStyle(size: TextUnit = 12.sp, lineHeight: TextUnit = 16.sp):
     lineHeight = lineHeight, letterSpacing = 0.sp, fontFeatureSettings = "tnum",
 )
 
-private val LightColors = lightColorScheme(
+internal val MangaLightColorScheme = lightColorScheme(
     primary = Color(0xFF44677C), onPrimary = Color.White,
     primaryContainer = Color(0xFFE2EDF2), onPrimaryContainer = Color(0xFF233F50),
     secondary = Color(0xFF556467), onSecondary = Color.White,
@@ -70,7 +70,7 @@ internal val MangaDarkColorScheme = darkColorScheme(
 
 // Large desktop surfaces sit beside full-colour covers for long periods. Give paper and
 // secondary controls neutral grounds; keep the existing accent and all source/status colours.
-private val desktopLightColors = LightColors.copy(
+private val desktopLightColors = MangaLightColorScheme.copy(
     background = Color(0xFFF7F8FA), onBackground = Color(0xFF22272C),
     surface = Color(0xFFFCFCFD), onSurface = Color(0xFF22272C),
     surfaceBright = Color.White, surfaceDim = Color(0xFFDBDEE2),
@@ -148,7 +148,7 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
             val base = when {
                 dark -> MangaDarkColorScheme
                 platformKind == PlatformKind.DESKTOP -> desktopLightColors
-                else -> LightColors
+                else -> MangaLightColorScheme
             }
             if (!highContrast) base else base.copy(
                 onSurface = if (dark) Color.White else Color(0xFF11191C),

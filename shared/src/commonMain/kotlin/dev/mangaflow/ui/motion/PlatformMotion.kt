@@ -3,7 +3,10 @@ package dev.mangaflow.ui.motion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -19,6 +22,22 @@ internal data class PlatformAccessibilityPreferences(
 internal val LocalPlatformAccessibilityPreferences = staticCompositionLocalOf { PlatformAccessibilityPreferences() }
 
 internal val LocalDesktopKeyboardFocus = staticCompositionLocalOf<State<Boolean>?> { null }
+
+/** Read at activation and again after layout so pointer input and screen readers keep their focus. */
+@Composable
+internal fun rememberKeyboardNavigation(): () -> Boolean {
+    val desktopKeys = LocalDesktopKeyboardFocus.current
+    val input = LocalInputModeManager.current
+    val window = LocalWindowInfo.current
+    val touchExploration = LocalTouchExplorationEnabled.current
+    return remember(desktopKeys, input, window, touchExploration) {
+        { !touchExploration && window.isWindowFocused && (desktopKeys?.value ?: (input.inputMode == InputMode.Keyboard)) }
+    }
+}
+
+/** Back from a desktop mouse or history key traverses the same handlers as Escape. */
+@Composable
+internal expect fun rememberDesktopHistoryBack(): (() -> Unit)?
 
 @Composable
 internal expect fun rememberDesktopKeyboardFocus(): State<Boolean>?

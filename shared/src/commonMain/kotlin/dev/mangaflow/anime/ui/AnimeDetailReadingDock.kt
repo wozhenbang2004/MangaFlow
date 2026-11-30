@@ -26,6 +26,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
@@ -226,6 +228,8 @@ internal fun AnimeDetailPlayAction(
     backdrop: HazeState,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit,
+    playFocus: FocusRequester? = null,
+    sourceFocus: FocusRequester? = null,
     onActivate: () -> Unit,
     onWorkSources: (() -> Unit)?,
     onLines: (() -> Unit)?,
@@ -248,7 +252,8 @@ internal fun AnimeDetailPlayAction(
         if (sourceAction != null) Box {
             val label = if (offersSourceScope) "播放来源" else if (onLines != null) "本集来源" else "管理作品来源"
             MotionIconButton(onClick = { if (offersSourceScope) sourcesOpen = true else sourceAction() },
-                enabled = active, modifier = Modifier.size(44.dp), tooltip = label) {
+                enabled = active, modifier = Modifier.size(44.dp).then(sourceFocus?.let { Modifier.focusRequester(it) } ?: Modifier),
+                tooltip = label) {
                 Icon(Icons.Outlined.SwapHoriz, label, Modifier.size(if (compactLandscape) 17.dp else 19.dp))
             }
             if (onLines != null && onWorkSources != null) CompactGlassPopover(sourcesOpen && active, backdrop,
@@ -263,7 +268,7 @@ internal fun AnimeDetailPlayAction(
         Row(modifier.onSizeChanged { onHeightChanged(it.height) }, horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             MotionButton(onClick = onActivate, enabled = active && !busy,
-                modifier = Modifier.weight(1f).heightIn(min = 44.dp).semantics {
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp).then(playFocus?.let { Modifier.focusRequester(it) } ?: Modifier).semantics {
                     contentDescription = description
                     onClick(label = clickLabel, action = null)
                 },

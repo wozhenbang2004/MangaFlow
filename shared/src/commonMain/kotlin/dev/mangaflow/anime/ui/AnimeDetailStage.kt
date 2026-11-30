@@ -106,7 +106,7 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, artworkPane: Boolean = false,
-    bottomInset: Dp = 0.dp, safeStart: Dp = 0.dp) {
+    bottomInset: Dp = 0.dp, safeStart: Dp = 0.dp, trailingControls: Dp = 0.dp, expandedInspector: Boolean = false) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -150,9 +150,12 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                             radius = size.width.coerceAtLeast(1f) * .70f)
                         onDrawBehind { drawRect(glow) }
                     })
+                    val portraitMargin = if (expandedInspector) trailingControls else trailingControls * .76f
+                    val portraitWidth = minOf((maxWidth - portraitMargin).coerceAtLeast(1.dp),
+                        maxHeight * ((aspect ?: .7f) * 1.34f))
                     val artSlot = when {
                         bleed -> Modifier.matchParentSize()
-                        portraitBleed -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(.75f).fillMaxHeight()
+                        portraitBleed -> Modifier.align(Alignment.CenterEnd).padding(end = portraitMargin).width(portraitWidth).fillMaxHeight()
                         else -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (artworkPane) .80f else .55f)
                             .fillMaxHeight().padding(top = topInset + 6.dp, end = if (compact) 10.dp else 20.dp,
                                 bottom = if (artworkPane) bottomInset else 14.dp)
@@ -167,9 +170,9 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                         val rtl = layoutDirection == LayoutDirection.Rtl
                         val width = size.width.coerceAtLeast(1f)
                         val protection = Brush.horizontalGradient(
-                            0f to paper.copy(alpha = if (artworkPane && bleed) .62f else .96f),
-                            .30f to paper.copy(alpha = if (portraitBleed) .97f else .54f),
-                            .72f to Color.Transparent,
+                            0f to paper.copy(alpha = if (artworkPane && bleed) .68f else .96f),
+                            .23f to paper.copy(alpha = if (portraitBleed) .86f else .52f),
+                            .60f to Color.Transparent,
                             startX = if (rtl) width else 0f, endX = if (rtl) 0f else width)
                         val throughHeader = Brush.verticalGradient(
                             listOf(paper.copy(alpha = if (artworkPane) .36f else .61f), Color.Transparent),
@@ -182,16 +185,16 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                 }
             }
             if (!opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .then(if (artworkPane) Modifier.fillMaxHeight(.66f) else Modifier.height(if (compact) 38.dp else 66.dp))
+                .then(if (artworkPane) Modifier.fillMaxHeight(.48f) else Modifier.height(if (compact) 38.dp else 66.dp))
                 .drawWithCache {
                     val edge = Brush.verticalGradient(0f to Color.Transparent,
-                        .52f to paper.copy(alpha = if (artworkPane) .76f else .42f), 1f to paper)
+                        .48f to paper.copy(alpha = if (artworkPane) .26f else .42f), 1f to paper.copy(alpha = if (artworkPane) .84f else 1f))
                     onDrawBehind { drawRect(edge) }
                 })
         }
         if (artworkPane) {
             val margin = if (compact) 12.dp else 24.dp
-            BoxWithConstraints(Modifier.matchParentSize().padding(start = safeStart + margin, end = margin,
+            BoxWithConstraints(Modifier.matchParentSize().padding(start = safeStart + margin, end = trailingControls + margin,
                 top = topInset + 4.dp, bottom = bottomInset + margin)) {
                 val followInCaption = maxWidth < 352.dp * scale
                 val copyWidth = minOf(maxWidth, 510.dp * scale)

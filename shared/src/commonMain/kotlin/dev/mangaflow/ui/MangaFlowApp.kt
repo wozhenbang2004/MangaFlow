@@ -26,6 +26,8 @@ import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
 import dev.mangaflow.novel.NovelWorkspace
 import dev.mangaflow.novel.NovelSceneGround
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.SportsEsports
 
@@ -80,6 +82,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
@@ -192,6 +195,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -220,6 +224,8 @@ import dev.mangaflow.ui.motion.HistoryActionIcon
 import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
+import dev.mangaflow.ui.motion.rememberDesktopHistoryBack
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdatePhase
@@ -534,7 +540,7 @@ private fun DrawerDestinationLink(
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val selectedInk = if (highContrast) colors.onSurface else colors.primary
     val shape = RoundedCornerShape(14.dp)
-    val fill = if (compact && selected) colors.surface else Color.Transparent
+    val fill = if (compact && selected) colors.primaryContainer else Color.Transparent
     Row(modifier.heightIn(min = if (compact || dense) 48.dp else 50.dp).background(fill, shape)
         .selectable(selected = selected, enabled = enabled, role = Role.Tab,
             interactionSource = interactions, indication = null, onClick = { onSelect(destination) })
@@ -568,13 +574,13 @@ private fun LandscapeToolsPanel(
     onSelect: (SidebarDestination) -> Unit, onPanelPlaced: (LayoutCoordinates) -> Unit,
     onActionPlaced: (SidebarDestination, Rect) -> Unit,
 ) {
-    val initial = selection.takeIf { it in tools } ?: currentModule ?: tools.firstOrNull()
+    val initial = selection.takeIf { it in tools } ?: tools.firstOrNull() ?: currentModule
     val initialFocus = remember(initial) { FocusRequester() }
-    val keyboard = LocalDesktopKeyboardFocus.current?.value ?: (LocalInputModeManager.current.inputMode == InputMode.Keyboard)
-    LaunchedEffect(initialFocus, enabled, keyboard) {
-        if (enabled && keyboard && initial != null) {
+    val keyboardNavigation = rememberKeyboardNavigation()
+    LaunchedEffect(initialFocus, enabled) {
+        if (enabled && keyboardNavigation() && initial != null) {
             withFrameNanos { }
-            runCatching { initialFocus.requestFocus() }
+            if (keyboardNavigation()) runCatching { initialFocus.requestFocus() }
         }
     }
     fun target(destination: SidebarDestination) = Modifier
@@ -583,61 +589,82 @@ private fun LandscapeToolsPanel(
 
     val colors = MaterialTheme.colorScheme
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val title = if (modules.isEmpty()) "工具" else "分区与工具"
+    val title = currentModule?.let { it.title(profile) + "工具" } ?: "快捷工具"
     val safe = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.TopStart) {
+    val motion = LocalMotionEnabled.current
+    val scope = rememberCoroutineScope()
+    val plate = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) colors else MangaLightColorScheme
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.BottomStart) {
+        val innerWidth = (maxWidth - 24.dp).coerceAtLeast(1.dp)
         val gap = 4.dp
-        val innerWidth = (maxWidth - 20.dp).coerceAtLeast(1.dp)
-        val toolColumns = if (innerWidth >= 216.dp * fontScale) 2 else 1
-        val moduleWidth = if (modules.isEmpty()) 0.dp else maxOf(
-            48.dp * fontScale.coerceAtMost(1.6f), (innerWidth - gap * modules.lastIndex) / modules.size)
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = maxHeight)
-            .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = title },
-            cornerRadius = 22.dp, role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-                    MotionIconButton(onClick = onClose, enabled = enabled, modifier = Modifier.size(44.dp), tooltip = "关闭") {
-                        Icon(Icons.Outlined.Close, "关闭", Modifier.size(17.dp))
-                    }
-                }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(bottom = 4.dp)) {
-                    if (modules.isNotEmpty()) {
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(gap)) {
-                            modules.forEach { destination ->
-                                key(destination) {
-                                    val current = destination == currentModule
-                                    val interaction = remember { MutableInteractionSource() }
-                                    val outline = RoundedCornerShape(13.dp)
-                                    Column(Modifier.width(moduleWidth).heightIn(min = 54.dp)
-                                        .then(target(destination))
-                                        .background(if (current) colors.primaryContainer else Color.Transparent, outline)
-                                        .selectable(current, enabled = enabled, role = Role.Tab, indication = null,
-                                            interactionSource = interaction, onClick = { onSelect(destination) })
-                                        .motionPress(interaction, enabled = enabled)
-                                        .padding(vertical = 5.dp, horizontal = 2.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
-                                        val ink = if (current) colors.onPrimaryContainer else colors.onSurfaceVariant
-                                        Icon(destination.icon, null, Modifier.size(18.dp), tint = ink)
-                                        Text(destination.title(profile), style = MaterialTheme.typography.labelSmall, color = ink,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
+        val minCell = 66.dp + 30.dp * (fontScale - 1f)
+        val visibleSlots = ((innerWidth + gap) / (minCell + gap)).toInt().coerceIn(1, tools.size.coerceAtLeast(1))
+        val overflow = visibleSlots < tools.size
+        val peek = if (overflow && innerWidth >= 160.dp) 18.dp else 0.dp
+        val toolWidth = ((innerWidth - peek - gap * (visibleSlots - 1)) / visibleSlots)
+            .coerceIn(48.dp, 108.dp * fontScale)
+        val stride = with(LocalDensity.current) { ((toolWidth + gap) * visibleSlots).roundToPx() }
+        fun turn(step: Int) {
+            scope.launch {
+                val destination = (scroll.value + step * stride).coerceIn(0, scroll.maxValue)
+                if (motion) scroll.animateScrollTo(destination, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+                else scroll.scrollTo(destination)
+            }
+        }
+        MaterialTheme(colorScheme = plate) {
+            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = maxHeight)
+                .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = title },
+                cornerRadius = 24.dp, role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
+                // At very large font sizes or in split screen the whole plate can still move vertically.
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 5.dp)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium,
+                            color = plate.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (overflow) {
+                            MotionIconButton(onClick = { turn(-1) }, enabled = enabled && scroll.canScrollBackward,
+                                tooltip = "上一组工具") {
+                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "上一组工具", Modifier.size(17.dp))
+                            }
+                            MotionIconButton(onClick = { turn(1) }, enabled = enabled && scroll.canScrollForward,
+                                tooltip = "下一组工具") {
+                                Icon(Icons.AutoMirrored.Outlined.ArrowForward, "下一组工具", Modifier.size(17.dp))
                             }
                         }
-                        HorizontalDivider(Modifier.padding(horizontal = 5.dp, vertical = 6.dp),
-                            color = colors.outlineVariant.copy(alpha = .5f))
+                        MotionIconButton(onClick = onClose, enabled = enabled, tooltip = "关闭快捷工具") {
+                            Icon(Icons.Outlined.Close, "关闭快捷工具", Modifier.size(18.dp))
+                        }
                     }
-                    tools.chunked(toolColumns).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                            row.forEach { destination -> key(destination) {
-                                DrawerDestinationLink(destination, profile, destination == selection, enabled,
-                                    Modifier.weight(1f).then(target(destination)), dense = true, onSelect = onSelect)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(scroll).focusGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        tools.forEach { destination -> key(destination) {
+                            val selected = destination == selection
+                            val interaction = remember { MutableInteractionSource() }
+                            Column(Modifier.width(toolWidth).heightIn(min = 68.dp).then(target(destination))
+                                .selectable(selected = selected, enabled = enabled, role = Role.Tab,
+                                    interactionSource = interaction, indication = null, onClick = { onSelect(destination) })
+                                .motionPress(interaction, enabled = enabled).padding(horizontal = 2.dp, vertical = 3.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(Modifier.size(34.dp).background(if (selected) plate.primary else plate.surfaceVariant,
+                                    CircleShape), contentAlignment = Alignment.Center) {
+                                    Icon(destination.icon, null, Modifier.size(19.dp), tint = if (selected) plate.onPrimary else plate.onSurface)
+                                }
+                                Text(destination.title(profile), style = MaterialTheme.typography.labelMedium,
+                                    color = plate.onSurface, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        } }
+                    }
+                    if (modules.isNotEmpty()) {
+                        val moduleWidth = maxOf(78.dp + 36.dp * (fontScale - 1f), (innerWidth - gap * modules.lastIndex) / modules.size)
+                        HorizontalDivider(Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                            color = plate.outlineVariant.copy(alpha = .62f))
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).focusGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            modules.forEach { destination -> key(destination) {
+                                DrawerDestinationLink(destination, profile, destination == currentModule, enabled,
+                                    Modifier.width(moduleWidth).then(target(destination)), compact = true, onSelect = onSelect)
                             } }
-                            if (row.size < toolColumns) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -1679,12 +1706,14 @@ private fun MangaFlowContent(
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
-    val drawerWidth by remember(window, compactLandscape, landscapeLauncher) { derivedStateOf {
+    val landscapeToolScroll = key(contentProfile, landscapeDestinations) { rememberScrollState() }
+    val commandSlots = maxOf(landscapeDestinations.size.coerceIn(3, 6), moduleShortcuts.size)
+    val drawerWidth by remember(window, compactLandscape, landscapeLauncher, commandSlots) { derivedStateOf {
         val size = window.value
         val maxWidth = (size.width - 24.dp).coerceAtLeast(1.dp)
         if (landscapeLauncher) {
-            val toolWidth = 336.dp + 68.dp * (size.fontScale - 1f)
-            toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 436.dp))
+            val slot = 81.dp + 32.dp * (size.fontScale.coerceAtLeast(1f) - 1f)
+            (32.dp + slot * commandSlots).coerceAtMost(minOf(maxWidth, size.width * .80f, 620.dp))
         } else if (compactLandscape) {
             val toolWidth = 348.dp + 48.dp * (size.fontScale - 1f)
             toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 416.dp))
@@ -1796,6 +1825,13 @@ private fun MangaFlowContent(
     }
     val desktopForward: () -> Unit = { desktopTrail?.request(1)?.let(openDesktopRoot) }
     val desktopBackAction = desktopBack.takeIf { desktopShortcutsActive && canReturnDesktop }
+    val windowHistoryBack = rememberDesktopHistoryBack()
+    val desktopHistoryBack = when {
+        desktopBackAction == null -> null
+        // Anime keeps its player, episode picker and detail history in a single workspace.
+        section == Section.ANIME && frame is Frame.Root -> desktopBackAction
+        else -> windowHistoryBack ?: desktopBackAction
+    }
     val desktopForwardAction = desktopForward.takeIf { desktopShortcutsActive && canAdvanceDesktop }
     val desktopNavigation: @Composable (State<Float>, Boolean) -> Unit = { labels, floating ->
         DesktopNavigationPane(labels, contentProfile, desktopDestinations, desktopSections.indexOf(desktopSelection),
@@ -1832,7 +1868,7 @@ private fun MangaFlowContent(
                 openDesktopSearch()
                 if (floating && drawerAction?.target != DrawerValue.Closed) drawerAction = DrawerAction(DrawerValue.Closed)
             }),
-            onBack = desktopBackAction, onForward = desktopForwardAction,
+            onBack = desktopHistoryBack, onForward = desktopForwardAction,
             showHistory = !floating,
             toggleLabel = when { floating -> "关闭导航"; !desktopNavigationCanExpand -> null
                 desktopNavigationWide -> "收起导航"; else -> "展开导航" },
@@ -1847,7 +1883,7 @@ private fun MangaFlowContent(
             if (desktopRoot && hasWallpaper) AppWallpaper(wallpaperStore, Modifier.fillMaxSize(),
                 active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
         }, navigation = { desktopNavigation(it, false) },
-        modifier = Modifier.desktopHistoryButtons(desktopBackAction, desktopForwardAction).then(if (!preferHighRefresh) Modifier else
+        modifier = Modifier.desktopHistoryButtons(desktopHistoryBack, desktopForwardAction).then(if (!preferHighRefresh) Modifier else
             Modifier.preferredFrameRate(FrameRateCategory.High)).pointerInput(experience) {
             awaitPointerEventScope {
                 while (true) {
@@ -1878,8 +1914,8 @@ private fun MangaFlowContent(
             val historyKey = desktopShortcutsActive && event.isAltPressed && !event.isCtrlPressed &&
                 !event.isShiftPressed && !event.isMetaPressed
             when {
-                historyKey && event.key == Key.DirectionLeft && desktopBackAction != null -> {
-                    if (event.type == KeyEventType.KeyUp) desktopBackAction()
+                historyKey && event.key == Key.DirectionLeft && desktopHistoryBack != null -> {
+                    if (event.type == KeyEventType.KeyUp) desktopHistoryBack()
                     true
                 }
                 historyKey && event.key == Key.DirectionRight && desktopForwardAction != null -> {
@@ -1898,7 +1934,7 @@ private fun MangaFlowContent(
         modifier = Modifier.fillMaxSize().then(if (desktopRoot) Modifier
             else Modifier.background(MaterialTheme.colorScheme.surfaceVariant))
             .drawerTapInput(drawerTargets, canSelectDrawer,
-                { drawer.isAnimationRunning && !drawerScroll.isScrollInProgress }, selectDrawer,
+                { drawer.isAnimationRunning && !(if (landscapeLauncher) landscapeToolScroll else drawerScroll).isScrollInProgress }, selectDrawer,
                 // Material couples its scrim dismissal to horizontal gestures and only
                 // installs the native tap target after Open.
                 catchScrimTap = { !desktopNavigationVisible && canSelectDrawer() &&
@@ -1941,7 +1977,7 @@ private fun MangaFlowContent(
                     }
                 } else if (landscapeLauncher && drawerVisible && frame is Frame.Root) {
                     LandscapeToolsPanel(landscapeDestinations, moduleShortcuts, contentProfile,
-                        pendingSidebarDestination ?: highlightedSection, currentModule, drawerBackdrop, drawerScroll, drawerCanSelect,
+                        pendingSidebarDestination ?: highlightedSection, currentModule, drawerBackdrop, landscapeToolScroll, drawerCanSelect,
                         onClose = { drawerAction = DrawerAction(DrawerValue.Closed) }, onSelect = selectDrawer,
                         onPanelPlaced = { drawerSheet = it }, onActionPlaced = { destination, bounds ->
                             drawerTargets[destination] = bounds
@@ -2405,8 +2441,7 @@ private fun MangaFlowContent(
                         }
                         var searchPresent by remember { mutableStateOf(searchExpanded) }
                         val searchVisible = !animeMode && !galMode && (if (desktop) searchExpanded else searchExpanded || searchPresent)
-                        val discoveryArtwork = current.section == Section.DISCOVER && discoveryArtworkVisible &&
-                            displayedDiscovery.mode == DiscoveryMode.RECOMMENDED
+                        val discoveryArtwork = current.section == Section.DISCOVER && discoveryArtworkVisible
                         val artworkChrome = discoveryArtwork && (!desktop || !searchVisible)
                         val sceneBacking = when {
                             discoveryArtwork -> DiscoverySceneBase
@@ -2425,8 +2460,9 @@ private fun MangaFlowContent(
                         val rootActive = current.key == frame.key && !drawerVisible && !rootHandoff && !recentReadingOpen && authorWorks == null && !tagSearchVisible &&
                             !lanReadingSyncOpen && !mangaTrackingOpen &&
                             !currentBack.gesturing && !currentBack.completed
+                        val discoveryInputActive = rootActive && !shellOverlayOpen && !rankFiltersOpen
                         val rankingFilterReady = current.section == Section.DISCOVER && landscapeTools &&
-                            rootActive && chromeReady && !searchVisible && rankingPage
+                            rootActive && !shellOverlayOpen && chromeReady && !searchVisible && rankingPage
                         LaunchedEffect(rankingFilterReady) { if (!rankingFilterReady) rankFiltersOpen = false }
                         val closeSearch: () -> Unit = {
                             keyboard?.hide()
@@ -2637,8 +2673,8 @@ private fun MangaFlowContent(
                                                 searchBackdrop = searchBackdrop,
                                                 backgroundInParent = true,
                                                 contentTopPadding = chromePadding,
-                                                active = rootActive,
-                                                canAutoAdvance = rootActive && !searchVisible,
+                                                active = discoveryInputActive && (!desktop || !searchVisible),
+                                                canAutoAdvance = discoveryInputActive && !searchVisible,
                                                 onRefresh = browseActions::refresh,
                                                 onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
                                                 prepareNextPage = if (restrictedMode) null else model::prepareDiscoveryPage,
@@ -2670,10 +2706,10 @@ private fun MangaFlowContent(
                                             BoxWithConstraints(Modifier.fillMaxSize().padding(top = chromePadding)
                                                 .mangaHazeSource(searchBackdrop)) {
                                                 DiscoverySearchResults(
-                                                    state = browse, expanded = true, active = rootActive,
+                                                    state = browse, expanded = true, active = discoveryInputActive,
                                                     sourceControls = if (restrictedMode) { { onPresence -> SourceCapabilityBrowseControls(scopedBrowse,
                                                         model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
-                                                        backdrop = searchBackdrop, active = rootActive, onSearchTag = openScopedTagSearch,
+                                                        backdrop = searchBackdrop, active = discoveryInputActive, onSearchTag = openScopedTagSearch,
                                                         onPresenceChange = onPresence, inSearch = true,
                                                         onOpenSourceAccount = recoverProfileAccount) } } else null,
                                                     maxHeight = maxHeight, repository = model.repository,
@@ -3131,7 +3167,7 @@ private fun MangaFlowContent(
                             translationGroupAvailable = !restrictedMode,
                             showEmptyResults = restrictedMode || copyGroupSearch,
                             onSearchTarget = browseActions::setSearchTarget,
-                            active = rootActive,
+                            active = discoveryInputActive,
                             backdrop = searchBackdrop,
                             onExpandedChange = { expanded ->
                                 if (expanded) {

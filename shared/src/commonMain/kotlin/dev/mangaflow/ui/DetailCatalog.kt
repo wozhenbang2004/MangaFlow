@@ -91,7 +91,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -109,11 +108,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -133,8 +133,7 @@ import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
-import dev.mangaflow.ui.motion.MotionBusyIndicator
-import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwap
@@ -148,14 +147,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-
-/** Read again at activation and after deferred layout; desktop reports pointer-down before Compose clicks. */
-@Composable
-private fun rememberCatalogKeyboardInput(): () -> Boolean {
-    val desktopKeys = LocalDesktopKeyboardFocus.current
-    val input = LocalInputModeManager.current
-    return remember(desktopKeys, input) { { desktopKeys?.value ?: (input.inputMode == InputMode.Keyboard) } }
-}
 
 private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
 
@@ -215,7 +206,7 @@ internal fun DetailCatalog(
     var restoredFocus by remember(mangaId) { mutableStateOf<String?>(null) }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val keyboardInput = rememberCatalogKeyboardInput()
+    val keyboardInput = rememberKeyboardNavigation()
     val restoreKeyboardFocus = keyboardInput()
     val locateFromKeyboard = remember(mangaId, locateRevision) { keyboardInput() }
     val search = chapterQuery.trim().takeIf { desktop || mobileSearch }.orEmpty()
@@ -397,8 +388,12 @@ internal fun DetailCatalog(
                 onClick = onRetry)
         }
         Box(Modifier.fillMaxWidth().height(2.dp).padding(horizontal = 16.dp)) {
-            if (showBusy) LinearProgressIndicator(
+            if (showBusy && motion) LinearProgressIndicator(
                 modifier = Modifier.fillMaxSize(), color = DetailSecondary, trackColor = Color.Transparent)
+            else if (showBusy) Spacer(Modifier.fillMaxSize().background(DetailSecondary.copy(alpha = .48f)).semantics {
+                contentDescription = "正在读取章节"
+                progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+            })
         }
         MotionTabContent(
             selected = group, modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -946,7 +941,7 @@ private fun LandscapeChapterGroups(
     var present by remember { mutableStateOf(false) }
     var restoreFocus by remember { mutableStateOf(false) }
     val triggerFocus = remember { FocusRequester() }
-    val keyboardInput = rememberCatalogKeyboardInput()
+    val keyboardInput = rememberKeyboardNavigation()
     val interaction = remember { MutableInteractionSource() }
     LaunchedEffect(active, open, present) {
         if (!active) {
