@@ -104,6 +104,7 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.mangaCoverCard
+import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
@@ -216,9 +217,11 @@ internal fun AnimeFeaturedCarousel(
             else -> (preferredWidth * .63f).coerceIn(174.dp, 270.dp)
         }
         val galleryHeight = if (catalogueStage) itemHeight else itemHeight + footerHeight + if (edgeToEdge) 0.dp else 8.dp
+        val pages = rememberPagerItems(entries) { it.key }
         val state = rememberPagerState(
             initialPage = entries.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0),
-        ) { entries.size }
+            pageCount = pages.pageCount,
+        )
         val latestOnSelected by rememberUpdatedState(onSelected)
         fun settledKey() = state.layoutInfo.visiblePagesInfo.firstOrNull { it.index == state.settledPage }?.key as? String
         LaunchedEffect(state) {
@@ -404,14 +407,15 @@ internal fun AnimeFeaturedCarousel(
                 pageSpacing = if (edgeToEdge) 0.dp else 6.dp,
                 beyondViewportPageCount = if (visible && (desktop || currentCoverReady)) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = active,
-                key = { entries[it].key },
+                key = pages.pageKey,
                 modifier = Modifier.fillMaxWidth().height(itemHeight + if (edgeToEdge) 0.dp else 8.dp)
                     .semantics { stateDescription = "番剧 " + (state.settledPage.coerceIn(entries.indices) + 1) + " / " + entries.size }) { index ->
+                val item = pages.itemAt(index, entries) ?: return@HorizontalPager
                 val emphasis = { (1f - abs(index - position.value)).coerceIn(0f, 1f) }
                 val settled = state.settledPage == index
                 val acceptTap = active && !state.isScrollInProgress
                 val key = artworkKeys[index]
-                AnimeFeaturedCard(entries[index], compactLayout, wide, stage, shortWideStage, compactLandscape,
+                AnimeFeaturedCard(item, compactLayout, wide, stage, shortWideStage, compactLandscape,
                     navigationInset, if (upperStrip) stripHeight else 0.dp, if (catalogueStage) footerHeight else null,
                     imageWidthPx, imageHeightPx, readyCovers[key],
                     onReady = { readyCovers[key] = it }, onTint = { coverTints[key] = it },

@@ -150,6 +150,7 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.isCompactLandscapeViewport
+import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.FeelEvent
@@ -998,7 +999,8 @@ private fun GalCoverShelf(
 ) {
     val motion = LocalMotionEnabled.current
     val selectedIndex = games.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
-    val pager = rememberPagerState(initialPage = selectedIndex) { games.size }
+    val pages = rememberPagerItems(games) { it.id }
+    val pager = rememberPagerState(initialPage = selectedIndex, pageCount = pages.pageCount)
     val idOrder = remember(games) { games.map { it.id } }
     val latestOrder by rememberUpdatedState(idOrder)
     val latestSelected by rememberUpdatedState(selectedId)
@@ -1078,10 +1080,10 @@ private fun GalCoverShelf(
         userScrollEnabled = enabled,
         flingBehavior = if (motion) PagerDefaults.flingBehavior(pager)
             else PagerDefaults.flingBehavior(pager, snapAnimationSpec = snap()),
-        key = { index -> games[index].id },
+        key = pages.pageKey,
         modifier = modifier.height(height + top + bottom).focusGroup(),
     ) { index ->
-        val game = games[index]
+        val game = pages.itemAt(index, games) ?: return@HorizontalPager
         GalCover(
             game = game,
             selected = game.id == selectedId,

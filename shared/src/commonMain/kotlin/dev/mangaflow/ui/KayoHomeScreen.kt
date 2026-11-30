@@ -335,7 +335,8 @@ internal fun KayoHomeScreen(
     }
     val scope = rememberCoroutineScope()
     val feedback by rememberUpdatedState(rememberFeelFeedback())
-    val pager = rememberPagerState(initialPage = initialPage) { entries.size }
+    val pages = rememberPagerItems(entries, KayoHomeItem::key)
+    val pager = rememberPagerState(initialPage = initialPage, pageCount = pages.pageCount)
     val rail = rememberLazyListState()
     val currentKeys by rememberUpdatedState(keys)
     val currentEntries by rememberUpdatedState(entries)
@@ -649,12 +650,12 @@ internal fun KayoHomeScreen(
                 if (entries.isEmpty()) {
                     KayoHomeEmpty(loading, area, landscape, headerHeight, gutter, moduleBar)
                 } else {
-                    HorizontalPager(pager, key = { index -> entries[index].key }, modifier = area,
+                    HorizontalPager(pager, key = pages.pageKey, modifier = area,
                         userScrollEnabled = homeActive && entries.size > 1,
                         flingBehavior = if (motion) PagerDefaults.flingBehavior(pager)
                             else PagerDefaults.flingBehavior(pager, snapAnimationSpec = snap()),
                     ) { index ->
-                        val item = entries[index]
+                        val item = pages.itemAt(index, entries) ?: return@HorizontalPager
                         KayoHomeWork(item, mangaRepository, artworkRequest, landscape, compactLandscape,
                             contentStart, gutter, safeWidth, safeHeight, headerHeight, sceneGlass,
                             drawGlassSource = active && pager.currentPage == index, active = canOpenWork(item.key),

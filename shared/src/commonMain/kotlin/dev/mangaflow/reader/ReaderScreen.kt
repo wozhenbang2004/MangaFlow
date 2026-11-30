@@ -44,6 +44,7 @@ import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.rememberMatchingChapters
+import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -2678,7 +2679,8 @@ private fun ChapterPages(
         val startingGroup = remember(groups, startPage) {
             groups.indexOfReaderPage(startPage).coerceAtLeast(0)
         }
-        val pager = rememberPagerState(initialPage = startingGroup, pageCount = { groups.size })
+        val pagerItems = rememberPagerItems(groups) { "image:${it.first}" }
+        val pager = rememberPagerState(initialPage = startingGroup, pageCount = pagerItems.pageCount)
         LaunchedEffect(keyboardRequest?.serial, active) {
             val request = keyboardRequest ?: return@LaunchedEffect
             if (!active) return@LaunchedEffect
@@ -2712,12 +2714,14 @@ private fun ChapterPages(
                     destination < 0 -> keyboardEdge(request, false)
                     destination > groups.lastIndex -> keyboardEdge(request, true)
                     else -> {
+                        val destinationSpread = pagerItems.itemAt(destination, groups) ?: return@LaunchedEffect
                         if (keyboardMotion && singleKeyTurn && kotlin.math.abs(destination - origin) <= 1)
                             pager.animateScrollToPage(destination)
                         else pager.scrollToPage(destination)
-                        if (jump && pager.settledPage == destination) {
-                            if (origin != destination) positioned(groups[destination], ReaderReturnLocation(groups[origin].first, 0))
-                            else boundary(request.action == ReaderKeyboardAction.LAST_PAGE)
+                        if (jump && pager.settledPage == destination && pagerItems.itemAt(destination, groups) == destinationSpread) {
+                            if (origin != destination) pagerItems.itemAt(origin, groups)?.let {
+                                positioned(destinationSpread, ReaderReturnLocation(it.first, 0))
+                            } else boundary(request.action == ReaderKeyboardAction.LAST_PAGE)
                         }
                     }
                 }
@@ -2734,7 +2738,7 @@ private fun ChapterPages(
         val pageLayoutDirection = LocalLayoutDirection.current
         val desktop = platformKind == PlatformKind.DESKTOP
         val swipeRightNext = preferences.swipeRightForNext(desktop)
-        val atEnd by remember(pager, groups) {
+        val atEnd by remember(pager, groups, pages, headers, sourceId) {
             derivedStateOf {
                 pager.settledPage == groups.lastIndex && pager.currentPage == groups.lastIndex &&
                     kotlin.math.abs(pager.currentPageOffsetFraction) < .01f && loadedPages[pages.lastIndex] == pages.last().url
@@ -2761,6 +2765,7 @@ private fun ChapterPages(
                 if (destination in groups.indices) {
                     readingNavigation()
                     mouseScope.launch {
+                        if (pagerItems.itemAt(destination, groups) == null) return@launch
                         if (keyboardMotion) pager.animateScrollToPage(destination) else pager.scrollToPage(destination)
                     }
                 } else if (step > 0 && longSwipe && atEnd && endReady) {
@@ -2792,18 +2797,18 @@ private fun ChapterPages(
         } else Modifier
         LaunchedEffect(atEnd) { atEndChanged(atEnd) }
         LaunchedEffect(pager, groups) {
-            snapshotFlow { groups.getOrNull(pager.currentPage)?.first }
+            snapshotFlow { pagerItems.itemAt(pager.currentPage, groups)?.first }
                 .distinctUntilChanged().collect { index -> if (index != null) location(ReaderReturnLocation(index, 0)) }
         }
         LaunchedEffect(pager, groups) {
-            snapshotFlow { groups.getOrNull(pager.settledPage)?.first }
+            snapshotFlow { pagerItems.itemAt(pager.settledPage, groups)?.first }
                 .distinctUntilChanged().collect { index -> if (index != null) save(index, 0) }
         }
-        LaunchedEffect(pager, groups, active, nextChapterPages) {
+        LaunchedEffect(pager, groups, pages, headers, sourceId, active, nextChapterPages) {
             snapshotFlow {
-                groups.getOrNull(pager.currentPage)?.let { group ->
-                    if (loadedPages[group.first] == pages[group.first].url ||
-                        (group.second != null && loadedPages[group.second] == pages[group.second].url)) group.last
+                fun loaded(index: Int) = loadedPages[index]?.let { it == pages.getOrNull(index)?.url } == true
+                pagerItems.itemAt(pager.currentPage, groups)?.let { group ->
+                    if (loaded(group.first) || group.second?.let(::loaded) == true) group.last
                     else -1
                 } ?: -1
             }.distinctUntilChanged().collect { lastVisible ->
@@ -2822,14 +2827,14 @@ private fun ChapterPages(
                     if (desktop && keyboardMotion && kotlin.math.abs(pager.settledPage - groupIndex) == 1)
                         pager.animateScrollToPage(groupIndex)
                     else pager.scrollToPage(groupIndex)
-                    if (pager.settledPage == groupIndex) positioned(groups[groupIndex], null)
+                    if (pager.settledPage == groupIndex) pagerItems.itemAt(groupIndex, groups)?.let { positioned(it, null) }
                 }
             } finally { onTargetConsumed() }
         }
         DisposableEffect(pager, groups) {
             onDispose {
                 visibleImageChanged(false)
-                groups.getOrNull(pager.settledPage)?.let { save(it.first, 0) }
+                pagerItems.itemAt(pager.settledPage, groups)?.let { save(it.first, 0) }
             }
         }
         prefetchViewport = ReaderPrefetchViewport(groups = groups,
@@ -2853,11 +2858,13 @@ private fun ChapterPages(
                 userScrollEnabled = active && !spreadZoomed(pager.currentPage),
                 // The separate bounded warmer owns offscreen previews; the pager composes only its viewport.
                 beyondViewportPageCount = 0,
-                key = { index -> "image:${groups[index].first}" },
+                key = pagerItems.pageKey,
             ) { index ->
-                val group = groups.getOrNull(index)
+                val group = pagerItems.itemAt(index, groups) ?: return@HorizontalPager
+                val firstPage = pages.getOrNull(group.first) ?: return@HorizontalPager
+                val secondPage = group.second?.let { pages.getOrNull(it) ?: return@HorizontalPager }
                 val replacements = LocalReaderPageRepair.current?.state?.replacements
-                if (group != null) key(sourceId, headers, pages[group.first], group.second?.let { pages[it] },
+                key(sourceId, headers, firstPage, secondPage,
                     replacements?.get(group.first), group.second?.let { replacements?.get(it) }) {
                     val second = group.second
                     val spreadZoom = rememberZoomableState()
@@ -2865,12 +2872,14 @@ private fun ChapterPages(
                     val rtl = preferences.mode == ReadingMode.RIGHT_TO_LEFT
                     val leftPage = if (rtl && second != null) second else group.first
                     val rightPage = if (rtl) group.first else second ?: group.first
+                    val leftImage = if (rtl) secondPage ?: firstPage else firstPage
+                    val rightImage = if (rtl) firstPage else secondPage ?: firstPage
                     if (desktop && second != null) {
-                        fun imageSize(index: Int): IntSize {
-                            val page = replacements?.get(index)?.page ?: pages[index]
+                        fun imageSize(index: Int, original: Page): IntSize {
+                            val page = replacements?.get(index)?.page ?: original
                             return pageDimensions[page.url] ?: IntSize(page.width, page.height)
                         }
-                        RetainDesktopSpreadFocus(spreadZoom, spreadViewport, imageSize(leftPage), imageSize(rightPage))
+                        RetainDesktopSpreadFocus(spreadZoom, spreadViewport, imageSize(leftPage, leftImage), imageSize(rightPage, rightImage))
                     }
                     DisposableEffect(index, second, spreadZoom) {
                         if (second != null) spreadCameras[index] = spreadZoom
@@ -2879,11 +2888,11 @@ private fun ChapterPages(
                             if (spreadPinches[index] === spreadZoom) spreadPinches.remove(index)
                         }
                     }
-                    val renderImage: @Composable (Int, Modifier, Alignment) -> Unit = { imageIndex, modifier, alignment ->
+                    val renderImage: @Composable (Int, Page, Modifier, Alignment) -> Unit = { imageIndex, page, modifier, alignment ->
                         Box(modifier) {
                             CompositionLocalProvider(LocalLayoutDirection provides pageLayoutDirection) {
                             ReaderPage(
-                                pages[imageIndex], headers, sourceId = sourceId, resolvePage = resolvePage, retryPage = retryPage,
+                                page, headers, sourceId = sourceId, resolvePage = resolvePage, retryPage = retryPage,
                                 observePageTransfer = observePageTransfer, paged = true, pagedAlignment = alignment, onTap = onTap,
                                 spreadViewport = if (second != null) ReaderSpreadViewport(spreadZoom, spreadViewport,
                                     spreadViewport.spreadSlot(right = imageIndex == rightPage)) else null,
@@ -2895,7 +2904,7 @@ private fun ChapterPages(
                                 onRepairPage = { onRepairPage(imageIndex) },
                                 externalRetrySerial = if (imageIndex == retryTargetIndex) retryPulse else 0,
                                 onLoadChanged = { ready ->
-                                    val url = pages[imageIndex].url
+                                    val url = page.url
                                     if (currentPages.getOrNull(imageIndex)?.url == url) {
                                         if (ready) loadedPages[imageIndex] = url
                                         else if (loadedPages[imageIndex] == url) loadedPages.remove(imageIndex)
@@ -2903,15 +2912,15 @@ private fun ChapterPages(
                                     }
                                 },
                                 onLoadFailed = { failed ->
-                                    val url = pages[imageIndex].url
+                                    val url = page.url
                                     if (currentPages.getOrNull(imageIndex)?.url == url) {
                                         if (failed) failedLoads[imageIndex] = url else failedLoads.remove(imageIndex)
                                     }
                                 },
                                 onComposed = { present -> if (present) composedPages[imageIndex] = true else composedPages.remove(imageIndex) },
                                 prefetch = prefetchRequests[imageIndex],
-                                knownDimensions = pageDimensions[pages[imageIndex].url],
-                                onDimensionsKnown = { pageDimensions[pages[imageIndex].url] = it },
+                                knownDimensions = pageDimensions[page.url],
+                                onDimensionsKnown = { pageDimensions[page.url] = it },
                                 isVisible = { active && pager.currentPage == index },
                                 onChapterSwipeReadyChanged = { ready ->
                                     if (ready) swipeReadyPages[imageIndex] = true else swipeReadyPages.remove(imageIndex)
@@ -2941,11 +2950,11 @@ private fun ChapterPages(
                                 }
                                 .zoomable(spreadZoom, enabled = active && pager.currentPage == index, onClick = { onTap() }),
                         ) {
-                            key(leftPage) { renderImage(leftPage, Modifier.fillMaxSize(), AbsoluteAlignment.CenterRight) }
-                            key(rightPage) { renderImage(rightPage, Modifier.fillMaxSize(), AbsoluteAlignment.CenterLeft) }
+                            key(leftPage) { renderImage(leftPage, leftImage, Modifier.fillMaxSize(), AbsoluteAlignment.CenterRight) }
+                            key(rightPage) { renderImage(rightPage, rightImage, Modifier.fillMaxSize(), AbsoluteAlignment.CenterLeft) }
                         }
                     } else {
-                        renderImage(group.first, Modifier.fillMaxSize(), Alignment.Center)
+                        renderImage(group.first, firstPage, Modifier.fillMaxSize(), Alignment.Center)
                     }
                 }
             }

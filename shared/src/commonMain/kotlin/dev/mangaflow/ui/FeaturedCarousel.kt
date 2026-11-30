@@ -252,7 +252,8 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
             }
             return@BoxWithConstraints
         }
-        val state = rememberPagerState { manga.size }
+        val pages = rememberPagerItems(manga) { it.id }
+        val state = rememberPagerState(pageCount = pages.pageCount)
         val scope = rememberCoroutineScope()
         val feedback = rememberFeelFeedback()
         val dragged by state.interactionSource.collectIsDraggedAsState()
@@ -307,15 +308,16 @@ internal fun FeaturedCarousel(manga: List<Manga>, repository: MangaRepository, v
                 // Visible peeks are always composed; extra offscreen bytes wait for the current cover.
                 beyondViewportPageCount = if (visible && currentCoverReady) 1 else 0,
                 flingBehavior = fling, userScrollEnabled = visible,
-                key = { manga[it].id },
+                key = pages.pageKey,
                 modifier = Modifier.fillMaxWidth().height(itemHeight + 14.dp)
                     .semantics { stateDescription = "推荐 ${state.settledPage.coerceIn(manga.indices) + 1} / ${manga.size}" }) { index ->
+                val item = pages.itemAt(index, manga) ?: return@HorizontalPager
                 val emphasis = { (1f - abs(index - position.value)).coerceIn(0f, 1f) }
                 val settled = state.settledPage == index
-                FeaturedManga(manga[index], repository, captionHeight, titleLines, inlineInformation, imageWidthPx, imageHeightPx,
+                FeaturedManga(item, repository, captionHeight, titleLines, inlineInformation, imageWidthPx, imageHeightPx,
                     color = colors[index], atmosphere = atmosphere,
-                    onColor = { extracted[manga[index].coverUrl] = it },
-                    onReady = { readyCovers[manga[index].coverUrl] = true },
+                    onColor = { extracted[item.coverUrl] = it },
+                    onReady = { readyCovers[item.coverUrl] = true },
                     modifier = Modifier.fillMaxWidth().height(itemHeight).graphicsLayer {
                         val scale = if (motion) .92f + .08f * emphasis() else 1f
                         scaleX = scale; scaleY = scale

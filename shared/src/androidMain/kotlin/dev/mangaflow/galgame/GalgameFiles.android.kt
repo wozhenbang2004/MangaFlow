@@ -53,8 +53,7 @@ private fun gameProcFd(descriptor: ParcelFileDescriptor): Path = Paths.get("/pro
 /** Open first, then verify the descriptor itself. The proc path pins the parent directory for
  * child lookups and prevents a renamed intermediate directory from redirecting the next open. */
 private fun galOpenDescriptor(path: Path, directory: Boolean): ParcelFileDescriptor {
-    val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK or
-        if (directory) OsConstants.O_DIRECTORY else 0
+    val flags = OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK
     val raw = Os.open(path.toString(), flags, 0)
     try {
         val mode = Os.fstat(raw).st_mode
