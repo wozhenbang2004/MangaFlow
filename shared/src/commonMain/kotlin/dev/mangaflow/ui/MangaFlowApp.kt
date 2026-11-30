@@ -17,6 +17,7 @@ import dev.mangaflow.storage.ReadingProgress
 import coil3.request.ImageRequest
 import dev.mangaflow.novel.homeResumeCheckpoints
 import dev.mangaflow.novel.homeResumeKey
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.AutoStories
 import dev.mangaflow.galgame.GalGameLibrary
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.union
 
 import dev.mangaflow.data.chapterSourceMangaId
@@ -558,6 +560,112 @@ private data class SidebarDestination(
         else section.navigationTitle(profile == ContentProfile.RESTRICTED)
 }
 
+private data class KayoLandscapeRoutes(
+    val modules: List<LandscapeRouteItem>,
+    val actions: List<LandscapeRouteItem>,
+    val cutoutUpper: LandscapeRouteItem,
+    val cutoutLower: LandscapeRouteItem,
+)
+
+/** Each item owns a destination. A real cutout relocates two of these items without duplicating them. */
+private fun kayoLandscapeRoutes(
+    page: RootPage,
+    owningModule: KayoHomeModule?,
+    destinations: List<SidebarDestination>,
+    useCutout: Boolean,
+    openModule: (KayoHomeModule) -> Unit,
+    openSection: (Section) -> Unit,
+    openAnime: (AnimeWorkspaceDestination) -> Unit,
+    openHistory: () -> Unit,
+    openSearch: () -> Unit,
+    goBack: () -> Unit,
+): KayoLandscapeRoutes {
+    fun route(section: Section): LandscapeRouteItem = LandscapeRouteItem(
+        section.name, section.navigationTitle(page.profile == ContentProfile.RESTRICTED), section.icon,
+        selected = section == page.section,
+    ) { if (section != page.section) openSection(section) }
+    val home = route(Section.HOME)
+    val shelf = route(Section.LIBRARY)
+    val back = LandscapeRouteItem("back", "返回", Icons.AutoMirrored.Outlined.ArrowBack, onClick = goBack)
+    val recent = LandscapeRouteItem("recent", "最近阅读", Icons.Outlined.History, onClick = openHistory)
+    val atHome = page.section == Section.HOME
+    val upper = if (atHome) recent else home
+    val lower = if (atHome) shelf else back
+    val modules = buildList {
+        if (!useCutout) add(home)
+        KayoHomeModuleOrder.forEach { module ->
+            add(LandscapeRouteItem("module-" + module.name, module.title, module.icon,
+                selected = module == owningModule) {
+                if (page.section != module.section || page.profile != module.profile ||
+                    module == KayoHomeModule.ANIME && page.anime != AnimeWorkspaceDestination.HOME) openModule(module)
+            })
+        }
+    }
+    val actions = buildList {
+        val manga = atHome || owningModule == null ||
+            owningModule == KayoHomeModule.MANGA || owningModule == KayoHomeModule.ADULT
+        if (!atHome && !useCutout) add(back)
+        if (page.section != Section.DISCOVER && (manga || page.section == Section.SETTINGS)) {
+            val scope = owningModule?.title ?: KayoHomeModule.MANGA.title
+            add(LandscapeRouteItem("search", "搜索" + scope, Icons.Outlined.Search, onClick = openSearch))
+            if (manga && (!atHome || !useCutout)) add(recent)
+        }
+        destinations.forEach { destination ->
+            val section = destination.section
+            val anime = destination.anime
+            if (anime != null) {
+                // The other anime destinations already have first-level tabs in the workspace.
+                if (anime == AnimeWorkspaceDestination.SOURCES || anime == AnimeWorkspaceDestination.TRACKING) {
+                    add(LandscapeRouteItem("anime-" + anime.name, anime.label, anime.icon) { openAnime(anime) })
+                }
+            } else if (section != Section.HOME && section != Section.DISCOVER && destination.module == null &&
+                !destination.experience && !(atHome && useCutout && section == Section.LIBRARY)) {
+                add(if (section == Section.LIBRARY) shelf else route(section))
+            }
+        }
+    }
+    return KayoLandscapeRoutes(modules, actions, upper, lower)
+}
+
+private data class KayoDockLayout(val placement: LandscapeDockPlacement, val desktopPane: Boolean, val expandLabels: Boolean)
+
+@Composable
+private fun kayoDockLayout(
+    window: State<MangaWindowSize>, routes: KayoLandscapeRoutes, cutout: CutoutRailPlacement?, desktopMode: Int,
+): KayoDockLayout {
+    val safe = landscapeDockSafeInsets(cutout)
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val moduleCount = routes.modules.size
+    val actionCount = routes.actions.size
+    val layout by remember(window, density, direction, safe, cutout, moduleCount, actionCount, desktopMode) {
+        derivedStateOf {
+            val size = window.value
+            val width = size.width - with(density) { (safe.getLeft(this, direction) + safe.getRight(this, direction)).toDp() }
+            val height = size.height - with(density) { (safe.getTop(this) + safe.getBottom(this)).toDp() }
+            val count = moduleCount + actionCount
+            val desktop = platformKind == PlatformKind.DESKTOP
+            // Choose the edge from the window, not the active section. The largest manga workspace
+            // has seven utility targets; the camera pair relocates Home and Back out of the strip.
+            val hasCamera = cutout != null
+            val primarySlots = KayoHomeModuleOrder.size + if (hasCamera) 0 else 1
+            val fullRowSlots = primarySlots + if (hasCamera) 6 else 7
+            val top = height < 48.dp * primarySlots ||
+                !desktop && height < 400.dp && width >= 48.dp * fullRowSlots + 12.dp
+            val desktopPane = desktop && !top && height >= 48.dp * (count + 1) + 20.dp
+            val expandLabels = desktopPane && size.canExpandDesktopNavigation() && desktopMode == 1
+            val extent = when {
+                top -> 48.dp
+                desktopPane -> desktopKayoRoutePaneWidth(expandLabels, size.fontScale)
+                else -> landscapeRouteDockWidth(moduleCount, actionCount, height)
+            }
+            KayoDockLayout(LandscapeDockPlacement(if (top) LandscapeDockAxis.Top else LandscapeDockAxis.Side,
+                cutout?.onLeft ?: (direction == LayoutDirection.Ltr), extent), desktopPane, expandLabels)
+        }
+    }
+    return layout
+}
+
 private data class AnimeSidebarGroup(val title: String, val destinations: List<SidebarDestination>)
 
 private fun animeSidebarGroup(title: String, vararg destinations: AnimeWorkspaceDestination) =
@@ -695,40 +803,13 @@ private fun LandscapeToolsPanel(
     onActionPlaced: (SidebarDestination, Rect) -> Unit, onActionRemoved: (SidebarDestination) -> Unit,
 ) {
     val (shortcuts, commands) = remember(tools) { tools.partition { it.isAppShortcut } }
-    val firstModules = remember(modules, commands) {
-        modules.isNotEmpty() && (commands.isEmpty() || selection.section == Section.HOME)
-    }
-    var showingModules by remember(firstModules) { mutableStateOf(firstModules) }
-    val canSwitch = modules.isNotEmpty() && commands.isNotEmpty()
-    val entries = if (showingModules) modules else commands
-    val landing = remember(showingModules, entries, shortcuts) {
-        val current = if (showingModules) currentModule?.takeIf { it in entries }
-            else selection.takeIf { it in entries || it in shortcuts }
-        current ?: entries.firstOrNull() ?: shortcuts.firstOrNull()
-    }
-    val landingFocus = remember(showingModules) { FocusRequester() }
-    val switchFocus = remember { FocusRequester() }
+    val entries = remember(modules, commands) { modules + commands }
+    val landing = selection.takeIf { it in entries || it in shortcuts }
+        ?: currentModule?.takeIf { it in entries } ?: entries.firstOrNull() ?: shortcuts.firstOrNull()
+    val landingFocus = remember { FocusRequester() }
     val keyboard = rememberKeyboardNavigation()
-    val feedback = rememberFeelFeedback()
-    val motion = LocalMotionEnabled.current
-    var faceChanged by remember { mutableStateOf(false) }
-    val reveal = remember(showingModules) { Animatable(if (faceChanged && motion) 0f else 1f) }
-    var restoreSwitchFocus by remember { mutableStateOf(false) }
-    var viewport by remember(showingModules) { mutableStateOf<LayoutCoordinates?>(null) }
-    var landingRow by remember(showingModules) { mutableStateOf<LayoutCoordinates?>(null) }
-    fun switchFace() {
-        if (enabled && canSwitch) {
-            restoreSwitchFocus = showingModules != firstModules && keyboard()
-            faceChanged = true
-            showingModules = !showingModules
-            feedback.perform(FeelEvent.Selection)
-        }
-    }
-    BackHandler(enabled && canSwitch && showingModules != firstModules, ::switchFace)
-    LaunchedEffect(reveal, motion) {
-        if (!motion) reveal.snapTo(1f)
-        else if (reveal.value < 1f) reveal.animateTo(1f, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
-    }
+    var viewport by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var landingRow by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val density = LocalDensity.current
@@ -737,8 +818,7 @@ private fun LandscapeToolsPanel(
     val onLeft = cutout?.onLeft ?: (direction == LayoutDirection.Ltr)
     val startSide = onLeft == (direction == LayoutDirection.Ltr)
     val safe = WindowInsets.safeDrawing
-    val context = currentModule?.title(profile) ?: "快捷工具"
-    val title = if (showingModules) "分区" else context
+    val title = "导航"
     var insetTop by remember { mutableFloatStateOf(0f) }
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom))
         .padding(start = if (startSide) gutter else 0.dp, end = if (startSide) 0.dp else gutter)
@@ -747,7 +827,7 @@ private fun LandscapeToolsPanel(
             minOf(maxHeight, maxOf(206.dp, maxHeight * .76f)) else maxHeight
         val pinHeader = paneHeight >= 174.dp + 36.dp * (scale - 1f)
         val pinFooter = paneHeight >= 112.dp
-        LaunchedEffect(enabled, showingModules, viewport, landingRow, pinFooter) {
+        LaunchedEffect(enabled, landing, viewport, landingRow, pinFooter) {
             val row = landingRow ?: return@LaunchedEffect
             if (!enabled) return@LaunchedEffect
             withFrameNanos { }
@@ -764,15 +844,12 @@ private fun LandscapeToolsPanel(
                 if (delta != 0) scroll.scrollTo((scroll.value + delta).coerceIn(0, scroll.maxValue))
             }
             if (keyboard()) {
-                val target = if (restoreSwitchFocus && canSwitch) switchFocus else landingFocus
-                restoreSwitchFocus = false
-                runCatching { target.requestFocus() }
+                runCatching { landingFocus.requestFocus() }
             }
         }
         val itemWidth = 62.dp + 36.dp * (scale - 1f)
         val columns = ((maxWidth - 12.dp) / itemWidth).toInt().coerceIn(1, 3)
         val iconFooter = (76.dp + 38.dp * (scale - 1f)) * shortcuts.size > maxWidth - 12.dp
-        val crampedHeader = maxWidth < 196.dp + 50.dp * (scale - 1f)
         val anchorTop = cutout?.let { it.upper.center.y - insetTop.roundToInt() - with(density) { 24.dp.roundToPx() } } ?: 0
         val atTrigger = remember(anchorTop, onLeft) { Alignment { child, space, _ ->
             IntOffset(if (onLeft) 0 else space.width - child.width, anchorTop.coerceIn(0, (space.height - child.height).coerceAtLeast(0)))
@@ -782,22 +859,6 @@ private fun LandscapeToolsPanel(
                 Text(title, Modifier.weight(1f).padding(start = 8.dp).semantics { heading() },
                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (canSwitch) {
-                    val next = if (showingModules) "工具" else "分区"
-                    val hint = if (showingModules) "查看当前工具" else "切换分区"
-                    val interaction = remember { MutableInteractionSource() }
-                    Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).focusRequester(switchFocus)
-                        .clip(RoundedCornerShape(9.dp)).clickable(enabled = enabled, role = Role.Button,
-                            interactionSource = interaction, indication = null, onClick = ::switchFace)
-                        .semantics { contentDescription = hint }.motionPress(interaction, enabled = enabled)
-                        .padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
-                        Icon(if (showingModules) Icons.Outlined.Tune else Icons.Outlined.Apps,
-                            null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-                        if (!crampedHeader) Text(next, Modifier.clearAndSetSemantics { },
-                            style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                    }
-                }
                 MotionIconButton(onClick = onClose, modifier = Modifier.size(48.dp), enabled = enabled, tooltip = "关闭菜单") {
                     Icon(Icons.Outlined.Close, "关闭菜单", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
@@ -827,18 +888,14 @@ private fun LandscapeToolsPanel(
             }
         }
         LiquidGlassSurface(backdrop, Modifier.align(atTrigger).fillMaxWidth().heightIn(max = paneHeight)
-            .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = if (canSwitch) "分区与工具" else title },
+            .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = title },
             cornerRadius = 16.dp, role = GlassSurfaceRole.POPOVER, elevation = 6.dp, softCard = true, preferSource = true) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 3.dp)) {
                 if (pinHeader) header()
                 Column(Modifier.fillMaxWidth().weight(1f, fill = false)
                     .onGloballyPositioned { viewport = it }.verticalScroll(scroll)) {
                     if (!pinHeader) header()
-                    Column(Modifier.fillMaxWidth().focusGroup().graphicsLayer {
-                        val progress = if (motion) reveal.value else 1f
-                        alpha = .84f + .16f * progress
-                        translationY = 4.dp.toPx() * (1f - progress)
-                    }.padding(bottom = 3.dp)) {
+                    Column(Modifier.fillMaxWidth().focusGroup().padding(bottom = 3.dp)) {
                         entries.chunked(columns).forEach { group ->
                             Row(Modifier.fillMaxWidth()) {
                                 group.forEach { link(it, Modifier.weight(1f), false) }
@@ -1188,7 +1245,7 @@ private fun MangaFlowContent(
         model.cancelLibraryReading()
         drawerAction = DrawerAction(DrawerValue.Closed, Section.HOME, ContentProfile.ORDINARY)
     }
-    fun openHomeModule(module: KayoHomeModule, item: KayoHomeItem? = null) {
+    fun openHomeModule(module: KayoHomeModule, item: KayoHomeItem? = null, startBranch: Boolean = true) {
         if (item != null && item.module != module) return
         val animeHistory = module == KayoHomeModule.ANIME && item?.canResume == false
         homeRequest = item.takeUnless { animeHistory }
@@ -1198,7 +1255,7 @@ private fun MangaFlowContent(
         drawerAction = DrawerAction(DrawerValue.Closed, module.section, module.profile,
             if (module != KayoHomeModule.ANIME) null
             else if (animeHistory) AnimeWorkspaceDestination.HISTORY else AnimeWorkspaceDestination.HOME,
-            startBranch = true)
+            startBranch = startBranch)
     }
     var experienceOpen by remember { mutableStateOf(false) }
     var drawerRootTransition by remember { mutableStateOf<Section?>(null) }
@@ -1600,8 +1657,8 @@ private fun MangaFlowContent(
         }
     }
     // Section tools keep their native profile and source. The five launch destinations own no work data.
-    val moduleShortcuts = remember(landscapeLauncher, section == Section.HOME, cutoutPlacement != null) {
-        if (landscapeLauncher && (section != Section.HOME || cutoutPlacement != null))
+    val moduleShortcuts = remember(landscapeLauncher) {
+        if (landscapeLauncher)
             KayoHomeModuleOrder.map { SidebarDestination(it.section, module = it) }
         else emptyList()
     }
@@ -1804,7 +1861,7 @@ private fun MangaFlowContent(
             },
             onSourceChanged = { profileSourceChanged(id) }, initiallyShowLogin = sourceDetailsLogin)
     }
-    val openDesktopSearch: () -> Unit = {
+    val openWorkspaceSearch: () -> Unit = {
         rootTrail.cancelReplay()
         if (galMode) {
             if (section != Section.GALGAME) changeSection(Section.GALGAME)
@@ -1953,7 +2010,7 @@ private fun MangaFlowContent(
                 model.services.anime.closeDetail()
             }
             feedback.perform(FeelEvent.Selection)
-            openHomeModule(module)
+            openHomeModule(module, startBranch = section == Section.HOME)
         } else if (destination in profileSections) {
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
@@ -2072,7 +2129,7 @@ private fun MangaFlowContent(
             }),
             onSearch = if (!floating && frame is Frame.Root &&
                 (section == Section.DISCOVER || section == Section.ANIME && !animeOwnsBack)) null else ({
-                openDesktopSearch()
+                openWorkspaceSearch()
                 if (floating && drawerAction?.target != DrawerValue.Closed) drawerAction = DrawerAction(DrawerValue.Closed)
             }),
             onBack = desktopHistoryBack, onForward = desktopForwardAction,
@@ -2114,7 +2171,7 @@ private fun MangaFlowContent(
                     } else if (findInBook) {
                         desktopFindOwner = frame.key
                         desktopFindRequest++
-                    } else openDesktopSearch()
+                    } else openWorkspaceSearch()
                 }
                 true
             } else false
@@ -2369,7 +2426,7 @@ private fun MangaFlowContent(
                         !shellOverlayOpen && !galOwnsBack &&
                         (if (desktop) desktopBackAction != null && (current !is Frame.Root || !animeOwnsBack)
                          else reading != null || detail != null || copyExploreOpen || novelOwnsBack ||
-                             (previousSection != null || current is Frame.Root && cutoutPlacement != null && section != Section.HOME) &&
+                             (previousSection != null || current is Frame.Root && landscapeLauncher && section != Section.HOME) &&
                                  !animeOwnsBack && !(current is Frame.Root && section == Section.DISCOVER && searchExpanded)),
                     state = currentBack,
                 ) {
@@ -2626,16 +2683,49 @@ private fun MangaFlowContent(
                     is Frame.Root -> {
                         val searchBackdrop = if (desktopRoot) desktopWorkspaceBackdrop else rememberHazeState()
                         val playerOwnsScreen = current.section == Section.ANIME && animeImmersive
-                        // Nested media routes own their player, reader, search and back affordances.
                         var browseRoutesVisible by remember(current.key) { mutableStateOf(false) }
-                        val edgePlacement = cutoutPlacement?.takeUnless {
-                            playerOwnsScreen || when (current.section) {
-                                Section.NOVEL, Section.GALGAME -> !browseRoutesVisible
-                                Section.ANIME -> animeNestedBack
-                                else -> false
-                            }
+                        var searchPresent by remember { mutableStateOf(searchExpanded) }
+                        val searchVisible = !animeMode && !galMode &&
+                            (if (desktop) searchExpanded else searchExpanded || searchPresent)
+                        val imeVisible = platformKind == PlatformKind.ANDROID && WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                        val showDirectRoutes = landscapeLauncher && !playerOwnsScreen && !imeVisible && when (current.section) {
+                            Section.NOVEL, Section.GALGAME, Section.ANIME -> browseRoutesVisible
+                            Section.DISCOVER -> !searchVisible
+                            else -> true
                         }
-                        CompositionLocalProvider(LocalCutoutRoutes provides edgePlacement) {
+                        val edgePlacement = cutoutPlacement.takeIf { showDirectRoutes }
+                        val routes = if (showDirectRoutes) kayoLandscapeRoutes(
+                            page = rootPage, owningModule = owningModule, destinations = profileSections,
+                            useCutout = edgePlacement != null,
+                            openModule = { module ->
+                                rootTrail.cancelReplay()
+                                if (animeMode && module != KayoHomeModule.ANIME) {
+                                    model.services.anime.closePlayback()
+                                    model.services.anime.closeDetail()
+                                }
+                                openHomeModule(module, startBranch = current.section == Section.HOME)
+                            },
+                            openSection = { next ->
+                                rootTrail.cancelReplay()
+                                changeSection(next)
+                            },
+                            openAnime = { destination ->
+                                rootTrail.cancelReplay()
+                                navigateAnime(destination)
+                            },
+                            openHistory = { recentReadingOpen = true },
+                            openSearch = openWorkspaceSearch,
+                            goBack = {
+                                when {
+                                    desktop && desktopHistoryBack != null -> desktopHistoryBack()
+                                    !desktop && windowHistoryBack != null -> windowHistoryBack()
+                                    previousSection != null -> revisitRoot(-1)
+                                    else -> goHome()
+                                }
+                            },
+                        ) else null
+                        val dock = routes?.let { kayoDockLayout(window, it, edgePlacement, desktopNavigationMode) }
+                        CompositionLocalProvider(LocalCutoutRoutes provides edgePlacement, LocalLandscapeDock provides dock?.placement) {
                         val rootWallpaperActive = current.key == frame.key && !recentReadingOpen && !tagSearchVisible
                         val chromeDensity = LocalDensity.current
                         val chromeInsets = screenFitContentInsets().asPaddingValues()
@@ -2660,8 +2750,6 @@ private fun MangaFlowContent(
                             val labelSlot = maxOf(52.dp, discoveryTabFontSize.toDp() * 2 + 24.dp)
                             labelSlot * discoveryModes.size + 8.dp
                         }
-                        var searchPresent by remember { mutableStateOf(searchExpanded) }
-                        val searchVisible = !animeMode && !galMode && (if (desktop) searchExpanded else searchExpanded || searchPresent)
                         val discoveryArtwork = current.section == Section.DISCOVER && discoveryArtworkVisible
                         val artworkChrome = discoveryArtwork && (!desktop || !searchVisible)
                         val sceneBacking = when {
@@ -2743,15 +2831,16 @@ private fun MangaFlowContent(
                         }
                         // The rank affordance has a reserved slot so the navigation rail and search never move.
                         val landscapeRankSlot = landscapeTools && !restrictedMode
-                        val discoveryActionsWidth = (if (restrictedMode || ordinaryHistory.isNotEmpty()) 88.dp else 44.dp) +
+                        val hasRecentAction = dock != null || restrictedMode || ordinaryHistory.isNotEmpty()
+                        val discoveryActionsWidth = (if (hasRecentAction) 88.dp else 44.dp) +
                             (if (landscapeRankSlot) 44.dp else 0.dp) + 16.dp
                         val stackHeaderBelow = if (desktop || current.section != Section.DISCOVER) null else {
                             val direction = LocalLayoutDirection.current
                             val sideInsets = chromeInsets.calculateLeftPadding(direction) + chromeInsets.calculateRightPadding(direction)
-                            val menuSlot = if (edgePlacement == null) 56.dp else 6.dp
+                            val menuSlot = if (dock == null) 56.dp else 6.dp
                             phoneChromeInset * 2 + sideInsets + menuSlot + discoveryTabsWidth + discoveryActionsWidth
                         }
-                        val keepLandscapeControlsClear = platformKind == PlatformKind.ANDROID && landscapeWindow &&
+                        val keepLandscapeControlsClear = (landscapeTools || dock != null) &&
                             when (current.section) {
                                 Section.BOARDS, Section.LIBRARY, Section.DOWNLOADS,
                                 Section.ACCOUNT, Section.SETTINGS -> true
@@ -2812,7 +2901,7 @@ private fun MangaFlowContent(
                                                 CircleShape))
                                 }
                             }
-                            val navigation = if (edgePlacement != null) EdgeHostedNavigation else inlineNavigation
+                            val navigation = if (dock != null || current.section == Section.DISCOVER && landscapeLauncher && searchVisible) EdgeHostedNavigation else inlineNavigation
                             val toolbar: @Composable (@Composable () -> Unit) -> Unit = { actions ->
                             Row(Modifier.padding(horizontal = 4.dp).height(44.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
@@ -2870,8 +2959,8 @@ private fun MangaFlowContent(
                                                     layout = layout,
                                                     onOpenModule = { module -> if (homeActive) openHomeModule(module) })
                                             },
-                                            edgeNavigation = edgePlacement != null,
-                                            navigation = if (desktopNavigationVisible || edgePlacement != null) null else navigation)
+                                            externalRoutes = dock != null,
+                                            navigation = if (desktopNavigationVisible || dock != null) null else navigation)
                                     }
                                     Section.DISCOVER -> {
                                         val gallery: @Composable () -> Unit = {
@@ -2998,7 +3087,7 @@ private fun MangaFlowContent(
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
                                         backdrop = searchBackdrop, navigation = navigation, active = rootActive,
-                                        navigationVisible = !desktopNavigationVisible && edgePlacement == null,
+                                        navigationVisible = !desktopNavigationVisible && dock == null,
                                         searchRequest = animeSearchRequest, backRequest = animeBackRequest,
                                         browseRequest = animeBrowseRequest, onBrowseRequestConsumed = { animeBrowseRequest = 0 },
                                         requestedDestination = animeRequestedDestination,
@@ -3013,6 +3102,7 @@ private fun MangaFlowContent(
                                             }
                                         },
                                         onNestedBackChange = { animeNestedBack = it },
+                                        onBrowseRoutesVisible = { browseRoutesVisible = it },
                                         onArtworkVisibility = { shown -> animeArtworkVisible = shown },
                                         onPlaybackVisibility = { animeImmersive = it },
                                         onOpenMangaDownloads = {
@@ -3132,7 +3222,7 @@ private fun MangaFlowContent(
                                         state = displayedAccount, repository = model.repository,
                                         active = rootActive && !searchVisible,
                                         backdrop = searchBackdrop, navigation = navigation,
-                                        onSearch = if (desktop && !useKayoNavigation && !desktopNavigationVisible) openDesktopSearch else null,
+                                        onSearch = if (desktop && !useKayoNavigation && !desktopNavigationVisible) openWorkspaceSearch else null,
                                         localFavorites = ordinaryFavorites, localHistory = ordinaryHistory,
                                         chapterHistoryRevision = accountChapterHistoryRevision,
                                         readChapterProgress = { mangaId, chapterId ->
@@ -3225,7 +3315,7 @@ private fun MangaFlowContent(
                                 ) {
                                     Spacer(Modifier.weight(1f))
                                     if (!useKayoNavigation && !desktopNavigationVisible) MotionIconButton(
-                                        onClick = openDesktopSearch, modifier = Modifier.size(36.dp),
+                                        onClick = openWorkspaceSearch, modifier = Modifier.size(36.dp),
                                         tooltip = "搜索 · Ctrl+K",
                                     ) { Icon(Icons.Outlined.Search, "搜索", Modifier.size(20.dp)) }
                                 } else PageTitleHeader(when (current.section) {
@@ -3278,7 +3368,7 @@ private fun MangaFlowContent(
                                         )
                                     },
                                     recent = {
-                                        if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(
+                                        if (hasRecentAction) MotionIconButton(
                                             modifier = Modifier.size(36.dp), tooltip = "最近阅读",
                                             onClick = { feedback.perform(FeelEvent.Selection); recentReadingOpen = true },
                                         ) {
@@ -3297,7 +3387,7 @@ private fun MangaFlowContent(
                                     modifier = Modifier.align(Alignment.TopCenter)
                                         .onSizeChanged { chromeHeightPx = it.height }
                                         .motionInputGate(rootActive)
-                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top)),
+                                        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
                                 )
                             } else if (current.section == Section.DISCOVER) {
                                 val chooseDiscovery: (DiscoveryMode) -> Unit = { mode ->
@@ -3345,7 +3435,7 @@ private fun MangaFlowContent(
                                                         content = { rankingFilters() })
                                                 } else Spacer(Modifier.size(44.dp))
                                             }
-                                            if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(modifier = Modifier.size(44.dp), onClick = {
+                                            if (hasRecentAction) MotionIconButton(modifier = Modifier.size(44.dp), onClick = {
                                                 feedback.perform(FeelEvent.Selection)
                                                 closeSearch()
                                                 recentReadingOpen = true
@@ -3449,21 +3539,21 @@ private fun MangaFlowContent(
                             )
                         }
                         }
-                        if (edgePlacement != null && rootActive && !shellOverlayOpen && libraryOpening == null &&
-                            !searchVisible && !rankFiltersOpen && frameOrientationReady) {
-                            val home = current.section == Section.HOME
-                            CutoutRouteControls(placement = edgePlacement, onMenu = openNavigation,
-                                routeLabel = if (home) "打开书架" else "返回",
-                                routeIcon = if (home) Icons.Outlined.Bookmarks else Icons.AutoMirrored.Outlined.ArrowBack,
-                                onRoute = {
-                                    if (home) changeSection(Section.LIBRARY)
-                                    else if (windowHistoryBack != null) windowHistoryBack()
-                                    else if (previousSection != null) revisitRoot(-1) else goHome()
-                                },
-                                overArtwork = home || artworkChrome || current.section == Section.GALGAME ||
-                                    current.section == Section.ANIME && animeArtworkVisible ||
-                                    current.section == Section.NOVEL && novelSceneVisible,
-                                modifier = Modifier.matchParentSize(), menuFocus = toolsFocus)
+                        if (dock != null && routes != null && current.key == frame.key && !drawerVisible &&
+                            !shellOverlayOpen && libraryOpening == null && frameOrientationReady) {
+                            val overArt = current.section == Section.HOME || artworkChrome || current.section == Section.GALGAME ||
+                                current.section == Section.ANIME && animeArtworkVisible ||
+                                current.section == Section.NOVEL && novelSceneVisible
+                            val allowInput = rootActive && !rankFiltersOpen
+                            val bounds = landscapeDockBounds(dock.placement, edgePlacement).motionInputGate(allowInput)
+                            if (dock.desktopPane) DesktopKayoRoutePane(routes.modules, routes.actions, dock.expandLabels,
+                                onToggle = if (canExpand) ({
+                                    desktopNavigationMode = if (dock.expandLabels) 2 else 1
+                                }) else null, overArtwork = overArt, modifier = bounds)
+                            else LandscapeRouteDock(routes.modules, routes.actions, dock.placement.axis, overArt, bounds)
+                            if (edgePlacement != null) CutoutRouteControls(edgePlacement,
+                                upper = routes.cutoutUpper, lower = routes.cutoutLower, overArtwork = overArt,
+                                modifier = Modifier.matchParentSize().motionInputGate(allowInput))
                         }
                         }
                         }

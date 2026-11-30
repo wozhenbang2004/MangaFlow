@@ -1165,7 +1165,7 @@ private fun DiscoveryPane(
 ) {
     val paneKey = browseContentKey(state)
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
-    var catalogueMenuPresent by remember(paneKey) { mutableStateOf(false) }
+    var cacheDetailsPresent by remember(paneKey) { mutableStateOf(false) }
     var sourceHeaderHeight by remember(paneKey) { mutableStateOf(0) }
     val retainedGrid = remember(paneKey) {
         val saved = positions.remove(paneKey) ?: LazyGridState()
@@ -1237,9 +1237,11 @@ private fun DiscoveryPane(
     val safeInsets = contentInsets.asPaddingValues()
     val android = platformKind == PlatformKind.ANDROID
     val direction = LocalLayoutDirection.current
-    val horizontalSafety = if (android)
+    val dockedDesktop = desktop && LocalLandscapeDock.current != null
+    val protectSides = android || dockedDesktop
+    val horizontalSafety = if (protectSides)
         Modifier.windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal)) else Modifier
-    val sideClearance = if (android)
+    val sideClearance = if (protectSides)
         safeInsets.calculateStartPadding(direction) + safeInsets.calculateEndPadding(direction) else 0.dp
     val contentWidth = (maxWidth - sideClearance).coerceAtLeast(0.dp)
     val safeBottom = safeInsets.calculateBottomPadding()
@@ -1283,14 +1285,16 @@ private fun DiscoveryPane(
         else -> displayedBooks
     }
     val afterHeader = (maxHeight - topPadding - safeBottom).coerceAtLeast(0.dp)
-    // The catalogue contains the actual source/filter/layout controls. On the stage only
-    // the artwork, selected work and a single rail need vertical room.
+    // The artwork remains edge to edge. Leave real space for the source and action row,
+    // the work's primary action and the cover rail on a short landscape window.
     val sceneFloor = if (compactLandscape) 153.dp + 46.dp * (fontScale - 1f)
         else 167.dp + 52.dp * (fontScale - 1f)
     val sceneHasArt = remember(sceneWorks) { sceneWorks.any { it.coverUrl.isNotBlank() } }
     val pinnedCatalogue = wideStage && afterHeader >= sceneFloor
-    val hasLandscapeStage = pinnedCatalogue && sceneHasArt
-    val showLandscapeStage = hasLandscapeStage && !openCatalogue && !sourceToolsPresent && !layoutPresent && !catalogueMenuPresent
+    val directToolbar = androidLandscape || dockedDesktop && wideStage
+    val hasLandscapeStage = pinnedCatalogue && sceneHasArt && (!directToolbar || afterHeader >= sceneFloor + 48.dp)
+    val showLandscapeStage = hasLandscapeStage && !openCatalogue &&
+        (directToolbar || !sourceToolsPresent && !layoutPresent && !cacheDetailsPresent)
     val catalogueWidth = contentWidth
     val sidePadding = if (compactLandscape) 14.dp else MangaLayout.sidePadding(catalogueWidth)
     val indexed = fitsDesktopIndex(catalogueWidth)
@@ -1352,7 +1356,7 @@ private fun DiscoveryPane(
             selectedFeature != null && selectedFeature.id != stageSelection)
             onSelectFeatured(selectedFeature.id)
     }
-    BackHandler(active && hasLandscapeStage && openCatalogue && !layoutPresent) { switchCatalogue(false) }
+    BackHandler(active && hasLandscapeStage && openCatalogue && !layoutPresent && !cacheDetailsPresent) { switchCatalogue(false) }
     BrowseCoverWarmup(displayedBooks, repository, active && !showLandscapeStage, grid, visibleColumns)
     if (!desktop && !adultProfile && prepareNextPage != null)
         PrepareDiscoveryPage(state, grid, active && !layoutPresent && !showLandscapeStage, prepareNextPage)
@@ -1519,7 +1523,7 @@ private fun DiscoveryPane(
             showSource = adultProfile, desktopActions = desktopActions,
             viewportStill = !grid.isScrollInProgress)
     }
-    if (showLandscapeStage) {
+    val landscapeArtwork: @Composable (Dp) -> Unit = { chrome ->
         val sceneWindow = MangaWindowSize(maxWidth, maxHeight, fontScale)
         val rail = remember(paneKey) {
             val restored = railPositions.remove(paneKey) ?: LazyListState()
@@ -1558,7 +1562,8 @@ private fun DiscoveryPane(
         }
         // A failed provider may need its own sign-in. Healthy providers retain their
         // independent page cursors; the catalogue exposes the existing per-provider recovery.
-        val sourceRecovery = sourceIssue != null && (recommended || !state.hasMore)
+        val statusInToolbar = directToolbar && sourceHeader != null
+        val sourceRecovery = sourceIssue != null && !statusInToolbar && (recommended || !state.hasMore)
         val railTail: (@Composable (beforePage: () -> Unit) -> Unit)? = if (sourceRecovery ||
             state.error != null || !recommended && (state.hasMore || state.loadingMore)) ({ beforePage ->
             val busy = state.loadingMore || state.refreshing
@@ -1583,13 +1588,16 @@ private fun DiscoveryPane(
             }
         }) else null
         DiscoverArtworkStage(sceneWorks, selectedFeature, repository,
-            sceneWindow, 0.dp, topPadding, active = active, visible = true,
+            sceneWindow, 0.dp, chrome, active = active && !cacheDetailsPresent, visible = true,
             onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null, desktopActions = desktopActions,
             scene = DiscoveryArtworkScene(sceneWindow.height, safeBottom, horizontalSafety, rail,
                 contextLine, extendedRail = !recommended, railTail = railTail, catalogueLabel = catalogueLabel,
-                catalogueStatus = sourceIssue,
+                catalogueStatus = sourceIssue.takeUnless { statusInToolbar },
                 catalogueButton = Modifier.focusRequester(catalogueEntry), onBrowseCatalogue = { switchCatalogue(true) }),
         )
+    }
+    if (showLandscapeStage && !directToolbar) {
+        landscapeArtwork(topPadding)
         return@BoxWithConstraints
     }
     val loadingLabel = if (ranking) "正在加载${state.period.label}" else "正在加载漫画"
@@ -1824,30 +1832,32 @@ private fun DiscoveryPane(
         }
     }
     }
-    if (androidLandscape) {
+    if (androidLandscape || dockedDesktop && showLandscapeStage) {
         val populated = state.items.isNotEmpty()
         val gutter = discoverySceneGutter(contentWidth)
-        Column(Modifier.fillMaxSize().then(horizontalSafety).padding(top = topPadding)) {
-            // Keep the source popover's anchor mounted when the first page arrives.
-            // Its dismissal hands navigation back to the selected artwork.
+        // One persistent anchor across initial loading, artwork and the catalogue.
+        LandscapeDiscoveryFrame(topPadding, horizontalSafety, toolbar = {
             LandscapeDiscoveryToolbar(
-                width = contentWidth, gutter = gutter,
+                width = contentWidth, gutter = gutter, artwork = showLandscapeStage,
                 title = when {
-                    sourceHeader != null || !populated -> null
+                    showLandscapeStage || sourceHeader != null || !populated -> null
                     ranking -> state.audience.label + " · " + state.period.label
                     state.mode == DiscoveryMode.LATEST -> "最近更新"
                     else -> "全部作品"
                 },
                 leading = returnToStage.takeIf { openCatalogue && hasLandscapeStage }, source = sourceHeader,
                 onExplore = onExplore.takeUnless { ranking }, active = active,
-                tools = if (populated && (!ranking || adultProfile) && (openCatalogue || !sourceToolsPresent)) ({
-                    if (!ranking) DiscoveryLayoutControl(columns, visibleColumns, backdrop, active, onColumnsChange,
-                        compactGlyph = true, onPresenceChange = { layoutPresent = it })
-                    BrowseCacheStatus(state, backdrop, active, onRefresh = onRefresh, catalogueMenu = true,
-                        onPresenceChange = { catalogueMenuPresent = it })
+                tools = if (populated) ({
+                    if (!showLandscapeStage && !ranking) DiscoveryLayoutControl(columns, visibleColumns, backdrop, active,
+                        onColumnsChange, compactGlyph = true, onPresenceChange = { layoutPresent = it })
+                    DiscoveryRefresh(state, onRefresh, active, compactGlyph = true)
+                    if (!showLandscapeStage) BrowseCacheStatus(state, backdrop, active, modifier = Modifier.size(48.dp),
+                        onPresenceChange = { cacheDetailsPresent = it })
                 }) else null,
             )
-            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
+        }) { chrome ->
+            if (showLandscapeStage) landscapeArtwork(chrome)
+            else Box(Modifier.fillMaxSize().then(horizontalSafety).padding(top = chrome).clipToBounds()) {
                 if (populated) catalogue(true)
                 else LandscapeDiscoveryNotice(state, active, adultProfile, gutter, safeBottom,
                     onRetrySourceFilters, onManageSources, onRetry, onMore, onRefresh)
@@ -2591,11 +2601,12 @@ private fun DiscoveryRefresh(state: BrowseState, onRefresh: () -> Unit, active: 
             rotation.snapTo(0f)
         }
     }
-    MotionIconButton(onClick = onRefresh, modifier = Modifier.size(44.dp), enabled = active && !state.loading && !state.refreshing) {
+    MotionIconButton(onClick = onRefresh, modifier = Modifier.size(if (compactGlyph) 48.dp else 44.dp),
+        enabled = active && !state.loading && !state.loadingMore && !state.refreshing, tooltip = "刷新漫画") {
         Icon(Icons.Outlined.Refresh,
             if (state.refreshing) "正在刷新漫画" else if (state.updatedAt > 0) "刷新漫画，${browseUpdatedAt(state.updatedAt)}" else "刷新漫画",
             Modifier.size(if (compactGlyph) 16.dp else 19.dp).graphicsLayer { rotationZ = rotation.value },
-            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            tint = if (LocalDiscoveryToolbarArtwork.current) DiscoverySceneInk else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

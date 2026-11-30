@@ -1,6 +1,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -22,12 +23,21 @@ import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -45,10 +55,48 @@ import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
 
+/** Measure the live controls first so the first populated frame leaves them exactly enough room. */
+@Composable
+internal fun LandscapeDiscoveryFrame(top: Dp, horizontalSafety: Modifier, toolbar: @Composable () -> Unit,
+    viewport: @Composable (Dp) -> Unit) {
+    SubcomposeLayout(Modifier.fillMaxSize()) { bounds ->
+        val y = top.roundToPx().coerceIn(0, bounds.maxHeight)
+        val controls = subcompose("controls") {
+            Box(Modifier.fillMaxWidth().then(horizontalSafety)) { toolbar() }
+        }.single().measure(bounds.copy(minHeight = 0, maxHeight = bounds.maxHeight - y))
+        val clearance = (y + controls.height).toDp()
+        val content = subcompose("content") {
+            Box(Modifier.fillMaxSize()) { viewport(clearance) }
+        }.single().measure(bounds)
+        layout(content.width, content.height) {
+            content.placeRelative(0, 0)
+            controls.placeRelative(0, y)
+        }
+    }
+}
+
+internal val LocalDiscoveryToolbarArtwork = compositionLocalOf { false }
+
+/** Only the grouped glyphs acquire a backing over imagery. Their full hit rectangles stay clear. */
+@Composable
+internal fun Modifier.discoveryToolbarFace(): Modifier {
+    val artwork = LocalDiscoveryToolbarArtwork.current
+    if (!artwork && !LocalWallpaperActive.current) return this
+    val access = LocalPlatformAccessibilityPreferences.current
+    val ground = if (artwork) DiscoverySceneBase else MaterialTheme.colorScheme.surface
+    val opacity = if (access.reduceTransparency || access.increaseContrast) 1f else if (artwork) .72f else .94f
+    return drawBehind {
+        val height = 30.dp.toPx().coerceAtMost(size.height)
+        drawRoundRect(ground.copy(alpha = opacity), Offset(0f, (size.height - height) / 2f),
+            Size(size.width, height), CornerRadius(10.dp.toPx()))
+    }
+}
+
 @Composable
 internal fun LandscapeDiscoveryToolbar(
     width: Dp,
     gutter: Dp,
+    artwork: Boolean,
     title: String?,
     leading: (@Composable () -> Unit)?,
     source: (@Composable () -> Unit)?,
@@ -60,46 +108,45 @@ internal fun LandscapeDiscoveryToolbar(
     if (!hasContext && tools == null && onExplore == null) return
     val colors = MaterialTheme.colorScheme
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val access = LocalPlatformAccessibilityPreferences.current
-    val wallpaper = LocalWallpaperActive.current
-    val paper = if (access.reduceTransparency || access.increaseContrast) colors.surface
-        else colors.surface.copy(alpha = .94f)
-    Layout(modifier = Modifier.fillMaxWidth().padding(horizontal = gutter), content = {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            leading?.invoke()
-            if (source != null) source()
-            else if (title != null) Text(title, Modifier.semantics { heading() },
-                color = colors.onSurface, style = browseTitleStyle(17.sp, 22.sp),
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (onExplore != null) MotionTextButton(onClick = onExplore, enabled = active,
-                modifier = Modifier.heightIn(min = 48.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp),
-                colors = ButtonDefaults.textButtonColors(
-                    containerColor = if (wallpaper && tools == null) paper else androidx.compose.ui.graphics.Color.Transparent,
-                    contentColor = colors.onSurfaceVariant)) {
-                val showLabel = width >= 520.dp * fontScale.coerceAtMost(1.4f)
-                Icon(Icons.Outlined.Explore, if (showLabel) null else "分类与专题", Modifier.size(18.dp))
-                if (showLabel) {
-                    Spacer(Modifier.width(6.dp))
-                    Text("分类", style = MaterialTheme.typography.labelLarge)
-                }
+    val ink = if (artwork) DiscoverySceneInk else colors.onSurface
+    CompositionLocalProvider(LocalDiscoveryToolbarArtwork provides artwork, LocalContentColor provides ink) {
+        Layout(modifier = Modifier.fillMaxWidth().padding(horizontal = gutter), content = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                leading?.invoke()
+                if (source != null) source()
+                else if (title != null) Text(title, Modifier.semantics { heading() },
+                    color = colors.onSurface, style = browseTitleStyle(17.sp, 22.sp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            tools?.invoke()
-        }
-    }) { children, bounds ->
-        val loose = bounds.copy(minWidth = 0, minHeight = 0)
-        val actions = children[1].measure(loose)
-        val gap = if (actions.width > 0 && hasContext) 8.dp.roundToPx() else 0
-        val remaining = (bounds.maxWidth - actions.width - gap).coerceAtLeast(0)
-        val stack = hasContext && actions.width > 0 && remaining < (132.dp * fontScale).roundToPx()
-        val context = children[0].measure(loose.copy(maxWidth = if (stack) bounds.maxWidth else remaining))
-        val height = if (stack) context.height + actions.height else maxOf(context.height, actions.height)
-        layout(bounds.maxWidth, height.coerceIn(bounds.minHeight, bounds.maxHeight)) {
-            context.placeRelative(0, if (stack) 0 else (height - context.height) / 2)
-            actions.placeRelative(bounds.maxWidth - actions.width,
-                if (stack) context.height else (height - actions.height) / 2)
+            Row(Modifier.discoveryToolbarFace(), verticalAlignment = Alignment.CenterVertically) {
+                if (onExplore != null) MotionTextButton(onClick = onExplore, enabled = active,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    colors = ButtonDefaults.textButtonColors(
+                        containerColor = Color.Transparent,
+                        contentColor = ink)) {
+                    val showLabel = width >= 520.dp * fontScale.coerceAtMost(1.4f)
+                    Icon(Icons.Outlined.Explore, if (showLabel) null else "分类与专题", Modifier.size(18.dp))
+                    if (showLabel) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("分类", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                tools?.invoke()
+            }
+        }) { children, bounds ->
+            val loose = bounds.copy(minWidth = 0, minHeight = 0)
+            val actions = children[1].measure(loose)
+            val gap = if (actions.width > 0 && hasContext) 8.dp.roundToPx() else 0
+            val remaining = (bounds.maxWidth - actions.width - gap).coerceAtLeast(0)
+            val stack = hasContext && actions.width > 0 && remaining < (132.dp * fontScale).roundToPx()
+            val context = children[0].measure(loose.copy(maxWidth = if (stack) bounds.maxWidth else remaining))
+            val height = if (stack) context.height + actions.height else maxOf(context.height, actions.height)
+            layout(bounds.maxWidth, height.coerceIn(bounds.minHeight, bounds.maxHeight)) {
+                context.placeRelative(0, if (stack) 0 else (height - context.height) / 2)
+                actions.placeRelative(bounds.maxWidth - actions.width,
+                    if (stack) context.height else (height - actions.height) / 2)
+            }
         }
     }
 }

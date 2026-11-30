@@ -124,6 +124,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -162,6 +163,8 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.EdgeHostedNavigation
+import dev.mangaflow.ui.LocalLandscapeDock
 import dev.mangaflow.ui.DestinationTabs
 import dev.mangaflow.ui.GlassTabChoice
 import dev.mangaflow.ui.BrowseTabs
@@ -284,7 +287,9 @@ internal fun NovelWorkspaceHeader(
     compactLandscape: Boolean = false,
     horizontalWorkspace: Boolean = false,
 ) {
-    if (horizontalWorkspace || compactLandscape || useLandscapeDestinationTabs()) {
+    if (platformKind == PlatformKind.ANDROID && useLandscapeDestinationTabs()) {
+        NovelLandscapeRoutes(tab, onTab, onNavigation, actions, modifier)
+    } else if (horizontalWorkspace || compactLandscape || useLandscapeDestinationTabs()) {
         PageTitleHeader("轻小说", backdrop, onNavigation, modifier = modifier, actions = actions,
             summary = { NovelDestinationRail(tab, onTab) })
     } else Column(modifier.fillMaxWidth()) {
@@ -308,6 +313,42 @@ private val NovelDestinations = NovelTab.entries.map { tab ->
         NovelTab.DOWNLOADS -> Icons.Outlined.Download
     }
     GlassTabChoice(tab.label, icon)
+}
+
+@Composable
+private fun NovelLandscapeRoutes(
+    tab: NovelTab, onTab: (NovelTab) -> Unit, navigation: @Composable () -> Unit,
+    actions: (@Composable () -> Unit)?, modifier: Modifier,
+) {
+    val inlineNavigation = navigation !== EdgeHostedNavigation && LocalLandscapeDock.current == null
+    Layout(modifier = modifier.fillMaxWidth().semantics { paneTitle = "轻小说 · ${tab.label}" }, content = {
+        Box(contentAlignment = Alignment.Center) {
+            if (inlineNavigation) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { navigation() }
+        }
+        Box { NovelDestinationRail(tab, onTab) }
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            actions?.invoke()
+        }
+    }) { slots, bounds ->
+        val loose = bounds.copy(minWidth = 0, minHeight = 0)
+        val nav = slots[0].measure(loose)
+        val tools = slots[2].measure(loose.copy(maxWidth = (bounds.maxWidth - nav.width).coerceAtLeast(0)))
+        val gap = if (tools.width > 0) 4.dp.roundToPx() else 0
+        val remaining = (bounds.maxWidth - nav.width - tools.width - gap).coerceAtLeast(0)
+        // Keep every destination visible when there is room for a second row.
+        // The overlaid search trigger always shares the top trailing slot with the other actions.
+        val stack = tools.width > 0 && remaining < 48.dp.roundToPx() * NovelDestinations.size &&
+            bounds.maxHeight >= maxOf(nav.height, tools.height) + 48.dp.roundToPx()
+        val routes = slots[1].measure(loose.copy(maxWidth = if (stack) bounds.maxWidth else remaining))
+        val topHeight = if (stack) maxOf(nav.height, tools.height) else maxOf(nav.height, routes.height, tools.height)
+        val height = topHeight + if (stack) routes.height else 0
+        layout(bounds.maxWidth, height.coerceIn(bounds.minHeight, bounds.maxHeight)) {
+            nav.placeRelative(0, (topHeight - nav.height) / 2)
+            tools.placeRelative(bounds.maxWidth - tools.width, (topHeight - tools.height) / 2)
+            routes.placeRelative(if (stack) 0 else nav.width,
+                if (stack) topHeight else (topHeight - routes.height) / 2)
+        }
+    }
 }
 
 @Composable
@@ -405,6 +446,7 @@ internal fun NovelBrowsePane(
         }) {
         val compactLandscape = isCompactNovelLandscape(maxWidth, maxHeight)
         val horizontalWorkspace = isNovelLandscapeWorkspace(maxWidth, maxHeight, window.fontScale)
+        val directLayout = platformKind == PlatformKind.ANDROID && useLandscapeDestinationTabs()
         val inlineSearch = horizontalWorkspace
         val showInlineSearch = inlineSearch && (editing || searchActive)
         val canShowCovers = horizontalWorkspace && tab != NovelTab.POPULAR && !showInlineSearch
@@ -478,9 +520,9 @@ internal fun NovelBrowsePane(
                                             label, Modifier.size(17.dp))
                                     }
                                 }
-                                if (!compactLandscape) layoutControl?.invoke()
+                                if (!compactLandscape || directLayout) layoutControl?.invoke()
                                 NovelSourceControl(sourceStatus, state.errors.isNotEmpty(), showSources,
-                                    label = if (compactLandscape && layoutControl != null) "浏览选项" else "小说来源",
+                                    label = if (compactLandscape && !directLayout && layoutControl != null) "浏览选项" else "小说来源",
                                     quiet = inlineSearch)
                                 if (inlineSearch) MotionIconButton(onClick = { editing = true }, modifier = Modifier.size(44.dp),
                                     tooltip = "搜索轻小说") { Icon(Icons.Outlined.Search, "搜索轻小说", Modifier.size(17.dp)) }
@@ -559,7 +601,7 @@ internal fun NovelBrowsePane(
             }
             if (sourcesOpen) NovelSourceSheet(
                 sourceOptions, selectedSources, state, backdrop, onSelectSource, onResetSources, onRetry, onRefresh,
-                layoutControl = layoutControl.takeIf { compactLandscape },
+                layoutControl = layoutControl.takeIf { compactLandscape && !directLayout },
             ) { sourcesOpen = false }
         }
     }

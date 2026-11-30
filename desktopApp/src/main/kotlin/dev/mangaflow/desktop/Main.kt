@@ -6,6 +6,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.desktop.relay.registerWindowsRelayCompanion
 import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
+import dev.mangaflow.galgame.workspaceControllerKeys
 import dev.mangaflow.platform.storage.flushLocalPreferences
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.storage.Preferences
@@ -185,6 +186,7 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
+                    workspaceControllerKeys(window),
                     LocalKayoHomePortrait provides { appIcon },
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
                         reportPlaybackVisibility, reportPlaybackTitle),

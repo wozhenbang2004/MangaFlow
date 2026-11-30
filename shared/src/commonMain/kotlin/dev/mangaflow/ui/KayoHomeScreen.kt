@@ -125,6 +125,7 @@ import coil3.request.crossfade
 import coil3.Image as CoilImage
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.galgame.GalControllerAction
+import dev.mangaflow.galgame.LocalWorkspaceControllerKeys
 import dev.mangaflow.galgame.ObserveGalController
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.motion.FeelEvent
@@ -319,8 +320,9 @@ internal fun KayoHomeScreen(
     navigation: (@Composable () -> Unit)? = null,
     active: Boolean = true,
     returnRequest: Int = 0,
-    edgeNavigation: Boolean = false,
+    externalRoutes: Boolean = false,
 ) {
+    val homeNavigation = navigation.takeUnless { externalRoutes }
     val entries = remember(items) { items.distinctBy(KayoHomeItem::key) }
     val atmospheres = remember(mangaRepository) { KayoHomeAtmospheres() }
     val keys = remember(entries) { entries.map(KayoHomeItem::key) }
@@ -385,7 +387,8 @@ internal fun KayoHomeScreen(
         withFrameNanos { }
         val directional = focusMemory.controllerInput || inputMode.inputMode == InputMode.Keyboard && homeDesktopFocus.value
         return homeActive && directional && currentKeys.getOrNull(index) == work &&
-            (focusMemory.focusedId == null || focusMemory.focusedId == from) && focusMemory.request("cover:$work")
+            (focusMemory.focusedId == from || focusMemory.focusedId == null && !externalRoutes) &&
+            focusMemory.request("cover:$work")
     }
     LaunchedEffect(homeActive, keyboardMode) {
         if (!homeActive || !keyboardMode) {
@@ -505,16 +508,23 @@ internal fun KayoHomeScreen(
     }
     fun focusInitialControl(): Boolean {
         val work = settledKey()?.takeIf { it in currentKeys } ?: currentKeys.getOrNull(pager.currentPage)
+        if (externalRoutes) return work?.let { focusMemory.request("work:$it") } == true
         return focusMemory.request(savedModuleFocus) || work?.let { focusMemory.request("work:$it") } == true ||
             focusMemory.request(HomeDefaultFocus)
     }
     LaunchedEffect(active, windowFocused) {
         if (!active || !windowFocused) focusMemory.clearConfirmation()
     }
+    val routeKeys = LocalWorkspaceControllerKeys.current.takeIf { externalRoutes }
     ObserveGalController(active && windowFocused) { action ->
-        if (!homeActive || action == GalControllerAction.BACK) return@ObserveGalController
+        if (!homeActive) return@ObserveGalController
         focusMemory.controllerInput = true
         if (inputMode.inputMode != InputMode.Keyboard) inputMode.requestInputMode(InputMode.Keyboard)
+        if (routeKeys != null) {
+            routeKeys(action)
+            return@ObserveGalController
+        }
+        if (action == GalControllerAction.BACK) return@ObserveGalController
         val from = focusMemory.focusedId
         if (from == null) {
             if (!focusMemory.request(savedFocus)) focusInitialControl()
@@ -547,7 +557,7 @@ internal fun KayoHomeScreen(
             }
             false
         }) {
-        val landscape = maxWidth > maxHeight * 1.10f
+        val landscape = externalRoutes || maxWidth > maxHeight * 1.10f
         val inset = screenFitContentInsets()
         val density = LocalDensity.current
         val direction = LocalLayoutDirection.current
@@ -558,13 +568,20 @@ internal fun KayoHomeScreen(
             (inset.getTop(this) + inset.getBottom(this)).toDp()
         }).coerceAtLeast(1.dp)
         val compactLandscape = landscape && (safeHeight < 440.dp || safeWidth < 760.dp)
+        val gutter = when {
+            landscape -> (safeWidth * .042f).coerceIn(16.dp, 64.dp)
+            safeWidth >= 600.dp -> 26.dp
+            else -> 16.dp
+        }
         val dockSize = rememberKayoHomeDockSize()
         val railWidthBudget = maxOf(48.dp, safeWidth * .22f)
         val railFits = dockSize.railWidth <= railWidthBudget &&
             dockSize.cellHeight * KayoHomeModuleOrder.size + 6.dp <= safeHeight - 8.dp
-        // The focusable edge menu already owns all five sections on a cutout route.
-        val showModules = entries.isNotEmpty() && (!edgeNavigation || !landscape)
-        val horizontalModules = landscape && showModules && (safeWidth >= 336.dp || !railFits)
+        val headerGap = if (compactLandscape) 4.dp else 8.dp
+        val utilitiesWidth = if (homeNavigation != null) 48.dp + headerGap else 0.dp
+        val stripLimit = safeWidth - gutter * 2 - utilitiesWidth
+        val showModules = entries.isNotEmpty() && !externalRoutes
+        val horizontalModules = landscape && showModules && (dockSize.stripWidth <= stripLimit || !railFits)
         val dockedModules = landscape && showModules && !horizontalModules
         val moduleLayout = when {
             entries.isEmpty() -> KayoHomeModuleLayout.LAUNCHER
@@ -572,13 +589,32 @@ internal fun KayoHomeScreen(
             dockedModules -> KayoHomeModuleLayout.RAIL
             else -> KayoHomeModuleLayout.INLINE
         }
+        val cardHeight = when {
+            compactLandscape -> (safeHeight * .12f).coerceIn(32.dp, 43.dp)
+            landscape -> (safeHeight * .09f).coerceIn(42.dp, 61.dp)
+            else -> (safeHeight * .12f).coerceIn(62.dp, 96.dp)
+        }
+        val shelfInset = if (compactLandscape) 1.dp else 3.dp
+        val shelfHeight = maxOf(48.dp, cardHeight + 7.dp) + shelfInset * 2
+        val topGap = if (landscape) (safeHeight * .035f).coerceIn(2.dp, 28.dp) else 0.dp
+        val stripBottom = (safeHeight * .035f).coerceIn(5.dp, 26.dp)
+        val shelfFootprint = stripBottom + shelfHeight + if (compactLandscape) 4.dp else 10.dp
+        val actionHeight = maxOf(48.dp, with(density) { 18.sp.toDp() } + 20.dp)
+        val roomAboveShelf = safeHeight - shelfFootprint - topGap
+        val captionFitWidth = if (roomAboveShelf < actionHeight) 48.dp
+            else 146.dp + 52.dp * (density.fontScale.coerceAtLeast(1f) - 1f)
         // A very shallow split window shares one row of controls so the title and action keep their height.
-        val stripInHeader = horizontalModules && entries.size > 1 && safeWidth >= 490.dp &&
+        val stripInHeader = horizontalModules && entries.size > 1 && stripLimit >= dockSize.stripWidth + 100.dp + headerGap &&
             safeHeight < 156.dp + 36.dp * (density.fontScale.coerceAtLeast(1f) - 1f)
-        val stripBelow = landscape && !stripInHeader
-        val layoutKey = Triple(landscape, moduleLayout, stripInHeader)
-        LaunchedEffect(homeActive, keyboardMode, returnRequest, layoutKey, keys) {
+        val stripBesideCaption = externalRoutes && entries.size > 1 &&
+            roomAboveShelf < actionHeight + with(density) { 26.sp.toDp() } + 5.dp &&
+            safeWidth - gutter * 2 >= captionFitWidth + 8.dp + 48.dp
+        val stripBelow = landscape && !stripInHeader && !stripBesideCaption
+        val layoutKey = Triple(landscape, moduleLayout, stripBelow)
+        LaunchedEffect(homeActive, keyboardMode, returnRequest, layoutKey, keys, externalRoutes) {
             if (!homeActive || !keyboardMode) return@LaunchedEffect
+            // Background catalogue updates leave focus on the active shell route.
+            if (externalRoutes && focusMemory.focusedId == null) return@LaunchedEffect
             val wanted = savedFocus
             val removed = when {
                 wanted == null -> false
@@ -590,6 +626,7 @@ internal fun KayoHomeScreen(
             val returning = returnRequest != 0 && restoredRequest != returnRequest
             withFrameNanos { }
             withFrameNanos { }
+            if (externalRoutes && focusMemory.focusedId == null) return@LaunchedEffect
             if (returning || focusMemory.focusedId == null) {
                 val restored = focusMemory.request(wanted) || wanted?.takeIf { it.startsWith("cover:") }
                     ?.let { revealCover(it.removePrefix("cover:"), focusMemory.focusedId) } == true
@@ -618,7 +655,7 @@ internal fun KayoHomeScreen(
                     else -> 0
                 }
                 fun focusModule(): Boolean {
-                    return focusMemory.request(savedModuleFocus) || focusMemory.request(HomeDefaultFocus)
+                    return !externalRoutes && (focusMemory.request(savedModuleFocus) || focusMemory.request(HomeDefaultFocus))
                 }
                 fun focusPreview() = stageKey?.let { focusCover(it, from) || focusAction(it, from) } == true
                 fun focusPrimary() = stageKey?.let { focusAction(it, from) } == true
@@ -654,12 +691,14 @@ internal fun KayoHomeScreen(
                                 else (dockedModules || stripInHeader) && step > 0 && focusMemory.request(KayoHomeToolsFocus)
                             }
                             vertical < 0 && stripBelow -> focusAction(work, from) || focusModule()
+                            externalRoutes -> false
                             vertical > 0 && !stripBelow -> focusAction(work, from)
                             vertical < 0 -> focusModule()
                             else -> false
                         }
                     }
                     from.startsWith("work:") -> when {
+                        externalRoutes -> stripBelow && vertical > 0 && stageKey != null && focusCover(stageKey, from)
                         vertical < 0 && stripBelow -> focusModule()
                         vertical > 0 && stripBelow -> stageKey != null && focusCover(stageKey, from)
                         vertical < 0 -> (stageKey != null && focusCover(stageKey, from)) || focusModule()
@@ -672,50 +711,38 @@ internal fun KayoHomeScreen(
                 }
             }
         }
-        val gutter = when {
-            landscape -> (safeWidth * .042f).coerceIn(16.dp, 64.dp)
-            safeWidth >= 600.dp -> 26.dp
-            else -> 16.dp
-        }
         val dockWidth = minOf(dockSize.railWidth, railWidthBudget)
-        val headerGap = if (compactLandscape) 4.dp else 8.dp
-        val utilitiesWidth = if (navigation != null) 48.dp else 0.dp
-        val stripLimit = safeWidth - gutter * 2 - utilitiesWidth - (if (utilitiesWidth > 0.dp) headerGap else 0.dp) -
-            (if (stripInHeader) 100.dp + headerGap else 0.dp)
-        val moduleWidth = minOf(dockSize.stripWidth, stripLimit.coerceAtLeast(48.dp))
+        val moduleRoom = stripLimit - if (stripInHeader) 100.dp + headerGap else 0.dp
+        val moduleWidth = minOf(dockSize.stripWidth, moduleRoom.coerceAtLeast(48.dp))
         val contentStart = if (dockedModules) gutter + dockWidth + (safeWidth * .024f).coerceIn(12.dp, 38.dp) else gutter
-        val cardHeight = when {
-            compactLandscape -> (safeHeight * .12f).coerceIn(32.dp, 43.dp)
-            landscape -> (safeHeight * .09f).coerceIn(42.dp, 61.dp)
-            else -> (safeHeight * .12f).coerceIn(62.dp, 96.dp)
-        }
-        val shelfInset = if (compactLandscape) 1.dp else 3.dp
-        val topGap = if (landscape) (safeHeight * .035f).coerceIn(2.dp, 28.dp) else 0.dp
-        val shelfHeight = maxOf(48.dp, cardHeight + 7.dp) + shelfInset * 2
         val headerControlsHeight = if (horizontalModules) dockSize.cellHeight else 48.dp
-        val hasHeader = horizontalModules || navigation != null || stripInHeader
+        val hasHeader = horizontalModules || homeNavigation != null || stripInHeader
         val headerHeight = when {
             stripInHeader -> topGap + maxOf(shelfHeight, headerControlsHeight)
             hasHeader -> topGap + headerControlsHeight
             else -> topGap
         }
         val contentWidth = (safeWidth - contentStart - gutter).coerceAtLeast(1.dp)
-        // The filmstrip shares the leading edge with the primary action, leaving the illustrated side clear.
-        val stripWidth = (contentWidth * (1f - HomeJacketShare) - gutter * .35f)
-            .coerceIn(minOf(96.dp, contentWidth), minOf(820.dp, contentWidth))
-        val lowerGap = if (compactLandscape) 4.dp else 10.dp
-        val stripBottom = (safeHeight * .035f).coerceIn(5.dp, 26.dp)
-        val footerHeight = if (stripBelow && entries.size > 1) stripBottom + shelfHeight + lowerGap else 0.dp
+        // A shallow split window lays the strip and primary action out on one baseline.
+        val stripWidth = if (stripBesideCaption) {
+            val room = (contentWidth - captionFitWidth - 8.dp).coerceIn(48.dp, 480.dp)
+            (contentWidth * .35f).coerceIn(48.dp, room)
+        } else {
+            (contentWidth * (1f - HomeJacketShare) - gutter * .35f)
+                .coerceIn(minOf(96.dp, contentWidth), minOf(820.dp, contentWidth))
+        }
+        val footerHeight = if (landscape && !stripInHeader && entries.size > 1) shelfFootprint else 0.dp
         val selectedKey = settledKey()?.takeIf { it in keys } ?: keys.getOrNull(pager.settledPage)
         val previewKey = pendingButtonKey?.takeIf { it in keys } ?: keys.getOrNull(pager.currentPage) ?: selectedKey
-        val headerOverCover = !horizontalModules && navigation != null ||
-            horizontalModules && (stripInHeader || moduleWidth + headerGap + utilitiesWidth > contentWidth * (1f - HomeJacketShare))
+        val headerOverCover = !horizontalModules && homeNavigation != null ||
+            horizontalModules && (stripInHeader || moduleWidth + utilitiesWidth > contentWidth * (1f - HomeJacketShare))
         val chromeInk = if (entries.isEmpty()) HomeNight else HomeTitle
         CompositionLocalProvider(LocalContentColor provides HomeTitle, LocalKayoHomeFocusMemory provides focusMemory,
             LocalDesktopKeyboardFocus provides homeDesktopFocus) {
             val stage: @Composable (Modifier) -> Unit = { area ->
                 if (entries.isEmpty()) {
-                    KayoHomeEmpty(loading, area, landscape, headerHeight, gutter, moduleBar)
+                    KayoHomeEmpty(loading, area, landscape, headerHeight, gutter,
+                        moduleBar = if (externalRoutes) null else moduleBar)
                 } else {
                     HorizontalPager(pager, key = pages.pageKey, modifier = area,
                         userScrollEnabled = homeActive && entries.size > 1,
@@ -725,6 +752,7 @@ internal fun KayoHomeScreen(
                         val item = pages.itemAt(index, entries) ?: return@HorizontalPager
                         KayoHomeWork(item, mangaRepository, artworkRequest, atmospheres, landscape, compactLandscape,
                             contentStart, gutter, safeWidth, safeHeight, headerHeight, footerHeight, headerOverCover,
+                            trailingStripWidth = if (stripBesideCaption) stripWidth else 0.dp,
                             active = canOpenWork(item.key),
                             pageOffset = { (pager.currentPage - index + pager.currentPageOffsetFraction).coerceIn(-1f, 1f) },
                             onOpen = { openWork(item.key) })
@@ -756,22 +784,23 @@ internal fun KayoHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(headerGap)) {
                                 if (horizontalModules) Box(Modifier.width(moduleWidth)) { moduleBar(moduleLayout) }
                                 if (stripInHeader) Box(Modifier.weight(1f)) { covers() }
-                                if (navigation != null) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                                    navigation()
+                                if (homeNavigation != null) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                                    homeNavigation()
                                 }
                             }
                         }
                     }
                     if (entries.size > 1 && !stripInHeader) {
-                        Box(Modifier.align(Alignment.BottomStart).padding(start = contentStart, bottom = stripBottom)
-                            .width(stripWidth)) { covers() }
+                        val placement = if (stripBesideCaption) Modifier.align(Alignment.BottomEnd).padding(end = gutter)
+                            else Modifier.align(Alignment.BottomStart).padding(start = contentStart)
+                        Box(placement.padding(bottom = stripBottom).width(stripWidth)) { covers() }
                     }
                 }
             } else {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(inset)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f)) { if (entries.isNotEmpty()) moduleBar(moduleLayout) }
-                        navigation?.invoke()
+                        homeNavigation?.invoke()
                     }
                     covers()
                     stage(Modifier.fillMaxWidth().weight(1f))
@@ -938,7 +967,7 @@ private fun KayoHomeFeedbackInk(ink: Color, content: @Composable () -> Unit) {
 
 @Composable
 private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boolean, headerHeight: Dp, gutter: Dp,
-    moduleBar: @Composable (KayoHomeModuleLayout) -> Unit) {
+    moduleBar: (@Composable (KayoHomeModuleLayout) -> Unit)?) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val scheme = MaterialTheme.colorScheme
     val sky = lerp(HomePaper, scheme.primary, .16f)
@@ -954,7 +983,7 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
         val wash = Brush.horizontalGradient(0f to sky, .44f to paper, .62f to Color.White,
             startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width.coerceAtLeast(1f))
         onDrawBehind { drawRect(wash) }
-    }) {
+    }.then(if (landscape) Modifier.windowInsetsPadding(inset) else Modifier)) {
         val compact = maxHeight < 400.dp
         val extent = portrait?.intrinsicSize?.takeIf { it.isSpecified && it.width.isFinite() && it.height.isFinite() }?.let {
             minOf(maxHeight * .89f, maxWidth * .42f, with(density) { minOf(it.width, it.height).toDp() } * 1.15f)
@@ -970,18 +999,23 @@ private fun KayoHomeEmpty(loading: Boolean, modifier: Modifier, landscape: Boole
             }, contentScale = ContentScale.Fit)
         }
         val bottom = (maxHeight * .15f).coerceIn(8.dp, 88.dp)
-        val safe = if (landscape) Modifier.windowInsetsPadding(inset).padding(top = headerHeight) else Modifier
-        Box(Modifier.matchParentSize().then(safe).padding(horizontal = gutter, vertical = if (compact) 2.dp else 8.dp),
+        val top = if (landscape) headerHeight else 0.dp
+        Box(Modifier.matchParentSize().padding(top = top).padding(horizontal = gutter, vertical = if (compact) 2.dp else 8.dp),
             contentAlignment = if (landscape) Alignment.BottomStart else Alignment.CenterStart) {
             Column(Modifier.widthIn(max = copyWidth).fillMaxWidth().padding(bottom = bottom),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 15.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(if (loading) "正在读取作品" else "选择分区", Modifier.semantics { heading() }, color = HomeNight,
+                    val title = when {
+                        loading -> "正在读取作品"
+                        moduleBar != null -> "选择分区"
+                        else -> "暂无作品"
+                    }
+                    Text(title, Modifier.semantics { heading() }, color = HomeNight,
                         style = browseTitleStyle(if (compact) 22.sp else 32.sp, if (compact) 29.sp else 39.sp))
                     if (showBusy) MotionBusyIndicator(Modifier.size(15.dp).semantics { contentDescription = "正在读取最近作品" },
                         color = HomeNight, strokeWidth = 1.5.dp)
                 }
-                KayoHomeFeedbackInk(HomeNight) { moduleBar(KayoHomeModuleLayout.LAUNCHER) }
+                if (moduleBar != null) KayoHomeFeedbackInk(HomeNight) { moduleBar(KayoHomeModuleLayout.LAUNCHER) }
             }
         }
     }
@@ -1002,6 +1036,7 @@ private fun KayoHomeWork(
     headerHeight: Dp,
     footerHeight: Dp,
     headerOverCover: Boolean,
+    trailingStripWidth: Dp,
     active: Boolean,
     pageOffset: () -> Float,
     onOpen: () -> Unit,
@@ -1079,19 +1114,21 @@ private fun KayoHomeWork(
                 if (poster != null && !panorama && !opaqueControls) atmospheres.forArtwork(paletteKey, poster) else null
             }
             val available = (safeWidth - contentStart - gutter).coerceAtLeast(1.dp)
-            val bottom = if (footerHeight > 0.dp) footerHeight else
+            val bottom = if (footerHeight > 0.dp && trailingStripWidth == 0.dp) footerHeight else
                 minOf((safeHeight * .095f).coerceIn(6.dp, 74.dp), (safeHeight - headerHeight - 48.dp).coerceAtLeast(0.dp))
             val room = (safeHeight - headerHeight - bottom).coerceAtLeast(0.dp)
             val minCopy = (146.dp + 52.dp * (density.fontScale.coerceAtLeast(1f) - 1f)).coerceAtMost(available)
             val jacketRegion = minOf(available * HomeJacketShare, (available - minCopy).coerceAtLeast(0.dp))
             val jacketTop = if (headerOverCover) headerHeight else 0.dp
-            val jacketHeight = minOf((safeHeight - jacketTop).coerceAtLeast(1.dp),
+            val jacketBottom = if (trailingStripWidth > 0.dp) footerHeight else 0.dp
+            val jacketHeight = minOf((safeHeight - jacketTop - jacketBottom).coerceAtLeast(1.dp),
                 jacketRegion / ratio).coerceAtLeast(0.dp)
             val jacketWidth = jacketHeight * ratio
             // Start with the final text measure even while the cover's aspect is still loading.
             val expectsArtwork = sourceManga != null || item.manga == null && !item.artworkUrl.isNullOrBlank()
+            val captionSpace = if (trailingStripWidth > 0.dp) available - trailingStripWidth - 8.dp else available
             val copyWidth = (if (expectsArtwork) (available - jacketRegion - gutter * .35f).coerceAtLeast(minCopy)
-                else available * .85f).coerceIn(1.dp, minOf(760.dp, available))
+                else available * .85f).coerceIn(1.dp, minOf(760.dp, captionSpace.coerceAtLeast(1.dp)))
             val safeStart = with(density) {
                 (if (rtl) inset.getRight(this, LayoutDirection.Rtl) else inset.getLeft(this, LayoutDirection.Ltr)).toDp()
             }
@@ -1126,7 +1163,7 @@ private fun KayoHomeWork(
                 if (poster != null && !panorama && jacketWidth > 0.dp && jacketHeight > 0.dp) {
                     val outerMargin = gutter * .45f + minOf(gutter, (jacketRegion - jacketWidth).coerceAtLeast(0.dp) * .25f)
                     Box(Modifier.matchParentSize().windowInsetsPadding(inset)
-                        .padding(end = outerMargin, top = jacketTop),
+                        .padding(end = outerMargin, top = jacketTop, bottom = jacketBottom),
                         contentAlignment = Alignment.CenterEnd) {
                         Row(Modifier.height(jacketHeight).graphicsLayer {
                             alpha = arrival

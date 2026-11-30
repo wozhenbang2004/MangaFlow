@@ -2,6 +2,8 @@ package dev.mangaflow.galgame
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.ProvidedValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import com.sun.jna.Function
 import com.sun.jna.Memory
@@ -13,8 +15,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.awt.KeyboardFocusManager
+import java.awt.Window
+import java.awt.event.KeyEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import javax.swing.SwingUtilities
 import kotlin.math.abs
 
 private const val DpadUp = 0x0001
@@ -44,6 +49,38 @@ private val systemXInput: Function? by lazy {
             if (path.parent != system || !Files.isRegularFile(path)) return@runCatching null
             NativeLibrary.getInstance(path.toString()).getFunction("XInputGetState", Function.ALT_CONVENTION)
         }.getOrNull()
+    }
+}
+
+/** A direct-route workspace shares the owning Compose window's normal keyboard traversal. */
+@Composable
+fun workspaceControllerKeys(window: Window): ProvidedValue<*> {
+    val send: (GalControllerAction) -> Unit = remember(window) {
+        { action -> dispatchWorkspaceControllerKey(window, action) }
+    }
+    return LocalWorkspaceControllerKeys provides send
+}
+
+private fun dispatchWorkspaceControllerKey(window: Window, action: GalControllerAction) {
+    val manager = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+    val target = manager.focusOwner ?: return
+    if (!window.isFocused || manager.focusedWindow !== window || !target.isShowing ||
+        target !== window && SwingUtilities.getWindowAncestor(target) !== window) return
+    val key = when (action) {
+        GalControllerAction.LEFT -> KeyEvent.VK_LEFT
+        GalControllerAction.RIGHT -> KeyEvent.VK_RIGHT
+        GalControllerAction.UP -> KeyEvent.VK_UP
+        GalControllerAction.DOWN -> KeyEvent.VK_DOWN
+        GalControllerAction.CONFIRM -> KeyEvent.VK_ENTER
+        GalControllerAction.BACK -> KeyEvent.VK_ESCAPE
+    }
+    // The poller delivers on the Swing main dispatcher. Keep both halves of a stroke with the same focus owner.
+    val time = System.currentTimeMillis()
+    fun stroke(type: Int) = KeyEvent(target, type, time, 0, key,
+        if (key == KeyEvent.VK_ENTER) '\n' else KeyEvent.CHAR_UNDEFINED, KeyEvent.KEY_LOCATION_STANDARD)
+    target.dispatchEvent(stroke(KeyEvent.KEY_PRESSED))
+    if (manager.focusOwner === target && manager.focusedWindow === window) {
+        target.dispatchEvent(stroke(KeyEvent.KEY_RELEASED))
     }
 }
 

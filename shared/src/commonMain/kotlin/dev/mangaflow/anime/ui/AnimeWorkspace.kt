@@ -92,6 +92,18 @@ private val animePrimaryDestinations = listOf(AnimeWorkspaceDestination.HOME, An
 private val animePrimaryLabels = animePrimaryDestinations.map(GlassTabChoice::label)
 private val animePrimaryTypeSize = 13.sp
 
+private val animeBrowseRoutes = listOf(
+    AnimeWorkspaceDestination.HOME, AnimeWorkspaceDestination.CALENDAR, AnimeWorkspaceDestination.RANKING,
+    AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY, AnimeWorkspaceDestination.DIRECTORY,
+)
+private val animeBrowseTabs = animeBrowseRoutes.map {
+    GlassTabChoice(when (it) {
+        AnimeWorkspaceDestination.HISTORY -> "历史"
+        AnimeWorkspaceDestination.DIRECTORY -> "片源"
+        else -> it.label
+    }, it.icon)
+}
+
 private enum class AnimeWorkspacePage(val discovery: AnimeDiscoveryTab? = null) {
     HOME(AnimeDiscoveryTab.HOME), SEASON(AnimeDiscoveryTab.SEASON),
     CALENDAR(AnimeDiscoveryTab.CALENDAR), RANKING(AnimeDiscoveryTab.RANKING),
@@ -123,13 +135,14 @@ internal fun AnimeWorkspace(
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onArtworkVisibility: (Boolean) -> Unit = {},
+    onBrowseRoutesVisible: (Boolean) -> Unit = {},
 ) {
     AnimeRatingHost(controller, backdrop, active,
         listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
             searchRequest, backRequest, browseRequest, onBrowseRequestConsumed, onPlaybackVisibility,
             requestedDestination, navigationRequest, onDestinationChange, onOpenMangaDownloads, onNestedBackChange,
-            homeResumeId, onHomeResumeConsumed, onArtworkVisibility)
+            homeResumeId, onHomeResumeConsumed, onArtworkVisibility, onBrowseRoutesVisible)
     }
 }
 
@@ -155,6 +168,7 @@ private fun AnimeWorkspaceContent(
     homeResumeId: String? = null,
     onHomeResumeConsumed: () -> Unit = {},
     onArtworkVisibility: (Boolean) -> Unit = {},
+    onBrowseRoutesVisible: (Boolean) -> Unit = {},
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val playbackPhase by controller.playbackPhase.collectAsStateWithLifecycle()
@@ -284,7 +298,9 @@ private fun AnimeWorkspaceContent(
     val currentDestinationChange by rememberUpdatedState(onDestinationChange)
     val nestedBackChange by rememberUpdatedState(onNestedBackChange)
     val catalogueBack = route.depth == 0 && baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue
-    val nestedBack = active && (route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent || catalogueBack)
+    val localSurface = route.depth > 0 || directoryDetailOpen || overlayVisible || searchExpanded || searchPresent
+    val nestedBack = active && (localSurface || catalogueBack)
+    SideEffect { if (active) onBrowseRoutesVisible(!localSurface) }
     LaunchedEffect(nestedBack) { nestedBackChange(nestedBack) }
     DisposableEffect(controller) { onDispose { nestedBackChange(false) } }
     LaunchedEffect(active, displayedDestination, navigationRequest, consumedNavigationRequest) {
@@ -749,6 +765,31 @@ private fun AnimeWorkspaceContent(
         actionSubject = null
         pendingWorkAction = null
     }
+    fun openBrowseRoute(destination: AnimeWorkspaceDestination) {
+        when (destination) {
+            AnimeWorkspaceDestination.GENRES -> {
+                controller.sourceBrowse.closeTitle()
+                openTagSearch()
+            }
+            AnimeWorkspaceDestination.DIRECTORY -> {
+                controller.sourceBrowse.closeTitle()
+                openDirectory()
+            }
+            AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY -> {
+                directoryOpen = false
+                tab = 1
+                libraryViewState.filter = if (destination == AnimeWorkspaceDestination.HISTORY) 2 else 1
+            }
+            AnimeWorkspaceDestination.HOME -> {
+                discoveryCatalogue = false
+                selectDiscovery(AnimeDiscoveryTab.HOME)
+            }
+            AnimeWorkspaceDestination.CALENDAR -> selectBroadcast()
+            AnimeWorkspaceDestination.SEASON -> selectDiscovery(AnimeDiscoveryTab.SEASON)
+            AnimeWorkspaceDestination.RANKING -> selectDiscovery(AnimeDiscoveryTab.RANKING)
+            else -> Unit
+        }
+    }
     LaunchedEffect(navigationRequest, active) {
         if (!active || navigationRequest == 0 || navigationRequest == consumedNavigationRequest) return@LaunchedEffect
         consumedNavigationRequest = navigationRequest
@@ -761,26 +802,7 @@ private fun AnimeWorkspaceContent(
             return@LaunchedEffect
         }
         leaveWorkForDestination()
-        when (requestedDestination) {
-            AnimeWorkspaceDestination.GENRES -> {
-                controller.sourceBrowse.closeTitle()
-                openTagSearch()
-            }
-            AnimeWorkspaceDestination.DIRECTORY -> {
-                controller.sourceBrowse.closeTitle()
-                openDirectory()
-            }
-            AnimeWorkspaceDestination.LIBRARY, AnimeWorkspaceDestination.HISTORY -> {
-                directoryOpen = false
-                tab = 1
-                libraryViewState.filter = if (requestedDestination == AnimeWorkspaceDestination.HISTORY) 2 else 1
-            }
-            AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
-            AnimeWorkspaceDestination.CALENDAR -> selectBroadcast()
-            AnimeWorkspaceDestination.SEASON -> selectDiscovery(AnimeDiscoveryTab.SEASON)
-            AnimeWorkspaceDestination.RANKING -> selectDiscovery(AnimeDiscoveryTab.RANKING)
-            else -> Unit
-        }
+        openBrowseRoute(requestedDestination)
     }
 
     // A Home tile is an explicit resume, not a second player or a detail link. Wait for the
@@ -871,10 +893,18 @@ private fun AnimeWorkspaceContent(
                     val shownDetail = shownState?.detail
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
                     val window = LocalMangaWindow.current
-                    val libraryHeader = shown.depth == 0 && pane == AnimeWorkspacePane.LIBRARY &&
+                    val showBrowseRoutes = platformKind == PlatformKind.ANDROID && useLandscapeDestinationTabs() &&
+                        shown.depth == 0 && !directoryDetailOpen && !(baseDestination == AnimeWorkspaceDestination.HOME && discoveryCatalogue)
+                    val libraryHeader = !showBrowseRoutes && shown.depth == 0 && pane == AnimeWorkspacePane.LIBRARY &&
                         window.width > window.height * 1.1f && window.width >= 500.dp * window.fontScale.coerceIn(1f, 1.35f)
                     AnimeHeaderViewport(header = {
-                        if (libraryHeader) Spacer(Modifier.size(0.dp)) else BoxWithConstraints(Modifier.fillMaxWidth()
+                        if (showBrowseRoutes) {
+                            AnimeBrowseRouteHeader(baseDestination, rootActive && !searchExpanded && shown.key == route.key,
+                                overArtwork = shown.key == route.key && discoveryScene,
+                                navigation = navigation.takeIf { navigationVisible },
+                                onSelect = ::openBrowseRoute, onDownloads = { downloadsVisible = true },
+                                contentAlpha = { 1f - (searchForeground?.value ?: 0f).coerceIn(0f, 1f) })
+                        } else if (libraryHeader) Spacer(Modifier.size(0.dp)) else BoxWithConstraints(Modifier.fillMaxWidth()
                             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
                             val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
                             val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
@@ -1003,7 +1033,7 @@ private fun AnimeWorkspaceContent(
                                             onDiscover = { tab = 0; controller.selectDiscoveryTab(AnimeDiscoveryTab.HOME) },
                                             onReview = { reviewsVisible = true }, viewState = libraryViewState,
                                             active = paneActive, contentBottomPadding = 24.dp,
-                                            inlineHeader = libraryHeader,
+                                            inlineHeader = libraryHeader, historyInWorkspaceHeader = showBrowseRoutes,
                                             navigation = navigation.takeIf { libraryHeader && navigationVisible })
                                     }
                                 }
@@ -1333,6 +1363,33 @@ private fun AnimeHeaderViewport(header: @Composable () -> Unit, content: @Compos
             body.placeRelative(0, 0)
             toolbar.placeRelative(0, 0, zIndex = 1f)
         }
+    }
+}
+
+@Composable
+private fun AnimeBrowseRouteHeader(
+    current: AnimeWorkspaceDestination, active: Boolean, overArtwork: Boolean,
+    navigation: (@Composable () -> Unit)?, onSelect: (AnimeWorkspaceDestination) -> Unit,
+    onDownloads: () -> Unit, contentAlpha: () -> Float,
+) {
+    val colors = MaterialTheme.colorScheme
+    val ink = if (overArtwork) AnimeStageInk else colors.onSurface
+    Row(Modifier.fillMaxWidth()
+        .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+        .padding(horizontal = 8.dp, vertical = 2.dp).graphicsLayer { alpha = contentAlpha() }
+        .semantics { paneTitle = "番剧 · ${current.label}" },
+        verticalAlignment = Alignment.CenterVertically) {
+        if (navigation != null) Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { navigation() }
+        AnimeDestinationRail(animeBrowseTabs, animeBrowseRoutes.indexOf(current).coerceAtLeast(0), active,
+            onSelect = { index -> animeBrowseRoutes.getOrNull(index)?.takeIf { active && it != current }?.let(onSelect) },
+            modifier = Modifier.weight(1f), foreground = ink,
+            muted = if (overArtwork) AnimeStageInk.copy(alpha = .78f) else colors.onSurfaceVariant,
+            solidGround = if (overArtwork) AnimeStageGround else colors.surface)
+        MotionIconButton(onClick = onDownloads, enabled = active, modifier = Modifier.size(48.dp), tooltip = "离线下载") {
+            Icon(AnimeWorkspaceDestination.DOWNLOADS.icon, "离线下载", Modifier.size(18.dp), tint = ink)
+        }
+        // The expanding search surface above this header owns the final hit target.
+        Spacer(Modifier.width(48.dp))
     }
 }
 

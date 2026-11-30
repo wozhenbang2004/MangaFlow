@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -52,22 +50,18 @@ import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 @Composable
 internal fun CutoutRouteControls(
     placement: CutoutRailPlacement,
-    onMenu: () -> Unit,
-    routeLabel: String,
-    routeIcon: ImageVector,
-    onRoute: () -> Unit,
+    upper: LandscapeRouteItem,
+    lower: LandscapeRouteItem,
     overArtwork: Boolean,
     modifier: Modifier = Modifier,
-    menuFocus: FocusRequester? = null,
-    menuLabel: String = "分区与工具",
-    routeModifier: Modifier = Modifier,
-    menuModifier: Modifier = Modifier,
+    upperFocus: FocusRequester? = null,
+    lowerFocus: FocusRequester? = null,
     backdrop: HazeState? = null,
 ) {
     val density = LocalDensity.current
     val feedback = rememberFeelFeedback()
-    val upperFocus = menuFocus ?: remember { FocusRequester() }
-    val lowerFocus = remember { FocusRequester() }
+    val upperRequester = upperFocus ?: remember { FocusRequester() }
+    val lowerRequester = lowerFocus ?: remember { FocusRequester() }
     BoxWithConstraints(modifier.fillMaxSize(), contentAlignment = AbsoluteAlignment.TopLeft) {
         // Insets and Compose measurement can arrive in different frames during rotation.
         if (constraints.maxWidth != placement.windowSize.width ||
@@ -75,17 +69,17 @@ internal fun CutoutRouteControls(
         fun target(rect: IntRect) = Modifier.absoluteOffset { IntOffset(rect.left, rect.top) }
             .size(with(density) { rect.width.toDp() }, with(density) { rect.height.toDp() })
 
-        val menuTarget = target(placement.upper).then(menuModifier)
-            .focusProperties { down = lowerFocus }.focusRequester(upperFocus)
-        CutoutRouteButton(Icons.Outlined.GridView, menuLabel, overArtwork, backdrop, menuTarget) {
+        val upperTarget = target(placement.upper)
+            .focusProperties { down = lowerRequester }.focusRequester(upperRequester)
+        CutoutRouteButton(upper.icon, upper.label, overArtwork, backdrop, upperTarget) {
             feedback.perform(FeelEvent.Selection)
-            onMenu()
+            upper.onClick()
         }
-        val routeTarget = target(placement.lower).then(routeModifier)
-            .focusProperties { up = upperFocus }.focusRequester(lowerFocus)
-        CutoutRouteButton(routeIcon, routeLabel, overArtwork, backdrop, routeTarget) {
+        val lowerTarget = target(placement.lower)
+            .focusProperties { up = upperRequester }.focusRequester(lowerRequester)
+        CutoutRouteButton(lower.icon, lower.label, overArtwork, backdrop, lowerTarget) {
             feedback.perform(FeelEvent.Selection)
-            onRoute()
+            lower.onClick()
         }
     }
 }

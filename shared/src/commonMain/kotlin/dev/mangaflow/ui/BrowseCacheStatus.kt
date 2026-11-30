@@ -8,9 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CloudOff
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Storage
@@ -51,14 +49,13 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 import kotlinx.coroutines.delay
 
 /** One page-level indicator discloses actual list origin and the current reusable-data policy. */
 @Composable
 internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: Boolean,
-    onRefresh: (() -> Unit)? = null, catalogueMenu: Boolean = false, onPresenceChange: ((Boolean) -> Unit)? = null) {
+    onRefresh: (() -> Unit)? = null, modifier: Modifier = Modifier.size(44.dp), onPresenceChange: ((Boolean) -> Unit)? = null) {
     val context = LocalMangaContext.current
     val store = remember(context) { ExperiencePolicyStore.get(context) }
     val overrides by store.overrides.collectAsStateWithLifecycle()
@@ -68,7 +65,6 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
     val interactive = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     var now by remember { mutableStateOf(wallTimeMillis()) }
     var expanded by remember { mutableStateOf(false) }
-    var details by remember(state.cacheKey) { mutableStateOf(false) }
     var popupPresent by remember { mutableStateOf(false) }
     var pendingSettingsKey by remember { mutableStateOf<String?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
@@ -113,11 +109,7 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
     val age = state.updatedAt.takeIf { it > 0L && it <= now }?.let { now - it }
     val stale = state.fromCache && age != null && (fresh == 0L || age >= fresh)
     val busy = state.loading || state.refreshing || state.loadingMore
-    val actionLabel = when {
-        catalogueMenu -> "列表操作"
-        onRefresh != null -> "刷新与缓存"
-        else -> heading
-    }
+    val actionLabel = if (onRefresh != null) "刷新与缓存" else heading
     val status = when {
         busy -> if (state.loadingMore) "正在追加结果" else "正在更新"
         state.error != null -> "更新未完整完成"
@@ -126,7 +118,6 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
         else -> "尚无列表"
     }
     val icon = when {
-        catalogueMenu -> Icons.Outlined.MoreHoriz
         busy -> Icons.Outlined.Sync
         state.error != null -> Icons.Outlined.CloudOff
         stale -> Icons.Outlined.Schedule
@@ -134,14 +125,12 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
     }
     val colors = MaterialTheme.colorScheme
     Box {
-        MotionIconButton(onClick = { pendingSettingsKey = null; details = false; expanded = !expanded },
-            enabled = interactive, modifier = Modifier.size(if (catalogueMenu) 48.dp else 44.dp).semantics {
+        MotionIconButton(onClick = { pendingSettingsKey = null; expanded = !expanded },
+            enabled = interactive, modifier = modifier.semantics {
                 contentDescription = actionLabel
                 stateDescription = status
             }, tooltip = "$actionLabel · $status") {
-            if (catalogueMenu && busy && interactive) MotionBusyIndicator(Modifier.size(16.dp),
-                color = colors.onSurfaceVariant, strokeWidth = 1.8.dp)
-            else MotionSwap(icon, Modifier.size(19.dp)) { shown ->
+            MotionSwap(icon, Modifier.size(19.dp)) { shown ->
                 Icon(shown, null, Modifier.size(19.dp),
                     tint = if (state.error != null) colors.error else colors.onSurfaceVariant)
             }
@@ -149,18 +138,12 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
         CompactGlassPopover(visible = expanded && interactive, backdrop = backdrop,
             onDismiss = { expanded = false; pendingSettingsKey = null },
             onPresenceChange = { popupPresent = it }, maximumWidth = 288.dp) {
-            if (onRefresh != null && (!catalogueMenu || !details)) CompactMenuAction(Icons.Outlined.Refresh,
+            if (onRefresh != null) CompactMenuAction(Icons.Outlined.Refresh,
                 if (state.mode == DiscoveryMode.RANKING) "刷新榜单" else "刷新列表",
                 enabled = interactive && !busy) {
                 expanded = false
                 onRefresh()
             }
-            if (catalogueMenu && !details) {
-                CompactMenuAction(Icons.Outlined.Storage, "缓存详情", enabled = interactive) { details = true }
-                return@CompactGlassPopover
-            }
-            if (catalogueMenu) CompactMenuAction(Icons.AutoMirrored.Outlined.ArrowBack, "返回列表操作",
-                enabled = interactive) { details = false }
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(heading, style = MaterialTheme.typography.titleSmall)

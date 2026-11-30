@@ -64,6 +64,9 @@ import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SportsEsports
@@ -142,6 +145,7 @@ import dev.mangaflow.ui.destinationTabsWidth
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.LocalCutoutRoutes
+import dev.mangaflow.ui.LocalLandscapeDock
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import coil3.compose.AsyncImage
@@ -259,6 +263,9 @@ internal fun GalgameStage(
     onPlay: (GalGame) -> Unit,
     onDetails: (GalGame) -> Unit,
     onToggleFavorite: (GalGame) -> Unit,
+    onDownloads: () -> Unit,
+    onCalendar: () -> Unit,
+    onRankings: () -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = true,
     searchRequest: Int = 0,
@@ -529,6 +536,7 @@ internal fun GalgameStage(
                 onView = onView,
                 onQuery = onQuery,
                 onImport = onImport,
+                onDownloads = onDownloads, onCalendar = onCalendar, onRankings = onRankings,
                 onOpenSearch = { searchOpen = true },
                 onCloseSearch = closeSearch,
                 modifier = Modifier.onFocusChanged {
@@ -674,6 +682,9 @@ private fun GalStageHeader(
     onView: (GalView) -> Unit,
     onQuery: (String) -> Unit,
     onImport: () -> Unit,
+    onDownloads: () -> Unit,
+    onCalendar: () -> Unit,
+    onRankings: () -> Unit,
     onOpenSearch: () -> Unit,
     onCloseSearch: () -> Unit,
     modifier: Modifier,
@@ -699,17 +710,23 @@ private fun GalStageHeader(
     val tabWidths = if (iconNavigation) emptyList() else measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val labelGallery = onToggleGallery != null && availableWidth >= 720.dp + 132.dp * (scale - 1f)
-    val controlsWidth = 144.dp + (if (sourceTools == null) 0.dp else 48.dp) +
+    val showNavigation = LocalLandscapeDock.current == null && LocalCutoutRoutes.current == null
+    val directTools = useLandscapeDestinationTabs() && !showSearch
+    val discoverTools = directTools && view == GalView.DISCOVER
+    val controlsWidth = 96.dp + (if (showNavigation) 48.dp else 0.dp) +
+        (if (directTools) 48.dp else 0.dp) + (if (discoverTools) 96.dp else 0.dp) +
+        (if (sourceTools == null) 0.dp else 48.dp) +
         (if (labelGallery) 112.dp * scale else if (onToggleGallery != null) 48.dp else 0.dp)
+    val scrollTools = directTools && controlsWidth + side * 2 + 8.dp > availableWidth
     val naturalRailWidth = if (iconNavigation) destinationTabsWidth(GalViewLabels) else galCompactTabsWidth(tabWidths)
     val railWidth = minOf(naturalRailWidth, (availableWidth - side * 2 - controlsWidth - 12.dp).coerceAtLeast(0.dp))
-    val inlineTabs = !showSearch && railWidth >= (if (iconNavigation) 152.dp else naturalRailWidth)
+    val inlineTabs = !showSearch && railWidth >= (if (iconNavigation) 48.dp * GalViews.size else naturalRailWidth)
     val fixedSearchWidth = wide && !compactLandscape && availableWidth >= 520.dp
 
     val ink = if (hasArtwork) GalOnAccent else GalInk
 
     @Composable
-    fun Controls(frame: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    fun Controls(frame: Modifier = Modifier, scroll: Boolean = false, content: @Composable RowScope.() -> Unit) {
         Box(frame) {
             if (hasArtwork) {
                 val face = Modifier.matchParentSize().padding(vertical = 7.dp)
@@ -718,7 +735,8 @@ private fun GalStageHeader(
                 else Box(face.background(GalAccent, RoundedCornerShape(18.dp)))
             }
             CompositionLocalProvider(LocalContentColor provides ink) {
-                Row(verticalAlignment = Alignment.CenterVertically, content = content)
+                Row(if (scroll) Modifier.horizontalScroll(rememberScrollState()) else Modifier,
+                    verticalAlignment = Alignment.CenterVertically, content = content)
             }
         }
     }
@@ -776,7 +794,7 @@ private fun GalStageHeader(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Controls {
-                if (LocalCutoutRoutes.current == null) GalStageIcon("分区与工具", {
+                if (showNavigation) GalStageIcon("分区与工具", {
                     returnToTools = usingKeys()
                     searchHadKeyboardFocus = false
                     onNavigate()
@@ -786,8 +804,8 @@ private fun GalStageHeader(
                 }
                 if (inlineTabs) Box(Modifier.width(railWidth)) { Tabs() }
             }
-            if (!showSearch || fixedSearchWidth) Spacer(Modifier.weight(1f))
-            Controls(if (showSearch && !fixedSearchWidth) Modifier.weight(1f) else Modifier) {
+            if (!scrollTools && (!showSearch || fixedSearchWidth)) Spacer(Modifier.weight(1f))
+            Controls(if (scrollTools || showSearch && !fixedSearchWidth) Modifier.weight(1f) else Modifier, scroll = scrollTools) {
                 if (showSearch) {
                     BasicTextField(
                         value = query,
@@ -830,6 +848,17 @@ private fun GalStageHeader(
                             modifier = Modifier.focusRequester(browseToggle), focusColor = ink) {
                             Icon(icon, label, Modifier.size(glyphSize), tint = ink)
                         }
+                    }
+                    if (discoverTools) {
+                        GalStageIcon("发行日历", onCalendar, enabled = active, focusColor = ink) {
+                            Icon(Icons.Outlined.CalendarMonth, "发行日历", Modifier.size(glyphSize), tint = ink)
+                        }
+                        GalStageIcon("NextMoe 榜单", onRankings, enabled = active, focusColor = ink) {
+                            Icon(Icons.Outlined.Leaderboard, "NextMoe 榜单", Modifier.size(glyphSize), tint = ink)
+                        }
+                    }
+                    if (directTools) GalStageIcon("下载记录", onDownloads, enabled = active, focusColor = ink) {
+                        Icon(Icons.Outlined.Download, "下载记录", Modifier.size(glyphSize), tint = ink)
                     }
                     GalStageIcon("搜索游戏", onOpenSearch, enabled = active, modifier = Modifier.focusRequester(searchTrigger), focusColor = ink) {
                         Icon(Icons.Outlined.Search, "搜索游戏", Modifier.size(glyphSize), tint = ink)

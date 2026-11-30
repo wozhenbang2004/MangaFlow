@@ -1,6 +1,7 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import dev.mangaflow.platform.PlatformContext
 
 @Composable
@@ -13,6 +14,8 @@ internal expect fun GalRuntimeManagement(
 )
 
 internal enum class GalControllerAction { LEFT, RIGHT, UP, DOWN, CONFIRM, BACK }
+
+internal val LocalWorkspaceControllerKeys = staticCompositionLocalOf<((GalControllerAction) -> Unit)?> { null }
 
 @Composable
 internal expect fun ObserveGalController(active: Boolean, onAction: (GalControllerAction) -> Unit)

@@ -657,6 +657,9 @@ internal fun GalgameWorkspace(
     Box(modifier.fillMaxSize()) {
         GalgameStage(stageItems, selected, view, if (discover) discoverQuery else query, working || (!discover && !library.loaded),
             onNavigate = onNavigate, onView = ::selectView,
+            onDownloads = { downloadQueueOpen = true },
+            onCalendar = { discoveryTool = GalDiscoveryTool.CALENDAR },
+            onRankings = { discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS },
             onQuery = { if (discover) discoverQuery = it.take(160) else query = it.take(160) },
             onImport = {
                 if (library.unreadable) notify("无法读取既有游戏库，已保留原数据。") else importing = true
