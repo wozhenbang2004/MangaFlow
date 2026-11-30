@@ -27,6 +27,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -47,7 +48,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -566,7 +566,7 @@ internal fun GalgameWorkspace(
                 val label = if (discover) "线上来源 · ${source?.title ?: "全部来源"}" else "游戏库工具"
                 MotionIconButton(onClick = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true }, tooltip = label) {
                     Icon(if (discover) Icons.Outlined.Language else Icons.Outlined.Tune, contentDescription = label,
-                        modifier = Modifier.size(18.dp), tint = Color.White)
+                        modifier = Modifier.size(18.dp), tint = LocalContentColor.current)
                 }
             },
             emptyMessage = if (!discover) {

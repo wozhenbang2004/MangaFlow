@@ -65,57 +65,66 @@ private val paperThemes = listOf(
 internal fun PaperThemePicker(
     selected: ReaderTheme,
     modifier: Modifier = Modifier,
-    desktopPreview: Boolean = false,
+    showWorkPreview: Boolean = false,
     manga: Manga? = null,
     repository: MangaRepository? = null,
     onSelected: (ReaderTheme) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    if (desktopPreview) {
+    if (!showWorkPreview) {
+        PaperSwatchTabs(selected, modifier, onSelected)
+        return
+    }
+    PreferenceWorkspace(modifier, splitWidth = 502.dp, compactControls = {
+        PaperSwatchTabs(selected, Modifier, onSelected)
+    }, preview = {
         val selectedPaper = paperThemes.first { it.first == selected }
         val motion = LocalMotionEnabled.current
         val paper by animateColorAsState(selectedPaper.third,
             if (motion) tween(MangaMotion.Content) else snap(), label = "reader-paper-sample")
         val ink by animateColorAsState(if (selected == ReaderTheme.INK) Color.White else Color(0xFF242426),
             if (motion) tween(MangaMotion.Content) else snap(), label = "reader-ink-sample")
-        PreferenceWorkspace(modifier, splitWidth = 502.dp, preview = {
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(paper)
-                .heightIn(min = 132.dp).padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (manga != null && repository != null) MangaCover(manga, repository,
-                    modifier = Modifier.width(54.dp).height(78.dp).clip(RoundedCornerShape(4.dp)),
-                    scale = ContentScale.Fit)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("阅读底色预览", style = MaterialTheme.typography.labelSmall, color = ink.copy(alpha = .72f))
-                    Text(manga?.title ?: "翻开下一页", style = MaterialTheme.typography.titleLarge,
-                        fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = ink,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(selectedPaper.second, style = MaterialTheme.typography.bodySmall, color = ink.copy(alpha = .72f))
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(paper)
+            .heightIn(min = 132.dp).padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (manga != null && repository != null) MangaCover(manga, repository,
+                modifier = Modifier.width(54.dp).height(78.dp).clip(RoundedCornerShape(4.dp)),
+                scale = ContentScale.Fit)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("阅读底色预览", style = MaterialTheme.typography.labelSmall, color = ink.copy(alpha = .72f))
+                Text(manga?.title ?: "翻开下一页", style = MaterialTheme.typography.titleLarge,
+                    fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = ink,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(selectedPaper.second, style = MaterialTheme.typography.bodySmall, color = ink.copy(alpha = .72f))
+            }
+        }
+    }, controls = {
+        val rowHeight = if (platformKind == PlatformKind.ANDROID) 48.dp else 40.dp
+        Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            paperThemes.forEach { (theme, label, swatch) ->
+                val chosen = selected == theme
+                val interaction = remember(theme) { MutableInteractionSource() }
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .background(if (chosen) colors.secondaryContainer else Color.Transparent)
+                    .selectable(chosen, role = Role.RadioButton, interactionSource = interaction, indication = null,
+                        onClick = { if (!chosen) onSelected(theme) })
+                    .motionPress(interaction, pressedScale = .99f)
+                    .heightIn(min = rowHeight).padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(Modifier.size(18.dp).background(colors.onSurface.copy(alpha = .15f), RoundedCornerShape(5.dp))
+                        .padding(1.dp).background(swatch, RoundedCornerShape(4.dp)))
+                    Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        color = if (chosen) colors.onSecondaryContainer else colors.onSurface)
+                    if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.primary)
                 }
             }
-        }, controls = {
-            Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                paperThemes.forEach { (theme, label, swatch) ->
-                    val chosen = selected == theme
-                    val interaction = remember(theme) { MutableInteractionSource() }
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                        .background(if (chosen) colors.secondaryContainer else Color.Transparent)
-                        .selectable(chosen, role = Role.RadioButton, interactionSource = interaction, indication = null,
-                            onClick = { if (!chosen) onSelected(theme) })
-                        .motionPress(interaction, pressedScale = .99f)
-                        .heightIn(min = 40.dp).padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Box(Modifier.size(18.dp).background(colors.onSurface.copy(alpha = .15f), RoundedCornerShape(5.dp))
-                            .padding(1.dp).background(swatch, RoundedCornerShape(4.dp)))
-                        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                            color = if (chosen) colors.onSecondaryContainer else colors.onSurface)
-                        if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.primary)
-                    }
-                }
-            }
-        })
-        return
-    }
+        }
+    })
+}
+
+@Composable
+private fun PaperSwatchTabs(selected: ReaderTheme, modifier: Modifier, onSelected: (ReaderTheme) -> Unit) {
+    val colors = MaterialTheme.colorScheme
     val previewHeight = (76.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)).coerceAtLeast(84.dp)
     MotionTabs(
         selected = paperThemes.indexOfFirst { it.first == selected },

@@ -35,6 +35,7 @@ import dev.mangaflow.update.DesktopUpdateExit
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.reader.ProvideDesktopReaderKeyboard
 import dev.mangaflow.ui.MangaFlowTheme
+import dev.mangaflow.ui.LocalKayoHomePortrait
 import androidx.compose.material3.MaterialTheme
 import com.sun.jna.Native
 import com.sun.jna.platform.win32.Kernel32
@@ -184,6 +185,7 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
+                    LocalKayoHomePortrait provides { appIcon },
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
                         reportPlaybackVisibility, reportPlaybackTitle),
                 ) {

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -64,6 +65,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
     continuationLabel: (AnimeLibraryEntry) -> String,
+    onArtwork: Boolean = false,
     onResume: (AnimeLibraryEntry) -> Unit) {
     if (entries.isEmpty()) return
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -105,6 +107,27 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 Icon(Icons.AutoMirrored.Outlined.ArrowForward, "较早的观看记录", Modifier.size(18.dp))
             }
         }
+        if (onArtwork) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 7.dp else 12.dp)) {
+                Text("续看", Modifier.semantics { heading() }, color = AnimeStageInk,
+                    style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                LazyRow(state = scroll, modifier = Modifier.weight(1f), userScrollEnabled = active,
+                    horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    items(entries, key = { it.subject.id }) { entry ->
+                        Box(Modifier.width(minOf(targetWidth, (if (compactLandscape) 190.dp else 248.dp) * scale))) {
+                            AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide = true,
+                                compactLandscape = true, reflow = true, onArtwork = true, onResume = { onResume(entry) })
+                        }
+                    }
+                }
+                if (platformKind == PlatformKind.DESKTOP && (scroll.canScrollForward || scroll.canScrollBackward))
+                    CompositionLocalProvider(LocalContentColor provides AnimeStageInk) {
+                        Row { pageControls() }
+                    }
+            }
+            return@BoxWithConstraints
+        }
         Column {
             Row(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 32.dp else 46.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -132,7 +155,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
-    wide: Boolean, compactLandscape: Boolean, reflow: Boolean, onResume: () -> Unit) {
+    wide: Boolean, compactLandscape: Boolean, reflow: Boolean, onArtwork: Boolean = false, onResume: () -> Unit) {
     val progress = entry.resume ?: return
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
@@ -148,12 +171,14 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
     if (compactLandscape) {
         val episode = animeWatchedEpisodeName(entry, progress)
         val playbackPosition = animeWatchPosition(progress)
-        Row(click.heightIn(min = 50.dp).background(colors.surfaceContainerLow).padding(horizontal = 6.dp, vertical = 4.dp)
+        val surface = if (onArtwork && !opaque) colors.surface.copy(alpha = .90f) else colors.surfaceContainerLow
+        Row(click.heightIn(min = if (onArtwork) 48.dp else 50.dp).background(surface).padding(horizontal = 6.dp, vertical = 3.dp)
             .semantics { stateDescription = "$episode，$playbackPosition" },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            AnimeResumePoster(entry, title, Modifier.size(32.dp, 46.dp), wide = false, preserveAspect = true)
+            AnimeResumePoster(entry, title, Modifier.size(32.dp, if (onArtwork) 40.dp else 46.dp),
+                wide = false, preserveAspect = true)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(if (progress.completed) action else "$episode · $playbackPosition", Modifier.clearAndSetSemantics { },
                     style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)

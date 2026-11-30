@@ -131,10 +131,11 @@ internal fun DetailAppearanceSettings(headerModifier: Modifier = Modifier, openR
                     modifier = Modifier.semantics { contentDescription = "封面背景显眼程度；越低越淡，越高越明显" })
               }
             }
-            if (desktop) PreferenceWorkspace(Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 16.dp), preview = {
+            val editor = if (desktop) Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 16.dp)
+                else Modifier
+            PreferenceWorkspace(editor, compactControls = controls, preview = {
                 CoverAtmospherePreview(manga, repository, state)
             }, controls = controls)
-            else controls()
         }
     }
 }

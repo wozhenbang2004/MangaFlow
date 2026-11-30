@@ -262,10 +262,8 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
         query.selectedTags.isEmpty() && query.year == null && query.format != AnimeDiscoveryFormat.MOVIE
     val featured = remember(feed?.items, overview) {
         val items = feed?.items.orEmpty()
-        // Leave works in the catalogue even when a source returned only a short first page.
-        val count = (items.size - 3).coerceIn(0, FEATURED_PREVIEW)
         if (!overview) emptyList() else items.asSequence().filter { it.coverUrl.isNotBlank() }
-            .distinctBy { it.key }.take(count).map { item ->
+            .distinctBy { it.key }.take(FEATURED_PREVIEW).map { item ->
                 val provider = item.discoveryProvider ?: AnimeDiscoveryProvider.DOUBAN
                 val rated = item.copy(sourceScores = animeDiscoverySourceScores(item, provider))
                 AnimeFeaturedEntry(key = "douban:" + item.key, title = item.title, coverUrl = item.coverUrl,
@@ -283,6 +281,16 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             .take(WATCH_HISTORY_PREVIEW).toList()
     }
     val reportStagePresence by rememberUpdatedState(onStagePresence)
+    val watchShelf: (@Composable (Boolean) -> Unit)? = if (recent.isEmpty()) null else { onArtwork ->
+        AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive,
+            continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
+            onArtwork = onArtwork, onResume = { entry ->
+                val live = controller.state.value
+                if (contentActive && !live.libraryReadUnavailable && live.discoveryTab == AnimeDiscoveryTab.HOME) {
+                    live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }?.let(onResume)
+                }
+            })
+    }
     BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(contentActive)) {
         val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
         val viewportHeight = maxHeight.coerceAtLeast(1.dp)
@@ -300,7 +308,8 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                 onOpenScores = { if (contentActive) onScores(it.discoveryItem) },
                 onOpen = { if (contentActive) onOpen(it.discoveryItem) }, wide = true,
                 navigationInset = contentTopPadding, viewportHeight = viewportHeight, stageBottomInset = safeBottom,
-                onOpenCatalogue = { if (contentActive) onOpenCatalogue() })
+                onOpenCatalogue = { if (contentActive) onOpenCatalogue() },
+                watchShelf = if (watchShelf == null) null else ({ watchShelf(true) }))
         } else BoxWithConstraints(Modifier.fillMaxSize()
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
             val compactRail = catalogueVisible && animeCompactControlRail(maxWidth, safeStageHeight)
@@ -322,12 +331,11 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
                     onMore = { controller.loadMoreDiscovery(key) },
                     onPreparePage = { controller.prepareCachedDiscoveryPage(key) },
                     onClearTag = { controller.configureDiscovery(AnimeDiscoveryTab.HOME, query.withTags(emptyList())) },
-                    featured = if (horizontalStage || catalogueVisible) emptyList() else featured, contentTopPadding = topInset,
-                    watchShelf = if (recent.isEmpty()) null else {
-                        { AnimeDiscoveryWatchShelf(recent, scrolls.watchHistory, contentActive,
-                            continuationLabel = { entry -> animeContinuationLabel(entry, controller.continuationEpisode(entry.subject.id)) },
-                            onResume = onResume) }
-                    }, catalogueHeader = controls.takeUnless { compactRail })
+                    // Only the inline (narrow) carousel removes featured rows from this grid.
+                    featured = if (horizontalStage || catalogueVisible) emptyList() else
+                        featured.take(((feed?.items?.size ?: 0) - 3).coerceAtLeast(0)), contentTopPadding = topInset,
+                    watchShelf = if (watchShelf == null) null else ({ watchShelf(false) }),
+                    catalogueHeader = controls.takeUnless { compactRail })
             }
             if (compactRail) {
                 val railWidth = (maxWidth * .29f).coerceIn(176.dp, 240.dp)

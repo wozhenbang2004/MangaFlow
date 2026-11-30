@@ -269,7 +269,7 @@ fun SettingsScreen(
     val androidLandscape = platformKind == PlatformKind.ANDROID &&
         (compactLandscape || window.width > window.height * 1.10f)
     // The root resolves the profile before supplying a real preview work.
-    val appearanceManga = appearancePreview.takeIf { desktop }
+    val appearanceManga = appearancePreview.takeIf { desktop || androidLandscape }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
     val settingsScroll = rememberLazyListState()
     val androidCategoryScrolls = if (platformKind == PlatformKind.ANDROID) List(4) { rememberLazyListState() } else emptyList()
@@ -564,7 +564,7 @@ fun SettingsScreen(
                         ReaderTheme.SEPIA -> "暖纸"
                         ReaderTheme.INK -> "墨黑"
                     }, Icons.Outlined.Palette, expandedSetting == "paper", { toggleSetting("paper") }, headerModifier = searchTarget("paper")) {
-                        PaperThemePicker(preferences.theme, desktopPreview = desktop, manga = appearanceManga,
+                        PaperThemePicker(preferences.theme, showWorkPreview = desktop || androidLandscape, manga = appearanceManga,
                             repository = sourceRepository) { theme ->
                             libraryStore.updatePreferences(preferences.copy(theme = theme))
                         }

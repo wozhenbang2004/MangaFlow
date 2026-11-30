@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -76,7 +78,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -84,10 +85,7 @@ import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.platform.platformKind
-import dev.mangaflow.ui.MangaDarkColorScheme
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.isCompactLandscapeViewport
@@ -160,10 +158,10 @@ internal fun GalWorkDetailLayout(
     BackHandler(enabled = active, onBack = onBack)
     val currentActions by rememberUpdatedState(actions)
     val placeActions = remember { movableContentOf { currentActions() } }
-    val currentTabs by rememberUpdatedState<@Composable () -> Unit> {
-        GalDetailTabs(tab, { if (active) onSelectTab(it) }, loading)
+    val currentTabs by rememberUpdatedState<@Composable (Boolean) -> Unit> { landscape ->
+        GalDetailTabs(tab, { if (active) onSelectTab(it) }, loading, landscape)
     }
-    val placeTabs = remember { movableContentOf { currentTabs() } }
+    val placeTabs = remember { movableContentOf<Boolean> { landscape -> currentTabs(landscape) } }
     val currentWorkspace by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
         state.SaveableStateProvider("${game.stageId}:${tab.name}") {
             val compact = LocalGalCompactDetail.current
@@ -183,16 +181,13 @@ internal fun GalWorkDetailLayout(
             val startInset = padding.calculateStartPadding(direction)
             val usableWidth = (maxWidth - startInset - padding.calculateEndPadding(direction)).coerceAtLeast(0.dp)
             val usableHeight = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
-            val landscape = usableWidth >= 480.dp && usableHeight > 0.dp && usableWidth >= usableHeight * 1.15f
-            val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(usableWidth, usableHeight)
-            val short = usableHeight < 340.dp
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val stageWidth = if (landscape) {
-                maxOf(usableWidth * (if (compact) .43f else .48f), 202.dp + 36.dp * (fontScale - 1f))
-                    .coerceAtMost(usableWidth * .49f)
-            } else 0.dp
-            val stageFraction = if (landscape) ((startInset + stageWidth) / maxWidth).coerceIn(0f, 1f) else null
-            val accessibility = LocalPlatformAccessibilityPreferences.current
+            val minReader = 235.dp + 96.dp * (fontScale - 1f)
+            val minStage = 205.dp + 58.dp * (fontScale - 1f)
+            val landscape = usableWidth >= maxOf(480.dp, minReader + minStage) &&
+                usableHeight > 0.dp && usableWidth >= usableHeight * 1.12f
+            val compact = isCompactLandscapeViewport(usableWidth, usableHeight)
+            val short = usableHeight < 350.dp
             val typography = MaterialTheme.typography
             val bodyTypography = remember(typography, compact) {
                 if (compact) typography.copy(
@@ -203,70 +198,40 @@ internal fun GalWorkDetailLayout(
                     labelLarge = typography.labelLarge.copy(fontSize = 12.sp, lineHeight = 17.sp),
                 ) else typography
             }
-            GalDetailArtwork(game, stageFraction, Modifier.matchParentSize())
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
-                MaterialTheme(
-                    colorScheme = if (landscape) MangaDarkColorScheme else MaterialTheme.colorScheme,
-                    typography = bodyTypography,
-                ) {
-                    val edge = if (compact) 12.dp else if (short) 16.dp else 26.dp
-                    val insetFrame = Modifier.fillMaxSize().windowInsetsPadding(insets)
+                MaterialTheme(typography = bodyTypography) {
+                    val edge = if (compact) 14.dp else if (short) 18.dp else 28.dp
                     val showMetadata = usableHeight >= 255.dp && (!short || fontScale <= 1.35f)
-                    if (stageFraction != null) {
-                        val inkFloor = if (accessibility.increaseContrast || accessibility.reduceTransparency) 1f else .78f
-                        val edgeInk = DetailSceneNight.copy(alpha = maxOf(.93f, inkFloor))
-                        val rtl = direction == LayoutDirection.Rtl
-                        val gradientStart = stageFraction * .66f
-                        val shadeStops = if (rtl) arrayOf(
-                            0f to edgeInk,
-                            1f - stageFraction to DetailSceneNight.copy(alpha = inkFloor),
-                            1f - gradientStart to Color.Transparent,
-                        ) else arrayOf(
-                            gradientStart to Color.Transparent,
-                            stageFraction to DetailSceneNight.copy(alpha = inkFloor),
-                            1f to edgeInk,
-                        )
-                        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(*shadeStops))
-                            .background(Brush.verticalGradient(
-                                .56f to Color.Transparent,
-                                .81f to DetailSceneNight.copy(alpha = .40f),
-                                1f to DetailSceneNight.copy(alpha = .85f),
-                            )))
-                        Row(insetFrame) {
-                            Column(Modifier.width(stageWidth).fillMaxHeight().padding(horizontal = edge)) {
-                                GalDetailBack({ if (active) onBack() }, compact,
-                                    Modifier.padding(top = if (compact) 2.dp else 8.dp))
-                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
-                                    GalDetailSceneFooter(game, placeActions,
-                                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true)
-                                            .padding(bottom = if (compact) 8.dp else edge),
-                                        short = short, showMetadata = showMetadata)
-                                }
-                            }
-                            Column(Modifier.weight(1f).fillMaxHeight().padding(end = edge, start = edge / 2)) {
-                                Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
-                                    placeTabs()
-                                    placeWorkspace(Modifier.weight(1f).fillMaxWidth())
+                    val back: () -> Unit = { if (active) onBack() }
+                    if (landscape) {
+                        val readerWidth = (usableWidth * if (compact) .46f else .41f)
+                            .coerceIn(minReader, maxOf(minReader, minOf(840.dp, usableWidth - minStage)))
+                        val artworkWidth = usableWidth - readerWidth + startInset
+                        val vertical = WindowInsetsSides.Top + WindowInsetsSides.Bottom
+                        Row(Modifier.fillMaxSize()) {
+                            GalDetailScene(game, back, placeActions, compact, short, showMetadata, edge,
+                                modifier = Modifier.width(artworkWidth).fillMaxHeight(),
+                                chrome = Modifier.windowInsetsPadding(insets.only(vertical + WindowInsetsSides.Start)))
+                            Column(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.surface)
+                                .windowInsetsPadding(insets.only(vertical + WindowInsetsSides.End))
+                                .padding(horizontal = edge), horizontalAlignment = Alignment.CenterHorizontally) {
+                                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                                    placeTabs(true)
+                                    placeWorkspace(Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth())
                                 }
                             }
                         }
                     } else {
-                        Column(insetFrame) {
-                            Row(Modifier.fillMaxWidth().background(DetailSceneNight.copy(alpha = .83f))
-                                .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                GalDetailBack({ if (active) onBack() }, compact)
-                                Box(Modifier.weight(1f)) { placeTabs() }
+                        Column(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
+                            Row(Modifier.fillMaxWidth().background(DetailSceneNight).padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                GalDetailBack(back, compact)
+                                Box(Modifier.weight(1f)) {
+                                    CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { placeTabs(false) }
+                                }
                             }
-                            Box(Modifier.fillMaxWidth().height((usableHeight * .38f).coerceAtMost(360.dp)),
-                                contentAlignment = Alignment.BottomStart) {
-                                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                                    .42f to Color.Transparent, 1f to DetailSceneNight.copy(alpha = .95f),
-                                )))
-                                GalDetailSceneFooter(game, placeActions,
-                                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState(), reverseScrolling = true)
-                                        .padding(horizontal = edge, vertical = if (short) 5.dp else 16.dp),
-                                    short = short, showMetadata = showMetadata)
-                            }
+                            GalDetailScene(game, null, placeActions, compact, short, showMetadata, edge,
+                                modifier = Modifier.fillMaxWidth().height((usableHeight * .38f).coerceAtMost(360.dp)))
                             Box(Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.surface),
                                 contentAlignment = Alignment.TopCenter) {
                                 placeWorkspace(Modifier.widthIn(max = 760.dp).fillMaxWidth().fillMaxHeight()
@@ -281,7 +246,40 @@ internal fun GalWorkDetailLayout(
 }
 
 @Composable
-private fun GalDetailArtwork(game: GalOnlineGame, stageFraction: Float?, modifier: Modifier) {
+private fun GalDetailScene(
+    game: GalOnlineGame,
+    back: (() -> Unit)?,
+    actions: @Composable () -> Unit,
+    compact: Boolean,
+    short: Boolean,
+    showMetadata: Boolean,
+    edge: Dp,
+    modifier: Modifier,
+    chrome: Modifier = Modifier,
+) {
+    val accessibility = LocalPlatformAccessibilityPreferences.current
+    val solid = accessibility.increaseContrast || accessibility.reduceTransparency
+    Box(modifier.clipToBounds()) {
+        GalDetailArtwork(game, Modifier.matchParentSize())
+        Column(Modifier.fillMaxSize().then(chrome)) {
+            if (back != null) GalDetailBack(back, compact, Modifier.padding(
+                start = edge, top = if (compact) 2.dp else 8.dp))
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomStart) {
+                GalDetailSceneFooter(game, actions, Modifier.fillMaxWidth().background(Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    .30f to DetailSceneNight.copy(alpha = if (solid) .94f else .70f),
+                    1f to DetailSceneNight.copy(alpha = if (solid) 1f else .86f),
+                )).verticalScroll(rememberScrollState(), reverseScrolling = true).padding(
+                    start = edge, end = edge, top = if (short) 18.dp else 36.dp,
+                    bottom = if (compact || short) 8.dp else 22.dp,
+                ), short, showMetadata)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalDetailArtwork(game: GalOnlineGame, modifier: Modifier) {
     val context = LocalMangaContext.current
     val artwork = game.artwork?.takeUnless(String::isBlank)
     val cover = game.cover?.takeUnless(String::isBlank)
@@ -315,16 +313,12 @@ private fun GalDetailArtwork(game: GalOnlineGame, stageFraction: Float?, modifie
                 val opacity = animateFloatAsState(if (ratio > 0f) 1f else 0f, if (motion)
                     tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "gal-detail-artwork")
                 if (ratio > 0f) {
-                    val scenic = source == artwork && galSceneArtworkFillsFrame(ratio, frameRatio)
-                    val frame = when {
-                        scenic -> Modifier.fillMaxSize()
-                        stageFraction != null -> Modifier.align(Alignment.TopStart).fillMaxWidth(stageFraction)
-                            .fillMaxHeight(.76f).padding(top = 12.dp, start = 12.dp)
-                        else -> Modifier.align(Alignment.TopCenter).fillMaxWidth().fillMaxHeight(.52f)
-                    }
+                    val scenic = source == artwork && galSceneArtworkFillsFrame(ratio, frameRatio, inPane = true)
+                    val frame = if (scenic) Modifier.fillMaxSize() else Modifier.align(Alignment.TopCenter)
+                        .fillMaxWidth().fillMaxHeight(.86f).padding(top = 6.dp)
                     Image(painter, contentDescription = null, modifier = frame.graphicsLayer { alpha = opacity.value },
                         contentScale = if (scenic) ContentScale.Crop else ContentScale.Fit,
-                        alignment = if (stageFraction != null) Alignment.Center else Alignment.TopCenter)
+                        alignment = Alignment.Center)
                 }
             }
         }
@@ -345,15 +339,16 @@ private fun GalDetailBack(onBack: () -> Unit, compact: Boolean, modifier: Modifi
 }
 
 @Composable
-private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit, loading: Boolean) {
+private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit, loading: Boolean, landscape: Boolean) {
     val tabs = GalDetailTab.entries
     val labels = tabs.map(GalDetailTab::title)
     val selected = tabs.indexOf(tab)
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val ink = LocalContentColor.current
     Column(Modifier.fillMaxWidth()) {
-        if (useQuietLandscapeHeader()) {
-            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) }, slot = 44.dp,
-                foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = .70f))
+        if (landscape || useQuietLandscapeHeader()) {
+            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) }, slot = 48.dp,
+                foreground = ink, muted = ink.copy(alpha = .70f))
         } else {
             val compact = LocalGalCompactDetail.current
             val density = LocalDensity.current
@@ -379,16 +374,16 @@ private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit
                 Box(Modifier.horizontalScroll(scroll)) {
                     MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
                         modifier = Modifier.width(railWidth).focusGroup(),
-                        foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = if (highContrast) .94f else .70f),
-                        treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
+                        foreground = ink, muted = ink.copy(alpha = if (highContrast) .94f else .70f),
+                        treatment = MotionTabTreatment.Underline, indicator = ink,
                         selectedFontWeight = FontWeight.Bold,
                         fontSize = tabSize, controlHeight = if (compact) 44.dp else 48.dp)
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(DetailSceneInk.copy(alpha = if (highContrast) .25f else .09f))) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(ink.copy(alpha = if (highContrast) .25f else .09f))) {
             if (loading) LinearProgressIndicator(Modifier.fillMaxSize(),
-                color = DetailSceneInk, trackColor = Color.Transparent)
+                color = ink, trackColor = Color.Transparent)
         }
     }
 }

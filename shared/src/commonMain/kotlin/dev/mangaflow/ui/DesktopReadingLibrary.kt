@@ -11,11 +11,18 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,12 +39,14 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -56,9 +65,94 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionPress
 import kotlin.math.abs
+
+/** A horizontal recent-work picker changes the preview; only the main action resumes a chapter. */
+@Composable
+internal fun LandscapeResumeShelf(
+    progress: ReadingProgress,
+    recent: List<ReadingProgress>,
+    repository: MangaRepository,
+    active: Boolean,
+    onSelect: (ReadingProgress) -> Unit,
+    onContinue: (ReadingProgress) -> Unit,
+    onDetails: (Manga) -> Unit,
+    onHistory: (Manga) -> Unit,
+    modifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val selectedKey = progress.historyBookKey()
+    val material = lerp(colors.surface, colors.secondaryContainer, .34f)
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(14.dp))
+        .background(Brush.verticalGradient(listOf(material, colors.surfaceContainerLow)))) {
+        val density = LocalDensity.current
+        val short = maxHeight / density.fontScale.coerceAtLeast(1f) < 330.dp
+        val margin = if (short) 8.dp else 16.dp
+        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+        Column(Modifier.fillMaxSize().padding(horizontal = margin, vertical = if (short) 4.dp else 12.dp)) {
+            // Give the real cover all the height left by the selected book and its controls.
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val coverWidth = minOf(maxWidth * .84f, maxHeight * .70f)
+                if (coverWidth > 1.dp) key(selectedKey) {
+                    MangaCover(progress.manga, repository, Modifier.width(coverWidth).aspectRatio(.70f)
+                        .mangaCoverCard(if (short) 5.dp else 10.dp, shadowRadius = if (short) 3.dp else 7.dp),
+                        decodeSize = density.coverDecodeSize(coverWidth, .70f), scale = ContentScale.Fit)
+                }
+            }
+            // The text can scroll independently with large system fonts. The
+            // action row and recent picker keep their own hit targets.
+            Column(Modifier.fillMaxWidth().heightIn(max = if (short) 64.dp else 135.dp)
+                .verticalScroll(rememberScrollState()).padding(top = if (short) 3.dp else 9.dp)) {
+                Text(progress.manga.title, Modifier.semantics { heading() },
+                    style = if (short) browseTitleStyle(17.sp, 21.sp) else browseTitleStyle(24.sp, 30.sp),
+                    color = colors.onSurface, maxLines = if (short) 1 else 2, overflow = TextOverflow.Ellipsis)
+                Text(mangaNumberText(recentReadingLocation(progress)), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Row(Modifier.fillMaxWidth().padding(top = if (short) 1.dp else 5.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                MotionButton(onClick = { onContinue(progress) }, enabled = active,
+                    modifier = Modifier.weight(1f).widthIn(max = 208.dp),
+                    shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
+                    Text("继续阅读", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                MotionIconButton(onClick = { onDetails(progress.manga) }, enabled = active,
+                    modifier = Modifier.size(44.dp), tooltip = "详情与目录") {
+                    Icon(Icons.Outlined.ViewList, "详情与目录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                }
+                MotionIconButton(onClick = { onHistory(progress.manga) }, enabled = active,
+                    modifier = Modifier.size(44.dp), tooltip = "章节记录") {
+                    Icon(Icons.Outlined.History, "章节记录", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                }
+            }
+            if (recent.size > 1) LazyRow(Modifier.fillMaxWidth().selectableGroup()
+                .padding(top = if (short) 1.dp else 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                items(recent, key = { it.historyBookKey() }) { record ->
+                    val chosen = selectedKey == record.historyBookKey()
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
+                    val shape = RoundedCornerShape(7.dp)
+                    Box(Modifier.size(44.dp, if (short) 44.dp else 53.dp)
+                        .selectable(selected = chosen, enabled = active, role = Role.Tab,
+                            interactionSource = interaction, indication = null, onClick = { onSelect(record) })
+                        .motionPress(interaction, enabled = active, pressedScale = .96f)
+                        .semantics { contentDescription = record.manga.title + "，" + recentReadingLocation(record) }
+                        .then(if (chosen || focused) Modifier.border(if (focused || highContrast) 2.dp else 1.5.dp,
+                            if (focused) colors.primary else colors.onSurface, shape) else Modifier)
+                        .padding(4.dp), contentAlignment = Alignment.Center) {
+                        MangaCover(record.manga, repository,
+                            Modifier.fillMaxHeight().aspectRatio(.70f).clip(RoundedCornerShape(4.dp)),
+                            decodeSize = density.coverDecodeSize(36.dp, .70f))
+                    }
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

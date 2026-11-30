@@ -6,14 +6,19 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
@@ -37,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -62,6 +68,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 private val galReleaseListSources = setOf(GalSource.CNGAL, GalSource.KUNGAL, GalSource.GALZY, GalSource.SHIONLIB, GalSource.TOUCHGAL)
 private val galDetailSources = setOf(GalSource.KUNGAL, GalSource.VNDB, GalSource.YMGAL, GalSource.TWO_D_FAN,
     GalSource.NEXTMOE, GalSource.SHIONLIB, GalSource.TOUCHGAL, GalSource.GALZY, GalSource.BANGUMI, GalSource.CNGAL)
+
+private enum class GalWorkAction(val title: String, val icon: ImageVector) {
+    PLAY("开始游戏", Icons.Outlined.PlayArrow),
+    WEB("网页版游玩", Icons.Outlined.PlayArrow),
+    DOWNLOAD("下载本机版", Icons.Outlined.Download),
+    EDITIONS("查看本机版本", Icons.Outlined.Layers),
+    SOURCE("打开作品页", Icons.Outlined.Language),
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -137,6 +151,17 @@ internal fun GalOnlinePanel(
     val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
     val primary = playable.firstOrNull()
+    val singleFile = if (game.source == GalSource.AUTHOR && canSave && tab != GalDetailTab.EDITIONS)
+        game.directFiles.singleOrNull(GalDirectDownload::isUsable) else null
+    val primaryAction = when {
+        primary != null -> GalWorkAction.PLAY
+        game.browserPlayable -> GalWorkAction.WEB
+        singleFile != null && library.downloads.gameState(singleFile.key) == null -> GalWorkAction.DOWNLOAD
+        tab != GalDetailTab.EDITIONS && device != null && (game.source in galReleaseListSources ||
+            game.directFiles.any(GalDirectDownload::isUsable) || editionCatalog.remote ||
+            editionCatalog.editions.isNotEmpty() || installed.isNotEmpty()) -> GalWorkAction.EDITIONS
+        else -> GalWorkAction.SOURCE
+    }
     val acceptsDetailInput = active && entity == null
 
     CompositionLocalProvider(
@@ -154,16 +179,25 @@ internal fun GalOnlinePanel(
                 val glyph = if (compact) 17.dp else 24.dp
                 Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (primary != null || game.browserPlayable) {
-                        MotionButton(onClick = { if (primary != null) onPlayInstalled(primary) else onOpen(game) },
-                            enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
-                            contentPadding = if (compact) PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                                else ButtonDefaults.ContentPadding) {
-                            Text(if (primary != null) "开始游戏" else "网页版游玩")
+                    MotionButton(onClick = {
+                        when (primaryAction) {
+                            GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
+                            GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
+                            GalWorkAction.EDITIONS -> tabName = GalDetailTab.EDITIONS.name
+                            GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
+                                onDownload(game, file)
+                                tabName = GalDetailTab.EDITIONS.name
+                            }
                         }
+                    }, enabled = acceptsDetailInput, colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFF5F3EF), contentColor = Color(0xFF171B25)),
+                        contentPadding = if (compact) PaddingValues(horizontal = 11.dp, vertical = 5.dp)
+                            else ButtonDefaults.ContentPadding) {
+                        Icon(primaryAction.icon, null, modifier = Modifier.size(if (compact) 15.dp else 18.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                     }
-                    if (!game.browserPlayable || primary != null) {
+                    if (primaryAction != GalWorkAction.SOURCE && primaryAction != GalWorkAction.WEB) {
                         val label = if (game.browserPlayable) "网页版游玩" else "打开${game.source.title}作品页"
                         MotionIconButton(onClick = { onOpen(game) }, enabled = acceptsDetailInput, tooltip = label) {
                             Icon(Icons.Outlined.Language, contentDescription = label, modifier = Modifier.size(glyph))

@@ -32,7 +32,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
@@ -319,6 +318,7 @@ fun LibraryScreen(
         UnifiedShelfScope.SITE -> siteBooksPosition ?: localBooksPosition
     }
     val historyPosition = rememberLazyListState()
+    var recentPreviewKey by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var selectedHistoryBook by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     LaunchedEffect(active, showHistory, shelfScope, siteSource?.id) {
         if (!active || showHistory || shelfScope != UnifiedShelfScope.LOCAL) localBooksPosition.stopScroll()
@@ -438,7 +438,7 @@ fun LibraryScreen(
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
     val usableHeight = maxHeight - topInset - bottomInset
-    val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, usableHeight)
+    val compactLandscape = (desktop || platformKind == PlatformKind.ANDROID) && isCompactLandscapeViewport(maxWidth, usableHeight)
     val shelfWidth = (maxWidth - 140.dp).coerceAtMost((if (adultProfile) 284 else 196).dp).coerceAtLeast(112.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     val historyFontScale = density.fontScale.coerceAtLeast(1f)
@@ -446,14 +446,16 @@ fun LibraryScreen(
     val shelfRoom = maxHeight - headerPadding - bottomInset
     val phoneHistory = phoneLandscape && maxWidth >= 490.dp + 96.dp * (historyFontScale - 1f) &&
         shelfRoom >= 138.dp + 34.dp * (historyFontScale - 1f)
-    val lastRead = visibleHistory.firstOrNull().takeIf {
-        phoneLandscape && shelfScope == UnifiedShelfScope.LOCAL && visibleFavorites.isNotEmpty() &&
-            shelfRoom >= 146.dp + 36.dp * (historyFontScale - 1f)
-    }
-    val resumeLane = if (lastRead == null) null else MangaLayout.landscapeLeadingWidth(
-        maxWidth, leadingMin = 166.dp + 44.dp * (historyFontScale - 1f),
-        mainMin = 294.dp + 58.dp * (historyFontScale - 1f), leadingMax = 300.dp, fraction = .32f,
-    )
+    val recentWorks = remember(visibleHistory) { visibleHistory.take(8) }
+    val preview = recentWorks.firstOrNull { it.historyBookKey() == recentPreviewKey } ?: recentWorks.firstOrNull()
+    val shelfLandscape = (desktop || phoneLandscape) && maxWidth > usableHeight
+    val resumeLane = if (shelfLandscape && shelfScope == UnifiedShelfScope.LOCAL && preview != null &&
+        shelfRoom >= 184.dp + 58.dp * (historyFontScale - 1f)) {
+        MangaLayout.landscapeLeadingWidth(maxWidth,
+            leadingMin = 204.dp + 54.dp * (historyFontScale - 1f),
+            mainMin = 236.dp + 56.dp * (historyFontScale - 1f),
+            leadingMax = 456.dp, fraction = if (compactLandscape) .38f else .34f)
+    } else null
     val splitHistory = visibleHistory.isNotEmpty() && (phoneHistory ||
         desktop && maxWidth >= 720.dp * historyFontScale && maxHeight - headerPadding > 300.dp)
     val warmCovers = active && libraryReady && ordinaryCovers &&
@@ -535,15 +537,17 @@ fun LibraryScreen(
                     }
                 } else {
                     Row(Modifier.fillMaxSize().padding(top = if (resumeLane != null) headerPadding else 0.dp)) {
-                    if (resumeLane != null && lastRead != null) {
-                        Column(Modifier.width(resumeLane).fillMaxHeight()
-                            .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = bottomInset + 6.dp)
-                            .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ReadingWorkLead(lastRead, repository, active && !showHistory, onContinue, onDetails,
-                                prominent = true, compact = true,
-                                onHistory = { if (active && !showHistory) chapterHistoryManga = lastRead.manga })
-                        }
+                    if (resumeLane != null && preview != null) {
+                        LandscapeResumeShelf(
+                            progress = preview, recent = recentWorks, repository = repository,
+                            active = active && !showHistory,
+                            onSelect = { recentPreviewKey = it.historyBookKey() },
+                            onContinue = onContinue, onDetails = onDetails,
+                            onHistory = { chapterHistoryManga = it },
+                            modifier = Modifier.width(resumeLane).fillMaxHeight().padding(
+                                start = if (compactLandscape) 8.dp else 16.dp,
+                                top = 4.dp, bottom = bottomInset + if (compactLandscape) 6.dp else 14.dp),
+                        )
                     }
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
                         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)

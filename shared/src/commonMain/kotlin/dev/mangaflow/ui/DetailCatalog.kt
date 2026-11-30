@@ -261,14 +261,26 @@ internal fun DetailCatalog(
     val volumeCovers = remember(mangaId) { linkedMapOf<String, MutableState<VolumeCoverState>>() }
     val coverPermits = remember(mangaId) { if (desktop) null else Semaphore(2) }
 
+    val groupControl: @Composable (Modifier) -> Unit = { placement ->
+        ChapterGroups(groups = groups, total = chapters.size, selected = group,
+            active = active && (!landscapeTools || !sourcePresent), onSelect = {
+                if (group != it) groupVisit++
+                appliedLocate = locateRevision
+                chosenGroup = it
+            }, modifier = placement, landscapeBackdrop = backdrop.takeIf { landscapeTools })
+    }
+    val inlineDesktopGroups = desktop && landscapeTools && groups.size > 1 && !searching
     val motion = LocalMotionEnabled.current
     val showBusy = rememberDelayedBusy(loading)
     Column(Modifier.fillMaxSize()) {
-        if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 5.dp)) {
+        if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(
+            start = if (landscapeTools) 10.dp else 16.dp, end = if (landscapeTools) 8.dp else 14.dp, bottom = 5.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val roomy = maxWidth >= 390.dp * fontScale
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            val groupWidth = (maxWidth * .24f).coerceIn(44.dp, 116.dp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (landscapeTools) 4.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
+                if (inlineDesktopGroups) groupControl(Modifier.width(groupWidth))
                 val single = searchResults.singleOrNull()?.takeUnless { downloadMode }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     ChapterSearchField(chapterQuery, ::editSearch, desktopFindRequest,
@@ -285,7 +297,7 @@ internal fun DetailCatalog(
                 if (searching) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
                 if (progress != null) {
-                    if (roomy) TextButton(onClick = onLocate, enabled = active && !sourcePresent,
+                    if (roomy && !landscapeTools) TextButton(onClick = onLocate, enabled = active && !sourcePresent,
                         contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
@@ -309,7 +321,8 @@ internal fun DetailCatalog(
             }
         }
         val catalogActionSize = if (landscapeTools) 48.dp else 44.dp
-        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
+        if (groups.size > 1 && !searching && !inlineDesktopGroups ||
+            !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
             Modifier.fillMaxWidth().heightIn(min = catalogActionSize)
                 .padding(horizontal = if (landscapeTools) 8.dp else 16.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -328,14 +341,7 @@ internal fun DetailCatalog(
                     mobileSearch = true
                     mobileFindRequest++
                 }
-                if (groups.size > 1) {
-                    ChapterGroups(groups = groups, total = chapters.size, selected = group,
-                        active = active && (!landscapeTools || !sourcePresent), onSelect = {
-                            if (group != it) groupVisit++
-                            appliedLocate = locateRevision
-                            chosenGroup = it
-                        }, modifier = Modifier.weight(1f), landscapeBackdrop = backdrop.takeIf { landscapeTools })
-                }
+                if (groups.size > 1) groupControl(Modifier.weight(1f))
                 if (!desktop && (groups.size > 1 || chapters.size > 1)) {
                     if (groups.size > 1 || landscapeTools) DetailAction(Icons.Outlined.Search, "查找章节",
                         enabled = active && !sourcePresent, hitSize = catalogActionSize, compactGlyph = landscapeTools,
@@ -466,7 +472,7 @@ internal fun DetailCatalog(
             } else {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val showGroup = (searching || targetGroup == null) && groups.size > 1
-                val tileHeight = ((if (desktop) 60f else 40f) * fontScale + 8f).dp
+                val tileHeight = ((if (desktop && !landscapeTools) 60f else 40f) * fontScale + 8f).dp
                 // Source groups are consecutive. Keep that exact order and give each run
                 // its own grid row so a book cover never stretches a normal chapter row.
                 val runs = remember(visibleChapters) {
@@ -504,14 +510,20 @@ internal fun DetailCatalog(
                     }
                 }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    // Phones retain their compact four-column layout. Desktop uses the
-                    // remaining pane width, including the actual scrollbar gutter.
                     val gridWidth = (maxWidth - (if (desktop) 12.dp else 0.dp)).coerceAtLeast(1.dp)
-                    val chapterColumns = if (desktop)
-                        MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
-                    else MangaLayout.columns(gridWidth, 4, 64.dp * fontScale, 6.dp, 16.dp)
+                    val gridInset = if (landscapeTools) 10.dp else 16.dp
+                    val gridGap = when {
+                        desktop && landscapeTools -> 10.dp
+                        desktop -> 16.dp
+                        landscapeTools -> 4.dp
+                        else -> 6.dp
+                    }
+                    val chapterColumns = if (desktop) MangaLayout.columns(gridWidth, 3,
+                        (if (landscapeTools) 178.dp else 235.dp) * fontScale, gridGap, gridInset)
+                    else MangaLayout.columns(gridWidth, 4, (if (landscapeTools) 60.dp else 64.dp) * fontScale,
+                        gridGap, gridInset)
                     val volumeColumns = if (desktop)
-                        MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, 16.dp, 16.dp)
+                        MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, gridGap, gridInset)
                     else chapterColumns
                     // Separate book/text densities share one scroll state and full-width group breaks.
                     val gridUnits = detailCatalogGridUnits(chapterColumns, volumeColumns)
@@ -519,8 +531,8 @@ internal fun DetailCatalog(
                         columns = GridCells.Fixed(gridUnits),
                         state = grid, userScrollEnabled = paneActive,
                         modifier = Modifier.fillMaxSize().padding(end = if (desktop) 12.dp else 0.dp),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp, bottom = bottomPadding),
-                        horizontalArrangement = Arrangement.spacedBy(if (desktop) 16.dp else 6.dp),
+                        contentPadding = PaddingValues(start = gridInset, end = gridInset, top = 5.dp, bottom = bottomPadding),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                         // Reading and source marks share the compact secondary line.
                         verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {

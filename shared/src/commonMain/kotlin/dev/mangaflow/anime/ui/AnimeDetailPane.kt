@@ -14,8 +14,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.animation.rememberSplineBasedDecay
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
@@ -72,6 +70,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
@@ -193,7 +192,7 @@ internal fun AnimeDetailPane(
     var episodeMenuOwner by remember(subject.id) { mutableStateOf<String?>(null) }
     val sections = rememberSaveableStateHolder()
     val groups = rememberSaveableStateHolder()
-    val iconNavigation = useQuietLandscapeHeader()
+    val quietHeader = useQuietLandscapeHeader()
     fun selectDetailTab(index: Int) {
         if (index == 2) discussionOpenRevision++
         discussionFilter = false
@@ -360,60 +359,51 @@ internal fun AnimeDetailPane(
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val contentInsets = screenFitContentInsets()
         val bottomInset = contentInsets.asPaddingValues().calculateBottomPadding()
+        val direction = LocalLayoutDirection.current
+        val safeStart = contentInsets.asPaddingValues().calculateStartPadding(direction)
+        val safeEnd = contentInsets.asPaddingValues().calculateEndPadding(direction)
+        val usableWidth = (maxWidth - safeStart - safeEnd).coerceAtLeast(0.dp)
+        val viewportHeight = maxHeight
         val safeHeight = (maxHeight - contentTopPadding - bottomInset).coerceAtLeast(0.dp)
         val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, safeHeight)
         val roomHeight = if (compactLandscape) safeHeight else (maxHeight - contentTopPadding).coerceAtLeast(0.dp)
         val compactHero = roomHeight < 450.dp
         val toolbarPixels = with(density) { contentTopPadding.roundToPx() }
         val desktop = platformKind == PlatformKind.DESKTOP
-        val compactWorkMinimum = if (compactLandscape) 168.dp else 182.dp
-        val catalogueMinimum = (if (compactLandscape) 278.dp else 316.dp) + 60.dp * (fontScale - 1f).coerceAtMost(1f)
-        val splitPadding = if (compactLandscape) 14.dp else 24.dp
-        val splitGap = if (compactLandscape) 12.dp else 20.dp
-        val splitGutters = splitPadding * 2 + splitGap
-        val minimumSplitHeight = if (compactLandscape) 122.dp + 22.dp * fontScale.coerceAtMost(2f)
-            else 174.dp + 18.dp * fontScale
-        val wide = if (compactHero) {
-            roomHeight >= minimumSplitHeight && maxWidth >= compactWorkMinimum + catalogueMinimum + splitGutters &&
-                maxWidth >= roomHeight * 1.30f
-        } else maxWidth >= (if (desktop) 780.dp else 840.dp) * fontScale
-        val width = minOf(maxWidth, if (wide) 1400.dp else 1080.dp)
-        val landscapeStage = wide && roomHeight >= 460.dp * fontScale
-        val horizontalEpisodes = wide && (landscapeStage || width >= roomHeight * 1.22f)
-        val compactCatalogue = wide && compactHero
+        val catalogueMinimum = 258.dp + 64.dp * (fontScale - 1f).coerceAtMost(1.5f)
+        val workMinimum = 232.dp + 48.dp * (fontScale - 1f).coerceAtMost(1.5f)
+        // The full work image and the independently scrolling inspector share a single viewport.
+        // A short desktop window uses the same composition as a landscape phone.
+        val splitStage = usableWidth >= workMinimum + catalogueMinimum && usableWidth >= maxHeight * 1.12f &&
+            safeHeight >= 128.dp + 26.dp * fontScale
+        val stackedStage = !splitStage && !compactHero && usableWidth >= (if (desktop) 780.dp else 840.dp) * fontScale
+        val wide = splitStage || stackedStage
+        val compactCatalogue = splitStage && compactHero
         val compactStage = roomHeight < 620.dp * fontScale
         val stageHeight = if (compactStage || (subject.coverUrl.isBlank() && canonicalInfo?.coverUrl.isNullOrBlank())) 0.dp
-        else (roomHeight * .54f + contentTopPadding)
-            .coerceAtMost(480.dp).coerceAtMost(width * .44f)
+        else (roomHeight * .54f + contentTopPadding).coerceAtMost(480.dp).coerceAtMost(maxWidth * .44f)
         val roomForPortraitCover = !wide && !compactHero && roomHeight >= 510.dp * fontScale
-        // Preserve the full tab targets on phones instead of letting the comments actions shrink them.
-        val workWidth = when {
-            horizontalEpisodes && !landscapeStage -> (width * .43f).coerceIn(compactWorkMinimum, 460.dp)
-                .coerceAtMost(width - catalogueMinimum - splitGutters)
-            compactCatalogue && compactLandscape -> (width * .29f).coerceIn(compactWorkMinimum, 238.dp)
-                .coerceAtMost(width - catalogueMinimum - splitGutters)
-            compactCatalogue -> (width * .34f).coerceIn(compactWorkMinimum, if (desktop) 342.dp else 300.dp)
-                .coerceAtMost(width - catalogueMinimum - splitGutters)
-            desktop -> (width * .32f).coerceIn(244.dp * fontScale, 382.dp * fontScale)
-            else -> (width * .36f).coerceIn(280.dp, 420.dp)
-        }
-        val sectionWidth = if (wide && !landscapeStage) width - workWidth - splitGutters else width
+        val sectionWidth = if (splitStage) (usableWidth * (if (usableWidth < 820.dp) .46f else .38f))
+            .coerceIn(catalogueMinimum, (usableWidth - workMinimum).coerceAtLeast(catalogueMinimum))
+            .coerceAtMost(620.dp * fontScale) else minOf(maxWidth, 1400.dp)
+        val iconNavigation = quietHeader || splitStage
+        val narrowInspector = compactLandscape || splitStage && sectionWidth < 398.dp * fontScale
         val commentToolsMinimum = if (iconNavigation) 44.dp * (animeDetailDestinations.size + 3) + 36.dp * fontScale + 24.dp
-            else (if (landscapeStage) 690.dp else 568.dp) * fontScale
+            else 568.dp * fontScale
         val separateCommentTools = sectionWidth < commentToolsMinimum
-        val collapsingHero = !wide || landscapeStage
-        val stageCollapsed by remember(header, landscapeStage) { derivedStateOf {
-            landscapeStage && header.heightOffsetLimit < 0f && header.heightOffset <= header.heightOffsetLimit + 1f
+        val collapsingHero = !splitStage
+        val stageCollapsed by remember(header, stackedStage) { derivedStateOf {
+            stackedStage && header.heightOffsetLimit < 0f && header.heightOffset <= header.heightOffsetLimit + 1f
         } }
-        val horizontal = if (compactLandscape) 12.dp else if (wide) 24.dp else 16.dp
+        val horizontal = if (narrowInspector) 10.dp else if (wide) 20.dp else 16.dp
         val showDock = playControl != null && WindowInsets.ime.getBottom(density) == 0
-        val dockTransfer = remember(subject.id, landscapeStage, showDock) { AnimeDetailDockTransfer() }
+        val dockTransfer = remember(subject.id, stackedStage, showDock) { AnimeDetailDockTransfer() }
         val dockTransferFraction = remember(dockTransfer, toolbarPixels, header) {
             { dockTransfer.toolbarFraction(toolbarPixels, header.heightOffsetLimit < 0f &&
                 header.heightOffset <= header.heightOffsetLimit + 1f) }
         }
         val toolbarOwnsPlay by remember(dockTransferFraction) { derivedStateOf { dockTransferFraction() >= .5f } }
-        var measuredDock by remember(subject.id, width, density, compactHero) { mutableIntStateOf(0) }
+        var measuredDock by remember(subject.id, sectionWidth, density, compactHero) { mutableIntStateOf(0) }
         val hasStandaloneSource = !showDock
         // Lists draw edge-to-edge, but their last row must scroll completely clear of the dock.
         val dockClearance = if (showDock && !wide) maxOf((38f * fontScale + 10f).coerceAtLeast(56f).dp,
@@ -453,7 +443,7 @@ internal fun AnimeDetailPane(
                 val dockActive = active && !statusPresent && !discussionChecksPresent && !discussionFilter && episodeMenuOwner == null
                 val opensSources = control.mode == AnimeDetailPlayMode.SOURCES || control.mode == AnimeDetailPlayMode.UPCOMING
                 AnimeDetailPlayAction(subject.id, control, backdrop = backdrop, active = dockActive,
-                    persistent = wide, compactLandscape = compactLandscape,
+                    persistent = wide, compactLandscape = compactLandscape || splitStage,
                     collapseProgress = { dockCollapse }, modifier = dockModifier,
                     onHeightChanged = { measuredDock = maxOf(measuredDock, it) },
                     onWorkSources = if (opensSources && first == null) null else ({
@@ -548,12 +538,12 @@ internal fun AnimeDetailPane(
         } }
         val follow: @Composable () -> Unit = {
             AnimeDetailFollow(entry, backdrop, !state.libraryReadUnavailable, active && !stageCollapsed, native,
-                iconsOnly = horizontalEpisodes || compactCatalogue, onFollow = { controller.setFollowed(subject, entry?.followed != true) },
+                iconsOnly = wide, onFollow = { controller.setFollowed(subject, entry?.followed != true) },
                 onStatus = { controller.setWatchStatus(subject.id, it) }, onTracking = onTracking,
                 onPresence = { statusPresent = it })
         }
         val hero: @Composable () -> Unit = {
-            if (landscapeStage) {
+            if (stackedStage) {
                 val primary: (@Composable (Modifier) -> Unit)? = if (showDock) ({ slot ->
                     val dockHeight = maxOf(56.dp, with(density) { measuredDock.toDp() })
                     Box(slot.heightIn(min = dockHeight).onGloballyPositioned(dockTransfer::recordHome)) {
@@ -563,13 +553,6 @@ internal fun AnimeDetailPane(
                 AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
                     stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
                     stageCollapsed, primary, follow)
-            } else if (horizontalEpisodes) {
-                val actionHeight = if (showDock) maxOf(48.dp, with(density) { measuredDock.toDp() }) + 8.dp else 0.dp
-                val artworkHeight = (roomHeight + contentTopPadding - actionHeight - 12.dp).coerceAtLeast(96.dp)
-                AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
-                    artworkHeight, compact = true,
-                    active = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
-                    collapsed = false, play = null, follow = follow, artworkPane = true)
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
                 contentTopPadding = contentTopPadding + if (wide && !compactLandscape) 8.dp else 0.dp,
                 compactLandscape = compactLandscape,
@@ -612,7 +595,7 @@ internal fun AnimeDetailPane(
                                 fontSize = 13.sp, fullWidthIndicator = true)
                         }
                     }
-                    if (landscapeStage && showDock && toolbarOwnsPlay)
+                    if (stackedStage && showDock && toolbarOwnsPlay)
                         placePlayDock(Modifier.padding(start = 8.dp).width(230.dp * fontScale))
                     if (!separateCommentTools) commentControls()
                 }
@@ -856,7 +839,7 @@ internal fun AnimeDetailPane(
                                 val sourceRow: @Composable (Modifier) -> Unit = { rowModifier ->
                                     AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                         sourceSearchInProgress, hasSourceIssues, paneActive, rowModifier,
-                                        compact = landscapeStage || compactHero,
+                                        compact = stackedStage || compactHero,
                                         onOpen = { onSources(first) }, onManage = { onSources(null) })
                                 }
                                 if (hasStandaloneSource && !compactCatalogue) sourceRow(Modifier.padding(horizontal = horizontal))
@@ -881,7 +864,7 @@ internal fun AnimeDetailPane(
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
                                         enabled = paneActive, onClick = ::locateSavedEpisode)
-                                    if (compactLandscape && (detail.episodes.size > 1 || episodeSearch)) Box {
+                                    if (narrowInspector && (detail.episodes.size > 1 || episodeSearch)) Box {
                                         MotionIconButton(onClick = { episodeToolsOpen = true }, enabled = paneActive,
                                             modifier = Modifier.size(44.dp), tooltip = "集数选项") {
                                             Icon(Icons.Outlined.MoreHoriz, "集数选项", Modifier.size(17.dp),
@@ -924,13 +907,14 @@ internal fun AnimeDetailPane(
                                     }
                                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                                         val freeWidth = maxWidth - horizontal * 2
+                                        val rangeFits = maxHeight >= 148.dp * fontScale
                                         val namedCatalogue = remember(selectedEpisodes, native) {
                                             val sample = selectedEpisodes.take(24)
                                             native || sample.isNotEmpty() && sample.count { animeEpisodeSubtitle(it) != null } * 2 >= sample.size
                                         }
-                                        val listRows = desktop && wide && namedCatalogue && freeWidth >= 300.dp * fontScale
-                                        val columns = if (horizontalEpisodes) 1
-                                            else if (listRows) ((freeWidth + 8.dp) / (282.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
+                                        val listRows = wide && namedCatalogue && freeWidth >= 204.dp * fontScale
+                                        val columns = if (stackedStage) 1
+                                            else if (listRows) ((freeWidth + 8.dp) / (228.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
                                             else animeEpisodeGridColumns(freeWidth, fontScale, wide)
                                         val rows = remember(episodes, columns) { episodes.chunked(columns) }
                                         val showStatus = episodes.isEmpty()
@@ -938,6 +922,27 @@ internal fun AnimeDetailPane(
                                         val prefix = (if (hasStandaloneSource && compactCatalogue) 1 else 0) +
                                             (if (state.libraryReadUnavailable) 1 else 0) + (if (showStatus) 1 else 0) +
                                             (if (missingResume) 1 else 0)
+                                        var anchorEpisode by rememberSaveable(position, selectedTab, search, episodeReversed) {
+                                            mutableStateOf<String?>(null)
+                                        }
+                                        var anchorColumns by rememberSaveable(position, selectedTab, search, episodeReversed) {
+                                            mutableIntStateOf(columns)
+                                        }
+                                        LaunchedEffect(position, columns, episodes, prefix, paneActive) {
+                                            if (!paneActive || episodes.isEmpty()) return@LaunchedEffect
+                                            val anchor = anchorEpisode
+                                            if (anchorColumns != columns && anchor != null && locateRevision == appliedLocate) {
+                                                val index = episodes.indexOfFirst { it.id == anchor }
+                                                if (index >= 0) position.scrollToItem(prefix + index / columns)
+                                            }
+                                            anchorColumns = columns
+                                            snapshotFlow {
+                                                val first = position.firstVisibleItemIndex
+                                                position.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.key as? String
+                                            }.collect { key ->
+                                                if (key != null) anchorEpisode = key.takeIf { it.startsWith("episodes:") }?.removePrefix("episodes:")
+                                            }
+                                        }
                                         val locateMotion = motion && !LocalTouchExplorationEnabled.current
                                         val landing = remember(position) { Animatable(0f) }
                                         var locatedId by remember(position) { mutableStateOf<String?>(null) }
@@ -963,13 +968,13 @@ internal fun AnimeDetailPane(
                                             }
                                         }
                                         Column(Modifier.fillMaxSize()) {
-                                            if (!horizontalEpisodes && !native && selectedTab == 0 && search.isEmpty() && rows.size > 9) {
+                                            if (!stackedStage && !native && selectedTab == 0 && search.isEmpty() && rows.size > 9 && rangeFits) {
                                                 AnimeEpisodeRanges(rows, position, prefix, paneActive, horizontal)
                                             }
                                             Box(Modifier.weight(1f).fillMaxWidth()) {
                                                 val railWidth = ((if (compactLandscape) 148.dp else 210.dp) * fontScale.coerceAtMost(1.55f))
                                                     .coerceAtMost(freeWidth.coerceAtLeast(48.dp))
-                                                val fixedRailItem = if (horizontalEpisodes) Modifier.width(railWidth) else Modifier
+                                                val fixedRailItem = if (stackedStage) Modifier.width(railWidth) else Modifier
                                                 val episodeContent: LazyListScope.() -> Unit = {
                                                     if (hasStandaloneSource && compactCatalogue)
                                                         item(key = "playback-sources") { sourceRow(fixedRailItem) }
@@ -1017,7 +1022,7 @@ internal fun AnimeDetailPane(
                                                                     libraryAvailable = !state.libraryReadUnavailable,
                                                                     onPlay = { onPlay(episode) }, onSources = { onSources(episode) },
                                                                     onCompleted = { controller.setEpisodeCompleted(episode.id, episode.id !in completed) },
-                                                                    listRow = listRows || horizontalEpisodes, railCard = horizontalEpisodes,
+                                                                    listRow = listRows || stackedStage, railCard = wide,
                                                                     onMenuPresenceChange = { present -> if (present) episodeMenuOwner = episode.id
                                                                         else if (episodeMenuOwner == episode.id) episodeMenuOwner = null },
                                                                     modifier = Modifier.weight(1f).then(if (episode.id == locatedId) Modifier.drawWithContent {
@@ -1033,11 +1038,12 @@ internal fun AnimeDetailPane(
                                                         }
                                                     }
                                                 }
-                                                val catalogueModifier = Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(paneActive)
+                                                val catalogueModifier = Modifier.fillMaxSize().focusGroup().semantics { paneTitle = "选集" }
+                                                    .mangaHazeSource(backdrop).motionInputGate(paneActive)
                                                 val cataloguePadding = PaddingValues(start = horizontal, end = horizontal, top = 4.dp,
-                                                    bottom = if (horizontalEpisodes) bottomInset + 4.dp else listEnd)
-                                                if (horizontalEpisodes) {
-                                                    LazyRow(catalogueModifier.focusGroup().semantics { paneTitle = "选集" },
+                                                    bottom = if (stackedStage) bottomInset + 4.dp else listEnd)
+                                                if (stackedStage) {
+                                                    LazyRow(catalogueModifier,
                                                         state = position, userScrollEnabled = paneActive, contentPadding = cataloguePadding,
                                                         verticalAlignment = if (compactLandscape) Alignment.CenterVertically else Alignment.Top,
                                                         horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 7.dp else 12.dp),
@@ -1059,43 +1065,22 @@ internal fun AnimeDetailPane(
                 }
             }
         }
-        if (wide && !landscapeStage) Row(Modifier.width(width).fillMaxHeight()
-            .padding(start = splitPadding, end = splitPadding, bottom = if (compactLandscape) 4.dp else 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(splitGap)) {
-            val workEndPadding = if (compactLandscape) 4.dp else 12.dp
-            Column(Modifier.width(workWidth).fillMaxHeight()) {
-                val summaryPosition = rememberScrollState()
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    Column(Modifier.fillMaxSize().verticalScroll(summaryPosition)
-                        .padding(end = workEndPadding, bottom = if (showDock) 8.dp else listEnd)) {
-                        hero()
-                        val summary = subject.description.ifBlank { canonicalInfo?.description.orEmpty() }
-                        if (desktop && !horizontalEpisodes && detailTab != 1 && summary.isNotBlank()) {
-                            var clipped by remember(summary) { mutableStateOf(false) }
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = if (compactHero) 3 else 5, overflow = TextOverflow.Ellipsis,
-                                    onTextLayout = { clipped = it.hasVisualOverflow })
-                                if (clipped) MotionTextButton(onClick = { selectDetailTab(1) }, enabled = active,
-                                    contentPadding = PaddingValues(0.dp)) { Text("完整简介") }
-                            }
-                        }
-                    }
-                    DesktopVerticalScrollbar(summaryPosition, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-                }
-                if (showDock)
-                    placePlayDock(Modifier.fillMaxWidth().padding(top = if (compactLandscape) 2.dp else 6.dp,
-                        end = workEndPadding, bottom = bottomInset + 4.dp))
+        if (splitStage) Row(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
+                    viewportHeight, compact = compactHero, active = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
+                    collapsed = false, play = if (showDock) placePlayDock else null, follow = follow,
+                    artworkPane = true, bottomInset = bottomInset, safeStart = safeStart)
             }
-            Column(Modifier.weight(1f).fillMaxHeight().padding(top = contentTopPadding + if (compactLandscape) 2.dp else 8.dp)) {
-                sectionPane(Modifier.fillMaxSize())
-            }
-        } else Box(Modifier.widthIn(max = if (landscapeStage) 1400.dp else 1080.dp).fillMaxSize()
-            .then(if (landscapeStage) Modifier.onGloballyPositioned(dockTransfer::recordPage) else Modifier)) {
+            sectionPane(Modifier.width(sectionWidth + safeEnd).fillMaxHeight()
+                .background(colors.surface).padding(top = contentTopPadding, end = safeEnd))
+        } else Box(Modifier.windowInsetsPadding(contentInsets.only(WindowInsetsSides.Horizontal))
+            .widthIn(max = if (stackedStage) 1400.dp else 1080.dp).fillMaxSize()
+            .then(if (stackedStage) Modifier.onGloballyPositioned(dockTransfer::recordPage) else Modifier)) {
             // Like the manga detail, drags outside a tile share the current catalogue's scroll owner.
             val stageDrag = rememberScrollableState { 0f }
-            val catalogueDrag = Modifier.scrollable(if (horizontalEpisodes) stageDrag else activeCatalogScroll,
-                Orientation.Vertical, reverseDirection = !horizontalEpisodes,
+            val catalogueDrag = Modifier.scrollable(if (stackedStage) stageDrag else activeCatalogScroll,
+                Orientation.Vertical, reverseDirection = !stackedStage,
                 enabled = active && detailTab == 0 && !statusPresent && !discussionChecksPresent &&
                     !discussionFilter && episodeMenuOwner == null)
             Column(Modifier.fillMaxSize().then(if (detailTab == 0) Modifier.nestedScroll(scrolling) else Modifier)) {
@@ -1120,7 +1105,7 @@ internal fun AnimeDetailPane(
                     }) { hero() }
                 sectionPane(Modifier.weight(1f).fillMaxWidth().then(catalogueDrag))
             }
-            if (showDock && !landscapeStage) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            if (showDock && !stackedStage) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .windowInsetsPadding(contentInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
                 .padding(horizontal = 16.dp, vertical = 8.dp), contentAlignment = Alignment.BottomCenter) {
                 placePlayDock(Modifier.fillMaxWidth())

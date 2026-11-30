@@ -996,8 +996,7 @@ private fun AnimeWorkspaceContent(
                                 }
                             }
                         } else if (shownState != null && shownDetail != null) {
-                            Box(Modifier.fillMaxSize()
-                                .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
+                            Box(Modifier.fillMaxSize()) {
                                 detailState.SaveableStateProvider(shown.key) {
                                     AnimeDetailPane(shownDetail, shownState, controller, backdrop,
                                         remember(shownDetail.subject.id) {

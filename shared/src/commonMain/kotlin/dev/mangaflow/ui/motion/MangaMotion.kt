@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import dev.mangaflow.ui.MangaWindowSize
 import dev.mangaflow.ui.MangaLayout
@@ -31,6 +32,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -71,6 +73,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -111,6 +114,8 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.dismiss
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -525,6 +530,7 @@ internal fun MotionDialog(
     properties: DialogProperties = DialogProperties(),
     maximumWidth: Dp = MangaLayout.PanelWidth,
     onClosed: (() -> Unit)? = null,
+    workspaceSheet: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -544,21 +550,91 @@ internal fun MotionDialog(
             SideEffect { if (!visible) focus.clearFocus(force = true) }
             // Read the dialog's own constraints: split-screen and the IME can be smaller
             // than the activity window. Existing panels retain their own scroll state.
-            BoxWithConstraints(Modifier.safeDrawingPadding().imePadding()) {
-            val panelWindow = MangaWindowSize(if (desktop) minOf(maxWidth, maximumWidth) else maxWidth,
-                maxHeight, LocalDensity.current.fontScale.coerceAtLeast(1f))
-            CompositionLocalProvider(LocalMangaWindow provides panelWindow) {
-            Box(Modifier.widthIn(max = maximumWidth).heightIn(max = maxHeight)
-                .motionInputGate(visible).graphicsLayer {
-                val progress = reveal.value.coerceIn(0f, 1f)
-                val rest = 1f - progress
-                alpha = surfaceRevealAlpha(progress)
-                transformOrigin = TransformOrigin(.5f, if (desktop) .5f else .78f)
-                translationY = minOf(size.height * .11f, if (desktop) 4.dp.toPx() else 24.dp.toPx()) * rest
-                scaleX = 1f - (if (desktop) .028f else .014f) * rest
-                scaleY = scaleX
-            }) { content() }
+            val host = if (workspaceSheet) Modifier.fillMaxSize() else Modifier
+            BoxWithConstraints(host.safeDrawingPadding().imePadding()) {
+                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                val minimumWidth = minOf(344.dp * scale, maximumWidth)
+                val endPanel = workspaceSheet && maxWidth > maxHeight * 1.1f &&
+                    maxWidth >= minimumWidth + 144.dp
+                val panelWidth = if (endPanel) {
+                    val fraction = when {
+                        maximumWidth >= 840.dp -> .76f
+                        maximumWidth >= 704.dp -> .64f
+                        else -> .54f
+                    }
+                    (maxWidth * fraction).coerceIn(minimumWidth, minOf(maxWidth, maximumWidth))
+                } else if (desktop || workspaceSheet) minOf(maxWidth, maximumWidth) else maxWidth
+                val panelWindow = MangaWindowSize(panelWidth, maxHeight, scale)
+                val close by rememberUpdatedState(onDismissRequest)
+                var drag by remember(endPanel) { mutableFloatStateOf(0f) }
+                val endSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
+                if (workspaceSheet) {
+                    // The sheet window spans the canvas. Only hits outside the panel dismiss it.
+                    Box(Modifier.matchParentSize().pointerInput(visible) {
+                        if (visible) detectTapGestures { close() }
+                    })
+                }
+                val bounds = if (workspaceSheet) Modifier.align(if (endPanel) Alignment.CenterEnd else Alignment.Center)
+                    .width(panelWidth).pointerInput(Unit) { /* Shield the panel surface from the outside tap target. */ }
+                    .semantics { if (visible) dismiss { close(); true } }
+                else Modifier.widthIn(max = maximumWidth)
+                val edgeGesture = if (endPanel && !desktop && visible) Modifier.sheetEdgeDismiss(endSign,
+                    onDrag = { drag = it }, onClose = { close() }) else Modifier
+                CompositionLocalProvider(LocalMangaWindow provides panelWindow) {
+                    Box(bounds.heightIn(max = maxHeight).then(edgeGesture).motionInputGate(visible).graphicsLayer {
+                        val progress = reveal.value.coerceIn(0f, 1f)
+                        val rest = 1f - progress
+                        alpha = surfaceRevealAlpha(progress)
+                        transformOrigin = TransformOrigin(.5f, if (desktop || endPanel) .5f else .78f)
+                        translationX = if (endPanel) endSign * (drag + minOf(size.width * .22f, 86.dp.toPx()) * rest) else 0f
+                        translationY = if (endPanel) 0f else
+                            minOf(size.height * .11f, if (desktop) 4.dp.toPx() else 24.dp.toPx()) * rest
+                        scaleX = if (endPanel) 1f else 1f - (if (desktop) .028f else .014f) * rest
+                        scaleY = scaleX
+                    }) { content() }
+                }
             }
+        }
+    }
+}
+
+/** A swipe from the sheet's inner edge dismisses it. Lists, sliders and pagers get first refusal. */
+@Composable
+private fun Modifier.sheetEdgeDismiss(endSign: Float, onDrag: (Float) -> Unit, onClose: () -> Unit): Modifier {
+    val move by rememberUpdatedState(onDrag)
+    val close by rememberUpdatedState(onClose)
+    return pointerInput(endSign) {
+        val edge = 28.dp.toPx()
+        val threshold = 64.dp.toPx()
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val start = if (endSign > 0f) down.position.x else size.width - down.position.x
+            if (down.type != PointerType.Touch || start !in 0f..edge) return@awaitEachGesture
+            var claimed = false
+            var dismissed = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val pointer = event.changes.singleOrNull()?.takeIf { it.id == down.id && !it.isConsumed } ?: break
+                    val distance = pointer.position - down.position
+                    val forward = distance.x * endSign
+                    if (!claimed) {
+                        val vertical = kotlin.math.abs(distance.y)
+                        if (vertical > viewConfiguration.touchSlop && vertical >= forward) break
+                        claimed = forward > viewConfiguration.touchSlop && forward > vertical
+                    }
+                    if (claimed) {
+                        if (!pointer.pressed && pointer.previousPressed && forward >= threshold) {
+                            dismissed = true
+                            close()
+                        }
+                        move(forward.coerceAtLeast(0f))
+                        pointer.consume()
+                    }
+                    if (!pointer.pressed) break
+                }
+            } finally {
+                if (!dismissed) move(0f)
             }
         }
     }
@@ -588,8 +664,16 @@ internal fun MotionBottomSheet(
     desktopWidth: Dp = MangaLayout.PanelWidth,
     content: @Composable ColumnScope.(dismiss: () -> Unit) -> Unit,
 ) {
-    if (platformKind == PlatformKind.DESKTOP) {
-        DesktopSheet(onDismissRequest, modifier, containerColor, contentColor, backdrop, desktopCloseButton, desktopWidth, content)
+    val window = LocalMangaWindow.current
+    val desktop = platformKind == PlatformKind.DESKTOP
+    // Retain the same dialog and its active form if the IME opens or the window resizes.
+    val workspaceSheet = remember {
+        desktop || platformKind == PlatformKind.ANDROID &&
+            window.width > window.height * 1.1f && window.width >= 480.dp
+    }
+    if (workspaceSheet) {
+        WorkspaceSheet(onDismissRequest, modifier, containerColor, contentColor, backdrop,
+            desktop && desktopCloseButton, desktopWidth, content)
         return
     }
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -607,7 +691,6 @@ internal fun MotionBottomSheet(
             }
         }
     }
-    val window = LocalMangaWindow.current
     val sheetInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)
     ModalBottomSheet(onDismissRequest = { onDismiss() }, sheetState = sheet,
         // The sheet's anchor must see the whole dialog; cap only its inner content.
@@ -648,9 +731,9 @@ private fun MotionSheetHandle(color: Color) {
 }
 
 
-/** The same retained PANEL content, presented as a window-sized desktop dialog. */
+/** One measured surface owns the current tool while the selected work stays visible alongside it. */
 @Composable
-private fun DesktopSheet(
+private fun WorkspaceSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier,
     containerColor: Color,
@@ -669,6 +752,7 @@ private fun DesktopSheet(
         onClosed = { if (!visible) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
         maximumWidth = contentWidth + 24.dp,
+        workspaceSheet = true,
     ) {
         val panelWindow = LocalMangaWindow.current
         val foreground: @Composable () -> Unit = {

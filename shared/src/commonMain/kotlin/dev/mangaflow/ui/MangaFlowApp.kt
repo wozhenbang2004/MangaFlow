@@ -79,6 +79,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
@@ -109,7 +110,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
@@ -124,20 +124,21 @@ import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Menu
-import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.data.Manga
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
@@ -286,12 +287,15 @@ private fun kayoHomeRecords(
         }
         mediaReady = true
     }
-    if (!mediaReady || !mangaReady) return KayoHomeSnapshot(emptyList(), loading = true)
+    // A slow collection load must not hold back a usable checkpoint from another section.
+    val readyHistory = if (mangaReady) mangaHistory else emptyList()
+    val loadingHistory = !mediaReady || !mangaReady
     val gameItems = games.items
     val gameHistoryUnavailable = games.unreadable
-    return remember(mangaHistory, adultSources, animeState, novelState, gameItems, gameHistoryUnavailable, recommendations, adultRecommendations) {
+    return remember(readyHistory, loadingHistory, adultSources, animeState, novelState, gameItems,
+        gameHistoryUnavailable, recommendations, adultRecommendations) {
         val records = buildList {
-            mangaHistory.forEach { point ->
+            readyHistory.forEach { point ->
                 val work = point.manga
                 if (work.id.isBlank() || point.chapterId.isBlank() || point.pageIndex < 0 || point.updatedAt <= 0L)
                     return@forEach
@@ -376,7 +380,7 @@ private fun kayoHomeRecords(
             if (novelState.readUnavailable) add(KayoHomeModule.NOVEL)
             if (gameHistoryUnavailable) add(KayoHomeModule.GALGAME)
         }
-        KayoHomeSnapshot(selected, records, picks, loading = selected.isEmpty() && recommendations.loading,
+        KayoHomeSnapshot(selected, records, picks, loading = loadingHistory || selected.isEmpty() && recommendations.loading,
             unavailable = unreadable)
     }
 }
@@ -476,9 +480,10 @@ private data class SidebarDestination(
     val section: Section,
     val anime: AnimeWorkspaceDestination? = null,
     val experience: Boolean = false,
+    val module: KayoHomeModule? = null,
 ) {
-    val icon: ImageVector get() = if (experience) Icons.Outlined.Tune else anime?.icon ?: section.icon
-    fun title(profile: ContentProfile): String = if (experience) "体验策略" else anime?.label
+    val icon: ImageVector get() = module?.icon ?: if (experience) Icons.Outlined.Tune else anime?.icon ?: section.icon
+    fun title(profile: ContentProfile): String = module?.title ?: if (experience) "体验策略" else anime?.label
         ?: if (profile == ContentProfile.ANIME && section == Section.SETTINGS) "应用设置"
         else section.navigationTitle(profile == ContentProfile.RESTRICTED)
 }
@@ -555,14 +560,13 @@ private fun DrawerDestinationLink(
 
 @Composable
 private fun LandscapeToolsPanel(
-    destinations: List<SidebarDestination>, profile: ContentProfile, selection: SidebarDestination,
-    backdrop: HazeState, scroll: ScrollState, enabled: Boolean, onClose: () -> Unit,
+    tools: List<SidebarDestination>, modules: List<SidebarDestination>, profile: ContentProfile,
+    selection: SidebarDestination, currentModule: SidebarDestination?, backdrop: HazeState,
+    scroll: ScrollState, enabled: Boolean, onClose: () -> Unit,
     onSelect: (SidebarDestination) -> Unit, onPanelPlaced: (LayoutCoordinates) -> Unit,
     onActionPlaced: (SidebarDestination, Rect) -> Unit,
 ) {
-    var focused by remember(destinations) { mutableStateOf<SidebarDestination?>(null) }
-    val initial = remember(destinations) { selection.takeIf { it in destinations } ?: destinations.firstOrNull() }
-    val current = focused ?: selection.takeIf { it in destinations } ?: initial
+    val initial = selection.takeIf { it in tools } ?: currentModule ?: tools.firstOrNull()
     val initialFocus = remember(initial) { FocusRequester() }
     val inputMode = LocalInputModeManager.current.inputMode
     LaunchedEffect(initialFocus, enabled, inputMode) {
@@ -571,54 +575,69 @@ private fun LandscapeToolsPanel(
             runCatching { initialFocus.requestFocus() }
         }
     }
-    val safe = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
+    fun target(destination: SidebarDestination) = Modifier
+        .then(if (destination == initial) Modifier.focusRequester(initialFocus) else Modifier)
+        .onGloballyPositioned { onActionPlaced(destination, it.boundsInRoot()) }
+
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.BottomStart) {
-        val slots = ((maxWidth - 16.dp + 2.dp) / 50.dp).toInt().coerceIn(1, 5)
-            .coerceAtMost(destinations.size.coerceAtLeast(1))
-        val panelWidth = (48.dp * slots + 2.dp * (slots - 1) + 16.dp).coerceAtMost(maxWidth)
-        val rows = remember(destinations, slots) { destinations.chunked(slots) }
-        LiquidGlassSurface(backdrop, Modifier.width(panelWidth).heightIn(max = maxHeight)
-            .onGloballyPositioned(onPanelPlaced), cornerRadius = 20.dp, role = GlassSurfaceRole.DRAWER,
-            elevation = 0.dp) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
-                .semantics { paneTitle = "工具" }) {
-                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
-                    rows.forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            row.forEach { destination ->
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val title = if (modules.isEmpty()) "工具" else "分区与工具"
+    val safe = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.TopStart) {
+        val gap = 4.dp
+        val innerWidth = (maxWidth - 20.dp).coerceAtLeast(1.dp)
+        val toolColumns = if (innerWidth >= 216.dp * fontScale) 2 else 1
+        val moduleWidth = if (modules.isEmpty()) 0.dp else maxOf(
+            48.dp * fontScale.coerceAtMost(1.6f), (innerWidth - gap * modules.lastIndex) / modules.size)
+        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = maxHeight)
+            .onGloballyPositioned(onPanelPlaced).semantics { paneTitle = title },
+            cornerRadius = 22.dp, role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                    MotionIconButton(onClick = onClose, enabled = enabled, modifier = Modifier.size(44.dp), tooltip = "关闭") {
+                        Icon(Icons.Outlined.Close, "关闭", Modifier.size(17.dp))
+                    }
+                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(bottom = 4.dp)) {
+                    if (modules.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            modules.forEach { destination ->
                                 key(destination) {
-                                    val isCurrent = destination == selection
-                                    val isFocused = destination == focused
-                                    val label = destination.title(profile)
-                                    MotionIconButton(onClick = { onSelect(destination) }, enabled = enabled,
-                                        modifier = Modifier.size(48.dp)
-                                            .then(if (destination == initial) Modifier.focusRequester(initialFocus) else Modifier)
-                                            .onGloballyPositioned {
-                                            onActionPlaced(destination, it.boundsInRoot())
-                                        }.onFocusChanged {
-                                            if (it.isFocused) focused = destination
-                                            else if (focused == destination) focused = null
-                                        }.semantics { selected = isCurrent }, tooltip = label) {
-                                        val fill = if (isCurrent || isFocused) colors.onSurface.copy(alpha = .12f)
-                                            else Color.Transparent
-                                        Box(Modifier.size(32.dp).background(fill, RoundedCornerShape(10.dp)),
-                                            contentAlignment = Alignment.Center) {
-                                            Icon(destination.icon, label, Modifier.size(19.dp),
-                                                tint = if (isCurrent || isFocused) colors.onSurface else colors.onSurfaceVariant)
-                                        }
+                                    val current = destination == currentModule
+                                    val interaction = remember { MutableInteractionSource() }
+                                    val outline = RoundedCornerShape(13.dp)
+                                    Column(Modifier.width(moduleWidth).heightIn(min = 54.dp)
+                                        .then(target(destination))
+                                        .background(if (current) colors.primaryContainer else Color.Transparent, outline)
+                                        .selectable(current, enabled = enabled, role = Role.Tab, indication = null,
+                                            interactionSource = interaction, onClick = { onSelect(destination) })
+                                        .motionPress(interaction, enabled = enabled)
+                                        .padding(vertical = 5.dp, horizontal = 2.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
+                                        val ink = if (current) colors.onPrimaryContainer else colors.onSurfaceVariant
+                                        Icon(destination.icon, null, Modifier.size(18.dp), tint = ink)
+                                        Text(destination.title(profile), style = MaterialTheme.typography.labelSmall, color = ink,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
                         }
+                        HorizontalDivider(Modifier.padding(horizontal = 5.dp, vertical = 6.dp),
+                            color = colors.outlineVariant.copy(alpha = .5f))
                     }
-                }
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(current?.title(profile).orEmpty(), Modifier.weight(1f).clearAndSetSemantics { },
-                        style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    MotionIconButton(onClick = onClose, enabled = enabled, modifier = Modifier.size(44.dp),
-                        tooltip = "关闭工具") { Icon(Icons.Outlined.Close, "关闭工具", Modifier.size(16.dp)) }
+                    tools.chunked(toolColumns).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            row.forEach { destination -> key(destination) {
+                                DrawerDestinationLink(destination, profile, destination == selection, enabled,
+                                    Modifier.weight(1f).then(target(destination)), dense = true, onSelect = onSelect)
+                            } }
+                            if (row.size < toolColumns) Spacer(Modifier.weight(1f))
+                        }
+                    }
                 }
             }
         }
@@ -1287,6 +1306,7 @@ private fun MangaFlowContent(
     val canDock by remember(window) { derivedStateOf { window.value.canDockDesktopNavigation() } }
     val canExpand by remember(window) { derivedStateOf { window.value.canExpandDesktopNavigation() } }
     val useKayoNavigation = kayoHomeAvailable
+    val landscapeLauncher = useKayoNavigation && landscapeWindow
     val compactLandscape = if (platformKind == PlatformKind.ANDROID) {
         val direction = LocalLayoutDirection.current
         val insetDensity = LocalDensity.current
@@ -1355,6 +1375,18 @@ private fun MangaFlowContent(
                     listOf(SidebarDestination(it, experience = true), SidebarDestination(it)) else listOf(SidebarDestination(it)) }
         }
     }
+    // Section tools keep their native profile and source. The five launch destinations own no work data.
+    val moduleShortcuts = remember(landscapeLauncher, section == Section.HOME) {
+        if (landscapeLauncher && section != Section.HOME)
+            KayoHomeModuleOrder.map { SidebarDestination(it.section, module = it) }
+        else emptyList()
+    }
+    val landscapeDestinations = remember(profileSections, moduleShortcuts) {
+        if (moduleShortcuts.isEmpty()) profileSections else profileSections.filterNot {
+            it.section == Section.DISCOVER || it.anime == AnimeWorkspaceDestination.HOME
+        }
+    }
+    val currentModule = moduleShortcuts.firstOrNull { it.section == section && it.module?.profile == contentProfile }
     val highlightedSection = when {
         animeMode && section == Section.ANIME -> SidebarDestination(Section.ANIME, animeDestination)
         !useKayoNavigation && !restrictedMode && section == Section.ACCOUNT -> SidebarDestination(Section.LIBRARY)
@@ -1644,12 +1676,12 @@ private fun MangaFlowContent(
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
-    val drawerWidth by remember(window, compactLandscape, landscapeTools, useKayoNavigation) { derivedStateOf {
+    val drawerWidth by remember(window, compactLandscape, landscapeLauncher) { derivedStateOf {
         val size = window.value
         val maxWidth = (size.width - 24.dp).coerceAtLeast(1.dp)
-        if (landscapeTools && useKayoNavigation) {
-            val toolWidth = 268.dp + 64.dp * (size.fontScale - 1f)
-            toolWidth.coerceAtMost(minOf(maxWidth, size.width * .55f, 340.dp))
+        if (landscapeLauncher) {
+            val toolWidth = 336.dp + 68.dp * (size.fontScale - 1f)
+            toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 436.dp))
         } else if (compactLandscape) {
             val toolWidth = 348.dp + 48.dp * (size.fontScale - 1f)
             toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 416.dp))
@@ -1677,14 +1709,24 @@ private fun MangaFlowContent(
     }
     val drawerCanSelect = frame is Frame.Root && drawerExposed
     val drawerTargets = remember { mutableMapOf<SidebarDestination, Rect>() }
-    DisposableEffect(drawerVisible, profileSections) {
+    DisposableEffect(drawerVisible, profileSections, moduleShortcuts) {
         onDispose { drawerTargets.clear() }
     }
     val canSelectDrawer: () -> Boolean = {
         frame is Frame.Root && drawer.currentOffset.let { it.isFinite() && it > -drawerWidthPx + .5f }
     }
     val selectDrawer: (SidebarDestination) -> Unit = selectDrawer@{ destination ->
-        if (destination in profileSections && canSelectDrawer()) {
+        if (!canSelectDrawer()) return@selectDrawer
+        val module = destination.module
+        if (module != null && destination in moduleShortcuts) {
+            desktopTrail?.cancelReplay()
+            if (animeMode && module != KayoHomeModule.ANIME) {
+                model.services.anime.closePlayback()
+                model.services.anime.closeDetail()
+            }
+            feedback.perform(FeelEvent.Selection)
+            openHomeModule(module)
+        } else if (destination in profileSections) {
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
             else if (useKayoNavigation) {
@@ -1869,13 +1911,12 @@ private fun MangaFlowContent(
         gesturesEnabled = drawerAcceptsSwipes,
         scrimColor = MaterialTheme.colorScheme.scrim.copy(alpha = when {
             LocalPlatformAccessibilityPreferences.current.increaseContrast -> .32f
-            landscapeTools && useKayoNavigation -> if (darkSystem) .13f else .09f
+            landscapeLauncher -> if (darkSystem) .09f else .06f
             darkSystem -> .20f
             else -> .13f
         }),
         drawerContent = {
             val useGlassTools = useKayoNavigation || !desktop
-            val compactTools = useKayoNavigation && landscapeTools
             val closeLabel = if (useKayoNavigation) "关闭工具" else "关闭导航"
             val panelRadius = if (compactLandscape) 20.dp else 26.dp
             val panelInset = if (compactLandscape) 6.dp else 10.dp
@@ -1892,9 +1933,9 @@ private fun MangaFlowContent(
                     Box(Modifier.fillMaxSize().onGloballyPositioned { drawerSheet = it }) {
                         desktopNavigation(remember { mutableFloatStateOf(1f) }, true)
                     }
-                } else if (compactTools && drawerVisible && frame is Frame.Root) {
-                    LandscapeToolsPanel(profileSections, contentProfile, pendingSidebarDestination ?: highlightedSection,
-                        drawerBackdrop, drawerScroll, drawerCanSelect,
+                } else if (landscapeLauncher && drawerVisible && frame is Frame.Root) {
+                    LandscapeToolsPanel(landscapeDestinations, moduleShortcuts, contentProfile,
+                        pendingSidebarDestination ?: highlightedSection, currentModule, drawerBackdrop, drawerScroll, drawerCanSelect,
                         onClose = { drawerAction = DrawerAction(DrawerValue.Closed) }, onSelect = selectDrawer,
                         onPanelPlaced = { drawerSheet = it }, onActionPlaced = { destination, bounds ->
                             drawerTargets[destination] = bounds
@@ -2403,6 +2444,8 @@ private fun MangaFlowContent(
                         }
                         val contentBounds = when {
                             playerOwnsScreen || landscapeTools || current.section == Section.GALGAME || current.section == Section.HOME -> Modifier
+                            desktop && landscapeWindow && (current.section == Section.ANIME || current.section == Section.NOVEL ||
+                                current.section == Section.DISCOVER && !searchVisible) -> Modifier
                             desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
                             desktop || current.section == Section.ANIME ->
                                 Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
@@ -2461,7 +2504,11 @@ private fun MangaFlowContent(
                             val navigation: @Composable () -> Unit = {
                                 if (!desktopNavigationVisible) Box {
                                     val showUpdate = hasUpdate && current.section == Section.DISCOVER
-                                    val label = if (useKayoNavigation) "工具" else "打开导航"
+                                    val label = when {
+                                        moduleShortcuts.isNotEmpty() -> "分区与工具"
+                                        useKayoNavigation -> "工具"
+                                        else -> "打开导航"
+                                    }
                                     val description = if (showUpdate) "$label，有新版本" else label
                                     val target = if (current.section == Section.HOME) {
                                         kayoHomeFocusTarget(KayoHomeToolsFocus,
@@ -2469,7 +2516,7 @@ private fun MangaFlowContent(
                                     } else Modifier
                                     MotionIconButton(modifier = Modifier.size(44.dp).then(target), tooltip = description,
                                         onClick = openNavigation) {
-                                        Icon(if (useKayoNavigation) Icons.Outlined.MoreHoriz else Icons.Outlined.Menu,
+                                        Icon(if (useKayoNavigation) Icons.Outlined.Apps else Icons.Outlined.Menu,
                                             description, Modifier.size(if (landscapeTools) 17.dp else 22.dp),
                                             tint = if (artworkChrome) DiscoverySceneInk else androidx.compose.material3.LocalContentColor.current)
                                     }

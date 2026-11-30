@@ -63,6 +63,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -751,6 +752,14 @@ private fun NovelPersonalPane(
     val filterLabels = listOf("全部", "未完成", "已下载")
     val pendingDownloads = downloads.takeUnless { downloadFilter == 2 }.orEmpty()
     val savedDownloads = library.downloads.takeUnless { downloadFilter == 1 }.orEmpty()
+    val shelfKeys = remember(library.saved) { library.saved.mapTo(mutableSetOf()) { it.key } }
+    val latestReading = remember(tab, library.progress, shelfKeys, resumableBooks) {
+        library.progress.firstOrNull {
+            it.book.key in resumableBooks && (tab == NovelTab.HISTORY || tab == NovelTab.SHELF && it.book.key in shelfKeys)
+        }
+    }
+    val featuredBookmark = library.bookmarks.firstOrNull().takeIf { tab == NovelTab.HISTORY && latestReading == null }
+    val featuredBook = latestReading?.book ?: featuredBookmark?.book ?: library.saved.firstOrNull().takeIf { tab == NovelTab.SHELF }
     BoxWithConstraints(Modifier.fillMaxSize()
         .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
         val width = maxWidth
@@ -760,7 +769,14 @@ private fun NovelPersonalPane(
         val compact = isCompactNovelLandscape(width, height)
         val usesSideFilter = landscape && tab == NovelTab.DOWNLOADS
         val filterWidth = maxOf(100.dp, 84.dp * scale.coerceAtMost(1.5f))
-        val laneWidth = width - (if (usesSideFilter) filterWidth + 20.dp else 0.dp)
+        val showFeaturedBook = featuredBook != null && landscape && !library.readUnavailable && !importing &&
+            width >= 552.dp + 100.dp * (scale - 1f)
+        val featureWidth = (width * .54f).coerceAtMost(width - 245.dp * scale.coerceAtMost(1.6f))
+        val laneWidth = when {
+            usesSideFilter -> width - filterWidth - 20.dp
+            showFeaturedBook -> width - featureWidth
+            else -> width
+        }
         val columns = if (landscape) MangaLayout.columns(laneWidth, 3,
             if (tab == NovelTab.DOWNLOADS) 274.dp * scale else 242.dp * scale, 12.dp, 12.dp) else 1
         val actions: (@Composable () -> Unit)? = if (tab == NovelTab.SHELF) ({
@@ -908,6 +924,27 @@ private fun NovelPersonalPane(
                         style = MaterialTheme.typography.bodySmall) }
                 }
                 catalogue(Modifier.weight(1f))
+            } else if (showFeaturedBook && featuredBook != null) {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    NovelLandscapeSceneTheme(true) {
+                        val label = when {
+                            latestReading != null -> "继续阅读"
+                            featuredBookmark != null -> "打开书签"
+                            else -> "查看详情"
+                        }
+                        val note = latestReading?.let { it.chapter.title + " · 第 " + (it.blockIndex + 1L) + " 段" }
+                            ?: featuredBookmark?.let { it.chapter.title + " · 第 " + (it.blockIndex + 1L) + " 段" }
+                        NovelWorkPreview(featuredBook, sourceLabel(featuredBook.sourceId), compact,
+                            Modifier.width(featureWidth).fillMaxHeight(), actionLabel = label, progressLabel = note) {
+                            when {
+                                latestReading != null -> onResume(latestReading)
+                                featuredBookmark != null -> onOpenBookmark(featuredBookmark)
+                                else -> onOpenBook(featuredBook)
+                            }
+                        }
+                    }
+                    catalogue(Modifier.weight(1f).semantics { paneTitle = tab.label })
+                }
             } else {
                 if (tab == NovelTab.DOWNLOADS) {
                     BrowseTabs(downloadFilter, filterLabels, backdrop,

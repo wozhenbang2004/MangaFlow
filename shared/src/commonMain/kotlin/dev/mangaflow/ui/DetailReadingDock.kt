@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -385,10 +386,14 @@ internal fun DetailActionDock(
                     if (scenePrimary && canActivate) {
                         val focused by interaction.collectIsFocusedAsState()
                         val shape = RoundedCornerShape(cornerRadius)
+                        // A paper-backed cover and a dark panorama need opposite
+                        // reading buttons. Keep the same progress marks and actions.
+                        val buttonColors = if (colors.background.luminance() > .5f) MangaDarkColorScheme
+                            else LandscapeReadColors
                         val focusRing = if (enabled && motionFocusVisible(focused))
-                            Modifier.border(2.dp, LandscapeReadColors.primary, shape) else Modifier
-                        MaterialTheme(colorScheme = LandscapeReadColors) {
-                            Box(surfaceModifier.background(LandscapeReadColors.surface, shape).then(focusRing)) {
+                            Modifier.border(2.dp, buttonColors.onSurface, shape) else Modifier
+                        MaterialTheme(colorScheme = buttonColors) {
+                            Box(surfaceModifier.background(buttonColors.surface, shape).then(focusRing)) {
                                 actionContent()
                             }
                         }
