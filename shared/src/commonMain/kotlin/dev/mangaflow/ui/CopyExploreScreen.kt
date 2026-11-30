@@ -28,7 +28,9 @@ import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.BookmarkRemove
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Search
@@ -49,6 +51,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -86,6 +89,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBackHandler
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -146,6 +150,9 @@ internal fun CopyExploreScreen(
         val touchLandscape = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight * 1.08f
         val compact = touchLandscape && isCompactLandscapeViewport(maxWidth, maxHeight)
         val colors = MaterialTheme.colorScheme
+        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+        val sections = listOf("分类", "专题")
+        val sectionIndex = if (state.section == CopyExploreSection.CATALOG) 0 else 1
         val filterLane = when {
             wide -> 214.dp * fontScale
             touchLandscape && maxHeight >= 190.dp + 26.dp * (fontScale - 1f) ->
@@ -168,21 +175,33 @@ internal fun CopyExploreScreen(
                 }
                 BodySourceMark("copy", "拷贝", Modifier.size(if (compact) 15.dp else 18.dp))
                 Spacer(Modifier.width(if (compact) 7.dp else 10.dp))
-                if (state.topic == null) MotionTabs(
-                    selected = if (state.section == CopyExploreSection.CATALOG) 0 else 1,
-                    labels = listOf("分类", "专题"),
-                    onSelect = {
-                        if (active) {
-                            releaseInput()
-                            controller.selectSection(if (it == 0) CopyExploreSection.CATALOG else CopyExploreSection.TOPICS)
-                        }
-                    },
-                    modifier = Modifier.width(if (compact) 120.dp * fontScale.coerceAtMost(1.45f) else 156.dp),
-                    controlHeight = if (compact) 44.dp else 40.dp, fontSize = 13.sp,
-                    treatment = if (compact) MotionTabTreatment.Underline else MotionTabTreatment.Capsule,
-                    indicator = colors.onSurface.copy(alpha = if (compact) .58f else .10f),
-                    fullWidthIndicator = !compact,
-                ) else Text("专题", style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall)
+                if (state.topic == null) {
+                    MotionTabs(
+                        selected = sectionIndex, labels = sections,
+                        onSelect = {
+                            if (active) {
+                                releaseInput()
+                                controller.selectSection(if (it == 0) CopyExploreSection.CATALOG else CopyExploreSection.TOPICS)
+                            }
+                        },
+                        modifier = Modifier.width(if (touchLandscape) 88.dp else 156.dp),
+                        controlHeight = if (touchLandscape) 44.dp else 40.dp,
+                        fontSize = if (touchLandscape) 10.sp else 13.sp,
+                        muted = if (touchLandscape && highContrast) colors.onSurface else colors.onSurfaceVariant,
+                        treatment = if (touchLandscape) MotionTabTreatment.Underline else MotionTabTreatment.Capsule,
+                        indicator = colors.onSurface.copy(alpha = if (!touchLandscape) .10f else if (highContrast) 1f else .75f),
+                        indicatorHeight = 1.5.dp.takeIf { touchLandscape }, fullWidthIndicator = !touchLandscape,
+                        tooltips = sections.takeIf { touchLandscape },
+                        itemContent = if (touchLandscape) ({ index, selected, ink ->
+                            val icon = if (index == 0) Icons.Outlined.GridView else Icons.Outlined.CollectionsBookmark
+                            Icon(icon, sections[index], Modifier.size(if (selected) 20.dp else 17.dp), tint = ink)
+                        }) else null,
+                    )
+                    if (touchLandscape) Text(sections[sectionIndex],
+                        Modifier.padding(start = 6.dp).clearAndSetSemantics {},
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else Text("专题", style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.weight(1f))
                 MotionIconButton(onClick = { if (active) controller.refresh() },
                     modifier = Modifier.size(44.dp),

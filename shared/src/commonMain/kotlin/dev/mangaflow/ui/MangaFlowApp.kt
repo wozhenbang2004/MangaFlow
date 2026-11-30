@@ -82,6 +82,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -108,6 +109,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
@@ -125,6 +131,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.data.Manga
@@ -543,6 +550,78 @@ private fun DrawerDestinationLink(
             color = if ((compact || dense) && !selected && !highContrast)
                 colors.onSurfaceVariant else colors.onSurface,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun LandscapeToolsPanel(
+    destinations: List<SidebarDestination>, profile: ContentProfile, selection: SidebarDestination,
+    backdrop: HazeState, scroll: ScrollState, enabled: Boolean, onClose: () -> Unit,
+    onSelect: (SidebarDestination) -> Unit, onPanelPlaced: (LayoutCoordinates) -> Unit,
+    onActionPlaced: (SidebarDestination, Rect) -> Unit,
+) {
+    var focused by remember(destinations) { mutableStateOf<SidebarDestination?>(null) }
+    val initial = remember(destinations) { selection.takeIf { it in destinations } ?: destinations.firstOrNull() }
+    val current = focused ?: selection.takeIf { it in destinations } ?: initial
+    val initialFocus = remember(initial) { FocusRequester() }
+    val inputMode = LocalInputModeManager.current.inputMode
+    LaunchedEffect(initialFocus, enabled, inputMode) {
+        if (enabled && inputMode == InputMode.Keyboard && initial != null) {
+            withFrameNanos { }
+            runCatching { initialFocus.requestFocus() }
+        }
+    }
+    val safe = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe), contentAlignment = Alignment.BottomStart) {
+        val slots = ((maxWidth - 16.dp + 2.dp) / 50.dp).toInt().coerceIn(1, 5)
+            .coerceAtMost(destinations.size.coerceAtLeast(1))
+        val panelWidth = (48.dp * slots + 2.dp * (slots - 1) + 16.dp).coerceAtMost(maxWidth)
+        val rows = remember(destinations, slots) { destinations.chunked(slots) }
+        LiquidGlassSurface(backdrop, Modifier.width(panelWidth).heightIn(max = maxHeight)
+            .onGloballyPositioned(onPanelPlaced), cornerRadius = 20.dp, role = GlassSurfaceRole.DRAWER,
+            elevation = 0.dp) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp)
+                .semantics { paneTitle = "工具" }) {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                    rows.forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            row.forEach { destination ->
+                                key(destination) {
+                                    val isCurrent = destination == selection
+                                    val isFocused = destination == focused
+                                    val label = destination.title(profile)
+                                    MotionIconButton(onClick = { onSelect(destination) }, enabled = enabled,
+                                        modifier = Modifier.size(48.dp)
+                                            .then(if (destination == initial) Modifier.focusRequester(initialFocus) else Modifier)
+                                            .onGloballyPositioned {
+                                            onActionPlaced(destination, it.boundsInRoot())
+                                        }.onFocusChanged {
+                                            if (it.isFocused) focused = destination
+                                            else if (focused == destination) focused = null
+                                        }.semantics { selected = isCurrent }, tooltip = label) {
+                                        val fill = if (isCurrent || isFocused) colors.onSurface.copy(alpha = .12f)
+                                            else Color.Transparent
+                                        Box(Modifier.size(32.dp).background(fill, RoundedCornerShape(10.dp)),
+                                            contentAlignment = Alignment.Center) {
+                                            Icon(destination.icon, label, Modifier.size(19.dp),
+                                                tint = if (isCurrent || isFocused) colors.onSurface else colors.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(current?.title(profile).orEmpty(), Modifier.weight(1f).clearAndSetSemantics { },
+                        style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    MotionIconButton(onClick = onClose, enabled = enabled, modifier = Modifier.size(44.dp),
+                        tooltip = "关闭工具") { Icon(Icons.Outlined.Close, "关闭工具", Modifier.size(16.dp)) }
+                }
+            }
+        }
     }
 }
 
@@ -1796,6 +1875,7 @@ private fun MangaFlowContent(
         }),
         drawerContent = {
             val useGlassTools = useKayoNavigation || !desktop
+            val compactTools = useKayoNavigation && landscapeTools
             val closeLabel = if (useKayoNavigation) "关闭工具" else "关闭导航"
             val panelRadius = if (compactLandscape) 20.dp else 26.dp
             val panelInset = if (compactLandscape) 6.dp else 10.dp
@@ -1812,6 +1892,13 @@ private fun MangaFlowContent(
                     Box(Modifier.fillMaxSize().onGloballyPositioned { drawerSheet = it }) {
                         desktopNavigation(remember { mutableFloatStateOf(1f) }, true)
                     }
+                } else if (compactTools && drawerVisible && frame is Frame.Root) {
+                    LandscapeToolsPanel(profileSections, contentProfile, pendingSidebarDestination ?: highlightedSection,
+                        drawerBackdrop, drawerScroll, drawerCanSelect,
+                        onClose = { drawerAction = DrawerAction(DrawerValue.Closed) }, onSelect = selectDrawer,
+                        onPanelPlaced = { drawerSheet = it }, onActionPlaced = { destination, bounds ->
+                            drawerTargets[destination] = bounds
+                        })
                 } else if (drawerVisible && frame is Frame.Root) {
                     LiquidGlassSurface(drawerBackdrop, Modifier.fillMaxSize()
                         .onGloballyPositioned { drawerSheet = it }, cornerRadius = panelRadius,
@@ -1824,11 +1911,7 @@ private fun MangaFlowContent(
                         val rows = remember(destinations, sidebarHeadings) {
                             sidebarNavigationRows(destinations.map { sidebarHeadings[it] })
                         }
-                        val compactTools = useKayoNavigation && landscapeTools
-                        val safeDrawing = if (compactTools)
-                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Start)
-                        else WindowInsets.safeDrawing
-                        Column(Modifier.fillMaxSize().windowInsetsPadding(safeDrawing)
+                        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
                             .semantics { paneTitle = if (useKayoNavigation) "工具" else "${contentProfile.title}导航" }
                             .then(if (drawerCanSelect) Modifier else Modifier.clearAndSetSemantics { }
                                 .focusProperties { canFocus = false })
@@ -1838,8 +1921,7 @@ private fun MangaFlowContent(
                                 bottom = if (compactLandscape) 0.dp else 6.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 if (useKayoNavigation) Text("工具", Modifier.weight(1f),
-                                    style = if (compactTools) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium,
-                                    color = if (compactTools) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+                                    style = MaterialTheme.typography.titleMedium)
                                 else Column(Modifier.weight(1f)) {
                                     Text(APP_DISPLAY_NAME, style = MaterialTheme.typography.titleLarge,
                                         fontSize = 24.sp, lineHeight = 29.sp, letterSpacing = (-.6f).sp,
@@ -1849,14 +1931,14 @@ private fun MangaFlowContent(
                                 }
                                 MotionIconButton(modifier = Modifier.size(if (compactLandscape) 44.dp else 48.dp), enabled = drawerCanSelect,
                                     onClick = { drawerAction = DrawerAction(DrawerValue.Closed) }, tooltip = closeLabel) {
-                                    Icon(Icons.Outlined.Close, closeLabel, Modifier.size(if (compactTools) 16.dp else 18.dp))
+                                    Icon(Icons.Outlined.Close, closeLabel, Modifier.size(18.dp))
                                 }
                             }
                             if (!useKayoNavigation) ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
                                 modifier = Modifier.padding(bottom = 3.dp),
                                 enabled = drawerCanSelect && !rootHandoff)
                             val listBounds = Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)
-                            if (compactLandscape || compactTools) BoxWithConstraints(listBounds) {
+                            if (compactLandscape) BoxWithConstraints(listBounds) {
                                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                                 val columns = if (maxWidth >= 230.dp + 92.dp * (scale - 1f)) 2 else 1
                                 val grouped = remember(destinations, columns) { destinations.chunked(columns) }
@@ -2357,7 +2439,7 @@ private fun MangaFlowContent(
                             translationY = ((1f - rootOpacity.value) / (1f - MangaMotion.RootEntryAlpha))
                                 .coerceIn(0f, 1f) * 6.dp.toPx()
                         }.motionInputGate(!rootHandoff), stackHeaderBelow) { discoveryStacked ->
-                            val discoveryTabHeight = if (landscapeTools) 44.dp else with(chromeDensity) {
+                            val discoveryTabHeight = if (landscapeTools) discoveryModeRailHeight() else with(chromeDensity) {
                                 val lines = if (!artworkChrome && fontScale > 1.3f) 2.6f else 1.3f
                                 maxOf(44.dp, discoveryTabFontSize.toDp() * lines + 16.dp)
                             }

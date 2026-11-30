@@ -69,6 +69,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.History
@@ -117,6 +118,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -146,6 +148,7 @@ import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
@@ -925,6 +928,54 @@ fun LibraryScreen(
                     }
                 }) else null)
         }
+        val iconShelfScopes = phoneLandscape && shelfWidth >= 148.dp &&
+            siteSources.all { it.id == "jmcomic" || it.id == "picacg" }
+        val scopeIcons: @Composable () -> Unit = {
+            val colors = MaterialTheme.colorScheme
+            val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+            val cellWidth = 44.dp
+            val stripWidth = cellWidth * shelfOptions.size
+            val gap = 6.dp
+            val labelLimit = minOf(110.dp, shelfWidth - cellWidth * 2 - gap)
+            Row(Modifier.width(shelfWidth), horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalAlignment = Alignment.CenterVertically) {
+                BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+                    val viewport = maxWidth
+                    val stripScroll = rememberScrollState()
+                    LaunchedEffect(selectedShelfIndex, viewport, density) {
+                        val left = with(density) { (cellWidth * selectedShelfIndex).roundToPx() }
+                        val right = with(density) { (cellWidth * (selectedShelfIndex + 1)).roundToPx() }
+                        val room = with(density) { viewport.roundToPx() }
+                        val current = stripScroll.value
+                        val target = when {
+                            left < current -> left
+                            right > current + room -> right - room
+                            else -> current
+                        }
+                        if (target != current) stripScroll.scrollTo(target.coerceAtLeast(0))
+                    }
+                    Box(Modifier.horizontalScroll(stripScroll)) {
+                        MotionTabs(selectedShelfIndex, shelfLabels, selectShelf, modifier = Modifier.width(stripWidth),
+                            muted = if (highContrast) colors.onSurface else colors.onSurfaceVariant,
+                            treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
+                            indicator = colors.onSurface.copy(alpha = if (highContrast) 1f else .75f),
+                            indicatorHeight = 1.5.dp, fontSize = 10.sp, tooltips = shelfLabels,
+                            itemContent = { index, selected, ink ->
+                                val (scope, label) = shelfOptions[index]
+                                val size = Modifier.size(if (selected) 20.dp else 17.dp)
+                                when (scope) {
+                                    UnifiedShelfScope.LOCAL.name -> Icon(Icons.AutoMirrored.Outlined.MenuBook, label, size, tint = ink)
+                                    UnifiedShelfScope.COPY.name -> Icon(Icons.Outlined.CloudQueue, label, size, tint = ink)
+                                    else -> ChapterSourceLogo(scope, label, size, muted = !selected && !highContrast)
+                                }
+                            })
+                    }
+                }
+                Text(shelfLabels[selectedShelfIndex], Modifier.widthIn(max = labelLimit).clearAndSetSemantics {},
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         if (desktop) {
             val stackedTools = maxWidth < 680.dp * density.fontScale.coerceAtLeast(1f)
             val readingStatsAction: @Composable () -> Unit = {
@@ -985,7 +1036,8 @@ fun LibraryScreen(
                             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(if (compactLandscape) 16.dp else 19.dp))
                         }
                         Text(historyTitle, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else if (compactLandscape) scopeTabs(Modifier.width(shelfWidth), 44.dp)
+                    } else if (iconShelfScopes) scopeIcons()
+                    else if (compactLandscape) scopeTabs(Modifier.width(shelfWidth), 44.dp)
                     else LiquidGlassSurface(backdrop, Modifier.width(shelfWidth), cornerRadius = 22.dp,
                         role = GlassSurfaceRole.NAVIGATION, trackPointer = true) {
                         scopeTabs(Modifier.fillMaxWidth(), 40.dp)

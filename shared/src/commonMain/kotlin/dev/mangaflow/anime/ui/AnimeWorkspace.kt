@@ -87,7 +87,9 @@ internal enum class AnimeWorkspaceDestination(val label: String, val icon: Image
     DOWNLOADS("离线下载", Icons.Outlined.DownloadForOffline), TRACKING("追番账号", Icons.Outlined.AccountCircle),
     SOURCES("管理片源", Icons.Outlined.Tune),
 }
-private val animePrimaryLabels = listOf(AnimeWorkspaceDestination.HOME.label, AnimeWorkspaceDestination.CALENDAR.label)
+private val animePrimaryDestinations = listOf(AnimeWorkspaceDestination.HOME, AnimeWorkspaceDestination.CALENDAR)
+    .map { GlassTabChoice(it.label, it.icon) }
+private val animePrimaryLabels = animePrimaryDestinations.map(GlassTabChoice::label)
 private val animePrimaryTypeSize = 13.sp
 
 private enum class AnimeWorkspacePage(val discovery: AnimeDiscoveryTab? = null) {
@@ -863,8 +865,7 @@ private fun AnimeWorkspaceContent(
                             val workspaceTabs = shown.depth == 0 && !cataloguePage &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                            val compactHeader = platformKind == PlatformKind.ANDROID && maxWidth >= 460.dp &&
-                                isCompactLandscapeViewport(maxWidth, maxHeight)
+                            val compactHeader = useQuietLandscapeHeader() && maxWidth >= 272.dp
                             val actionsWidth = 44.dp // The overlaid search trigger owns this slot.
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
                             val tabsWidth = if (compactHeader) minOf(headerRoom, 132.dp * fontScale.coerceAtMost(1.85f))
@@ -899,14 +900,10 @@ private fun AnimeWorkspaceContent(
                                 }
                                 if (compactHeader) {
                                     val colors = MaterialTheme.colorScheme
-                                    val highContrast = LocalGlassAccessibilitySettings.current.increaseContrast
-                                    val ink = if (sceneHeader) AnimeStageInk else colors.onSurface
-                                    MotionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
-                                        modifier = Modifier.motionInputGate(rootActive), foreground = ink,
-                                        muted = if (highContrast) ink else if (sceneHeader) ink.copy(alpha = .72f) else colors.onSurfaceVariant,
-                                        indicator = ink.copy(alpha = if (highContrast) 1f else .77f), indicatorHeight = 2.dp,
-                                        treatment = MotionTabTreatment.Underline, controlHeight = 44.dp, fontSize = 12.sp,
-                                        selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
+                                    AnimeDestinationRail(animePrimaryDestinations, if (fromBroadcast) 1 else 0, rootActive, select,
+                                        foreground = if (sceneHeader) AnimeStageInk else colors.onSurface,
+                                        muted = if (sceneHeader) AnimeStageInk.copy(alpha = .72f) else colors.onSurfaceVariant,
+                                        solidGround = if (sceneHeader) AnimeStageGround else colors.surfaceVariant)
                                 } else if (desktopBar) DesktopSectionTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, select,
                                     Modifier.width(tabsWidth).motionInputGate(rootActive))
                                 else if (sceneHeader) BrowseTabs(if (fromBroadcast) 1 else 0, animePrimaryLabels, backdrop,
@@ -929,7 +926,8 @@ private fun AnimeWorkspaceContent(
                                     backdrop = backdrop, navigationVisible = navigationVisible, artworkHeader = artworkHeader,
                                     sceneHeader = sceneHeader, compact = compactHeader,
                                     primary = primaryTabs.takeIf { workspaceTabs && !stackDesktopTabs },
-                                    showTitle = shownDetail == null || heroCollapsed,
+                                    showTitle = (shownDetail == null || heroCollapsed) && !(compactHeader && shown.depth == 0 &&
+                                        pane == AnimeWorkspacePane.LIBRARY),
                                     tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
                                     navigation = {
                                         if (shown.depth == 0 && !directoryDetailOpen && !rankingPage && !cataloguePage) navigation()

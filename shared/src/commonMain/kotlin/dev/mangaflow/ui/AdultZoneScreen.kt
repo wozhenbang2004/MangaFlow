@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -95,7 +96,8 @@ internal fun ContentProfileAccountScreen(
                             color = if (android) colors.onSurfaceVariant else colors.onSurface)
                         MotionIconButton(onClick = onSources, enabled = enabled, tooltip = "管理来源",
                             modifier = Modifier.size(if (android) 48.dp else 38.dp)) {
-                            Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(17.dp))
+                            Icon(if (android) Icons.Outlined.FolderOpen else Icons.Outlined.Tune,
+                                "管理来源", Modifier.size(17.dp))
                         }
                     }
                     installed.forEach { source ->

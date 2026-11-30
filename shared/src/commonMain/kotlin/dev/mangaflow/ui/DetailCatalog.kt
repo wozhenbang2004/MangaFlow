@@ -91,6 +91,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -108,6 +109,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -187,6 +189,7 @@ internal fun DetailCatalog(
     desktopFindRequest: Int = 0,
     onOpenMobileSearch: () -> Unit = {},
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
+    landscapeTools: Boolean = false,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
@@ -305,8 +308,10 @@ internal fun DetailCatalog(
                 }
             }
         }
+        val catalogActionSize = if (landscapeTools) 48.dp else 44.dp
         if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().heightIn(min = catalogActionSize)
+                .padding(horizontal = if (landscapeTools) 8.dp else 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -315,7 +320,8 @@ internal fun DetailCatalog(
                     Modifier.weight(1f), showKeyboardOnOpen = true)
                 if (searching) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
-                DetailAction(Icons.Outlined.Close, "收起章节搜索", enabled = active && !sourcePresent, onClick = ::closeSearch)
+                DetailAction(Icons.Outlined.Close, "收起章节搜索", enabled = active && !sourcePresent,
+                    hitSize = catalogActionSize, compactGlyph = landscapeTools, onClick = ::closeSearch)
             } else {
                 val openSearch: () -> Unit = {
                     onOpenMobileSearch()
@@ -323,25 +329,28 @@ internal fun DetailCatalog(
                     mobileFindRequest++
                 }
                 if (groups.size > 1) {
-                    ChapterGroups(groups = groups, total = chapters.size, selected = group, active = active,
-                        onSelect = {
+                    ChapterGroups(groups = groups, total = chapters.size, selected = group,
+                        active = active && (!landscapeTools || !sourcePresent), onSelect = {
                             if (group != it) groupVisit++
                             appliedLocate = locateRevision
                             chosenGroup = it
-                        }, modifier = Modifier.weight(1f))
-                    if (!desktop) DetailAction(Icons.Outlined.Search, "查找章节",
-                        enabled = active && !sourcePresent, onClick = openSearch)
-                } else {
-                    if (!desktop && chapters.size > 1) TextButton(onClick = openSearch,
+                        }, modifier = Modifier.weight(1f), landscapeBackdrop = backdrop.takeIf { landscapeTools })
+                }
+                if (!desktop && (groups.size > 1 || chapters.size > 1)) {
+                    if (groups.size > 1 || landscapeTools) DetailAction(Icons.Outlined.Search, "查找章节",
+                        enabled = active && !sourcePresent, hitSize = catalogActionSize, compactGlyph = landscapeTools,
+                        onClick = openSearch)
+                    else TextButton(onClick = openSearch,
                         enabled = active && !sourcePresent, contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text("查找章节", style = MaterialTheme.typography.labelMedium)
                     }
-                    Spacer(Modifier.weight(1f))
                 }
+                if (groups.size <= 1 && !landscapeTools) Spacer(Modifier.weight(1f))
                 if (!desktop && progress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次阅读",
-                    enabled = active && !sourcePresent, onClick = onLocate)
+                    enabled = active && !sourcePresent, hitSize = catalogActionSize, compactGlyph = landscapeTools,
+                    onClick = onLocate)
             }
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
@@ -775,12 +784,17 @@ private fun ChapterGroups(
     active: Boolean,
     onSelect: (String?) -> Unit,
     modifier: Modifier = Modifier,
+    landscapeBackdrop: HazeState? = null,
 ) {
     val allChoices = remember(groups, total) {
         buildList<Pair<String?, Int>> {
             add(null to total)
             groups.forEach { (name, count) -> add(name to count) }
         }
+    }
+    if (landscapeBackdrop != null) {
+        LandscapeChapterGroups(allChoices, selected, active, landscapeBackdrop, modifier, onSelect)
+        return
     }
     var expanded by remember { mutableStateOf(false) }
     var closeAfterChoice by remember { mutableStateOf(false) }
@@ -878,6 +892,63 @@ private fun ChapterGroups(
                             Text(count.toString(), color = DetailMuted, fontSize = 11.sp)
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LandscapeChapterGroups(
+    choices: List<Pair<String?, Int>>,
+    selected: String?,
+    active: Boolean,
+    backdrop: HazeState,
+    modifier: Modifier,
+    onSelect: (String?) -> Unit,
+) {
+    val label = selected?.let(::chapterGroupLabel) ?: "全部"
+    var open by remember { mutableStateOf(false) }
+    var present by remember { mutableStateOf(false) }
+    var restoreFocus by remember { mutableStateOf(false) }
+    val triggerFocus = remember { FocusRequester() }
+    val inputMode = LocalInputModeManager.current
+    val interaction = remember { MutableInteractionSource() }
+    LaunchedEffect(active, open, present) {
+        if (!active) {
+            open = false
+            restoreFocus = false
+        } else if (!open && !present && restoreFocus) {
+            withFrameNanos { }
+            if (inputMode.inputMode == InputMode.Keyboard) runCatching { triggerFocus.requestFocus() }
+            restoreFocus = false
+        }
+    }
+    Box(modifier) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .focusRequester(triggerFocus)
+            .clickable(enabled = active, interactionSource = interaction, indication = null,
+                role = Role.Button, onClickLabel = "选择章节分组") {
+                restoreFocus = inputMode.inputMode == InputMode.Keyboard
+                open = true
+            }
+            .motionPress(interaction, enabled = active, pressedScale = .98f)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "章节分组"
+                stateDescription = "当前：$label"
+            }.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp), tint = DetailSecondary)
+            if (label != "章节") Text(label, Modifier.weight(1f, fill = false), color = DetailSecondary,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        CompactGlassPopover(open && active, backdrop, onDismiss = { open = false },
+            onPresenceChange = { present = it }, alignToStart = true, maximumWidth = 240.dp) {
+            choices.forEach { (name, count) ->
+                val choice = name?.let(::chapterGroupLabel) ?: "全部"
+                RankingMenuChoice("$choice · $count 章", selected = name == selected, enabled = active && open) {
+                    onSelect(name)
+                    open = false
                 }
             }
         }

@@ -78,6 +78,12 @@ import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
 
+private val animeLibraryDestinations = listOf(
+    GlassTabChoice("全部番剧", Icons.Outlined.GridView),
+    GlassTabChoice("已追番", Icons.Outlined.Bookmarks),
+    GlassTabChoice("观看历史", Icons.Outlined.History),
+)
+
 @Stable
 internal class AnimeLibraryViewState internal constructor(
     filterState: MutableIntState,
@@ -131,6 +137,7 @@ internal fun AnimeLibrary(
     var pendingHistory by remember { mutableStateOf<Set<String>>(emptySet()) }
     val latestState by rememberUpdatedState(state)
     val contentActive = active && !optionsPresent && !entryPresent && historyId == null
+    val iconNavigation = useQuietLandscapeHeader()
     val motion = LocalMotionEnabled.current
     fun removeHistory(entry: AnimeLibraryEntry) {
         val original = entry.resume ?: return
@@ -251,7 +258,9 @@ internal fun AnimeLibrary(
         Column(Modifier.weight(1f).fillMaxHeight()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                MotionTabs(filter, filterLabels, onSelect = { viewState.filter = it },
+                if (iconNavigation) AnimeDestinationRail(animeLibraryDestinations, filter, contentActive,
+                    onSelect = { viewState.filter = it }, modifier = Modifier.weight(1f))
+                else MotionTabs(filter, filterLabels, onSelect = { viewState.filter = it },
                     modifier = Modifier.weight(1f).motionInputGate(contentActive),
                     controlHeight = 44.dp, treatment = MotionTabTreatment.Underline,
                     fontSize = if (compactSplit) 12.sp else 13.sp,
@@ -350,14 +359,19 @@ internal fun AnimeLibrary(
                                 } else onDiscover()
                             })
                         }
-                        if (works.isNotEmpty()) item(key = "list-title") {
-                            AnimeLibrarySection(when (filter) {
-                                1 -> "已追番"
-                                2 -> "最近观看"
-                                else -> if (continuation == null) "我的番剧" else "其他番剧"
-                            }, count = works.size.takeUnless { showingHistory || state.libraryReadUnavailable },
-                                detail = recordedWatchMillis.takeIf { it > 0L }?.let { "已记录 ${animeWatchElapsed(it)}" },
-                                compact = compactSplit)
+                        if (works.isNotEmpty()) {
+                            val title = when {
+                                filter == 0 && continuation != null -> "其他番剧"
+                                iconNavigation -> null
+                                filter == 1 -> "已追番"
+                                filter == 2 -> "最近观看"
+                                else -> "我的番剧"
+                            }
+                            val count = works.size.takeUnless { showingHistory || state.libraryReadUnavailable }
+                            val watched = recordedWatchMillis.takeIf { it > 0L }?.let { "已记录 ${animeWatchElapsed(it)}" }
+                            if (title != null || count != null || watched != null) item(key = "list-title") {
+                                AnimeLibrarySection(title, count, watched, compact = compactSplit || iconNavigation)
+                            }
                         }
                         items(works, key = { it.subject.id }, contentType = { "library-work" }) { entry ->
                             val record = entry.resume
@@ -455,16 +469,17 @@ internal fun AnimeLibrary(
 }
 
 @Composable
-private fun AnimeLibrarySection(title: String, count: Int? = null, detail: String? = null, compact: Boolean = false) {
+private fun AnimeLibrarySection(title: String?, count: Int?, detail: String?, compact: Boolean) {
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = if (compact) 5.dp else 14.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, Modifier.weight(1f).semantics { heading() },
+        if (title != null) Text(title, Modifier.weight(1f).semantics { heading() },
             style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleLarge,
             color = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
         val subtitle = detail ?: count?.let { "$it 部" }
         if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.End, modifier = if (detail == null) Modifier else Modifier.weight(.9f))
+            textAlign = if (title == null) TextAlign.Start else TextAlign.End,
+            modifier = if (title != null && detail != null) Modifier.weight(.9f) else Modifier)
     }
 }
 

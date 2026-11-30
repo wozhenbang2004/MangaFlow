@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -116,8 +117,10 @@ import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.useQuietLandscapeHeader
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.ui.GlassSurfaceRole
+import dev.mangaflow.ui.GlassTabChoice
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
@@ -132,6 +135,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private val animeDetailDestinations = listOf(
+    GlassTabChoice("选集", Icons.AutoMirrored.Outlined.PlaylistPlay),
+    GlassTabChoice("简介", Icons.Outlined.Info),
+    GlassTabChoice("评论", Icons.Outlined.ChatBubbleOutline),
+    GlassTabChoice("相关", Icons.Outlined.CollectionsBookmark),
+)
+private val animeDetailTabs = animeDetailDestinations.map(GlassTabChoice::label)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,7 +193,7 @@ internal fun AnimeDetailPane(
     var episodeMenuOwner by remember(subject.id) { mutableStateOf<String?>(null) }
     val sections = rememberSaveableStateHolder()
     val groups = rememberSaveableStateHolder()
-    val detailTabs = listOf("选集", "简介", "评论", "相关")
+    val iconNavigation = useQuietLandscapeHeader()
     fun selectDetailTab(index: Int) {
         if (index == 2) discussionOpenRevision++
         discussionFilter = false
@@ -387,7 +398,7 @@ internal fun AnimeDetailPane(
             else -> (width * .36f).coerceIn(280.dp, 420.dp)
         }
         val sectionWidth = if (wide && !landscapeStage) width - workWidth - splitGutters else width
-        val commentToolsMinimum = if (compactLandscape) maxOf(44.dp, 38.dp * fontScale) * detailTabs.size + 44.dp * 3 + 24.dp
+        val commentToolsMinimum = if (iconNavigation) 44.dp * (animeDetailDestinations.size + 3) + 36.dp * fontScale + 24.dp
             else (if (landscapeStage) 690.dp else 568.dp) * fontScale
         val separateCommentTools = sectionWidth < commentToolsMinimum
         val collapsingHero = !wide || landscapeStage
@@ -590,16 +601,14 @@ internal fun AnimeDetailPane(
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
-                        if (compactLandscape) MotionTabs(detailTab, detailTabs, ::selectDetailTab,
-                            modifier = Modifier.widthIn(max = 292.dp * fontScale).fillMaxWidth(), compact = true,
-                            controlHeight = 44.dp, fontSize = 12.sp, treatment = MotionTabTreatment.Underline,
-                            indicator = colors.onSurface.copy(alpha = .74f), indicatorHeight = 2.dp,
-                            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
-                        else if (desktop && wide) DesktopSectionTabs(detailTab, detailTabs, ::selectDetailTab,
+                        if (iconNavigation) AnimeDestinationRail(animeDetailDestinations, detailTab,
+                            active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
+                            ::selectDetailTab, Modifier.widthIn(max = 292.dp * fontScale).fillMaxWidth())
+                        else if (desktop && wide) DesktopSectionTabs(detailTab, animeDetailTabs, ::selectDetailTab,
                             Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth())
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
                             cornerRadius = 24.dp, role = GlassSurfaceRole.NAVIGATION, elevation = 1.dp) {
-                            MotionTabs(detailTab, detailTabs, ::selectDetailTab, controlHeight = 48.dp,
+                            MotionTabs(detailTab, animeDetailTabs, ::selectDetailTab, controlHeight = 48.dp,
                                 fontSize = 13.sp, fullWidthIndicator = true)
                         }
                     }
@@ -610,7 +619,7 @@ internal fun AnimeDetailPane(
                 if (separateCommentTools && detailTab == 2 && observedWork != null) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal).heightIn(min = 44.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        if (compactLandscape) Spacer(Modifier.weight(1f))
+                        if (iconNavigation) Spacer(Modifier.weight(1f))
                         else Text("作品评论", Modifier.weight(1f).semantics { heading() },
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         commentControls()
@@ -854,7 +863,10 @@ internal fun AnimeDetailPane(
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
                                     .motionInputGate(paneActive),
                                     verticalAlignment = Alignment.CenterVertically) {
-                                    if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedTab,
+                                    if (iconNavigation && main.isNotEmpty() && extra.isNotEmpty()) AnimeDestinationRail(
+                                        AnimeEpisodeGroupDestinations, selectedTab, paneActive, onSelect = { episodeTab = it },
+                                        modifier = Modifier.weight(1f))
+                                    else if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedTab,
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
                                         onSelect = { episodeTab = it }, modifier = Modifier.weight(1f), compact = true,
                                         controlHeight = 44.dp, fontSize = if (compactLandscape) 12.sp else 13.sp,

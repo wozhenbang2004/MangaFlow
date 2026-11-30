@@ -22,7 +22,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.HourglassEmpty
+import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -66,6 +71,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.useQuietLandscapeHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -74,11 +80,11 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.daysUntil
 import kotlinx.datetime.plus
 
-private enum class GalCalendarView(val title: String, val endpoint: String, val empty: String) {
-    MONTH("月历", "month", "本月暂无发行记录。"),
-    UPCOMING("即将发售", "upcoming", "暂无即将发售的作品。"),
-    PENDING("年内待定", "pending", "这一年暂无只确定年份的作品。"),
-    TBA("日期未定", "tba", "暂无发售日期未定的作品。"),
+private enum class GalCalendarView(val title: String, val endpoint: String, val empty: String, val icon: ImageVector) {
+    MONTH("月历", "month", "本月暂无发行记录。", Icons.Outlined.CalendarMonth),
+    UPCOMING("即将发售", "upcoming", "暂无即将发售的作品。", Icons.Outlined.NewReleases),
+    PENDING("年内待定", "pending", "这一年暂无只确定年份的作品。", Icons.Outlined.HourglassEmpty),
+    TBA("日期未定", "tba", "暂无发售日期未定的作品。", Icons.Outlined.HelpOutline),
 }
 
 private data class GalCalendarRequest(val view: GalCalendarView, val window: String?, val includeDoujin: Boolean)
@@ -255,10 +261,16 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
             val calendarScroll = key(request) { rememberScrollState() }
             @Composable
             fun Tabs(modifier: Modifier) {
-                MotionTabs(view.ordinal, GalCalendarView.entries.map(GalCalendarView::title),
-                    { view = GalCalendarView.entries[it] }, modifier = modifier, compact = !inlineTabs,
-                    treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,
-                    controlHeight = if (inlineTabs) 44.dp else 42.dp)
+                val views = GalCalendarView.entries
+                val labels = views.map(GalCalendarView::title)
+                if (useQuietLandscapeHeader()) {
+                    GalgameIconRail(view.ordinal, labels, views.map(GalCalendarView::icon), { view = views[it] },
+                        modifier = modifier, slot = 44.dp)
+                } else {
+                    MotionTabs(view.ordinal, labels, { view = views[it] }, modifier = modifier, compact = !inlineTabs,
+                        treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,
+                        controlHeight = if (inlineTabs) 44.dp else 42.dp)
+                }
             }
             @Composable
             fun Releases(modifier: Modifier) {

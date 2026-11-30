@@ -116,6 +116,7 @@ import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
@@ -150,6 +151,7 @@ import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionDialog
@@ -826,7 +828,8 @@ fun DownloadsScreen(
         val splitQueue = desktopSplit || androidSplit
         val listTop = if (desktop || androidSplit) 0.dp else contentTopPadding
         val directoryWidth = touchDirectory ?: (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
-        val inlineFilterWidth = 202.dp + 94.dp * (desktopScale - 1f)
+        val filterIconWidth = 44.dp * filterChoices.size
+        val inlineFilterWidth = filterIconWidth + 60.dp + 44.dp * (desktopScale - 1f)
         val inlineFilters = touchLandscape && !managing && maxWidth >= inlineFilterWidth + 182.dp
         val filterWidth = if (inlineFilters) inlineFilterWidth else menuFilterWidth
         LaunchedEffect(inlineFilters) { if (inlineFilters) filterMenuExpanded = false }
@@ -1110,13 +1113,27 @@ fun DownloadsScreen(
             PageTitleHeader("下载", backdrop, navigation,
                 leadingWidth = filterWidth,
                 leading = {
-                    if (inlineFilters) MotionTabs(
-                        filter.ordinal, DownloadFilter.entries.map { it.label },
-                        { index -> if (active) selectFilter(DownloadFilter.entries[index]) },
-                        modifier = Modifier.width(filterWidth).motionInputGate(active),
-                        treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
-                        fontSize = 13.sp, indicator = colors.onSurface.copy(alpha = .58f),
-                    ) else Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
+                    if (inlineFilters) {
+                        val labels = filterChoices.map(GlassTabChoice::label)
+                        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+                        Row(Modifier.width(filterWidth), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            MotionTabs(filter.ordinal, labels,
+                                { index -> if (active) selectFilter(DownloadFilter.entries[index]) },
+                                modifier = Modifier.width(filterIconWidth).motionInputGate(active),
+                                muted = if (highContrast) colors.onSurface else secondary,
+                                treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
+                                fontSize = 10.sp, indicatorHeight = 1.5.dp,
+                                indicator = colors.onSurface.copy(alpha = if (highContrast) 1f else .75f),
+                                tooltips = labels, itemContent = { index, selected, ink ->
+                                    val choice = filterChoices[index]
+                                    Icon(choice.icon, choice.label, Modifier.size(if (selected) 20.dp else 17.dp), tint = ink)
+                                })
+                            Text(filter.label, Modifier.weight(1f).clearAndSetSemantics {},
+                                style = MaterialTheme.typography.labelMedium, color = secondary,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    } else Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
                 }, actions = {
                 toolbar {
                     queueActions(compactLandscape)

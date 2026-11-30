@@ -81,6 +81,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -392,8 +393,8 @@ fun DetailScreen(
     val opaqueInformation = accessibility.reduceTransparency || accessibility.increaseContrast
     val dockDensity = LocalDensity.current
     val window = LocalMangaWindow.current
-    val compactLandscape = platformKind == PlatformKind.ANDROID &&
-        isCompactLandscapeViewport(window.width, window.height)
+    val landscapeTools = platformKind == PlatformKind.ANDROID && window.width > window.height
+    val compactLandscape = landscapeTools && isCompactLandscapeViewport(window.width, window.height)
     var measuredDockHeight by remember(current.id, dockDensity, compactLandscape) { mutableIntStateOf(0) }
     val requestedCoverWidth = with(dockDensity) { (window.width * .5f).roundToPx() }.coerceIn(320, 1024)
     // Resize the artwork continuously, but do not restart Coil for every window pixel.
@@ -449,7 +450,7 @@ fun DetailScreen(
             DetailSections(
                 selected = activeSection,
                 active = active,
-                compactLandscape = compactLandscape,
+                compactLandscape = compactLandscape, landscapeTools = landscapeTools,
                 commentsAvailable = commentsAvailable, sourceComments = sourceCommentsContent != null,
                 chapterCount = chapters.size, commentCount = commentCount,
                 onSelect = { target ->
@@ -509,7 +510,7 @@ fun DetailScreen(
                             onCancelSourceSelection = onCancelSourceSelection,
                             sourceLoading = sourceLoading, sourceError = sourceError,
                             desktopFindRequest = handledFindRequest,
-                            onOpenMobileSearch = openMobileSearch,
+                            onOpenMobileSearch = openMobileSearch, landscapeTools = landscapeTools,
                             onBatchDownload = { scoped ->
                                 if (active) batchChapterIds = scoped.mapTo(linkedSetOf(), Chapter::id)
                             },
@@ -736,7 +737,9 @@ fun DetailScreen(
                 scenePrimary = permanent && fixedDetail,
                 onHeightChanged = { if (!permanent) measuredDockHeight = maxOf(measuredDockHeight, it) },
                 onContinue = onContinue, onRead = onRead, onRestart = onRestart,
-                onContents = openContents.takeIf { !fixedDetail || activeSection != 0 },
+                onContents = openContents.takeIf {
+                    if (landscapeTools) !fixedDetail && !collapsedHero else !fixedDetail || activeSection != 0
+                },
                 preferredResumeChapter = preferredResumeChapter, onContinuePreferred = onContinuePreferred,
                 cloudProgress = copyProgress, onAdoptCloudProgress = onAdoptCloudProgress,
                 onRetryCloudProgress = onRetryCloudProgress)
@@ -1698,7 +1701,7 @@ private fun AuthorNames(authors: List<String>, color: Color, enabled: Boolean = 
 @Composable
 private fun DetailSections(
     selected: Int, chapterCount: Int, commentCount: String?, onSelect: (Int) -> Unit, active: Boolean,
-    compactLandscape: Boolean,
+    compactLandscape: Boolean, landscapeTools: Boolean,
     filterOpen: Boolean, filterChanged: Boolean, onToggleFilter: () -> Unit,
     downloadMode: Boolean, onToggleDownload: () -> Unit,
     sourceId: String, sourceName: String, sourceCount: Int,
@@ -1719,10 +1722,10 @@ private fun DetailSections(
         val availableWidth = maxWidth
         val scale = density.fontScale.coerceAtLeast(1f)
         val desktopLabels = platformKind == PlatformKind.DESKTOP && availableWidth >= 425.dp * scale
-        val compactSource = compactLandscape && availableWidth < 382.dp * scale
+        val compactSource = landscapeTools
         val sourceLabel = if (pendingSourceCount > 0) "待确认 $pendingSourceCount"
             else if (desktopLabels) "来源 $sourceCount" else sourceCount.toString()
-        val sourceLabelWidth = with(density) {
+        val sourceLabelWidth = if (compactSource) 0.dp else with(density) {
             measurer.measure(sourceLabel, countStyle, maxLines = 1).size.width.toDp()
         }
         val comments = commentsAvailable && selected == 1
@@ -1798,12 +1801,50 @@ private fun DetailSections(
                         } else DetailAction(icon, if (showingComments) {
                             if (filterOpen) "收起评论筛选" else "筛选评论"
                         } else if (downloadMode) "退出连续下载" else "连续下载章节", selected = chosen,
-                            enabled = active, hitSize = touchSize, compactGlyph = compactLandscape, onClick = action)
+                            enabled = active, hitSize = touchSize, compactGlyph = landscapeTools, onClick = action)
                     }
                 }
             }
         }
-        if (stack) {
+        if (landscapeTools) {
+            val sectionName = if (comments) "评论" else "章节"
+            val count = if (comments) commentCount else chapterCount.takeIf { it > 0 }?.toString()
+            val sectionHeading: @Composable (Modifier) -> Unit = { placement ->
+                Text(sectionName, placement.semantics {
+                    heading()
+                    contentDescription = listOfNotNull(sectionName, count).joinToString("，")
+                }, color = DetailForeground, fontSize = headingSize, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val switchSection: @Composable () -> Unit = {
+                if (commentsAvailable) {
+                    val destination = if (comments) "查看章节" else "查看评论"
+                    val icon = if (comments) Icons.AutoMirrored.Outlined.MenuBook else Icons.Outlined.Forum
+                    MotionIconButton(onClick = { onSelect(if (comments) 0 else 1) }, enabled = active,
+                        modifier = Modifier.size(touchSize).semantics { stateDescription = "当前显示$sectionName" },
+                        tooltip = destination) {
+                        Icon(icon, destination, Modifier.size(16.dp), tint = DetailSecondary)
+                    }
+                }
+            }
+            val switchWidth = if (commentsAvailable) touchSize else 0.dp
+            val headingRoom = availableWidth - chapterActionsWidth - switchWidth
+            if (headingRoom >= 6.dp + with(density) { headingSize.toDp() * 2 }) {
+                Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
+                    sectionHeading(Modifier.weight(1f).padding(end = 6.dp))
+                    switchSection()
+                    tools()
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = touchSize), verticalAlignment = Alignment.CenterVertically) {
+                        sectionHeading(Modifier.weight(1f))
+                        switchSection()
+                    }
+                    if (actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }
+                }
+            }
+        } else if (stack) {
             Column(Modifier.fillMaxWidth()) {
                 tabs()
                 if (actionsWidth > 0.dp) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { tools() }

@@ -518,8 +518,8 @@ fun SettingsScreen(
             backupOperation.message ?: "操作记录未保存", PreferenceNoticeKind.INFO)
         else -> null
     }
-    val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
     val inset = if (compactLandscape) 14.dp else 20.dp
+    val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
     Box(Modifier.fillMaxSize()) {
     LazyColumn(state = if (androidLandscape) androidCategoryScrolls[settingsCategory] else settingsScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
@@ -862,7 +862,7 @@ fun SettingsScreen(
         val pane = remember { movableContentOf<Dp> { inset -> latestSettingsContent(inset) } }
         if (androidLandscape) {
             val keyboard = LocalSoftwareKeyboardController.current
-            AndroidLandscapeSettingsLayout(settingsCategory, contentTopPadding, screenActive, onSelect = { index ->
+            AndroidLandscapeSettingsLayout(settingsCategory, contentTopPadding, inset, screenActive, onSelect = { index ->
                 if (index != settingsCategory) {
                     keyboard?.hide()
                     settingsCategory = index
@@ -1332,6 +1332,7 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 private fun AndroidLandscapeSettingsLayout(
     selected: Int,
     topPadding: Dp,
+    paneInset: Dp,
     active: Boolean,
     onSelect: (Int) -> Unit,
     content: @Composable (Dp) -> Unit,
@@ -1342,32 +1343,29 @@ private fun AndroidLandscapeSettingsLayout(
     }
     val colors = MaterialTheme.colorScheme
     val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding).imePadding()) {
-        val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
-        val railWidth = minOf(maxWidth * .30f, (maxWidth * .16f).coerceIn(94.dp, 132.dp) * fontScale)
-        Row(Modifier.fillMaxSize().padding(start = 12.dp)) {
-            Column(Modifier.width(railWidth).fillMaxHeight().padding(end = 8.dp, bottom = bottom)
-                .verticalScroll(rememberScrollState()).selectableGroup()) {
-                categories.forEachIndexed { index, (label, icon) ->
-                    val current = index == selected
-                    val interaction = remember { MutableInteractionSource() }
-                    val color = if (current) colors.primary else colors.onSurfaceVariant
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).landscapeManagementSelection(current)
-                        .selectable(current, enabled = active, interactionSource = interaction, indication = null,
-                            role = Role.Tab, onClick = { onSelect(index) })
-                        .motionPress(interaction, enabled = active, pressedScale = .98f)
-                        .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(icon, null, Modifier.size(15.dp), tint = color)
-                        Text(label, color = color, style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+    Row(Modifier.fillMaxSize().padding(top = topPadding, start = 8.dp).imePadding()) {
+        Column(Modifier.width(48.dp).fillMaxHeight().padding(bottom = bottom)
+            .verticalScroll(rememberScrollState()).selectableGroup()) {
+            categories.forEachIndexed { index, (label, icon) ->
+                val current = index == selected
+                val interaction = remember { MutableInteractionSource() }
+                Box(Modifier.size(48.dp).landscapeManagementSelection(current)
+                    .selectable(current, enabled = active, interactionSource = interaction, indication = null,
+                        role = Role.Tab, onClick = { onSelect(index) })
+                    .motionPress(interaction, enabled = active, pressedScale = .98f),
+                    contentAlignment = Alignment.Center) {
+                    Icon(icon, label, Modifier.size(if (current) 22.dp else 18.dp),
+                        tint = if (current) colors.primary else colors.onSurfaceVariant)
                 }
             }
-            Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .30f)))
-            Box(Modifier.weight(1f).fillMaxHeight()) { content(6.dp) }
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .30f)))
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            Text(categories[selected].first, Modifier.padding(start = paneInset, end = paneInset, top = 5.dp)
+                .semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Box(Modifier.weight(1f).fillMaxWidth()) { content(6.dp) }
         }
     }
 }

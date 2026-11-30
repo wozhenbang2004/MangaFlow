@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,6 +54,7 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 import dev.mangaflow.ui.platform.copyText
+import dev.mangaflow.ui.useQuietLandscapeHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -275,8 +279,10 @@ private fun GalWorkReviewSection(game: GalOnlineGame, forum: GalOnlineGame?) {
         return
     }
     var tab by rememberSaveable(game.stageId, forum.stageId) { mutableStateOf(0) }
-    MotionTabs(tab, listOf("评分与时长", "玩家评价", "讨论"), { tab = it }, compact = true,
-        treatment = MotionTabTreatment.Underline)
+    val labels = listOf("评分与时长", "玩家评价", "讨论")
+    if (useQuietLandscapeHeader()) GalgameIconRail(tab, labels,
+        listOf(Icons.Outlined.Schedule, Icons.Outlined.StarOutline, Icons.Outlined.Forum), { tab = it }, slot = 44.dp)
+    else MotionTabs(tab, labels, { tab = it }, compact = true, treatment = MotionTabTreatment.Underline)
     when (tab) {
         1 -> GalKungalReviews(forum)
         2 -> GalKungalDiscussion(forum)

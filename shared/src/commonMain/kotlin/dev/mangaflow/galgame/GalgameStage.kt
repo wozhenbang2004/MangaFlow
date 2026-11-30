@@ -49,8 +49,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -124,6 +127,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.useQuietLandscapeHeader
 import coil3.compose.AsyncImage
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
@@ -157,7 +161,9 @@ private val GalPanel = Color(0xDB181D24)
 private val GalTitleShadow = Shadow(Color.Black.copy(alpha = .78f), Offset(0f, 2f), 10f)
 
 private val GalViews = listOf(GalView.DISCOVER, GalView.STAGE, GalView.LIBRARY, GalView.RECENT, GalView.FAVORITES)
-private val GalViewLabels = listOf("发现", "舞台", "游戏库", "最近", "收藏")
+private val GalViewLabels = GalViews.map(GalView::title)
+private val GalViewIcons = listOf(Icons.Outlined.Explore, Icons.Outlined.SportsEsports, Icons.Outlined.FolderOpen,
+    Icons.Outlined.History, Icons.Outlined.FavoriteBorder)
 
 private val KeyEvent.galShortcut: Boolean
     get() = isAltPressed || isCtrlPressed || isMetaPressed || isShiftPressed
@@ -479,24 +485,29 @@ private fun GalStageHeader(
     val searchTrigger = remember { FocusRequester() }
     val input = LocalInputModeManager.current
     var searchHadKeyboardFocus by remember { mutableStateOf(false) }
+    val iconNavigation = useQuietLandscapeHeader()
     val tabSize = if (compactLandscape) 11.sp else 12.sp
     val glyphSize = if (short) 17.dp else 20.dp
-    val tabWidths = measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
-    val phoneTabWidth = maxOf(40.dp, tabWidths.max())
-    val density = LocalDensity.current
+    val tabWidths = if (iconNavigation) emptyList() else measureGalCompactTabs(GalViewLabels, tabSize, FontWeight.Bold)
     // The three icons keep their touch bounds. On short windows the routes can scroll in the same row.
     val controlsWidth = 172.dp + if (sourceTools == null) 0.dp else 53.dp
-    val naturalRailWidth = galCompactTabsWidth(tabWidths)
+    val naturalRailWidth = if (iconNavigation) 0.dp else galCompactTabsWidth(tabWidths)
     val inlineTabs = !showSearch && availableWidth - side * 2 >=
-        controlsWidth + if (compactLandscape) 170.dp else naturalRailWidth
+        controlsWidth + if (iconNavigation) 174.dp else naturalRailWidth
     val fixedSearchWidth = wide && !compactLandscape && availableWidth >= 520.dp
 
     @Composable
     fun Tabs() {
+        val currentIndex = GalViews.indexOf(view).coerceAtLeast(0)
+        if (iconNavigation) {
+            GalgameIconRail(currentIndex, GalViewLabels, GalViewIcons, { if (active) onView(GalViews[it]) },
+                foreground = GalInk, muted = GalInk.copy(alpha = .76f))
+            return
+        }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val viewport = maxWidth
-            val railWidth = if (compactLandscape) phoneTabWidth * GalViews.size else naturalRailWidth
-            val currentIndex = GalViews.indexOf(view).coerceAtLeast(0)
+            val railWidth = if (compactLandscape) maxOf(40.dp, tabWidths.max()) * GalViews.size else naturalRailWidth
+            val density = LocalDensity.current
             val scroll = rememberScrollState()
             LaunchedEffect(currentIndex, viewport, railWidth, compactLandscape) {
                 if (!compactLandscape) return@LaunchedEffect

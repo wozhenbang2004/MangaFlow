@@ -39,6 +39,13 @@ import dev.mangaflow.anime.sources.isRetiredAnimeSource
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 
+private val animeDownloadDestinations = listOf(
+    GlassTabChoice("全部", Icons.Outlined.GridView),
+    GlassTabChoice("待完成", Icons.Outlined.Schedule),
+    GlassTabChoice("可离线", Icons.Outlined.CheckCircleOutline),
+)
+private val animeDownloadFilters = animeDownloadDestinations.map(GlassTabChoice::label)
+
 internal data class AnimeDownloadSelection(
     val downloadId: String,
     val versionId: String? = null,
@@ -77,7 +84,8 @@ internal fun AnimeDownloadsPanel(visible: Boolean, controller: AnimeController, 
 /** Shared by library and player settings, keeping actions in the panel that owns the task. */
 @Composable
 internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScreenState, backdrop: HazeState,
-    onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier = Modifier) {
+    onPlay: (AnimeDownloadSelection) -> Unit, modifier: Modifier = Modifier,
+    iconNavigation: Boolean = useQuietLandscapeHeader()) {
     val downloads by controller.downloads.state.collectAsStateWithLifecycle()
     val enhancement by controller.enhancements.state.collectAsStateWithLifecycle()
     var filter by rememberSaveable { mutableIntStateOf(0) }
@@ -131,7 +139,10 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
         } else {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MotionTabs(filter, listOf("全部", "待完成", "可离线"), onSelect = { filter = it; selectedSubjectId = null },
+                val selectFilter: (Int) -> Unit = { filter = it; selectedSubjectId = null }
+                if (iconNavigation) AnimeDestinationRail(animeDownloadDestinations, filter, !actionsPresent,
+                    onSelect = selectFilter, modifier = Modifier.weight(1f))
+                else MotionTabs(filter, animeDownloadFilters, onSelect = selectFilter,
                     modifier = Modifier.weight(1f).motionInputGate(!actionsPresent), controlHeight = 44.dp,
                     treatment = MotionTabTreatment.Soft, fullWidthIndicator = true)
                 Box {

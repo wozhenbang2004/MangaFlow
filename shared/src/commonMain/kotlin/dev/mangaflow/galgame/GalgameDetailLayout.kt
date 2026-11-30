@@ -30,6 +30,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
@@ -58,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -91,6 +100,7 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.useQuietLandscapeHeader
 
 private val DetailSceneNight = Color(0xFF171B25)
 private val DetailSceneInk = Color(0xFFF8F7F4)
@@ -122,9 +132,11 @@ internal fun galCompactTabsWidth(widths: List<Dp>): Dp =
     widths.fold(0.dp) { total, width -> total + width } +
         GalCompactTabGap * widths.lastIndex.coerceAtLeast(0) + GalCompactTabEdge * 2 + 4.dp
 
-internal enum class GalDetailTab(val title: String) {
-    OVERVIEW("概览"), EDITIONS("版本"), PEOPLE("人物"), GALLERY("图集"), RELATED("关联"),
-    REVIEWS("评价"), GUIDES("攻略"), SOURCES("来源"),
+internal enum class GalDetailTab(val title: String, val icon: ImageVector) {
+    OVERVIEW("概览", Icons.Outlined.Info), EDITIONS("版本", Icons.Outlined.Layers),
+    PEOPLE("人物", Icons.Outlined.PersonOutline), GALLERY("图集", Icons.Outlined.Image),
+    RELATED("关联", Icons.Outlined.Link), REVIEWS("评价", Icons.Outlined.StarOutline),
+    GUIDES("攻略", Icons.AutoMirrored.Outlined.MenuBook), SOURCES("来源", Icons.Outlined.Language),
 }
 
 internal class GalWorkVisitState {
@@ -336,37 +348,42 @@ private fun GalDetailBack(onBack: () -> Unit, compact: Boolean, modifier: Modifi
 private fun GalDetailTabs(tab: GalDetailTab, onSelectTab: (GalDetailTab) -> Unit, loading: Boolean) {
     val tabs = GalDetailTab.entries
     val labels = tabs.map(GalDetailTab::title)
-    val compact = LocalGalCompactDetail.current
-    val density = LocalDensity.current
-    val tabSize = if (compact) 11.sp else 12.sp
     val selected = tabs.indexOf(tab)
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val slotWidth = maxOf(if (compact) 40.dp else 44.dp, measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max())
-    val scroll = rememberScrollState()
     Column(Modifier.fillMaxWidth()) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val viewport = maxWidth
-            val railWidth = maxOf(viewport, slotWidth * tabs.size)
-            val cell = railWidth / tabs.size
-            LaunchedEffect(selected, viewport, cell) {
-                val target = with(density) {
-                    val left = (cell * selected).roundToPx()
-                    val right = (cell * (selected + 1)).roundToPx()
-                    when {
-                        left < scroll.value -> left
-                        right > scroll.value + viewport.roundToPx() -> right - viewport.roundToPx()
-                        else -> scroll.value
-                    }.coerceAtLeast(0)
+        if (useQuietLandscapeHeader()) {
+            GalgameIconRail(selected, labels, tabs.map(GalDetailTab::icon), { onSelectTab(tabs[it]) }, slot = 44.dp,
+                foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = .70f))
+        } else {
+            val compact = LocalGalCompactDetail.current
+            val density = LocalDensity.current
+            val tabSize = if (compact) 11.sp else 12.sp
+            val slotWidth = maxOf(if (compact) 40.dp else 44.dp, measureGalCompactTabs(labels, tabSize, FontWeight.Bold).max())
+            val scroll = rememberScrollState()
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val viewport = maxWidth
+                val railWidth = maxOf(viewport, slotWidth * tabs.size)
+                val cell = railWidth / tabs.size
+                LaunchedEffect(selected, viewport, cell) {
+                    val target = with(density) {
+                        val left = (cell * selected).roundToPx()
+                        val right = (cell * (selected + 1)).roundToPx()
+                        when {
+                            left < scroll.value -> left
+                            right > scroll.value + viewport.roundToPx() -> right - viewport.roundToPx()
+                            else -> scroll.value
+                        }.coerceAtLeast(0)
+                    }
+                    if (target != scroll.value) scroll.scrollTo(target)
                 }
-                if (target != scroll.value) scroll.scrollTo(target)
-            }
-            Box(Modifier.horizontalScroll(scroll)) {
-                MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
-                    modifier = Modifier.width(railWidth).focusGroup(),
-                    foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = if (highContrast) .94f else .70f),
-                    treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
-                    selectedFontWeight = FontWeight.Bold,
-                    fontSize = tabSize, controlHeight = if (compact) 44.dp else 48.dp)
+                Box(Modifier.horizontalScroll(scroll)) {
+                    MotionTabs(selected, labels, { onSelectTab(tabs[it]) },
+                        modifier = Modifier.width(railWidth).focusGroup(),
+                        foreground = DetailSceneInk, muted = DetailSceneInk.copy(alpha = if (highContrast) .94f else .70f),
+                        treatment = MotionTabTreatment.Underline, indicator = DetailSceneInk,
+                        selectedFontWeight = FontWeight.Bold,
+                        fontSize = tabSize, controlHeight = if (compact) 44.dp else 48.dp)
+                }
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(DetailSceneInk.copy(alpha = if (highContrast) .25f else .09f))) {

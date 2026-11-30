@@ -204,6 +204,7 @@ internal fun AnimePlayerSettings(
     }
     val desktop = platformKind == PlatformKind.DESKTOP
     val viewport = LocalMangaWindow.current
+    val iconNavigation = useQuietLandscapeHeader()
     val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(viewport.width, viewport.height)
     AnimePlaybackPanel(visible, overVideo, artwork, onDismiss,
         maximumWidth = when {
@@ -287,7 +288,8 @@ internal fun AnimePlayerSettings(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), active = visible)
                 }
                 if (section == AnimePlayerPanel.DOWNLOADS) AnimeDownloadsContent(controller, state, backdrop,
-                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false))
+                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false),
+                    iconNavigation = iconNavigation)
                 else if (section in setOf(AnimePlayerPanel.DANMAKU, AnimePlayerPanel.DANMAKU_SEARCH,
                     AnimePlayerPanel.DANMAKU_DISPLAY, AnimePlayerPanel.DANMAKU_ACCESS)) AnimeDanmakuPane(section, controller, state,
                     onSection = ::show, modifier = Modifier.weight(1f, fill = false))

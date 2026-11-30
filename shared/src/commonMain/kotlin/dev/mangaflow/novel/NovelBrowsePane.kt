@@ -56,6 +56,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Leaderboard
+import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
@@ -108,6 +114,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
@@ -168,6 +175,7 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.platform.softwareBitmap
+import dev.mangaflow.ui.useQuietLandscapeHeader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
@@ -256,7 +264,10 @@ internal fun NovelWorkspaceHeader(
         val tabs: @Composable (Modifier) -> Unit = { area ->
             BrowseTabs(tab.ordinal, NovelTab.entries.map { it.label }, backdrop, area) { onTab(NovelTab.entries[it]) }
         }
-        if (horizontalWorkspace || compactLandscape) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions, summary = {
+        val iconRail = platform == PlatformKind.ANDROID && (horizontalWorkspace || useQuietLandscapeHeader())
+        if (iconRail) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions,
+            summary = { NovelDestinationRail(tab, onTab) })
+        else if (horizontalWorkspace || compactLandscape) PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions, summary = {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val density = LocalDensity.current
                 val colors = MaterialTheme.colorScheme
@@ -292,6 +303,57 @@ internal fun NovelWorkspaceHeader(
             PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions)
             tabs(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()))
         }
+    }
+}
+
+@Composable
+private fun NovelDestinationRail(selected: NovelTab, onTab: (NovelTab) -> Unit) {
+    val tabs = NovelTab.entries
+    val colors = MaterialTheme.colorScheme
+    val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val labelSize = 11.sp
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val density = LocalDensity.current
+        val available = maxWidth
+        val slot = maxOf(44.dp, with(density) { (labelSize.value * 2).sp.toDp() } + 12.dp)
+        val railWidth = slot * tabs.size
+        val height = maxOf(48.dp, with(density) { 14.sp.toDp() } + 32.dp)
+        val scroll = rememberScrollState()
+        if (available < railWidth) LaunchedEffect(selected, available, slot) {
+            val start = with(density) { (slot * selected.ordinal).roundToPx() }
+            val end = with(density) { (slot * (selected.ordinal + 1) - available).roundToPx() }
+            scroll.scrollTo(scroll.value.coerceIn(end.coerceAtMost(start).coerceAtLeast(0), start))
+        }
+        val rail = if (available < railWidth) Modifier.fillMaxWidth().horizontalScroll(scroll).width(railWidth)
+            else Modifier.width(railWidth)
+        val foreground = colors.onSurface
+        MotionTabs(
+            selected.ordinal, tabs.map(NovelTab::label), { onTab(tabs[it]) }, modifier = rail,
+            foreground = foreground, muted = if (highContrast) foreground else colors.onSurfaceVariant,
+            treatment = MotionTabTreatment.Soft, indicatorHeight = height - 6.dp,
+            indicator = foreground.copy(alpha = if (highContrast) .25f else .12f),
+            controlHeight = height, fontSize = labelSize,
+            itemContent = { index, active, ink ->
+                val tab = tabs[index]
+                val icon = when (tab) {
+                    NovelTab.DISCOVER -> Icons.Outlined.Explore
+                    NovelTab.LATEST -> Icons.Outlined.NewReleases
+                    NovelTab.POPULAR -> Icons.Outlined.Leaderboard
+                    NovelTab.SHELF -> Icons.Outlined.CollectionsBookmark
+                    NovelTab.HISTORY -> Icons.Outlined.History
+                    NovelTab.DOWNLOADS -> Icons.Outlined.Download
+                }
+                Column(Modifier.fillMaxWidth().height(height).padding(top = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.height(24.dp), contentAlignment = Alignment.Center) {
+                        Icon(icon, tab.label, Modifier.size(if (active) 20.dp else 17.dp), tint = ink)
+                    }
+                    if (active) Text(tab.label, Modifier.clearAndSetSemantics {},
+                        color = ink, fontSize = labelSize, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            },
+        )
     }
 }
 
