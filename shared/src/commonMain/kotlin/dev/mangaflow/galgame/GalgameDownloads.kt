@@ -38,7 +38,8 @@ internal data class GalDirectDownload(
 ) {
     val key: String get() = keyHint ?: url.substringBefore('?')
     val availableHere: Boolean get() = platform.canDownloadGalFile(fileName) &&
-        (key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) || platform.acceptsGalResourceName(fileName))
+        (key.startsWith(ANDROID_GAL_RUNTIME_DOWNLOAD_PREFIX) || platform.acceptsGalResourceName(fileName) &&
+            url.toHttpUrlOrNull()?.let(platform::acceptsGalArtifactUrl) == true)
 
     fun isUsable(): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false

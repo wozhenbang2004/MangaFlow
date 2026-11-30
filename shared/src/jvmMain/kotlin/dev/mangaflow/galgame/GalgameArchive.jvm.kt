@@ -201,8 +201,9 @@ private fun findGalArchiveRoot(staging: Path): Path {
         val entries = Files.newDirectoryStream(folder).use { it.toList() }
         val dirs = entries.filter { Files.isDirectory(it, NOFOLLOW_LINKS) && it.fileName.toString() != "__MACOSX" }
         val hasGameFiles = entries.any { entry ->
-            Files.isRegularFile(entry, NOFOLLOW_LINKS) && entry.fileName.toString().substringAfterLast('.', "").lowercase() !in
-                setOf("txt", "md", "nfo", "url", "jpg", "jpeg", "png", "webp")
+            val name = entry.fileName.toString().lowercase()
+            Files.isRegularFile(entry, NOFOLLOW_LINKS) && (name in setOf("0.txt", "00.txt", "script_version.txt") ||
+                name.substringAfterLast('.', "") !in setOf("txt", "md", "nfo", "url", "jpg", "jpeg", "png", "webp"))
         }
         if (dirs.size != 1 || hasGameFiles) return folder
         folder = dirs.single()

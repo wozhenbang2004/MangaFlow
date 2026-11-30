@@ -22,6 +22,7 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,6 +73,7 @@ private val galDetailSources = setOf(GalSource.KUNGAL, GalSource.VNDB, GalSource
 
 private enum class GalWorkAction(val title: String, val icon: ImageVector) {
     PLAY("开始游戏", Icons.Outlined.PlayArrow),
+    CONFIGURE("选择运行方式", Icons.Outlined.Tune),
     WEB("网页版游玩", Icons.Outlined.PlayArrow),
     DOWNLOAD("下载本机版", Icons.Outlined.Download),
     EDITIONS("查看本机版本", Icons.Outlined.Layers),
@@ -141,7 +143,7 @@ internal fun GalOnlinePanel(
         (chosen.stageId == initial.stageId && !game.galCatalogIdentityConflict(origin)) }
     val installed = (listOf(game) + relatedEditions).flatMap(library::onlineEditions).distinctBy(GalGame::id)
         .filter {
-            !it.hidden && (it.hasGalLaunchTarget() || device == GalDownloadPlatform.WINDOWS && it.folderUri != null) &&
+            !it.hidden && (it.hasGalLaunchTarget() || it.folderUri != null && device != null) &&
                 resolveGalRunner(it) != GalRunner.WINLATOR
         }.sortedByDescending(GalGame::lastOpenedAt)
     val playable = mutableListOf<GalGame>()
@@ -153,10 +155,12 @@ internal fun GalOnlinePanel(
     val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
     val primary = playable.firstOrNull()
+    val configurable = installed.firstOrNull { it.folderUri != null && !it.hasGalLaunchTarget() }
     val singleFile = if (game.source == GalSource.AUTHOR && canSave && tab != GalDetailTab.EDITIONS)
         game.directFiles.singleOrNull(GalDirectDownload::isUsable) else null
     val primaryAction = when {
         primary != null -> GalWorkAction.PLAY
+        configurable != null -> GalWorkAction.CONFIGURE
         game.browserPlayable -> GalWorkAction.WEB
         singleFile != null && library.downloads.gameState(singleFile.key) == null -> GalWorkAction.DOWNLOAD
         tab != GalDetailTab.EDITIONS && device != null && (game.source in galReleaseListSources ||
@@ -185,6 +189,7 @@ internal fun GalOnlinePanel(
                         MotionButton(onClick = {
                             when (primaryAction) {
                                 GalWorkAction.PLAY -> primary?.let(onPlayInstalled)
+                                GalWorkAction.CONFIGURE -> configurable?.let(onEdit)
                                 GalWorkAction.WEB, GalWorkAction.SOURCE -> onOpen(game)
                                 GalWorkAction.EDITIONS -> tabName = GalDetailTab.EDITIONS.name
                                 GalWorkAction.DOWNLOAD -> singleFile?.let { file ->
@@ -198,7 +203,7 @@ internal fun GalOnlinePanel(
                                 else ButtonDefaults.ContentPadding) {
                             Icon(primaryAction.icon, null, modifier = Modifier.size(if (compact) 15.dp else 18.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                            Text(if (primaryAction == GalWorkAction.PLAY && primary != null) primary.playLabel() else primaryAction.title, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                         }
                     }
                     if (primaryAction != GalWorkAction.SOURCE && primaryAction != GalWorkAction.WEB) {
@@ -384,9 +389,9 @@ internal fun galGameReadyToOpen(game: GalGame): Boolean {
     val packageName = game.androidPackageName ?: return true
     val context = LocalMangaContext.current
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    var installed by remember(game.id, packageName, game.androidSigningKey) { mutableStateOf(false) }
-    LaunchedEffect(context, packageName, game.androidSigningKey, lifecycle) {
-        if (lifecycle.isAtLeast(Lifecycle.State.RESUMED)) installed = isGalAppShortcutInstalled(context, packageName, game.androidSigningKey)
+    var installed by remember(game.id, packageName, game.androidSigningKey, game.androidVersionCode) { mutableStateOf(false) }
+    LaunchedEffect(context, packageName, game.androidSigningKey, game.androidVersionCode, lifecycle) {
+        if (lifecycle.isAtLeast(Lifecycle.State.RESUMED)) installed = isGalAppShortcutInstalled(context, packageName, game.androidSigningKey, game.androidVersionCode)
     }
     return installed
 }
@@ -460,7 +465,7 @@ private fun GalVersionList(
         val saved = state?.installedGameId?.let { id -> library.items.orEmpty().firstOrNull { it.id == id && !it.hidden } }
         val installed = saved?.takeIf { it.hasGalLaunchTarget() }
         val playable = if (installed != null && galGameReadyToOpen(installed)) installed else null
-        val configure = saved?.takeIf { device == GalDownloadPlatform.WINDOWS && it.folderUri != null && playable == null }
+        val configure = saved?.takeIf { device != null && it.folderUri != null && playable == null }
         GalFileActions(label, state, playable, onStart = start, onCancel = { downloads.cancel(downloadKey) },
             onOpen = { openDownloaded(downloadKey, it) }, onBind = onBind, canBind = canBind,
             onPrepare = { onPrepare(downloadKey, it ?: password) }, onPlay = onPlay,
@@ -635,8 +640,8 @@ private fun GalFileActions(
         GalDownloadPhase.READY -> state?.file?.let { file ->
             Text(if (installed == null) "已下载 · ${file.fileName}" else "已入库 · ${installed.title}",
                 style = MaterialTheme.typography.bodyMedium)
-            if (installed != null) MotionButton(onClick = { onPlay(installed) }) { Text("开始游戏") }
-            if (onConfigure != null) MotionButton(onClick = onConfigure, enabled = canBind) { Text("选择启动文件") }
+            if (installed != null) MotionButton(onClick = { onPlay(installed) }) { Text(installed.playLabel()) }
+            if (onConfigure != null) MotionButton(onClick = onConfigure, enabled = canBind) { Text(if (currentGalDownloadPlatform == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
             if (file.isArchive && installed == null && onConfigure == null) {
                 state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (enterPassword) OutlinedTextField(password, { password = it.take(200) },

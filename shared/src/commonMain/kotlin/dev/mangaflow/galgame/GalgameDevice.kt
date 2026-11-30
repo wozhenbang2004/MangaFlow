@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.normalizeNfkc
@@ -17,7 +18,7 @@ internal val currentGalDownloadPlatform: GalDownloadPlatform?
 private val platformSeparators = Regex("[,，/|、;；]+")
 private val androidName = Regex("(?:^|[^a-z0-9])(?:android|apk)(?:$|[^a-z0-9])")
 private val windowsName = Regex("(?:^|[^a-z0-9])(?:windows|win(?:32|64)?|pc)(?:$|[^a-z0-9])")
-private val foreignName = Regex("(?:^|[^a-z0-9])(?:linux|mac(?:os)?|osx|ios|psp|switch|winlator|gamenative|mobox|exagear)(?:$|[^a-z0-9])")
+private val foreignName = Regex("(?:^|[^a-z0-9])(?:linux|mac(?:os)?|osx|ios|psp|ppsspp|switch|hitode(?:32)?|winlator(?:cn)?|gamenative|mobox|exagear)(?:$|[^a-z0-9])")
 
 internal fun galDeclaredPlatforms(values: Iterable<String>): Set<GalDownloadPlatform> = buildSet {
     for (value in values) {
@@ -25,7 +26,7 @@ internal fun galDeclaredPlatforms(values: Iterable<String>): Set<GalDownloadPlat
             val platform = when (token.trim()) {
                 "and", "android", "android (安卓)", "android(安卓)", "安卓", "安卓端", "安卓版" -> GalDownloadPlatform.ANDROID
                 "win", "windows", "win32", "win64", "windows 32-bit", "windows 64-bit", "windows (pc)", "windows(pc)",
-                "windows x86", "windows x64", "microsoft windows", "pc", "电脑", "电脑端", "电脑版" -> GalDownloadPlatform.WINDOWS
+                "windows x86", "windows x64", "windows x86_64", "windows amd64", "windows (x86)", "windows (x64)", "microsoft windows", "pc", "电脑", "电脑端", "电脑版" -> GalDownloadPlatform.WINDOWS
                 else -> null
             }
             platform?.let(::add)
@@ -88,9 +89,30 @@ private fun GalWorkEdition.onGalDevice(device: GalDownloadPlatform): GalWorkEdit
     copy(platforms = listOf(device.title), links = links.filter(GalWorkLink::visibleOnGalDevice),
         notes = notes.filterNot { it.startsWith("引擎 · ") })
 
+/** A generic download label may point directly to a different platform's named artifact. */
+internal fun GalDownloadPlatform.acceptsGalArtifactUrl(url: HttpUrl): Boolean {
+    val names = buildList {
+        url.pathSegments.lastOrNull()?.let(::add)
+        for (key in url.queryParameterNames) {
+            if (key.lowercase() in setOf("filename", "file_name", "file", "name"))
+                url.queryParameter(key)?.substringAfterLast('/')?.let(::add)
+        }
+    }
+    return names.all { name ->
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "apk", "apks", "xapk", "aab" -> this == GalDownloadPlatform.ANDROID && acceptsGalResourceName(name)
+            "exe", "msi", "msix", "msixbundle", "appx", "appxbundle" -> this == GalDownloadPlatform.WINDOWS && acceptsGalResourceName(name)
+            "zip", "rar", "7z" -> acceptsGalResourceName(name)
+            else -> true
+        }
+    }
+}
+
 internal fun GalWorkLink.visibleOnGalDevice(): Boolean {
     val device = currentGalDownloadPlatform ?: return false
-    val host = url?.toHttpUrlOrNull()?.host
+    val parsed = url?.toHttpUrlOrNull()
+    if (parsed != null && !device.acceptsGalArtifactUrl(parsed)) return false
+    val host = parsed?.host
     return when {
         host == "apps.apple.com" || host == "itunes.apple.com" || label.equals("App Store", ignoreCase = true) -> false
         host == "play.google.com" || label.equals("Google Play", ignoreCase = true) -> device == GalDownloadPlatform.ANDROID

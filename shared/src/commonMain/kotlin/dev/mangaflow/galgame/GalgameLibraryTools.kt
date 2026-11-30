@@ -97,7 +97,7 @@ private fun GalGame.matchesLibraryTerms(terms: List<String>): Boolean {
     return terms.all { term -> fields.any { it.contains(term, ignoreCase = true) } }
 }
 
-private fun galTrackedTime(millis: Long): String {
+internal fun galTrackedTime(millis: Long): String {
     val minutes = millis / 60_000L
     return when {
         millis <= 0 -> "0 分钟"

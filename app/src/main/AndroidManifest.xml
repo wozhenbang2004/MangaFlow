@@ -10,7 +10,12 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <permission android:name="dev.mangaflow.permission.GAL_NATIVE" android:protectionLevel="signature" />
+    <uses-permission android:name="dev.mangaflow.permission.GAL_NATIVE" />
     <queries>
+        <package android:name="org.hitode.launcher" />
+        <package android:name="dev.mangaflow.gal.kirikiri" />
+        <package android:name="dev.mangaflow.gal.ons" />
         <package android:name="dev.relay.android.network" />
         <package android:name="dev.relay.android" />
         <package android:name="dev.enginehost" />
@@ -67,6 +72,17 @@
         <activity android:name="dev.mangaflow.galgame.GalgameWebActivity" android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity android:name="dev.mangaflow.galgame.GalLocalHtmlActivity" android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity android:name="dev.mangaflow.galgame.GalRenpyActivity" android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity android:name="dev.mangaflow.galgame.GalNativeInstallActivity" android:exported="false" />
+        <activity android:name="dev.mangaflow.galgame.GalAndroidInstallActivity" android:exported="false"
+            android:excludeFromRecents="true" />
+        <provider android:name="dev.mangaflow.galgame.GalNativeProvider" android:exported="true"
+            android:authorities="${applicationId}.gal.native" android:permission="dev.mangaflow.permission.GAL_NATIVE" />
         <activity android:name=".RelayLinkAuthorizationActivity" android:exported="false"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name=".WallpaperImportActivity"

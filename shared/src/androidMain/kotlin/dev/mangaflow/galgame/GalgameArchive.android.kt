@@ -6,6 +6,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import dev.mangaflow.json.JSONArray
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -22,12 +23,14 @@ internal actual suspend fun prepareGalDownloadedArchive(
     try {
         return withContext(Dispatchers.IO) {
             val uri = storedGameUri(context, file) ?: error("下载文件已移动或不可读取。")
-            val destination = galAndroidInstalls(context)
+            val destination = galAndroidInstalls(context, create = true)
             suspend fun unpack(input: Path): GalPreparedPackage {
                 val folder = unpackGalPackage(input, file.fileName.substringAfterLast('.').lowercase(), password,
                     destination, onProgress)
                 installedRoot = destination.resolve(destination.relativize(folder).getName(0)).toUri().toString()
-                return describeGalExtraction(destination, folder, file.fileName)
+                val prepared = describeGalExtraction(destination, folder, file.fileName)
+                recordGalManagedFolder(context, destination, folder)
+                return prepared.copy(folder = inspectAndroidGalEdition(context, prepared.folder))
             }
             val direct = context.contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
                 // Duplicate a real seekable file while the provider keeps the original descriptor open.
@@ -63,22 +66,77 @@ internal actual suspend fun prepareGalDownloadedArchive(
 
 internal actual suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String) {
     withContext(Dispatchers.IO) {
-        runCatching { galPreparedRoot(galAndroidInstalls(context), installedRoot)?.let(::deleteGalPreparedTree) }
+        runCatching {
+            val destination = galAndroidInstalls(context)
+            require(destination.toRealPath() == destination)
+            val install = galPreparedRoot(destination, installedRoot) ?: return@runCatching
+            managedInstallReceipts(context).edit().remove(install.fileName.toString()).commit()
+            deleteGalPreparedTree(install)
+        }
     }
 }
 
+private fun managedInstallReceipts(context: PlatformContext) =
+    context.getSharedPreferences("kayo_android_galgame_installs_v1", 0)
+
+private fun recordGalManagedFolder(context: PlatformContext, destination: Path, folder: Path) {
+    val relative = destination.relativize(folder)
+    check(managedInstallReceipts(context).edit()
+        .putString(relative.getName(0).toString(), folder.toString()).commit()) {
+        "无法记录游戏的本机安装位置。"
+    }
+}
+
+/** Old releases wrote the exact extracted game directory to the private library. Portable
+ * library imports discard folder URIs, and the Android picker only registers content trees. */
+private fun recordedLegacyGalFolder(context: PlatformContext, folder: Path): Boolean {
+    val raw = context.getSharedPreferences("galgame_library_v1", 0).getString("games", null) ?: return false
+    val games = JSONArray(raw)
+    for (index in 0 until games.length()) {
+        val value = games.optJSONObject(index)?.optString("folder").orEmpty()
+        if (value.startsWith("file:") && runCatching { Paths.get(URI(value)) == folder }.getOrDefault(false)) return true
+    }
+    return false
+}
+
 internal fun managedGalgameFolder(context: PlatformContext, uri: String): Path? = runCatching {
-    val root = galAndroidInstalls(context).toRealPath()
-    val folder = Paths.get(URI(uri)).toRealPath()
-    if (folder == root || !folder.startsWith(root) || !Files.isDirectory(folder, NOFOLLOW_LINKS)) return null
-    val install = root.resolve(root.relativize(folder).getName(0))
-    folder.takeIf { galPreparedRoot(root, install.toUri().toString()) != null }
+    val root = galAndroidInstalls(context)
+    val folder = Paths.get(URI(uri))
+    if (folder == root || !folder.startsWith(root) || folder.normalize() != folder ||
+        root.toRealPath() != root || folder.toRealPath() != folder || !Files.isDirectory(folder, NOFOLLOW_LINKS)) return null
+    val relative = root.relativize(folder)
+    val install = root.resolve(relative.getName(0))
+    if (galPreparedRoot(root, install.toUri().toString()) == null) return null
+    val receipt = managedInstallReceipts(context).getString(install.fileName.toString(), null)
+    if (receipt != null) return folder.takeIf { receipt == folder.toString() }
+    if (!recordedLegacyGalFolder(context, folder)) return null
+    recordGalManagedFolder(context, root, folder)
+    folder
 }.getOrNull()
 
 @Suppress("DEPRECATION")
-private fun galAndroidInstalls(context: PlatformContext): Path {
-    // Android/media is visible to a separately installed runner that has its own storage grant.
+internal fun galAndroidMediaRoot(context: PlatformContext, create: Boolean = false): Path {
     val shared = context.externalMediaDirs.firstOrNull { it != null }
         ?: error("设备没有可供游戏运行器使用的共享存储。")
-    return Files.createDirectories(shared.toPath()).toRealPath().resolve("Kayo").resolve("Galgame")
+    val sharedPath = shared.toPath()
+    if (create) Files.createDirectories(sharedPath)
+    require(Files.isDirectory(sharedPath, NOFOLLOW_LINKS)) { "游戏安装目录不可用。" }
+    return sharedPath.toRealPath()
+}
+
+private fun galAndroidInstalls(context: PlatformContext, create: Boolean = false): Path {
+    val base = galAndroidMediaRoot(context, create)
+    // Keep the platform media mount as the trust anchor. Neither of the application-owned
+    // descendants may redirect archive creation or reads to a different location.
+    val kayo = base.resolve("Kayo")
+    val install = kayo.resolve("Galgame")
+    for (directory in listOf(kayo, install)) {
+        if (create && !Files.exists(directory, NOFOLLOW_LINKS)) {
+            try { Files.createDirectory(directory) } catch (_: java.nio.file.FileAlreadyExistsException) { }
+        }
+        require(Files.isDirectory(directory, NOFOLLOW_LINKS) && directory.toRealPath() == directory) {
+            "游戏安装目录不可用。"
+        }
+    }
+    return install
 }

@@ -1,9 +1,6 @@
 package dev.mangaflow.galgame
 
-import android.content.ClipData
 import android.content.ContentValues
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -264,24 +261,8 @@ internal actual suspend fun galDownloadedFileAvailable(
 
 internal actual fun openGalDownloadedFile(context: PlatformContext, file: GalDownloadedFile): Boolean {
     val uri = approvedDownloadedGalApkUri(context, file) ?: return false
-    return startGalPackageInstaller(context, uri, file.fileName)
+    return startGalPackageInspection(context, uri)
 }
-
-@Suppress("DEPRECATION")
-internal fun startGalPackageInstaller(context: PlatformContext, uri: Uri, label: String): Boolean = runCatching {
-    if (uri.scheme != "content") return false
-    val install = Intent(Intent.ACTION_INSTALL_PACKAGE).setDataAndType(uri, APK_MIME).apply {
-        clipData = ClipData.newRawUri(label, uri)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    val flags = PackageManager.MATCH_SYSTEM_ONLY or PackageManager.MATCH_DEFAULT_ONLY
-    val handler = context.packageManager.queryIntentActivities(install, flags).asSequence()
-        .mapNotNull { it.activityInfo }
-        .firstOrNull { it.exported && it.enabled && it.applicationInfo.enabled }
-        ?: return false
-    context.startActivity(install.setClassName(handler.packageName, handler.name))
-    true
-}.getOrDefault(false)
 
 internal suspend fun verifyAndroidGalRuntimeApk(
     context: PlatformContext,
@@ -310,8 +291,8 @@ internal suspend fun verifyAndroidGalRuntimeApk(
     }
 }
 
-internal fun openAndroidGalRuntimeInstaller(context: PlatformContext, file: GalDownloadedFile): Boolean =
-    openGalDownloadedFile(context, file)
+internal fun openAndroidGalRuntimeInstaller(context: PlatformContext, file: GalDownloadedFile, expectedHash: String): Boolean =
+    approvedDownloadedGalApkUri(context, file)?.let { startGalPackageInspection(context, it, expectedHash) } == true
 
 internal fun approvedDownloadedGalApkUri(context: PlatformContext, file: GalDownloadedFile): Uri? = runCatching {
     val name = file.fileName

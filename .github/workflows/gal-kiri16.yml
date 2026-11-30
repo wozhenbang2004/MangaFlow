@@ -1,0 +1,96 @@
+name: Publish Kayo 16 KiB KiriKiri component
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/gal-kiri16/**'
+      - 'native/gal/package.py'
+      - 'native/gal/NOTICE.md'
+      - 'native/gal/src/**'
+      - '.github/workflows/gal-kiri16.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: kayo-kirikiri-16k-v2
+  cancel-in-progress: false
+
+jobs:
+  relink-and-publish:
+    if: github.repository == 'wozhenbang2004/MangaFlow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: write
+    env:
+      TAG: gal-kirikiri-arm64-16k-v2
+      APK: Kayo-gal-kirikiri-arm64-16k-v2.apk
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Protect published component identities
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --json isDraft --jq 'select(.isDraft == false)' | grep -q .; then
+            git fetch --depth=1 origin "refs/tags/$TAG"
+            if git diff --quiet FETCH_HEAD HEAD -- native/gal-kiri16 native/gal/package.py native/gal/src; then
+              echo 'exists=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'Release contents are immutable. Increment the component version for changed inputs.' >&2
+              exit 1
+            fi
+          fi
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        if: steps.version.outputs.exists != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build only the ARM64 shared engine and matching host
+        if: steps.version.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;25.2.9519653" "cmake;3.22.1" "platforms;android-35" "build-tools;36.0.0"
+          PYTHONDONTWRITEBYTECODE=1 python3 native/gal-kiri16/relink.py "$RUNNER_TEMP/gal16-unsigned" --sources
+      - name: Sign and verify final installable artifact
+        if: steps.version.outputs.exists != 'true'
+        env:
+          MANGAFLOW_SIGNING_KEYSTORE_B64: ${{ secrets.MANGAFLOW_SIGNING_KEYSTORE_B64 }}
+          MANGAFLOW_SIGNING_PASSWORD: ${{ secrets.MANGAFLOW_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/gal16-signing.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          test -n "$MANGAFLOW_SIGNING_KEYSTORE_B64" && test -n "$MANGAFLOW_SIGNING_PASSWORD"
+          printf '%s' "$MANGAFLOW_SIGNING_KEYSTORE_B64" | base64 --decode > "$keydir/kayo.p12"
+          unset MANGAFLOW_SIGNING_KEYSTORE_B64
+          dest="$RUNNER_TEMP/gal16-release"
+          mkdir -p "$dest"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" sign --ks "$keydir/kayo.p12" --ks-type PKCS12 --ks-key-alias mangaflow \
+            --ks-pass env:MANGAFLOW_SIGNING_PASSWORD --key-pass env:MANGAFLOW_SIGNING_PASSWORD \
+            --v4-signing-enabled false --out "$dest/$APK" "$RUNNER_TEMP/gal16-unsigned/$APK"
+          "$tools/apksigner" verify --min-sdk-version 26 --print-certs "$dest/$APK"
+          "$tools/zipalign" -c -P 16 4 "$dest/$APK"
+          "$tools/aapt" dump badging "$dest/$APK" > "$keydir/badging"
+          grep -F "package: name='dev.mangaflow.gal.kirikiri' versionCode='2'" "$keydir/badging"
+          grep -Fx "native-code: 'arm64-v8a'" "$keydir/badging"
+          if grep -E "uses-permission: name='android.permission." "$keydir/badging"; then exit 1; fi
+          mv "$RUNNER_TEMP"/gal16-unsigned/*.tar.gz "$dest/"
+          cp native/gal-kiri16/NOTICE-16k.md "$dest/"
+      - name: Publish optional build and corresponding sources together
+        if: steps.version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+              --title "Kayo 吉里吉里 ARM64 16 KiB v2" --notes-file native/gal-kiri16/NOTICE-16k.md
+          fi
+          gh release upload "$TAG" "$RUNNER_TEMP"/gal16-release/* --clobber
+          gh release edit "$TAG" --draft=false --prerelease --latest=false

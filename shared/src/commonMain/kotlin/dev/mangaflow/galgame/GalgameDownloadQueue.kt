@@ -79,9 +79,9 @@ internal fun GalDownloadQueue(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (active) MotionTextButton(onClick = { downloads.cancel(id) }) { Text("取消") }
                 if (game != null && playable) {
-                    MotionButton(onClick = { onPlay(game) }) { Text("开始游戏") }
-                } else if (device == GalDownloadPlatform.WINDOWS && game?.folderUri != null) {
-                    MotionTextButton(onClick = { onEdit(game) }) { Text("选择启动文件") }
+                    MotionButton(onClick = { onPlay(game) }) { Text(game.playLabel()) }
+                } else if (device != null && game?.folderUri != null) {
+                    MotionTextButton(onClick = { onEdit(game) }) { Text(if (device == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
                 }
                 if (prepare) {
                     MotionButton(onClick = {

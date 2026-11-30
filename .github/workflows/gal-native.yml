@@ -1,0 +1,92 @@
+name: Publish Kayo ARM64 Gal engines
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/gal/**'
+      - '.github/workflows/gal-native.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: kayo-gal-native-release-v1
+  cancel-in-progress: false
+
+jobs:
+  cores:
+    if: github.repository == 'wozhenbang2004/MangaFlow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check fixed component version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view gal-native-v1 --json isDraft --jq 'select(.isDraft == false)' | grep -q .; then
+            git fetch --depth=1 origin refs/tags/gal-native-v1
+            if git diff --quiet FETCH_HEAD HEAD -- native/gal; then
+              echo 'exists=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'An official v1 exists for other sources. Advance the component version before publishing.' >&2
+              exit 1
+            fi
+          fi
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        if: steps.version.outputs.exists != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build locked ARM64 engines and accompanying source
+        if: steps.version.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;36.0.0"
+          python3 native/gal/package.py "$RUNNER_TEMP/gal-unsigned" --sources
+      - name: Sign both packages with the existing Kayo Android signing identity
+        if: steps.version.outputs.exists != 'true'
+        env:
+          MANGAFLOW_SIGNING_KEYSTORE_B64: ${{ secrets.MANGAFLOW_SIGNING_KEYSTORE_B64 }}
+          MANGAFLOW_SIGNING_PASSWORD: ${{ secrets.MANGAFLOW_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/gal-signing.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          test -n "$MANGAFLOW_SIGNING_KEYSTORE_B64" && test -n "$MANGAFLOW_SIGNING_PASSWORD"
+          printf '%s' "$MANGAFLOW_SIGNING_KEYSTORE_B64" | base64 --decode > "$keydir/kayo.p12"
+          unset MANGAFLOW_SIGNING_KEYSTORE_B64
+          mkdir -p "$RUNNER_TEMP/gal-release"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for engine in kirikiri ons; do
+            apk="Kayo-gal-$engine-arm64-v1.apk"
+            "$tools/apksigner" sign --ks "$keydir/kayo.p12" --ks-type PKCS12 --ks-key-alias mangaflow \
+              --ks-pass env:MANGAFLOW_SIGNING_PASSWORD --key-pass env:MANGAFLOW_SIGNING_PASSWORD \
+              --v4-signing-enabled false --out "$RUNNER_TEMP/gal-release/$apk" "$RUNNER_TEMP/gal-unsigned/$apk"
+            "$tools/apksigner" verify --min-sdk-version 26 --print-certs "$RUNNER_TEMP/gal-release/$apk"
+            "$tools/aapt" dump badging "$RUNNER_TEMP/gal-release/$apk" > "$keydir/badging"
+            grep -F "package: name='dev.mangaflow.gal.$engine' versionCode='1'" "$keydir/badging"
+            grep -Fx "native-code: 'arm64-v8a'" "$keydir/badging"
+            if grep -E "uses-permission: name='android.permission." "$keydir/badging"; then exit 1; fi
+          done
+          mv "$RUNNER_TEMP"/gal-unsigned/*.tar.gz "$RUNNER_TEMP/gal-release/"
+          cp native/gal/NOTICE.md "$RUNNER_TEMP/gal-release/Kayo-gal-notices.md"
+      - name: Publish versioned optional components
+        if: steps.version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Upload all bytes to a draft before making the fixed download URLs public.
+          if ! gh release view gal-native-v1 >/dev/null 2>&1; then
+            gh release create gal-native-v1 --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+              --title "Kayo 原生游戏组件 v1" --notes-file native/gal/NOTICE.md
+          fi
+          gh release upload gal-native-v1 "$RUNNER_TEMP"/gal-release/* --clobber
+          gh release edit gal-native-v1 --draft=false --prerelease --latest=false

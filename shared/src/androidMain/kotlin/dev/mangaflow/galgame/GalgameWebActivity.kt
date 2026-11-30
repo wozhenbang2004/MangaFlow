@@ -3,6 +3,10 @@ package dev.mangaflow.galgame
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -16,158 +20,205 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import dev.mangaflow.platform.sha256
+import androidx.lifecycle.lifecycleScope
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.AndroidLandscapeSystemBars
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FilterInputStream
 import java.io.InputStream
+import java.text.DateFormat
+import java.util.Date
+import java.util.WeakHashMap
 
-private val kirikiriSdl2License = """
-    Copyright (C) Kirikiri SDL2 Developers
-
-    Permission is hereby granted, free of charge, to any person obtaining a copy
-    of this software and associated documentation files (the "Software"), to deal
-    in the Software without restriction, including without limitation the rights
-    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-    copies of the Software, and to permit persons to whom the Software is
-    furnished to do so, subject to the following conditions:
-
-    The above copyright notice and this permission notice shall be included in
-    all copies or substantial portions of the Software.
-
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-    THE SOFTWARE.
-""".trimIndent()
+private enum class PlayerDestination { LIBRARY, RECOVERY }
+private enum class SaveAck(val message: String) {
+    SYNCED("游戏存储已同步到本机。"),
+    FAILED("写入游戏存储失败。"),
+    TIMEOUT("写入游戏存储超时，未收到完成回执。"),
+    UNAVAILABLE("存档尚未成功载入，未发起写入。"),
+    INTERRUPTED("游戏会话中断，未收到写入完成回执。"),
+}
 
 class GalgameWebActivity : ComponentActivity() {
+    private var preparing: Job? = null
+    private var preparingCore by mutableStateOf(false)
+    private val downloadProgress = kotlinx.coroutines.flow.MutableStateFlow<Float?>(null)
     private var gameView: WebView? = null
-    private var closing = false
+    private var lostView: WebView? = null
+    private val releasedViews = WeakHashMap<WebView, Boolean>()
+    private var frameJob: Job? = null
+    private var session: GalHostSession? = null
+    private var evidenceDevice: GalEvidenceDevice? = null
+    private var core: GalInstalledWebCore? = null
+    private var archive: GalWebGameData? = null
+    private var lease by mutableStateOf<GalWebSaveLease?>(null)
+    private var error by mutableStateOf<String?>(null)
+    private var recovering by mutableStateOf(false)
+    private var recoveryBusy by mutableStateOf(false)
+    private var recoveryFromPlayer = false
+    private var menu by mutableStateOf(false)
+    private var focusMenu = false
+    private var frame by mutableStateOf(false)
+    private var saving by mutableStateOf(false)
+    private var saveIssue by mutableStateOf<SaveAck?>(null)
+    private var saveDestination = PlayerDestination.LIBRARY
+    private var resumed = false
+    private var flushId = 0
+    private var visit by mutableStateOf(0)
+    private val tree get() = intent.getStringExtra(GAL_WEB_TREE)
+    private val gameId get() = intent.getStringExtra(GAL_WEB_GAME).orEmpty()
+    private val gameTitle get() = intent.getStringExtra(GAL_WEB_NAME)?.take(160) ?: "吉里吉里"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val tree = intent.getStringExtra(GAL_WEB_TREE)
-        val title = intent.getStringExtra(GAL_WEB_NAME)?.take(160) ?: "吉里吉里"
-        val libraryId = intent.getStringExtra(GAL_WEB_GAME).orEmpty()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = closePlayer()
+            override fun handleOnBackPressed() {
+                when {
+                    saving -> Unit
+                    recovering && recoveryBusy -> Unit
+                    recovering -> if (recoveryFromPlayer) enterGame() else finish()
+                    tree == null || gameView == null || error != null -> finish()
+                    else -> showMenu(!menu)
+                }
+            }
         })
         setContent {
             AndroidLandscapeSystemBars()
             MaterialTheme(colorScheme = darkColorScheme()) {
-                if (tree == null) CoreSetup()
-                else GamePlayer(tree, title, libraryId)
+                if (tree == null) GalWebCoreManagement(applicationContext, onBack = { finish() })
+                else Player()
+            }
+        }
+        if (tree != null) preparePlayer()
+    }
+
+    private fun preparePlayer() {
+        val folder = tree ?: return
+        if (preparing?.isActive == true) return
+        error = null
+        preparing = lifecycleScope.launch {
+            try {
+                require(gameId.isNotBlank()) { "缺少游戏库条目。" }
+                val data = prepareGalWebGameData(applicationContext, folder)
+                archive = data
+                if (!galWebCoreVerified(applicationContext)) {
+                    preparingCore = true
+                    downloadProgress.value = null
+                    try {
+                        val state = galWebCoreState(applicationContext)
+                        val version = galWebCoreVersions.firstOrNull { it.commit == state.requested } ?: galWebCoreVersions.first()
+                        selectGalWebCore(applicationContext, version, state.revision) { downloadProgress.value = it }
+                    } finally { preparingCore = false }
+                }
+                var acquired: GalWebSaveLease? = null
+                try {
+                    val (installed, saves) = withVerifiedGalWebCore(applicationContext) { selected ->
+                        selected to acquireGalWebSaveLease(applicationContext, data.sha256, gameId).also { acquired = it }
+                    }
+                    core = installed
+                    evidenceDevice = withContext(Dispatchers.IO) { galEvidenceDevice(applicationContext) }
+                    try { recovering = galWebNeedsRecovery(applicationContext, saves, folder, gameId) } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { error = failure.message ?: "本机存档未通过检查。" }
+                    lease = saves
+                } catch (failure: Throwable) {
+                    acquired?.close()
+                    throw failure
+                }
+            } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) {
+                archive?.close()
+                archive = null
+                error = failure.message?.take(160) ?: "无法打开这个游戏。"
             }
         }
     }
 
     @Composable
-    private fun CoreSetup() {
-        val scope = rememberCoroutineScope()
-        var prepared by remember { mutableStateOf(false) }
-        var checking by remember { mutableStateOf(true) }
-        var loading by remember { mutableStateOf(false) }
-        var progress by remember { mutableStateOf<Float?>(null) }
-        var error by remember { mutableStateOf<String?>(null) }
-        var showLicense by rememberSaveable { mutableStateOf(false) }
-        LaunchedEffect(Unit) {
-            prepared = galWebCoreVerified(applicationContext)
-            checking = false
-        }
-        Box(
-            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding().padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(GAL_WEB_TITLE, style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "在漫流内运行兼容的单个 data.xp3（最多 ${GAL_WEB_MAX_MIB} MB）。" +
-                        "核心需单独下载，游戏文件仍留在你授权的文件夹。",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    if (checking) "正在核对已下载的核心"
-                    else if (prepared) "核心已校验，可以返回游戏库开始"
-                    else "Kirikiri SDL2 · WebAssembly · MIT",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                if (checking || loading) {
-                    val current = progress
-                    if (current == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else LinearProgressIndicator(progress = { current }, modifier = Modifier.fillMaxWidth())
-                }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!prepared) MotionButton(enabled = !checking && !loading, onClick = {
+    private fun Player() {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
+            val saves = lease
+            val failure = error
+            when {
+                failure != null -> Column(Modifier.align(Alignment.Center).padding(18.dp)) {
+                    Text(failure, color = MaterialTheme.colorScheme.error)
+                    if (saves == null) MotionButton(onClick = ::preparePlayer) { Text("重试准备游戏") }
+                    if (saves != null) MotionTextButton(onClick = {
                         error = null
-                        loading = true
-                        scope.launch {
-                            try {
-                                installGalWebCore(applicationContext) { received ->
-                                    withContext(Dispatchers.Main.immediate) { progress = received }
-                                }
-                                prepared = true
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Exception) {
-                                error = failure.message?.take(100) ?: "下载或校验失败，请重试。"
-                            } finally {
-                                loading = false
-                            }
-                        }
-                    }) { Text(if (error == null) "下载核心" else "重新下载") }
-                    MotionTextButton(onClick = ::finish) { Text(if (loading) "取消" else "返回游戏库") }
+                        recoveryFromPlayer = false
+                        recovering = true
+                    }) { Text("查看存档与恢复选项") }
+                    MotionTextButton(onClick = { finish() }) { Text("返回游戏库") }
                 }
-                MotionTextButton(onClick = { showLicense = true }) { Text("查看引擎来源与许可证") }
-            }
-        }
-        if (showLicense) {
-            GalPanel("吉里吉里 SDL2 · MIT", onDismiss = { showLicense = false }) {
-                SelectionContainer {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("https://github.com/krkrsdl2/krkrsdl2", style = MaterialTheme.typography.bodyMedium)
-                        Text(kirikiriSdl2License, style = MaterialTheme.typography.bodySmall)
+                saves == null -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    if (preparingCore) {
+                        val part by downloadProgress.collectAsState()
+                        Text("首次准备吉里吉里核心" + (part?.let { " · ${(it.coerceIn(0f, 1f) * 100).toInt()}%" } ?: "…"))
+                        MotionTextButton(onClick = { finish() }) { Text("取消并返回作品") }
+                    } else Text("正在核对核心、游戏版本和本机存档")
+                }
+                recovering -> SaveRecovery(saves)
+                else -> key(visit) {
+                    AndroidView(factory = {
+                        val installed = checkNotNull(core)
+                        buildGameView(checkNotNull(archive), saves.host, installed).also { web ->
+                            session = checkNotNull(evidenceDevice).session(applicationContext, gameId, saves.edition,
+                                galKiriWebCoreName(installed), checkNotNull(tree), GalRunner.KIRIKIRI_WEB)
+                            gameView = web
+                            applyPlayState()
+                            observeFirstFrame(web)
+                        }
+                    }, modifier = Modifier.fillMaxSize(), onReset = null, onRelease = ::releaseView)
+                    if (!menu) Surface(Modifier.align(Alignment.TopEnd).padding(6.dp),
+                        shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface.copy(alpha = .86f)) {
+                        MotionTextButton(onClick = { showMenu(true) }) { Text("菜单") }
+                    } else {
+                        Box(Modifier.fillMaxSize().pointerInput(saving) { detectTapGestures { if (!saving) showMenu(false) } })
+                        SessionMenu(Modifier.align(Alignment.CenterEnd))
                     }
                 }
             }
@@ -175,57 +226,271 @@ class GalgameWebActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun GamePlayer(tree: String, title: String, libraryId: String) {
-        var data by remember { mutableStateOf<GalWebGameData?>(null) }
-        var error by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(tree) {
-            try {
-                check(galWebCoreVerified(applicationContext)) { "内置核心需要重新准备。" }
-                data = checkGalWebGameData(applicationContext, tree)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                error = failure.message?.take(110) ?: "无法读取已授权的游戏文件。"
+    private fun SessionMenu(modifier: Modifier) {
+        Surface(modifier.widthIn(max = 320.dp).fillMaxWidth().fillMaxHeight(), tonalElevation = 6.dp) {
+            val focus = remember { FocusRequester() }
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(gameTitle, style = MaterialTheme.typography.titleMedium)
+                Text(if (saving) "正在等待游戏存储写入本机"
+                    else if (frame) "游戏已暂停" else "尚未收到游戏首帧",
+                    style = MaterialTheme.typography.bodySmall)
+                saveIssue?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
+                MotionButton(onClick = { showMenu(false) }, enabled = !saving,
+                    modifier = Modifier.focusRequester(focus)) { Text("返回游戏") }
+                MotionTextButton(onClick = { leavePlayer(PlayerDestination.LIBRARY) }, enabled = !saving) {
+                    Text(if (saveIssue == null) "同步存档并退出" else "重新同步并退出")
+                }
+                MotionTextButton(onClick = { leavePlayer(PlayerDestination.RECOVERY) }, enabled = !saving) {
+                    Text("恢复内置存档")
+                }
+                if (saveIssue != null) MotionTextButton(onClick = {
+                    completePlayer(saveDestination, saveIssue ?: SaveAck.INTERRUPTED)
+                }, enabled = !saving) {
+                    Text(if (saveDestination == PlayerDestination.LIBRARY) "退出并保留未确认记录"
+                        else "关闭当前会话并查看恢复选项")
+                }
+            }
+            LaunchedEffect(Unit) { if (focusMenu) focus.requestFocus() }
+        }
+    }
+
+    private fun enterGame() {
+        lease?.let { reviewedGalWebSaves(applicationContext, it) }
+        visit++
+        recovering = false
+        recoveryFromPlayer = false
+        menu = false
+        frame = false
+        saveIssue = null
+    }
+
+    @Composable
+    private fun SaveRecovery(saves: GalWebSaveLease) {
+        val scope = rememberCoroutineScope()
+        var oldTree by remember { mutableStateOf(tree.orEmpty()) }
+        var oldId by remember { mutableStateOf(gameId) }
+        var backups by remember { mutableStateOf(emptyList<File>()) }
+        val busy = recoveryBusy
+        var matches by remember { mutableStateOf(emptyList<String>()) }
+        var message by remember { mutableStateOf<String?>(null) }
+        var selected by remember { mutableStateOf<File?>(null) }
+        var legacy by remember { mutableStateOf(false) }
+        LaunchedEffect(saves) { backups = galWebSnapshots(applicationContext, saves) }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("恢复内置存档", style = MaterialTheme.typography.titleLarge)
+            Text("恢复前会先备份现有存档。旧版只记录了授权目录和游戏库条目，选用旧存档时请确认游戏版本一致。",
+                style = MaterialTheme.typography.bodySmall)
+            if (legacy) {
+                OutlinedTextField(oldTree, { oldTree = it }, enabled = !busy, label = { Text("旧目录 URI") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(oldId, { oldId = it }, enabled = !busy, label = { Text("旧游戏库条目 ID") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                MotionTextButton(onClick = {
+                    recoveryBusy = true
+                    scope.launch {
+                        try {
+                            matches = findLegacyGalWebTrees(applicationContext, oldId.trim(), oldTree)
+                            if (matches.isEmpty()) message = "当前授权和已登记的旧目录里未找到对应存档。"
+                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.message ?: "无法检查旧存档。" }
+                        finally { recoveryBusy = false }
+                    }
+                }, enabled = !busy) { Text("在已授权的目录中查找") }
+                matches.forEach { found ->
+                    MotionTextButton(onClick = { oldTree = found }, enabled = !busy) { Text(Uri.decode(found)) }
+                }
+            } else {
+                MotionTextButton(onClick = { legacy = true; selected = null }, enabled = !busy) { Text("查找旧版存档") }
+                backups.forEach { file ->
+                    MotionTextButton(onClick = { selected = file }, enabled = !busy) {
+                        Text("快照 · " + DateFormat.getDateTimeInstance().format(Date(file.lastModified())))
+                    }
+                }
+            }
+            val picked = selected
+            if (legacy || picked != null) {
+                MotionButton(enabled = !busy, onClick = {
+                    recoveryBusy = true
+                    scope.launch {
+                        try {
+                            if (legacy) recoverLegacyGalWebSave(applicationContext, saves, oldTree.trim(), oldId.trim())
+                            else restoreGalWebSnapshot(applicationContext, saves, checkNotNull(picked))
+                            message = "存档已恢复到这份发行版。"
+                            legacy = false
+                            selected = null
+                            backups = galWebSnapshots(applicationContext, saves)
+                        } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { message = failure.message?.take(160) ?: "未能恢复存档。" }
+                        finally { recoveryBusy = false }
+                    }
+                }) { Text(if (busy) "恢复中" else "备份现有存档并恢复所选内容") }
+                MotionTextButton(onClick = { legacy = false; selected = null }, enabled = !busy) { Text("取消选择") }
+            }
+            message?.let { Text(it) }
+            MotionButton(onClick = ::enterGame, enabled = !busy) { Text("进入游戏") }
+            MotionTextButton(onClick = { finish() }, enabled = !busy) { Text("返回游戏库") }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (tree != null && !recovering && gameView != null && error == null) {
+            val toggle = event.keyCode == KeyEvent.KEYCODE_BUTTON_START || event.keyCode == KeyEvent.KEYCODE_MENU ||
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE || menu && event.keyCode == KeyEvent.KEYCODE_BUTTON_B
+            if (toggle) {
+                if (event.action == KeyEvent.ACTION_UP && !saving) showMenu(!menu, fromKeys = true)
+                return true
             }
         }
-        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(title, Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.titleMedium)
-                MotionTextButton(onClick = ::closePlayer) { Text("退出游戏") }
-            }
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                val archive = data
-                val failure = error
-                when {
-                    failure != null -> Text(failure, Modifier.padding(20.dp), color = MaterialTheme.colorScheme.error)
-                    archive == null -> CircularProgressIndicator()
-                    else -> AndroidView(
-                        factory = {
-                            buildGameView(archive, stableWebHost(tree, libraryId)) { error = it }
-                                .also { gameView = it }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        onReset = null,
-                        onRelease = { web ->
-                            if (gameView === web) gameView = null
-                            web.stopLoading()
-                            web.destroy()
-                        },
-                    )
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun showMenu(open: Boolean, fromKeys: Boolean = false) {
+        if (saving) return
+        menu = open
+        focusMenu = open && fromKeys
+        if (!open) saveIssue = null
+        applyPlayState()
+        if (!open) gameView?.requestFocus()
+    }
+
+    private val playing: Boolean get() = resumed && hasWindowFocus() && !menu && !recovering && !saving &&
+        error == null && !isFinishing && !isDestroyed
+
+    private fun applyPlayState() {
+        val web = gameView ?: return
+        if (lostView === web) return
+        val active = playing
+        session?.setForeground(active)
+        web.importantForAccessibility = if (menu || recovering) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        web.isFocusable = !menu && !recovering
+        web.isFocusableInTouchMode = !menu && !recovering
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) WebViewCompat.setAudioMuted(web, !active)
+        if (active) web.onResume()
+        web.evaluateJavascript("window.kayoGalHost && kayoGalHost.pause(" + !active + ")", null)
+        if (!active) web.onPause()
+    }
+
+    private fun observeFirstFrame(web: WebView) {
+        frameJob?.cancel()
+        frameJob = lifecycleScope.launch {
+            var checkpoint = SystemClock.elapsedRealtime()
+            while (gameView === web && lostView !== web && error == null) {
+                if (playing) {
+                    val state = js(web, "window.kayoGalHost ? (kayoGalHost.error || (kayoGalHost.drawn ? 'frame' : 'loading')) : 'loading'")
+                    if (state == "\"frame\"" && !frame) {
+                        val visual = kotlinx.coroutines.CompletableDeferred<Unit>()
+                        web.postVisualStateCallback(visit.toLong(), object : WebView.VisualStateCallback() {
+                            override fun onComplete(requestId: Long) { visual.complete(Unit) }
+                        })
+                        visual.await()
+                        // The next attached, visible draw contains that submitted canvas state.
+                        val listener = object : ViewTreeObserver.OnDrawListener {
+                            override fun onDraw() {
+                                if (gameView === web && playing && web.isShown && web.isAttachedToWindow && !frame) {
+                                    frame = true
+                                    session?.firstFrame()
+                                }
+                                web.post { if (web.viewTreeObserver.isAlive) web.viewTreeObserver.removeOnDrawListener(this) }
+                            }
+                        }
+                        if (web.viewTreeObserver.isAlive) { web.viewTreeObserver.addOnDrawListener(listener); web.invalidate() }
+                    } else if (state !in listOf("\"frame\"", "\"loading\"", "null")) {
+                        fail(web, state.removeSurrounding("\"").take(140))
+                        return@launch
+                    }
+                    if (frame && SystemClock.elapsedRealtime() - checkpoint >= 30_000L) {
+                        session?.checkpoint()
+                        checkpoint = SystemClock.elapsedRealtime()
+                    }
                 }
+                delay(if (frame) 1_500 else 250)
             }
         }
     }
 
-    private fun buildGameView(data: GalWebGameData, host: String, fail: (String) -> Unit): WebView {
-        val core = galWebCoreDir(applicationContext)
-        val webview = WebView(this)
-        webview.setBackgroundColor(android.graphics.Color.BLACK)
-        webview.isFocusableInTouchMode = true
-        webview.settings.apply {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        applyPlayState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        applyPlayState()
+    }
+
+    override fun onPause() {
+        resumed = false
+        applyPlayState()
+        val web = gameView
+        if (web != null && web !== lostView && !saving && session != null) {
+            web.evaluateJavascript("window.kayoGalHost && kayoGalHost.flush(" + ++flushId + ")", null)
+        }
+        super.onPause()
+    }
+
+    private fun leavePlayer(destination: PlayerDestination) {
+        val web = gameView ?: return
+        if (saving) return
+        saveDestination = destination
+        saving = true
+        saveIssue = null
+        applyPlayState()
+        val token = ++flushId
+        lifecycleScope.launch {
+            val ack = try {
+                withTimeoutOrNull(6_000L) {
+                    if (js(web, "typeof window.kayoGalHost === 'object'") != "true") return@withTimeoutOrNull SaveAck.UNAVAILABLE
+                    js(web, "kayoGalHost.flush($token)")
+                    var reply: SaveAck? = null
+                    while (reply == null) {
+                        if (gameView !== web || web === lostView) return@withTimeoutOrNull SaveAck.INTERRUPTED
+                        val state = js(web, "kayoGalHost.sync").removeSurrounding("\"")
+                        reply = when (state) {
+                            "$token:ok" -> SaveAck.SYNCED
+                            "$token:failed" -> SaveAck.FAILED
+                            "$token:unavailable" -> SaveAck.UNAVAILABLE
+                            else -> null
+                        }
+                        if (reply == null) delay(70)
+                    }
+                    reply
+                } ?: SaveAck.TIMEOUT
+            } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { SaveAck.INTERRUPTED }
+            if (gameView !== web || isDestroyed) return@launch
+            saving = false
+            if (ack == SaveAck.SYNCED) completePlayer(destination, ack)
+            else saveIssue = ack
+        }
+    }
+
+    private fun completePlayer(destination: PlayerDestination, ack: SaveAck) {
+        session?.finish(ack.message)
+        session = null
+        frameJob?.cancel()
+        if (destination == PlayerDestination.LIBRARY) finish() else {
+            frame = false
+            recoveryFromPlayer = true
+            recovering = true
+        }
+    }
+
+    private fun fail(web: WebView, message: String) {
+        if (gameView !== web || error != null) return
+        session?.finish(message + " " + SaveAck.INTERRUPTED.message)
+        session = null
+        error = message
+        saving = false
+        frameJob?.cancel()
+        applyPlayState()
+    }
+
+    private fun buildGameView(data: GalWebGameData, host: String, installed: GalInstalledWebCore): WebView {
+        val web = WebView(this)
+        web.setBackgroundColor(android.graphics.Color.BLACK)
+        web.isFocusableInTouchMode = true
+        web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             javaScriptCanOpenWindowsAutomatically = false
@@ -237,170 +502,86 @@ class GalgameWebActivity : ComponentActivity() {
             mediaPlaybackRequiresUserGesture = false
             setGeolocationEnabled(false)
         }
-        webview.webChromeClient = object : WebChromeClient() {
+        web.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: android.webkit.PermissionRequest) = request.deny()
         }
-        webview.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
-
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
                 val url = request.url
                 if (request.method != "GET" || !galWebOrigin(url, host)) return blockedGalWebRequest()
                 val path = url.encodedPath?.removePrefix("/") ?: return blockedGalWebRequest()
-                try {
-                    if (path == "data.xp3") {
-                        val input = contentResolver.openInputStream(data.uri) ?: return blockedGalWebRequest()
-                        return respondGalWeb("application/octet-stream", FixedSizeInput(input, data.length), data.length)
-                    }
-                    val asset = galWebAssets[path] ?: return blockedGalWebRequest()
-                    val file = File(core, path)
+                return try {
+                    if (path == "data.xp3") return respondGalWeb("application/octet-stream", data.open(), data.length)
+                    val asset = installed.assets[path] ?: return blockedGalWebRequest()
+                    val file = File(installed.directory, path)
                     if (path == "index.html") {
-                        val html = file.readText().replace("</head>", "$GAL_WEB_STYLE</head>")
-                        val bytes = html.encodeToByteArray()
-                        return respondGalWeb(asset.mime, ByteArrayInputStream(bytes), bytes.size.toLong())
-                    }
-                    return respondGalWeb(asset.mime, file.inputStream().buffered(), asset.bytes)
-                } catch (_: Exception) {
-                    return blockedGalWebRequest()
-                }
+                        val html = galWebSessionHtml(file.readText()).encodeToByteArray()
+                        respondGalWeb(asset.mime, ByteArrayInputStream(html), html.size.toLong())
+                    } else respondGalWeb(asset.mime, file.inputStream().buffered(), asset.bytes)
+                } catch (_: Exception) { blockedGalWebRequest() }
             }
-
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (gameView === view && url == "https://$host/index.html") applyPlayState()
+            }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) fail("内置播放器加载失败，请重新打开游戏。")
+                if (request.isForMainFrame) fail(view, "内置播放器加载失败，请重新打开游戏。")
             }
-
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                if (galWebOrigin(request.url, host) && request.url.encodedPath?.removePrefix("/") in galWebRoutes) {
-                    fail("内置播放器无法读取游戏包或核心文件。")
+                val path = request.url.encodedPath?.removePrefix("/")
+                if (galWebOrigin(request.url, host) && (path == "data.xp3" || path in installed.assets)) {
+                    fail(view, "内置播放器无法读取游戏包、核心或该版本的存档接口。")
                 }
             }
-
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                if (gameView === view) gameView = null
-                fail("内置播放器已中断，请关掉其他应用后重试，或改用其他运行方式。")
+                lostView = view
+                fail(view, "游戏渲染进程已中断。")
                 return true
             }
         }
-        webview.loadUrl("https://$host/index.html")
-        return webview
+        web.loadUrl("https://$host/index.html")
+        return web
     }
 
-    override fun onResume() {
-        super.onResume()
-        gameView?.onResume()
-    }
-
-    override fun onPause() {
+    override fun onDestroy() {
+        frameJob?.cancel()
+        session?.finish((saveIssue ?: SaveAck.INTERRUPTED).message)
+        session = null
+        super.onDestroy()
         gameView?.let { web ->
-            if (!closing) web.evaluateJavascript(GAL_WEB_FLUSH, null)
-            web.onPause()
+            (web.parent as? ViewGroup)?.removeView(web)
+            releaseView(web)
         }
-        super.onPause()
+        lease?.close()
+        archive?.close()
+        archive = null
     }
 
-    private fun closePlayer() {
-        val view = gameView
-        if (view == null) {
-            finish()
-            return
+    private fun releaseView(web: WebView) {
+        if (releasedViews.put(web, true) != null) return
+        if (gameView === web) {
+            frameJob?.cancel()
+            gameView = null
         }
-        if (closing) return
-        closing = true
-        val startedAt = SystemClock.elapsedRealtime()
-        fun checkSave() {
-            if (isFinishing || isDestroyed) return
-            view.evaluateJavascript("window.__kayoGalSavePending === true") { pending ->
-                if (pending == "true" && SystemClock.elapsedRealtime() - startedAt < 2_000L) {
-                    view.postDelayed({ checkSave() }, 100L)
-                } else finish()
-            }
-        }
-        view.evaluateJavascript(GAL_WEB_FLUSH) { checkSave() }
-        view.postDelayed({ if (!isFinishing && !isDestroyed) finish() }, 2_100L)
+        if (lostView !== web) web.stopLoading()
+        web.destroy()
+        if (lostView === web) lostView = null
     }
 }
 
-private fun stableWebHost(tree: String, libraryId: String): String {
-    val hash = sha256("$tree\u0000$libraryId".encodeToByteArray()).take(16)
-        .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-    return "g-$hash.kayo-galgame.invalid"
-}
+private fun galWebOrigin(url: Uri, host: String) = url.scheme == "https" && url.host == host &&
+    url.port == -1 && url.encodedUserInfo == null && url.encodedQuery == null
 
-private val galWebRoutes = galWebAssets.keys + "data.xp3"
+private fun respondGalWeb(mime: String, stream: InputStream, length: Long) = WebResourceResponse(
+    mime, if (mime == "text/html" || mime == "application/javascript") "UTF-8" else null, 200, "OK",
+    mapOf("Content-Length" to length.toString(), "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+        "X-DNS-Prefetch-Control" to "off", "Content-Security-Policy" to GAL_WEB_CSP), stream)
 
-private fun galWebOrigin(url: Uri, host: String): Boolean = url.scheme == "https" &&
-    url.host == host && url.port == -1 && url.encodedUserInfo == null && url.encodedQuery == null
+private fun blockedGalWebRequest() = WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+    mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)))
 
-private fun respondGalWeb(mime: String, stream: InputStream, length: Long): WebResourceResponse =
-    WebResourceResponse(mime, if (mime == "text/html" || mime == "application/javascript") "UTF-8" else null,
-        200, "OK", mapOf(
-            "Content-Length" to length.toString(),
-            "Cache-Control" to "no-store",
-            "X-Content-Type-Options" to "nosniff",
-            "X-DNS-Prefetch-Control" to "off",
-            "Content-Security-Policy" to GAL_WEB_CSP,
-        ), stream)
-
-private fun blockedGalWebRequest(): WebResourceResponse = WebResourceResponse(
-    "text/plain", "UTF-8", 404, "Not Found", mapOf("Cache-Control" to "no-store"),
-    ByteArrayInputStream(ByteArray(0)),
-)
-
-private class FixedSizeInput(input: InputStream, private var remaining: Long) : FilterInputStream(input) {
-    override fun read(): Int {
-        if (remaining == 0L) return -1
-        val value = super.read()
-        if (value >= 0) remaining--
-        return value
-    }
-
-    override fun skip(count: Long): Long {
-        if (count <= 0 || remaining == 0L) return 0L
-        val skipped = super.skip(minOf(count, remaining))
-        remaining -= skipped
-        return skipped
-    }
-
-    override fun available(): Int = minOf(super.available().toLong(), remaining).toInt()
-
-    override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        if (remaining == 0L) return -1
-        val received = super.read(bytes, offset, minOf(length.toLong(), remaining).toInt())
-        if (received > 0) remaining -= received
-        return received
-    }
-}
-
-// Only the verified upstream page and engine execute JS. Its Emscripten build
-// uses both inline startup scripts and eval for WASM binding; destinations stay fixed.
 private const val GAL_WEB_CSP =
     "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; " +
         "img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob: data:; " +
         "font-src 'self' data:; worker-src 'none'; object-src 'none'; frame-src 'none'; " +
         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-
-private const val GAL_WEB_STYLE = """
-<script>
-for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "WebTransport"]) {
-  Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false });
-}
-</script>
-<style>
-body { margin: 0 !important; background: #080b10; color: #dde4ee; }
-body > a { display: none !important; }
-#statusbar_container { min-height: 36px; text-align: center; }
-.emscripten_border { border: 0 !important; display: grid; place-items: center; }
-canvas.emscripten { max-width: 100vw; max-height: calc(100vh - 40px); object-fit: contain; }
-</style>
-"""
-
-private const val GAL_WEB_FLUSH = """
-(function() {
-  if (!window.Module || !Module.FS || window.__kayoGalSavePending) return;
-  window.__kayoGalSavePending = true;
-  try {
-    Module.FS.syncfs(false, function() { window.__kayoGalSavePending = false; });
-  } catch (_) { window.__kayoGalSavePending = false; }
-})()
-"""

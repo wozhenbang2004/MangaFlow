@@ -7,6 +7,13 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -14,22 +21,33 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 private const val ENGINEHOST_CAPABILITIES = "dev.enginehost.capabilities"
 
@@ -46,7 +64,7 @@ private data class AndroidGalRuntime(
 private val androidGalRuntimes = listOf(
     AndroidGalRuntime(
         GalRunner.PPSSPP, "PPSSPP",
-        "用于启动已添加的本机 PSP 游戏文件。",
+        "外部 PSP 模拟器，可启动已添加的本机游戏文件。",
         "1.20.4", 43, setOf("arm64-v8a", "armeabi-v7a", "x86_64"),
         GalDirectDownload(
             "PPSSPP",
@@ -58,7 +76,7 @@ private val androidGalRuntimes = listOf(
     ),
     AndroidGalRuntime(
         GalRunner.ENGINEHOST, "Enginehost",
-        "吉里吉里、Ren’Py、ONS 等作品使用的核心。所需核心由 Enginehost 按作品配置。",
+        "外部 Android 运行器。Enginehost 在自己的应用内安装和管理游戏核心。",
         "0.1.5-dev.702", 25, setOf("arm64-v8a", "x86_64"),
         GalDirectDownload(
             "Enginehost",
@@ -70,7 +88,7 @@ private val androidGalRuntimes = listOf(
     ),
     AndroidGalRuntime(
         GalRunner.WINLATOR, "Winlator-CN",
-        "运行 Windows 游戏。首次使用需要在 Winlator-CN 内创建容器。",
+        "外部 Android 运行器。在 Winlator-CN 中创建容器后可启动适用的 Windows 游戏。",
         "0.4.11.2", 205, setOf("arm64-v8a"),
         GalDirectDownload(
             "Winlator-CN",
@@ -103,7 +121,9 @@ internal actual fun GalRuntimeManagement(
         androidGalRuntimes.filter { if (game == null) it.runner != GalRunner.WINLATOR else it.runner == selectedRunner }
     }
     val showWebCore = game == null || selectedRunner == GalRunner.KIRIKIRI_WEB
-    if (!showWebCore && runtimes.isEmpty()) return
+    val native = listOf(GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE).filter { game == null || it == selectedRunner }
+    val showRenpy = game == null || selectedRunner == GalRunner.RENPY
+    if (!showWebCore && !showRenpy && native.isEmpty() && runtimes.isEmpty()) return
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var snapshots by remember(context, runtimes, game?.id, game?.engine) {
@@ -134,8 +154,8 @@ internal actual fun GalRuntimeManagement(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (showWebCore) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("吉里吉里网页核心", style = MaterialTheme.typography.titleMedium)
-                Text(if (webDataAvailable == false) "此游戏需要兼容的独立 data.xp3。" else "按需下载，支持的作品可直接在 Kayo 内打开。",
+                Text(GAL_WEB_TITLE, style = MaterialTheme.typography.titleMedium)
+                Text(if (webDataAvailable == false) "此发行版无法通过当前网页核心的游戏资源检查。" else "Kirikiri SDL2 · 按需下载，在 Kayo 内运行。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (webDataAvailable != false) MotionButton(
@@ -152,8 +172,42 @@ internal actual fun GalRuntimeManagement(
                 }
             }
         }
+        if (showRenpy) {
+            if (showWebCore) HorizontalDivider()
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("Ren’Py", style = MaterialTheme.typography.titleMedium)
+                Text("由 Kayo 加载与游戏发行版匹配的官方 Web 核心。", style = MaterialTheme.typography.bodySmall)
+                val required = game?.androidEdition?.renpyVersion
+                fun prepare(version: String) {
+                    if (!openGalRenpySetup(context, version)) onNotice("无法打开 Ren’Py 核心管理。")
+                }
+                if (game == null) {
+                    var choosing by remember { mutableStateOf(false) }
+                    MotionTextButton(onClick = { choosing = true }) { Text("选择预装版本") }
+                    if (choosing) GalPanel("预装 Ren’Py 版本", { choosing = false }) {
+                        val families = remember { galRenpyReleases.keys.toList().asReversed().groupBy { it.substringBeforeLast('.') } }
+                        var family by remember { mutableStateOf(families.keys.first()) }
+                        androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(families.size) { index ->
+                                val value = families.keys.elementAt(index)
+                                MotionTextButton(onClick = { family = value }, enabled = value != family) { Text(value) }
+                            }
+                        }
+                        families[family].orEmpty().forEach { version ->
+                            MotionTextButton(onClick = { choosing = false; prepare(version) }) { Text("Ren’Py $version") }
+                        }
+                    }
+                } else if (required != null && required in galRenpyReleases) {
+                    MotionTextButton(onClick = { prepare(required) }) { Text("准备 Ren’Py $required") }
+                }
+            }
+        }
+        native.forEach { candidate ->
+            if (showWebCore || showRenpy || candidate != native.first()) HorizontalDivider()
+            GalNativeCoreManagement(context, candidate, game, onNotice)
+        }
         runtimes.forEachIndexed { index, runtime ->
-            if (showWebCore || index > 0) HorizontalDivider()
+            if (showWebCore || showRenpy || native.isNotEmpty() || index > 0) HorizontalDivider()
             GalRuntimeRow(context, game, runtime, snapshots[runtime.runner], downloads, onNotice)
         }
     }
@@ -253,7 +307,7 @@ private fun GalRuntimeRow(
                                 if (!verifyAndroidGalRuntimeApk(context, file, requireNotNull(asset.sha256))) {
                                     downloads.forget(asset.key)
                                     onNotice("安装包已失效或校验失败，请重新下载。")
-                                } else if (!openAndroidGalRuntimeInstaller(context, file)) {
+                                } else if (!openAndroidGalRuntimeInstaller(context, file, requireNotNull(asset.sha256))) {
                                     onNotice("无法打开系统安装器。")
                                 }
                             } finally {
@@ -329,4 +383,149 @@ private fun openInstallSourceSettings(context: PlatformContext): Boolean = try {
     false
 } catch (_: SecurityException) {
     false
+}
+
+private val galKirikiriCopyright = """
+    Copyright (C) Kirikiri SDL2 Developers
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+""".trimIndent()
+
+@Composable
+internal fun GalWebCoreManagement(context: PlatformContext, onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var state by remember(context) { mutableStateOf<GalWebCoreState?>(null) }
+    var operation by remember(context) { mutableStateOf<Job?>(null) }
+    var working by remember(context) { mutableStateOf<String?>(null) }
+    var error by remember(context) { mutableStateOf<String?>(null) }
+    var sources by remember { mutableStateOf(false) }
+    var refresh by remember { mutableStateOf(0) }
+    val amounts = remember(context) { MutableStateFlow<Float?>(null) }
+    val progress by amounts.collectAsState()
+    LaunchedEffect(context, refresh) {
+        try {
+            state = galWebCoreState(context)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = failure.message ?: "无法读取核心目录。"
+        }
+    }
+
+    fun select(version: GalWebCoreVersion) {
+        val expectedRevision = state?.revision ?: return
+        if (working != null) return
+        error = null
+        working = version.commit
+        amounts.value = null
+        operation = scope.launch {
+            try {
+                state = selectGalWebCore(context, version, expectedRevision) { amounts.value = it }
+            } catch (cancelled: CancellationException) {
+                refresh++
+                throw cancelled
+            } catch (failure: IOException) {
+                refresh++
+                error = "无法完成下载，请检查网络连接和设备可用空间。"
+            } catch (failure: Exception) {
+                refresh++
+                error = failure.message?.take(180) ?: "准备核心失败，请重试。"
+            } finally {
+                working = null
+                operation = null
+            }
+        }
+    }
+
+    val current = state
+    Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(GAL_WEB_TITLE, style = MaterialTheme.typography.headlineMedium)
+            Text("从 Kirikiri SDL2 官方制品准备 WebAssembly 核心。可保留多个版本，离线切换。",
+                style = MaterialTheme.typography.bodyMedium)
+            if (current == null && error == null) {
+                MotionBusyIndicator()
+                Text("正在校验本机核心")
+            }
+            val active = current?.active?.version
+            if (active != null) Text(if (current.requested != null && current.requested != active.commit)
+                "原选核心校验失败，下次启动将回退至 · ${active.date}"
+                else "当前使用 · ${active.date} · ${active.commit.take(8)}",
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.titleSmall)
+            galWebCoreVersions.forEach { version ->
+                val cached = current?.installed?.contains(version.commit) == true
+                val selected = active?.commit == version.commit
+                HorizontalDivider()
+                Text(if (version.archiveId != null) "官方开发构建 · ${version.date}"
+                    else "官方历史 Web 构建 · ${version.date}", style = MaterialTheme.typography.titleMedium)
+                val bytes = version.downloadBytes
+                val mebibytes = (bytes * 10 / 1_048_576).let { "${it / 10}.${it % 10} MiB" }
+                Text(version.commit.take(8) + " · " + if (cached) "本机文件已核验" else "下载 $mebibytes",
+                    style = MaterialTheme.typography.bodySmall)
+                if (working == version.commit) {
+                    val fraction = progress
+                    if (fraction == null) MotionBusyIndicator()
+                    else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    Text(if (fraction == null || fraction >= 1f) "正在校验文件与版本设置…" else "正在接收核心…",
+                        style = MaterialTheme.typography.bodySmall)
+                    MotionTextButton(onClick = { operation?.cancel() }) { Text("取消") }
+                } else if (!selected || current?.requested != null && current.requested != version.commit) {
+                    val rollback = cached && current?.previous == version.commit
+                    MotionButton(enabled = current != null && working == null, onClick = { select(version) }) {
+                        Text(when {
+                            rollback -> "回退到此版本"
+                            cached -> "使用此版本"
+                            active == null -> "下载并使用"
+                            else -> "下载并切换"
+                        })
+                    }
+                }
+            }
+            error?.let { message ->
+                Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                if (current == null) MotionTextButton(onClick = { error = null; refresh++ }) { Text("重新检查") }
+            }
+            MotionTextButton(onClick = { sources = true }) { Text("制品来源与许可证") }
+            MotionTextButton(onClick = onBack) { Text("返回游戏库") }
+        }
+    }
+    if (sources) GalPanel("Kirikiri SDL2 · 制品来源", onDismiss = { sources = false }) {
+        SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("发行 ZIP 及装入的每个文件均按 Kayo 内固定的 SHA-256 核验。历史 Web 文件来自官方仓库的固定提交。上游没有为这两份制品提供单独的发布签名。")
+                galWebCoreVersions.forEach { version ->
+                    Text(version.date + " · " + version.commit, style = MaterialTheme.typography.bodySmall)
+                    version.archiveSha256?.let { Text("ZIP SHA-256 · $it", style = MaterialTheme.typography.bodySmall) }
+                    MotionTextButton(onClick = {
+                        if (!openPlatformUrl(context, "${version.source}/tree/${version.commit}")) {
+                            error = "无法打开上游源代码。"
+                            sources = false
+                        }
+                    }) { Text("查看 ${version.date} 上游提交") }
+                }
+                Text("Kirikiri SDL2 的 src 源代码采用 MIT 许可证。随核心使用的第三方组件采用各自的许可证。")
+                Text(galKirikiriCopyright, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
 }

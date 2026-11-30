@@ -40,6 +40,12 @@ private val documentColumns = arrayOf(
 internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: String): GalFolder =
     withContext(Dispatchers.IO) {
         val tree = Uri.parse(uri)
+        if (tree.scheme == "file") {
+            val root = managedGalgameFolder(context, uri) ?: error("找不到此作品的受管安装记录。")
+            val paths = managedGalPaths(root.toFile())
+            return@withContext inspectAndroidGalEdition(context, GalFolder(uri, root.fileName.toString(),
+                detectGalEngine(paths), rankGalExecutables(paths, root.fileName.toString()), null, null))
+        }
         val id = treeId(tree) ?: error("请选择游戏的本地文件夹。")
         val title = treeFolderName(context, tree, id)
             ?: error("无法读取游戏文件夹，请重新选择。")
@@ -47,7 +53,7 @@ internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: Stri
         retainGameFolder(context, tree)
         val paths = documents.map(GameDocument::path)
         val engine = detectGalEngine(paths)
-        GalFolder(
+        inspectAndroidGalEdition(context, GalFolder(
             uri = tree.toString(),
             title = title,
             engine = engine,
@@ -55,8 +61,7 @@ internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: Stri
             cover = findGameImage(tree, documents, listOf("cover", "poster", "folder", "封面", "海报")),
             artwork = findGameImage(tree, documents, listOf("artwork", "banner", "background", "hero", "横幅", "背景")),
             runnerPathAvailable = sharedGamePath(context, tree) != null,
-            kirikiriWebCompatible = engine == GalEngine.KIRIKIRI && androidKirikiriWebDataAvailable(context, tree.toString()),
-        )
+        ))
     }
 
 internal suspend fun androidKirikiriWebDataAvailable(context: PlatformContext, tree: String): Boolean = try {
@@ -190,6 +195,9 @@ internal actual suspend fun launchGalGame(
         GalRunner.ANDROID_APP -> launchAndroidGalApp(context, game)
         GalRunner.PPSSPP -> launchGalPspGame(context, game)
         GalRunner.KIRIKIRI_WEB -> launchGalgameWeb(context, game)
+        GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE -> launchGalNative(context, game, target)
+        GalRunner.RENPY -> launchGalRenpy(context, game)
+        GalRunner.LOCAL_HTML -> launchGalLocalHtml(context, game)
         GalRunner.ENGINEHOST, GalRunner.WINLATOR -> dispatchAndroidGalGame(context, game, target)
         else -> unsupportedAndroidGalEntry()
     }
@@ -222,7 +230,7 @@ private suspend fun dispatchAndroidGalGame(
     if (runner == GalRunner.ENGINEHOST) {
         val detected = try {
             if (documentId != null) detectGalEngine(collectGameDocuments(context, tree, documentId).map(GameDocument::path))
-            else detectManagedGalEngine(path)
+            else detectGalEngine(managedGalPaths(path))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -234,6 +242,9 @@ private suspend fun dispatchAndroidGalGame(
         // Enginehost resolves the game, checks caller access, and verifies the signed core.
         intent.putExtra("path", path.path).putExtra("autoinstallPlugin", installCore)
     } else {
+        validateGalWindowsLaunch(context, game, runner)?.let { reason ->
+            return@withContext GalLaunchResult(GalLaunchStatus.SETUP_REQUIRED, reason)
+        }
         val exe = galRelativePath(game.executable)?.takeIf { it.endsWith(".exe", ignoreCase = true) }
             ?: return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请先选定游戏启动用的 EXE。")
         if (!executableInTree(context, tree, exe)) {
@@ -256,7 +267,7 @@ private suspend fun dispatchAndroidGalGame(
     }
 }
 
-private suspend fun detectManagedGalEngine(folder: File): GalEngine {
+private suspend fun managedGalPaths(folder: File): List<String> {
     val root = folder.toPath()
     val paths = mutableListOf<String>()
     val directories = ArrayDeque(listOf(root to 0))
@@ -272,7 +283,7 @@ private suspend fun detectManagedGalEngine(folder: File): GalEngine {
             }
         }
     }
-    return detectGalEngine(paths)
+    return paths
 }
 
 private fun enginehostIntent(action: String, folder: File): Intent =
@@ -315,7 +326,8 @@ internal fun canDispatch(context: PlatformContext, intent: Intent): Boolean {
 }
 
 internal fun startRunner(context: PlatformContext, intent: Intent): Boolean = try {
-    context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(intent)
     true
 } catch (_: ActivityNotFoundException) {
     false

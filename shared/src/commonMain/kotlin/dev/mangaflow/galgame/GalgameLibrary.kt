@@ -34,15 +34,19 @@ internal enum class GalView(val title: String) {
 internal enum class GalEngine(val title: String) {
     UNKNOWN("未识别"), KIRIKIRI("吉里吉里"), RENPY("Ren’Py"), NSCRIPTER("ONS / NScripter"),
     TYRANO("Tyrano"), ARTEMIS("Artemis"), SIGLUS("Siglus"), RPG_MAKER("RPG Maker"),
-    BGI("BGI / Ethornell"), CMVS("CMVS"), FVP("FVP")
+    BGI("BGI / Ethornell"), CMVS("CMVS"), FVP("FVP"), REALLIVE("RealLive"),
+    SYSTEM35("AliceSoft System 3.x"), SYSTEM4("AliceSoft System 4"), SHIINARIO("ShiinaRio")
 }
 
 internal enum class GalRunner(val title: String) {
     AUTO("自动选择"), WINDOWS("Windows 本地启动"),
     WINDOWS_JAPANESE("Windows 日语转区"),
-    KIRIKIRI_WEB("吉里吉里 · 漫流内运行"),
+    KIRIKIRI_WEB("Kayo · 吉里吉里 Web"),
+    KIRIKIRI_NATIVE("Kayo · 吉里吉里原生"), ONS_NATIVE("Kayo · ONScripter"),
+    RENPY("Kayo · Ren’Py"), LOCAL_HTML("Kayo · 本地网页"),
     ENGINEHOST("Enginehost"),
     WINLATOR("Winlator-CN"),
+    HITODE("Hitode"),
     STEAM("Steam"),
     ANDROID_APP("Android 应用"),
     PPSSPP("PPSSPP"),
@@ -94,6 +98,13 @@ internal data class GalGame(
     val autoSnapshotOnExit: Boolean = false,
     val catalogReference: GalCatalogReference? = null,
     val kirikiriWebCompatible: Boolean? = null,
+    val androidEdition: GalAndroidEdition? = null,
+    val androidVersionCode: Long? = null,
+    val lastRequestAt: Long = 0L,
+    val requestedRunner: GalRunner? = null,
+    val lastHostSession: String? = null,
+    val lastHostMillis: Long = 0L,
+    val hostCounters: Map<String, Long> = emptyMap(),
 )
 
 internal data class GalFolder(
@@ -105,9 +116,10 @@ internal data class GalFolder(
     val artwork: String?,
     val runnerPathAvailable: Boolean = true,
     val kirikiriWebCompatible: Boolean = false,
+    val androidEdition: GalAndroidEdition? = null,
 )
 
-internal enum class GalLaunchStatus { STARTED, HANDED_OFF, RUNNER_MISSING, SETUP_REQUIRED, INVALID_ENTRY, FAILED }
+internal enum class GalLaunchStatus { STARTED, OPENING, HANDED_OFF, RUNNER_MISSING, SETUP_REQUIRED, INVALID_ENTRY, FAILED }
 
 internal data class GalLaunchResult(
     val status: GalLaunchStatus,
@@ -123,11 +135,12 @@ internal expect fun retainGalArtwork(context: PlatformContext, uri: String)
 private val galEnginehostFamilies = setOf(GalEngine.KIRIKIRI, GalEngine.RENPY, GalEngine.NSCRIPTER, GalEngine.TYRANO,
     GalEngine.RPG_MAKER, GalEngine.BGI)
 private const val GalAndroidLocalTree = "content://com.android.externalstorage.documents/tree/"
-private const val GalAndroidDownloadsTree = "content://com.android.providers.downloads.documents/tree/"
 
 internal fun GalFolder.hasGalDeviceLaunchTarget(): Boolean = galPlatformAvailable && when (platformKind) {
     PlatformKind.DESKTOP -> executables.any(::galWindowsExecutable)
-    PlatformKind.ANDROID -> (runnerPathAvailable && engine in galEnginehostFamilies) || kirikiriWebCompatible
+    PlatformKind.ANDROID -> (runnerPathAvailable && engine in galEnginehostFamilies) || kirikiriWebCompatible ||
+        androidEdition?.let { it.nativeRunner != null || it.needsKiri16 || it.renpyVersion != null || it.htmlIdentity != null ||
+            uri.startsWith(GalAndroidLocalTree) && it.windowsExecutables.isNotEmpty() } == true
     PlatformKind.IOS -> false
 }
 
@@ -139,16 +152,26 @@ internal fun galRunnersForGame(game: GalGame): List<GalRunner> {
             if (galAndroidPackageName(game.androidPackageName) != null) add(GalRunner.ANDROID_APP)
             if (galPspDocumentUri(game.pspDocumentUri) != null) add(GalRunner.PPSSPP)
             val localTree = folder.startsWith(GalAndroidLocalTree)
-            val webTree = localTree || folder.startsWith(GalAndroidDownloadsTree)
-            if (game.engine == GalEngine.KIRIKIRI && webTree &&
+            val managedFolder = folder.startsWith("file:") && (game.androidEdition != null || game.runner != GalRunner.WINLATOR)
+            val inAppFolder = managedFolder || folder.startsWith("content://")
+            val edition = game.androidEdition
+            if (game.engine == GalEngine.KIRIKIRI && inAppFolder &&
                 (game.kirikiriWebCompatible == true || game.kirikiriWebCompatible == null && game.runner == GalRunner.KIRIKIRI_WEB)) {
                 add(GalRunner.KIRIKIRI_WEB)
             }
-            val managedFolder = folder.startsWith("file:") && game.runner != GalRunner.WINLATOR
+            if (inAppFolder && edition != null) {
+                edition.nativeRunner?.let { add(it) }
+                if (game.engine == GalEngine.KIRIKIRI && edition.nativeRunner == null && edition.needsKiri16)
+                    add(GalRunner.KIRIKIRI_NATIVE)
+                if (game.engine == GalEngine.RENPY && edition.renpyVersion != null) add(GalRunner.RENPY)
+                if (edition.htmlEntry != null && edition.htmlIdentity != null) add(GalRunner.LOCAL_HTML)
+            }
             if ((localTree || managedFolder) && game.engine in galEnginehostFamilies) add(GalRunner.ENGINEHOST)
             // Old Android releases could automatically assign Winlator to a downloaded Windows file: root.
             // A manually selected local tree and an existing explicit runner are required for the legacy tool.
-            if (localTree && game.runner == GalRunner.WINLATOR && galWindowsExecutable(game.executable)) add(GalRunner.WINLATOR)
+            if (localTree && galWindowsExecutable(game.executable) &&
+                (edition?.windowsExecutables?.get(game.executable) != null || game.runner == GalRunner.WINLATOR && edition == null))
+                add(GalRunner.WINLATOR)
         }
         PlatformKind.DESKTOP -> buildList {
             if (folder.startsWith("file:", ignoreCase = true) && galWindowsExecutable(game.executable)) {
@@ -162,7 +185,9 @@ internal fun galRunnersForGame(game: GalGame): List<GalRunner> {
 
 internal fun resolveGalRunner(game: GalGame): GalRunner {
     val choices = galRunnersForGame(game)
-    return game.runner.takeIf { it in choices } ?: choices.firstOrNull() ?: GalRunner.AUTO
+    return game.runner.takeIf { it in choices } ?: choices.firstOrNull {
+        it != GalRunner.ENGINEHOST && it != GalRunner.WINLATOR && it != GalRunner.HITODE
+    } ?: GalRunner.AUTO
 }
 
 internal fun GalRunner.displayTitle(): String = title
@@ -184,10 +209,10 @@ internal fun detectGalEngine(paths: List<String>): GalEngine {
     val files = paths.map { it.replace('\\', '/').lowercase() }
     val names = files.map { it.substringAfterLast('/') }.toSet()
     return when {
-        files.any { it.startsWith("renpy/") || it.contains("/renpy/") || it.endsWith(".rpyc") || it.endsWith(".rpa") } -> GalEngine.RENPY
+        files.any { it.startsWith("renpy/") || it.contains("/renpy/") || it.endsWith(".rpyc") || it.endsWith(".rpy") || it.endsWith(".rpa") } -> GalEngine.RENPY
         names.any { it.endsWith(".xp3") } || "startup.tjs" in names -> GalEngine.KIRIKIRI
-        names.any { it in setOf("nscript.dat", "nscr_sec.dat", "0.txt", "00.txt") } &&
-            ("nscript.dat" in names || "nscr_sec.dat" in names || names.any { it.endsWith(".nsa") || it.endsWith(".sar") }) -> GalEngine.NSCRIPTER
+        names.any { it in setOf("nscript.dat", "nscr_sec.dat", "nscript.___", "onscript.nt2", "onscript.nt3") } ||
+            names.any { it == "0.txt" || it == "00.txt" } && names.any { it.endsWith(".nsa") || it.endsWith(".sar") } -> GalEngine.NSCRIPTER
         "gameexe.dat" in names && "scene.pck" in names -> GalEngine.SIGLUS
         files.any { candidate ->
             candidate.endsWith("data/system/config.tjs") && candidate.removeSuffix("data/system/config.tjs").let { root ->
@@ -199,6 +224,11 @@ internal fun detectGalEngine(paths: List<String>): GalEngine {
             names.any { it.endsWith(".arc") || it.endsWith(".bgi") } -> GalEngine.BGI
         names.any { it == "cmvs32.exe" || it == "cmvs64.exe" } -> GalEngine.CMVS
         names.any { it.endsWith(".hcb") } -> GalEngine.FVP
+        "gameexe.ini" in names && (("reallive.exe" in names && "seen.txt" in names) ||
+            names.any { Regex("seen[0-9]{4}\\.txt").matches(it) }) -> GalEngine.REALLIVE
+        ("system40.ini" in names || "alicestart.ini" in names) && names.any { it.endsWith(".ain") && it != "system39.ain" } -> GalEngine.SYSTEM4
+        "system39.ain" in names && names.any { it.endsWith("sa.ald") || it == "adisk.ald" } -> GalEngine.SYSTEM35
+        "rio.ini" in names && names.any { it.endsWith(".war") } -> GalEngine.SHIINARIO
         "system.ini" in names && names.any { it.endsWith(".pfs") || it.endsWith(".pf8") } -> GalEngine.ARTEMIS
         else -> GalEngine.UNKNOWN
     }
@@ -237,7 +267,7 @@ internal fun GalGame.withGalFolder(folder: GalFolder): GalGame {
         it.substringAfterLast('/').lowercase() in setOf("game.exe", "start.exe", "main.exe", "bgi.exe", "siglusengine.exe")
     }
     return copy(folderUri = folder.uri, executable = executable, engine = folder.engine,
-        kirikiriWebCompatible = folder.kirikiriWebCompatible,
+        kirikiriWebCompatible = folder.kirikiriWebCompatible, androidEdition = folder.androidEdition,
         cover = if (GalMetadataField.COVER in lockedMetadata) cover else cover ?: folder.cover,
         artwork = if (GalMetadataField.ARTWORK in lockedMetadata) artwork else artwork ?: folder.artwork)
 }
@@ -279,6 +309,10 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("androidPackage", game.androidPackageName).put("androidSigningKey", game.androidSigningKey)
     .put("pspDocument", game.pspDocumentUri)
     .put("kirikiriWebCompatible", game.kirikiriWebCompatible)
+    .put("androidEdition", game.androidEdition?.toJson()).put("androidVersionCode", game.androidVersionCode)
+    .put("lastRequestAt", game.lastRequestAt).put("requestedRunner", game.requestedRunner?.name)
+    .put("lastHostSession", game.lastHostSession).put("lastHostMillis", game.lastHostMillis)
+    .put("hostCounters", JSONObject(game.hostCounters))
     .put("lockedMetadata", JSONArray(game.lockedMetadata.map { it.name }))
     .put("autoSnapshotOnExit", game.autoSnapshotOnExit)
     .put("catalogReference", game.catalogReference?.let { JSONObject().put("source", it.source.name).put("page", it.page) })
@@ -309,6 +343,14 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
     androidSigningKey = galAndroidSigningKey(entry.optString("androidSigningKey", null)),
     pspDocumentUri = galPspDocumentUri(entry.optString("pspDocument", null)),
     kirikiriWebCompatible = if (entry.isNull("kirikiriWebCompatible")) null else entry.optBoolean("kirikiriWebCompatible"),
+    androidEdition = readGalAndroidEdition(entry.optJSONObject("androidEdition")),
+    androidVersionCode = entry.optLong("androidVersionCode").takeIf { it > 0L },
+    lastRequestAt = entry.optLong("lastRequestAt").coerceAtLeast(0),
+    requestedRunner = GalRunner.entries.firstOrNull { it.name == entry.optString("requestedRunner") },
+    lastHostSession = entry.optString("lastHostSession", null), lastHostMillis = entry.optLong("lastHostMillis").coerceAtLeast(0),
+    hostCounters = entry.optJSONObject("hostCounters")?.let { counters ->
+        counters.keys().asSequence().filter { it.length in 1..80 }.associateWith { counters.optLong(it).coerceAtLeast(0) }
+    }.orEmpty(),
     lockedMetadata = entry.galLabels("lockedMetadata").let { names -> GalMetadataField.entries.filter { it.name in names }.toSet() },
     autoSnapshotOnExit = entry.optBoolean("autoSnapshotOnExit") && !entry.optString("saveFolder").isBlank(),
     catalogReference = entry.optJSONObject("catalogReference")?.let { reference ->
@@ -332,7 +374,8 @@ private fun GalGame.portableGame(): GalGame {
         onlineSource = source.takeIf { page != null }, onlinePage = page,
         browserPlayable = page != null && source == GalSource.ITCH && browserPlayable,
         saveFolderUri = null, localeLauncherUri = null, androidPackageName = null, androidSigningKey = null, pspDocumentUri = null,
-        kirikiriWebCompatible = null,
+        kirikiriWebCompatible = null, androidEdition = null, androidVersionCode = null,
+        lastHostSession = null, lastHostMillis = 0, hostCounters = emptyMap(), lastRequestAt = 0, requestedRunner = null,
         autoSnapshotOnExit = false,
         catalogReference = catalogReference?.takeIf { it.page.toHttpUrlOrNull()?.query == null },
     )
@@ -387,6 +430,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             if (entry.id != game.id) entry else updated.copy(
                 lastOpenedAt = maxOf(game.lastOpenedAt, entry.lastOpenedAt),
                 playtimeMillis = entry.playtimeMillis,
+                lastRequestAt = entry.lastRequestAt, requestedRunner = entry.requestedRunner,
+                lastHostSession = entry.lastHostSession, lastHostMillis = entry.lastHostMillis, hostCounters = entry.hostCounters,
                 saveFolderUri = entry.saveFolderUri,
                 autoSnapshotOnExit = entry.autoSnapshotOnExit,
                 favorite = entry.favorite,
@@ -516,7 +561,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 val canAddDetails = online != null && (shortcut.isSameProviderWork(online) || shortcut.isSameVndbWork(online) ||
                     (shortcut.onlinePage == null && shortcut.vndbId == null && shortcut.bangumiId == null))
                 val entry = if (canAddDetails && online != null) shortcut.withOnlineDetails(online) else shortcut
-                registered = entry.copy(androidSigningKey = signingKey)
+                registered = entry.copy(androidSigningKey = signingKey, androidVersionCode =
+                    listOfNotNull(entry.androidVersionCode, app.versionCode).maxOrNull())
                 return@mutate current.map { if (it.id == shortcut.id) registered else it }
             }
             val original = online?.let { current.filterNot { it.hasLocalLaunchTarget }.findOnline(it) }
@@ -525,7 +571,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 original == null -> online.newOnlineEntry(current)
                 else -> original.withOnlineDetails(online)
             }
-            registered = base.copy(androidPackageName = packageName, androidSigningKey = signingKey, runner = GalRunner.ANDROID_APP)
+            registered = base.copy(androidPackageName = packageName, androidSigningKey = signingKey,
+                androidVersionCode = app.versionCode, runner = GalRunner.ANDROID_APP)
             if (original == null) current + registered else current.map { if (it.id == original.id) registered else it }
         }
         return registered
@@ -591,6 +638,36 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     suspend fun noteOpened(id: String) = mutate { current ->
         current.map { if (it.id == id) it.copy(lastOpenedAt = wallTimeMillis()) else it }
+    }
+
+    suspend fun noteLaunchRequest(id: String, runner: GalRunner) = mutate { current ->
+        current.map { entry -> if (entry.id == id) entry.copy(lastRequestAt = wallTimeMillis(), requestedRunner = runner) else entry }
+    }
+
+    suspend fun recordHost(receipt: GalHostReceipt) {
+        val first = receipt.firstFrameAt ?: return
+        val pending = pendingGalHostSessions(context, receipt.gameId)
+        mutate { current -> current.map { entry ->
+            if (entry.id != receipt.gameId) entry else {
+                val alreadyCounted = entry.hostCounters[receipt.sessionId] ?:
+                    (if (entry.lastHostSession == receipt.sessionId) entry.lastHostMillis else 0L)
+                val active = maxOf(receipt.activeMillis, alreadyCounted)
+                // Keep per-session offsets until the receipt store acknowledges the library write.
+                // This also handles alternating unfinished sessions and a changed device clock.
+                val counters = entry.hostCounters.filterKeys { it in pending } + (receipt.sessionId to active)
+                entry.copy(lastOpenedAt = maxOf(entry.lastOpenedAt, first), lastHostSession = receipt.sessionId,
+                    lastHostMillis = active, hostCounters = counters, playtimeMillis = entry.playtimeMillis +
+                        (active - alreadyCounted).coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+            }
+        } }
+    }
+
+    suspend fun updateAndroidInspection(id: String, folder: GalFolder) = mutate { current ->
+        current.map { entry ->
+            if (entry.id != id || entry.folderUri != folder.uri) entry
+            else entry.copy(engine = folder.engine, kirikiriWebCompatible = folder.kirikiriWebCompatible,
+                androidEdition = folder.androidEdition)
+        }
     }
 
     fun trackSession(id: String, session: GalRunningSession?) {
