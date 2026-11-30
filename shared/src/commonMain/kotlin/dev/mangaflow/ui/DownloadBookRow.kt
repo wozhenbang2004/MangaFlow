@@ -23,6 +23,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -30,6 +31,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,9 +41,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Downloading
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Pause
@@ -51,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -58,12 +67,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -73,6 +86,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
@@ -84,6 +98,88 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
+
+@Composable
+internal fun DownloadWorkCover(manga: Manga, repository: MangaRepository, modifier: Modifier) {
+    if (manga.sourceUrl == LOCAL_SOURCE_URL) AsyncImage(manga.coverUrl, null,
+        modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentScale = ContentScale.Crop)
+    else MangaCover(manga, repository, modifier, scale = ContentScale.Crop)
+}
+
+/** On a short landscape screen the current book owns the chapter area, adjacent jackets select another book. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun DownloadWorkIndex(
+    works: Map<String, List<String>>,
+    entriesById: Map<String, DownloadEntry>,
+    selectedWork: String?,
+    repository: MangaRepository,
+    enabled: Boolean,
+    bottomInset: Dp,
+    onRead: (List<DownloadEntry>) -> Unit,
+    onSelect: (String) -> Unit,
+    onManage: (List<DownloadEntry>) -> Unit,
+) {
+    val ids = remember(works) { works.keys.toList() }
+    val list = rememberLazyListState()
+    val keys = rememberKeyboardNavigation()
+    LaunchedEffect(ids, selectedWork) {
+        val index = ids.indexOfFirst { it == selectedWork }
+        if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == selectedWork }) list.scrollToItem(index)
+    }
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(Modifier.fillMaxSize().selectableGroup(), state = list,
+        contentPadding = PaddingValues(start = 4.dp, end = 2.dp, top = 2.dp, bottom = 6.dp + bottomInset),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        items(ids, key = { it }) { id ->
+            val entries = works[id].orEmpty().mapNotNull(entriesById::get)
+            val manga = entries.firstOrNull()?.manga
+            if (manga != null) {
+                val chosen = selectedWork == id
+                val interaction = remember { MutableInteractionSource() }
+                val saved = entries.count { it.status == DownloadStatus.COMPLETED }
+                val failed = entries.count { it.status == DownloadStatus.FAILED }
+                val phase = if (failed > 0) DownloadStatus.FAILED else downloadObservedEntry(entries)?.status
+                val status = if (failed > 0) "$failed 话失败，已保存 $saved / ${entries.size} 话"
+                    else "已保存 $saved / ${entries.size} 话"
+                val shape = RoundedCornerShape(10.dp)
+                Column(Modifier.fillMaxWidth().clip(shape)
+                    .then(if (chosen) Modifier.background(colors.primaryContainer.copy(alpha = .70f), shape) else Modifier)
+                    .onFocusChanged { if (it.isFocused && enabled && !chosen && keys()) onSelect(id) }
+                    .combinedClickable(enabled = enabled, role = Role.Tab,
+                        interactionSource = interaction, indication = null, onClickLabel = "查看作品下载",
+                        onClick = { onSelect(id) }, onDoubleClick = { onRead(entries) },
+                        onLongClickLabel = "选择这部作品的下载", onLongClick = { onManage(entries) })
+                    .semantics { selected = chosen; stateDescription = status }
+                    .motionPress(interaction, pressedScale = .97f)
+                    .padding(horizontal = 3.dp, vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box {
+                        val edge = if (chosen) Modifier.border(1.5.dp, colors.primary, RoundedCornerShape(5.dp)) else Modifier
+                        DownloadWorkCover(manga, repository, Modifier.size(34.dp, 46.dp)
+                            .then(edge).mangaCoverCard(5.dp, shadowRadius = 1.dp))
+                        if (phase != null && phase != DownloadStatus.COMPLETED) {
+                            Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(colors.surface, RoundedCornerShape(50)),
+                                contentAlignment = Alignment.Center) {
+                                val icon = when (phase) {
+                                    DownloadStatus.FAILED -> Icons.Outlined.Info
+                                    DownloadStatus.PAUSED -> Icons.Outlined.Pause
+                                    else -> Icons.Outlined.Downloading
+                                }
+                                Icon(icon, null, Modifier.size(10.dp), tint = downloadStatusColor(phase))
+                            }
+                        }
+                    }
+                    Text(manga.title, style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (chosen) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
 
 /** One cover per actual work; disclosure and queue actions keep separate tap targets. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -151,14 +247,7 @@ internal fun DownloadBookRow(
         ).motionPress(interaction, pressedScale = .99f).heightIn(min = 48.dp)
             .padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = if (touchDirectory) 4.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            if (manga.sourceUrl == LOCAL_SOURCE_URL) {
-                AsyncImage(manga.coverUrl, null, contentScale = ContentScale.Crop,
-                    modifier = coverFrame
-                        .background(colors.surfaceVariant))
-            } else {
-                MangaCover(manga, repository, coverFrame,
-                    scale = ContentScale.Crop)
-            }
+            DownloadWorkCover(manga, repository, coverFrame)
             Spacer(Modifier.width(if (touchDirectory) 8.dp else 13.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
@@ -226,6 +315,7 @@ internal fun DownloadChapterRow(
     enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
     alignedStatus: Boolean = false,
     compact: Boolean = false,
+    statusFocus: FocusRequester? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val actions = buildList {
@@ -261,7 +351,7 @@ internal fun DownloadChapterRow(
                 if (alignedStatus) Text(source, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 else {
-                    DownloadInlineTransferSummary(listOf(entry), active, if (managing) null else onInspect, source)
+                    DownloadInlineTransferSummary(listOf(entry), active, if (managing) null else onInspect, source, statusFocus)
                     DownloadProgressLine(listOf(entry))
                     DownloadEnhancementSummary(listOf(entry), enhancementTasks, if (managing) null else onInspect)
                 }
@@ -270,7 +360,9 @@ internal fun DownloadChapterRow(
                 val stats = listOf(entry)
                 val now = downloadObservationTime(stats, active)
                 val inspector = remember(entry.id) { MutableInteractionSource() }
-                Column(Modifier.weight(1f).heightIn(min = 44.dp).then(if (onInspect != null && !managing)
+                Column(Modifier.weight(1f).heightIn(min = 44.dp)
+                    .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
+                    .then(if (onInspect != null && !managing)
                     Modifier.clickable(interactionSource = inspector, indication = null, role = Role.Button,
                         onClickLabel = "查看下载状态与线路", onClick = { onInspect(entry) }).motionPress(inspector)
                     else Modifier).padding(end = 12.dp), verticalArrangement = Arrangement.Center) {
@@ -348,6 +440,7 @@ private fun DownloadInlineTransferSummary(
     active: Boolean,
     onInspect: ((DownloadEntry) -> Unit)?,
     source: String? = null,
+    statusFocus: FocusRequester? = null,
 ) {
     val entry = downloadObservedEntry(entries) ?: return
     val now = downloadObservationTime(entries, active)
@@ -369,7 +462,9 @@ private fun DownloadInlineTransferSummary(
     }
     val bytes = if (allSaved) downloadBytes(entries.sumOf { it.downloadedBytes }) else downloadTransferByteLabel(entry, now)
     val detail = listOfNotNull(scope, downloadPageProgress(entries), bytes).filter(String::isNotBlank).joinToString(" · ")
-    Column(Modifier.fillMaxWidth().heightIn(min = if (allSaved) 44.dp else 52.dp).then(if (onInspect != null)
+    Column(Modifier.fillMaxWidth().heightIn(min = if (allSaved) 44.dp else 52.dp)
+        .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
+        .then(if (onInspect != null)
         Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看 ${entry.chapter.title} 下载状态与线路", onClick = { onInspect(entry) })
             .motionPress(interaction, pressedScale = .99f) else Modifier),

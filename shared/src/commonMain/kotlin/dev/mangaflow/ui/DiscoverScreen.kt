@@ -39,7 +39,9 @@ import androidx.compose.ui.window.PopupProperties
 
 import androidx.compose.material.icons.outlined.ViewList
 
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
@@ -120,6 +122,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -200,9 +203,11 @@ import dev.mangaflow.ui.motion.rememberBottomPullLoadState
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.chrisbanes.haze.HazeState
 import androidx.lifecycle.Lifecycle
@@ -458,6 +463,8 @@ internal fun DiscoverySearchResults(
     val federated = search.isFederatedSearch
     var sourceChoices by remember(searchKey) { mutableStateOf<List<Manga>?>(null) }
     var selectedResultId by rememberSaveable(searchKey) { mutableStateOf<String?>(null) }
+    var returnResultId by rememberSaveable(searchKey) { mutableStateOf<String?>(null) }
+    val keyboardNavigation = rememberKeyboardNavigation()
     var sourceToolsPresent by remember { mutableStateOf(false) }
     val contentActive = active && expanded && sourceChoices == null && !sourceToolsPresent
     val transition = LocalMangaCoverTransition.current
@@ -466,6 +473,8 @@ internal fun DiscoverySearchResults(
     }
     val openResult: (Manga) -> Unit = { manga ->
         if (contentActive) {
+            selectedResultId = manga.id
+            returnResultId = manga.id.takeIf { keyboardNavigation() }
             val matches = search.sourceMatches[manga.id].orEmpty()
             if (adultProfile && manga.id in search.sourceChoiceIds && matches.size > 1) {
                 transition?.select?.invoke(null)
@@ -513,8 +522,8 @@ internal fun DiscoverySearchResults(
     // A restricted search can narrow its sources before the first query.
     if (awaitingKeyword && !selectingTags && !selectingCopyGroup && !adultProfile) return
     val showResults = search.isSearch && !selectingTags && !awaitingKeyword
-    val searchFocus = if (desktopMainContent) LocalDesktopSearchFocus.current else null
-    val rowTargets = if (searchFocus != null) remember(retainedResults) { mutableMapOf<String, FocusRequester>() } else null
+    val searchFocus = if (desktopMainContent || scopeInToolbar) LocalDesktopSearchFocus.current else null
+    val rowTargets = if (searchFocus != null) remember(retainedResults) { mutableStateMapOf<String, FocusRequester>() } else null
     val canFocusResults = contentActive && showResults && search.items.isNotEmpty()
     if (searchFocus != null && rowTargets != null && canFocusResults) DisposableEffect(searchFocus, retainedResults) {
         val enter: () -> Boolean = {
@@ -526,10 +535,27 @@ internal fun DiscoverySearchResults(
                 if (info.offset >= layout.viewportStartOffset && info.offset + info.size <= layout.viewportEndOffset)
                     (info.key as? String)?.let(rowTargets::get) else null
             } ?: rows.firstNotNullOfOrNull { (it.key as? String)?.let(rowTargets::get) }
-            if (target == null) false else { target.requestFocus(); true }
+            target?.requestFocus() == true
         }
         searchFocus.results = enter
         onDispose { if (searchFocus.results === enter) searchFocus.results = null }
+    }
+    // Set the return marker on activation. Only a new/returning foreground may consume it.
+    val currentResultKeys by rememberUpdatedState(resultKeys)
+    LaunchedEffect(contentActive, canFocusResults, retainedResults, rowTargets) {
+        if (!contentActive || !canFocusResults || rowTargets == null) return@LaunchedEffect
+        val id = returnResultId ?: return@LaunchedEffect
+        if (keyboardNavigation()) {
+            val index = currentResultKeys.indexOf(id)
+            if (index >= 0) {
+                if (retainedResults.layoutInfo.visibleItemsInfo.none { it.key == id }) retainedResults.scrollToItem(index)
+                val (requester, _) = snapshotFlow { rowTargets[id] to (id in currentResultKeys) }
+                    .first { (target, present) -> target != null || !present }
+                withFrameNanos { }
+                if (keyboardNavigation() && requester === rowTargets[id]) requester?.requestFocus()
+            }
+        }
+        returnResultId = null
     }
     val initialSearchWait = showResults && search.items.isEmpty() &&
         (search.loading || search.refreshing || search.loadingMore)
@@ -573,29 +599,43 @@ internal fun DiscoverySearchResults(
         }, onMore = onMore)
     CompositionLocalProvider(LocalBrowseWarmupEnabled provides contentActive) {
     BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight)) {
-        val mobileLandscape = platformKind == PlatformKind.ANDROID && scopeInToolbar && maxWidth > this.maxHeight
-        val largeText = (fontScale - 1f).coerceIn(0f, 1f)
+        val appWindow = LocalMangaWindow.current
+        val mobileLandscape = platformKind == PlatformKind.ANDROID && scopeInToolbar && appWindow.width > appWindow.height
+        val typing = mobileLandscape && WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val largeText = fontScale - 1f
+        val typingRow = typing && maxWidth >= 282.dp + 68.dp * largeText
+        val shortFeedback = mobileLandscape && this.maxHeight < 178.dp * fontScale
         val desktopSplit = desktopMainContent && maxWidth >= 512.dp + 124.dp * (fontScale - 1f) &&
             this.maxHeight >= 142.dp + 34.dp * (fontScale - 1f) && maxWidth >= this.maxHeight * 1.12f
-        val mobileSplit = mobileLandscape && maxWidth >= 460.dp + 44.dp * largeText &&
-            this.maxHeight >= 142.dp + 34.dp * largeText
-        val splitResults = !tagsOnly && showResults && search.items.isNotEmpty() && (desktopSplit || mobileSplit)
+        val mobileSplit = mobileLandscape && !typing && maxWidth >= 460.dp + 72.dp * largeText &&
+            this.maxHeight >= 154.dp + 50.dp * largeText
+        val artworkWidth = if (!tagsOnly && showResults && search.items.isNotEmpty() && (desktopSplit || mobileSplit)) {
+            val sideInset = if (desktopMainContent) MangaLayout.sidePadding(maxWidth) else 8.dp
+            MangaLayout.landscapeLeadingWidth(maxWidth - sideInset * 2 - 12.dp,
+                leadingMin = 156.dp + 46.dp * largeText, mainMin = 238.dp + 82.dp * largeText,
+                leadingMax = if (desktopMainContent) 496.dp else 360.dp, fraction = .36f)
+        } else null
+        val splitResults = artworkWidth != null
         val compactSearchRows = mobileLandscape && isCompactLandscapeViewport(maxWidth, this.maxHeight)
         val searchHover = rememberPreviewHover(searchKey, splitResults && contentActive && desktopMainContent,
             canPreview = { id -> !retainedResults.isScrollInProgress && retainedResults.layoutInfo.visibleItemsInfo.any { it.key == id } },
             select = { selectedResultId = it })
-        val keyboardInput = LocalInputModeManager.current
         val selectedWork = if (splitResults)
             search.items.firstOrNull { it.id == selectedResultId } ?: search.items.firstOrNull()
         else null
         val index = desktopMainContent && !splitResults && fitsDesktopIndex(maxWidth)
-        val contentRoom = (this.maxHeight - if (tagsOnly) 0.dp else 16.dp).coerceAtLeast(0.dp)
+        val verticalInset = if (tagsOnly) 0.dp else if (typing) 2.dp else 8.dp
+        val contentRoom = (this.maxHeight - verticalInset * 2).coerceAtLeast(0.dp)
+        // While typing, keep successful metadata with the results and leave failures immediately reachable.
+        val statusAtEnd = typing && showSummary && search.items.isNotEmpty() && search.error == null &&
+            search.searchSources.values.none { it.error != null }
+
         val resultReserve = if (showResults) minOf(contentRoom * .5f, 120.dp * fontScale) else 0.dp
         val controlsRoom = (contentRoom - if (splitResults) maxOf(resultReserve, 115.dp) else resultReserve)
             .coerceAtLeast(0.dp)
         val fixedScope = (if (tagsOnly || scopeInToolbar) 0.dp else 42.dp) +
             (if (search.selectedTags.isEmpty()) 0.dp else 42.dp) +
-            if (showSummary) if (showCacheStatus) 44.dp else 28.dp else 0.dp
+            if (showSummary && !statusAtEnd) if (showCacheStatus) 44.dp else 28.dp else 0.dp
         val choicesRoom = (controlsRoom - fixedScope).coerceIn(0.dp, 200.dp)
         val resultInk = MaterialTheme.colorScheme.surface
         val resultSurface = when {
@@ -608,13 +648,46 @@ internal fun DiscoverySearchResults(
                 Modifier.background(resultInk.copy(alpha = .62f))
             else -> Modifier
         }
+        val statusBar: @Composable () -> Unit = {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = if (showCacheStatus) 44.dp else 28.dp)
+                    .padding(horizontal = if (tagsOnly) 0.dp else 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (showSourceSummary) SearchSourceSummary(search.searchSources, onRetry, Modifier.weight(1f),
+                    showNames = index)
+                else Spacer(Modifier.weight(1f))
+                if (desktopMainContent && showResults && search.items.isEmpty() && initialSearchWait) {
+                    Text("正在查找作品…", modifier = Modifier.semantics {
+                        liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
+                    }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (showResults && search.items.isNotEmpty()) Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.semantics(mergeDescendants = true) {
+                        contentDescription = "已显示${search.items.size}本漫画" +
+                            if (search.hasMore) "，可继续加载" else ""
+                    }) {
+                    Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(13.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (index) "已载入 ${search.items.size} 部" else
+                        search.items.size.toString() + if (search.hasMore) "+" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (search.loading && !federated)
+                        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                }
+                if (showCacheStatus && backdrop != null) BrowseCacheStatus(search, backdrop,
+                    active = contentActive)
+            }
+        }
         Column(Modifier.then(if (desktopMainContent)
                 Modifier.align(Alignment.TopCenter).fillMaxHeight()
                     .semantics { paneTitle = "搜索结果" }.focusGroup()
                 else Modifier)
             .fillMaxWidth().heightIn(max = this.maxHeight).then(resultSurface)
             .padding(horizontal = if (desktopMainContent) MangaLayout.sidePadding(maxWidth) else if (tagsOnly) 0.dp else 8.dp,
-                vertical = if (tagsOnly) 0.dp else 8.dp)
+                vertical = verticalInset)
             .motionInputGate(active && expanded && sourceChoices == null)) {
             // Chrome receives a finite share before the result list is measured. Even the
             // expanded tag/source directory can scroll here instead of measuring the list to zero.
@@ -648,37 +721,7 @@ internal fun DiscoverySearchResults(
                     if (selectingCopyGroup && (recentCopyGroupTerms.isNotEmpty() || awaitingKeyword)) {
                         RecentCopyGroupSearches(recentCopyGroupTerms, search.query, onCopyGroupTerm, onClearCopyGroupTerms)
                     }
-                    if (showSummary) Row(
-                        Modifier.fillMaxWidth().heightIn(min = if (showCacheStatus) 44.dp else 28.dp)
-                            .padding(horizontal = if (tagsOnly) 0.dp else 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (showSourceSummary) SearchSourceSummary(search.searchSources, onRetry, Modifier.weight(1f),
-                            showNames = index)
-                        else Spacer(Modifier.weight(1f))
-                        if (desktopMainContent && showResults && search.items.isEmpty() && initialSearchWait) {
-                            Text("正在查找作品…", modifier = Modifier.semantics {
-                                liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
-                            }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else if (showResults && search.items.isNotEmpty()) Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.semantics(mergeDescendants = true) {
-                                contentDescription = "已显示${search.items.size}本漫画" +
-                                    if (search.hasMore) "，可继续加载" else ""
-                            }) {
-                            Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(13.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(if (index) "已载入 ${search.items.size} 部" else
-                                search.items.size.toString() + if (search.hasMore) "+" else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (search.loading && !federated)
-                                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                        }
-                        if (showCacheStatus && backdrop != null) BrowseCacheStatus(search, backdrop,
-                            active = contentActive)
-                    }
+                    if (showSummary && !statusAtEnd) statusBar()
                 }
             }
             if (index && showResults && (search.items.isNotEmpty() || initialSearchWait))
@@ -689,6 +732,7 @@ internal fun DiscoverySearchResults(
                     search, index, adultProfile, contentActive, slowSearch, onEditQuery,
                     onRetry, onMore, onTarget, onTag,
                     Modifier.weight(1f).fillMaxWidth().then(arrival))
+                shortFeedback && search.items.isEmpty() -> CompactSearchFeedback(search, contentActive, onRetry, onMore)
                 search.loading && search.items.isEmpty() -> Box(
                     Modifier.fillMaxWidth().height(80.dp), contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "正在查找漫画" },
@@ -752,7 +796,7 @@ internal fun DiscoverySearchResults(
                                     val selector = if (splitResults) rowFocus
                                         .then(searchHover?.observe(manga.id) ?: Modifier)
                                         .onFocusChanged {
-                                            if (it.isFocused && contentActive && keyboardInput.inputMode == InputMode.Keyboard) {
+                                            if (it.isFocused && contentActive && keyboardNavigation()) {
                                                 searchHover?.candidate = null
                                                 selectedResultId = manga.id
                                             }
@@ -764,17 +808,24 @@ internal fun DiscoverySearchResults(
                                         bodySources = direct, alignedSources = aligned,
                                         tagSearch = search.searchTarget == SearchTarget.TAG,
                                         compactLandscape = compactSearchRows,
-                                        onSource = if (federated) openSource else null,
+                                        typing = typingRow,
+                                        onSource = if (federated) { matches ->
+                                            if (contentActive) {
+                                                selectedResultId = manga.id
+                                                returnResultId = manga.id.takeIf { keyboardNavigation() }
+                                                openSource(matches)
+                                            }
+                                        } else null,
+                                        onPreview = if (mobileSplit && splitResults) ({ selectedResultId = manga.id }) else null,
                                         previewSelection = if (splitResults) selectedWork?.id == manga.id else null) {
-                                        if (splitResults) {
-                                            searchHover?.candidate = null
-                                            selectedResultId = manga.id
-                                        } else openResult(manga)
+                                        searchHover?.candidate = null
+                                        openResult(manga)
                                     }
                                 }
                             }
                             if (desktopMainContent) Box(placement) { row() } else row()
                         }
+                        if (statusAtEnd) item(key = -1, contentType = "search-status") { statusBar() }
                         if (search.hasMore || search.loadingMore) {
                             item(key = "search-more") {
                                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -805,12 +856,12 @@ internal fun DiscoverySearchResults(
                         Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
                     }
                     }
-                    if (selectedWork != null) Row(Modifier.fillMaxSize(),
+                    if (selectedWork != null && artworkWidth != null) Row(Modifier.fillMaxSize(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        resultList(Modifier.weight(.56f).fillMaxHeight())
+                        resultList(Modifier.weight(1f).fillMaxHeight())
                         val placement = "search-scene-$searchKey"
                         MangaCataloguePreview(selectedWork, repository, placement, contentActive,
-                            Modifier.weight(.44f).fillMaxHeight()) {
+                            Modifier.width(artworkWidth).fillMaxHeight()) {
                             transition?.select?.invoke(MangaCoverKey(selectedWork.id, placement))
                             openResult(selectedWork)
                         }
@@ -825,6 +876,39 @@ internal fun DiscoverySearchResults(
         FederatedSearchChoices(matches, repository, backdrop, onDismiss = { sourceChoices = null },
             onOpen = { manga -> sourceChoices = null; onOpen(manga) })
     }
+    }
+}
+
+@Composable
+private fun CompactSearchFeedback(search: BrowseState, active: Boolean, onRetry: () -> Unit, onMore: () -> Unit) {
+    val busy = search.loading || search.refreshing || search.loadingMore
+    val failures = search.searchSources.values.count { it.error != null }
+    val title = when {
+        busy -> "正在查找作品"
+        search.error != null || failures > 0 && failures == search.searchSources.size -> "搜索未完成"
+        failures > 0 -> "已返回的来源里没有匹配"
+        else -> "没有匹配的作品"
+    }
+    Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = 48.dp)
+        .padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite })
+            if (!busy && search.error != null) Text(search.error, style = MaterialTheme.typography.bodySmall,
+                color = browseNoteColor(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        else {
+            if (search.error != null || failures > 0) MotionIconButton(onClick = onRetry, enabled = active,
+                modifier = Modifier.size(48.dp), tooltip = "重试搜索") {
+                Icon(Icons.Outlined.Refresh, "重试搜索", Modifier.size(18.dp))
+            }
+            if (search.error == null && search.hasMore) MotionIconButton(onClick = onMore, enabled = active,
+                modifier = Modifier.size(48.dp), tooltip = "继续查找") {
+                Icon(Icons.AutoMirrored.Outlined.ArrowForward, "继续查找", Modifier.size(18.dp))
+            }
+        }
     }
 }
 
@@ -2015,6 +2099,7 @@ private fun searchMatchText(value: String, term: String, accent: Color): Annotat
         }
     }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement: String,
     horizontalInset: Dp = 6.dp, bodySources: List<Manga> = emptyList(),
@@ -2022,7 +2107,8 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "",
     modifier: Modifier = Modifier, previewSelection: Boolean? = null,
-    compactLandscape: Boolean = false, onOpen: () -> Unit) {
+    compactLandscape: Boolean = false, typing: Boolean = false, onPreview: (() -> Unit)? = null,
+    onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
     val interaction = remember { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
@@ -2031,18 +2117,52 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         .semantics { selected = previewSelection }
     val target = modifier.fillMaxWidth().then(selection)
         .browseIntentWarmup(manga, repository, interaction)
-        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-            onClickLabel = if (previewSelection == null) "查看${manga.title}" else "预览${manga.title}", onClick = {
-                if (previewSelection == null) transition?.select?.invoke(MangaCoverKey(manga.id, placement))
+        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "查看${manga.title}", onLongClick = onPreview,
+            onLongClickLabel = "预览${manga.title}".takeIf { onPreview != null }, onClick = {
+                transition?.select?.invoke(MangaCoverKey(manga.id, placement))
                 onOpen()
             })
         .motionPress(interaction, pressedScale = if (desktop) .996f else .985f)
     val secondary = browseNoteColor()
-    val coverHeight = if (compactLandscape) 60.dp else SearchResultCoverHeight
-    val coverFrame = if (compactLandscape) Modifier.size(42.dp, coverHeight) else SearchResultCoverFrame
+    val coverHeight = when {
+        typing -> 46.dp
+        compactLandscape -> 60.dp
+        else -> SearchResultCoverHeight
+    }
+    val coverFrame = when {
+        typing -> Modifier.size(34.dp, coverHeight)
+        compactLandscape -> Modifier.size(42.dp, coverHeight)
+        else -> SearchResultCoverFrame
+    }
     val cover: @Composable () -> Unit = {
         MangaCover(manga, repository, coverFrame.mangaSharedCover(manga.id, placement)
             .mangaCoverCard(if (desktop) 5.dp else 8.dp, shadowRadius = if (desktop) 3.dp else 6.dp))
+    }
+    if (typing) {
+        val term = query.trim()
+        val accent = colors.primary
+        val alias = manga.alternativeTitles.firstOrNull { term.isNotEmpty() &&
+            !manga.title.contains(term, ignoreCase = true) && it.contains(term, ignoreCase = true) }
+        val credit = alias ?: manga.authors.firstOrNull(String::isNotBlank) ?: manga.latestChapter
+        Row(target.heightIn(min = 52.dp).padding(horizontal = horizontalInset, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            cover()
+            Column(Modifier.weight(1f)) {
+                Text(searchMatchText(manga.title, term, accent), style = browseTitleStyle(15.sp, 20.sp),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (credit.isNotBlank()) Text(searchMatchText(credit, term, accent),
+                    style = MaterialTheme.typography.bodySmall, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Column(Modifier.widthIn(max = 88.dp), horizontalAlignment = Alignment.End) {
+                if (adultProfile && bodySources.size <= 1) MangaBrowseSource(manga, foreground = secondary)
+                else if (bodySources.isNotEmpty()) SearchSourceMarks(bodySources, onSource = onSource,
+                    alignedSources = alignedSources, tagSearch = tagSearch)
+                if (!adultProfile) MangaMetricBadges(manga, foreground = secondary, compact = true,
+                    maxScores = 1, plain = true, showMore = false)
+            }
+        }
+        return
     }
     if (desktop) {
         val accent = MaterialTheme.colorScheme.primary

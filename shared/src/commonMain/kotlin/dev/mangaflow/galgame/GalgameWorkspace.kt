@@ -480,6 +480,11 @@ internal fun GalgameWorkspace(
         galLibraryResults(items, view, query, libraryFilter)
     }
     val discover = view == GalView.DISCOVER
+    val clearFilter = GalLibraryFilter(sort = libraryFilter.sort)
+    val filtersHideResults = remember(view, items, query, libraryFilter, filtered) {
+        !discover && libraryFilter != clearFilter && filtered.isEmpty() && items.isNotEmpty() &&
+            galLibraryResults(items, view, query, clearFilter).isNotEmpty()
+    }
     val request = GalBrowseRequest(sourceList, discoverQuery.trim())
     val feeds = browseBatch?.takeIf { it.request == request }?.results.orEmpty()
     val pending = browseBatch?.takeIf { it.request == request }?.pending.orEmpty()
@@ -613,6 +618,9 @@ internal fun GalgameWorkspace(
                 else library.toggleFavorite(existing?.id ?: game.id)
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !discover && !library.loaded,
+            discoverySource = source?.name,
+            onClearFilters = if (filtersHideResults && library.loaded && !library.unreadable)
+                ({ libraryFilter = clearFilter }) else null,
             primaryLabel = { game ->
                 if (discover) "查看详情" else when {
                     game.androidPackageName != null && game.onlinePage != null && !galGameReadyToOpen(game) -> "查看安装"
@@ -624,14 +632,23 @@ internal fun GalgameWorkspace(
                 }
             },
             sourceTools = {
-                val label = if (discover) "线上来源 · ${source?.title ?: "全部来源"}" else "游戏库工具"
-                MotionIconButton(onClick = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true }, tooltip = label) {
+                val label = when {
+                    discover -> "线上来源 · ${source?.title ?: "全部来源"}"
+                    libraryFilter != clearFilter -> "游戏库工具，筛选已启用"
+                    else -> "游戏库工具"
+                }
+                MotionIconButton(onClick = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true },
+                    enabled = acceptsStageInput, tooltip = label) {
                     Icon(if (discover) Icons.Outlined.Language else Icons.Outlined.Tune, contentDescription = label,
                         modifier = Modifier.size(18.dp), tint = LocalContentColor.current)
                 }
             },
             emptyMessage = if (!discover) {
-                "暂时无法读取本机游戏库，已有数据未改动。".takeIf { library.unreadable }
+                when {
+                    library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
+                    filtersHideResults -> "当前筛选下没有匹配的游戏"
+                    else -> null
+                }
             } else when {
                 sourceList.isEmpty() -> "在来源菜单启用资源站或资料库"
                 pending.isNotEmpty() || feeds.size < sourceList.size -> "正在加载线上作品…"

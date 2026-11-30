@@ -133,8 +133,19 @@ private fun historyChapterSource(manga: Manga, chapterId: String): SourceChapter
 @Composable
 internal fun ChapterHistorySheet(manga: Manga, library: LibraryStore,
     onDismiss: () -> Unit, onContinue: (ReadingProgress) -> Unit) {
-    MotionBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.background) { dismiss ->
-        ChapterHistoryContent(manga, library, onContinue = { onContinue(it); dismiss() })
+    var picked by remember(manga.sourceId, manga.id) { mutableStateOf<ReadingProgress?>(null) }
+    MotionBottomSheet(onDismissRequest = {
+        val target = picked
+        picked = null
+        onDismiss()
+        if (target != null) onContinue(target)
+    }, containerColor = MaterialTheme.colorScheme.background) { dismiss ->
+        ChapterHistoryContent(manga, library, onContinue = { record ->
+            if (picked == null && record.manga.sourceId == manga.sourceId && record.manga.id == manga.id) {
+                picked = record
+                dismiss()
+            }
+        })
     }
 }
 

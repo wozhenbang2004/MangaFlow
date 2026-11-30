@@ -857,8 +857,11 @@ private fun AnimeWorkspaceContent(
                     val shownState = shown.detailState
                     val shownDetail = shownState?.detail
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
+                    val window = LocalMangaWindow.current
+                    val libraryHeader = shown.depth == 0 && pane == AnimeWorkspacePane.LIBRARY &&
+                        window.width > window.height * 1.1f && window.width >= 500.dp * window.fontScale.coerceIn(1f, 1.35f)
                     AnimeHeaderViewport(header = {
-                        BoxWithConstraints(Modifier.fillMaxWidth()
+                        if (libraryHeader) Spacer(Modifier.size(0.dp)) else BoxWithConstraints(Modifier.fillMaxWidth()
                             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal))) {
                             val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
                             val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
@@ -993,7 +996,9 @@ private fun AnimeWorkspaceContent(
                                             onResumeEpisode = ::resumeEpisode,
                                             onDiscover = { tab = 0; controller.selectDiscoveryTab(AnimeDiscoveryTab.HOME) },
                                             onReview = { reviewsVisible = true }, viewState = libraryViewState,
-                                            active = paneActive, contentBottomPadding = 24.dp)
+                                            active = paneActive, contentBottomPadding = 24.dp,
+                                            inlineHeader = libraryHeader,
+                                            navigation = navigation.takeIf { libraryHeader && navigationVisible })
                                     }
                                 }
                             }

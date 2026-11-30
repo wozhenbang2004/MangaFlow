@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -72,32 +73,13 @@ internal fun PaperThemePicker(
 ) {
     val colors = MaterialTheme.colorScheme
     if (!showWorkPreview) {
-        PaperSwatchTabs(selected, modifier, onSelected)
+        PaperSwatchTabs(selected, modifier, onSelected = onSelected)
         return
     }
     PreferenceWorkspace(modifier, splitWidth = 502.dp, compactControls = {
-        PaperSwatchTabs(selected, Modifier, onSelected)
+        PaperSwatchTabs(selected, Modifier, onSelected = onSelected)
     }, preview = {
-        val selectedPaper = paperThemes.first { it.first == selected }
-        val motion = LocalMotionEnabled.current
-        val paper by animateColorAsState(selectedPaper.third,
-            if (motion) tween(MangaMotion.Content) else snap(), label = "reader-paper-sample")
-        val ink by animateColorAsState(if (selected == ReaderTheme.INK) Color.White else Color(0xFF242426),
-            if (motion) tween(MangaMotion.Content) else snap(), label = "reader-ink-sample")
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(paper)
-            .heightIn(min = 132.dp).padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (manga != null && repository != null) MangaCover(manga, repository,
-                modifier = Modifier.width(54.dp).height(78.dp).clip(RoundedCornerShape(4.dp)),
-                scale = ContentScale.Fit)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("阅读底色预览", style = MaterialTheme.typography.labelSmall, color = ink.copy(alpha = .72f))
-                Text(manga?.title ?: "翻开下一页", style = MaterialTheme.typography.titleLarge,
-                    fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = ink,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(selectedPaper.second, style = MaterialTheme.typography.bodySmall, color = ink.copy(alpha = .72f))
-            }
-        }
+        ReadingPaperPreview(selected, manga, repository)
     }, controls = {
         val rowHeight = if (platformKind == PlatformKind.ANDROID) 48.dp else 40.dp
         Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -123,9 +105,40 @@ internal fun PaperThemePicker(
 }
 
 @Composable
-private fun PaperSwatchTabs(selected: ReaderTheme, modifier: Modifier, onSelected: (ReaderTheme) -> Unit) {
+internal fun ReadingPaperPreview(selected: ReaderTheme, manga: Manga?, repository: MangaRepository?) {
+    val selectedPaper = paperThemes.first { it.first == selected }
+    val workTitle = manga?.title?.takeIf { it.isNotBlank() }
+    val motion = LocalMotionEnabled.current
+    val paper by animateColorAsState(selectedPaper.third,
+        if (motion) tween(MangaMotion.Content) else snap(), label = "reader-paper-sample")
+    val ink by animateColorAsState(if (selected == ReaderTheme.INK) Color.White else Color(0xFF242426),
+        if (motion) tween(MangaMotion.Content) else snap(), label = "reader-ink-sample")
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(paper)
+        .heightIn(min = 132.dp).padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (manga != null && repository != null) MangaCover(manga, repository,
+            modifier = Modifier.width(54.dp).height(78.dp).clip(RoundedCornerShape(4.dp)),
+            scale = ContentScale.Fit)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("阅读底色预览", style = MaterialTheme.typography.labelSmall, color = ink.copy(alpha = .72f))
+            Text(workTitle ?: selectedPaper.second, style = MaterialTheme.typography.titleLarge,
+                fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = ink,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (workTitle != null) Text(selectedPaper.second, style = MaterialTheme.typography.bodySmall, color = ink.copy(alpha = .72f))
+        }
+    }
+}
+
+@Composable
+internal fun PaperSwatchTabs(
+    selected: ReaderTheme, modifier: Modifier = Modifier, compact: Boolean = false,
+    onSelected: (ReaderTheme) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    val previewHeight = (76.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)).coerceAtLeast(84.dp)
+    val density = LocalDensity.current
+    val smallLine = MaterialTheme.typography.bodySmall.lineHeight
+    val previewHeight = if (compact) maxOf(48.dp, with(density) { smallLine.toDp() } + 16.dp)
+        else (76.dp * density.fontScale.coerceAtLeast(1f)).coerceAtLeast(84.dp)
     MotionTabs(
         selected = paperThemes.indexOfFirst { it.first == selected },
         labels = paperThemes.map { it.second },
@@ -144,7 +157,18 @@ private fun PaperSwatchTabs(selected: ReaderTheme, modifier: Modifier, onSelecte
         itemContent = { index, chosen, _ ->
             val (theme, label, paper) = paperThemes[index]
             val ink = if (theme == ReaderTheme.INK) Color(0xFFF7F6F2) else Color(0xFF242426)
-            Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 9.dp),
+            if (compact) {
+                Row(Modifier.fillMaxSize().padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+                    Box(Modifier.size(15.dp).background(colors.onSurface.copy(alpha = .30f), CircleShape)
+                        .padding(1.dp).background(paper, CircleShape), contentAlignment = Alignment.Center) {
+                        if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(11.dp), tint = ink)
+                    }
+                    Text(label, color = colors.onSurface, style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(8.dp)).background(paper)) {
                     Column(Modifier.align(Alignment.Center).padding(horizontal = 12.dp),

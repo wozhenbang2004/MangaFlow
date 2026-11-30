@@ -106,7 +106,8 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, artworkPane: Boolean = false,
-    bottomInset: Dp = 0.dp, safeStart: Dp = 0.dp, trailingControls: Dp = 0.dp, expandedInspector: Boolean = false) {
+    bottomInset: Dp = 0.dp, safeStart: Dp = 0.dp, trailingControls: Dp = 0.dp, expandedInspector: Boolean = false,
+    caption: (@Composable () -> Unit)? = null) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -196,35 +197,38 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
             val margin = if (compact) 12.dp else 24.dp
             BoxWithConstraints(Modifier.matchParentSize().padding(start = safeStart + margin, end = trailingControls + margin,
                 top = topInset + 4.dp, bottom = bottomInset + margin)) {
-                val followInCaption = maxWidth < 352.dp * scale
+                val followInCaption = caption == null && maxWidth < 352.dp * scale
                 val copyWidth = minOf(maxWidth, 510.dp * scale)
                 val titleSize = if (compact) 26.sp else if (maxWidth >= 590.dp) 42.sp else 34.sp
                 Column(Modifier.align(Alignment.BottomStart).width(copyWidth)
                     .then(if (opaque) Modifier.background(paper) else Modifier),
                     verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 8.dp)) {
                     // Keep the primary action visible. Only the upper caption scrolls with oversized type.
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    val captionScroll = key(subject.id) { rememberScrollState() }
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(captionScroll),
                         verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 5.dp)) {
                         Text(subject.title, Modifier.semantics { heading() }, color = colors.onSurface,
                             style = animeWorkTitleStyle(large = true).copy(fontSize = titleSize, lineHeight = titleSize * 1.17f),
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (!compact && alternate != null) Text(alternate, color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            AnimeDetailRatingLinks(subject, metadata, scores, active, Modifier.weight(1f, fill = false))
-                            if (followInCaption) follow()
+                        if (caption != null) caption() else {
+                            if (!compact && alternate != null) Text(alternate, color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                AnimeDetailRatingLinks(subject, metadata, scores, active, Modifier.weight(1f, fill = false))
+                                if (followInCaption) follow()
+                            }
+                            if (!compact && summary.isNotBlank()) Text(summary, color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        if (!compact && summary.isNotBlank()) Text(summary, color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (play != null) Box(Modifier.weight(1f, fill = false).widthIn(max = 280.dp * scale)) {
-                            play(Modifier.fillMaxWidth())
+                            play(if (caption == null) Modifier.fillMaxWidth() else Modifier)
                         }
                         if (!followInCaption) follow()
                     }

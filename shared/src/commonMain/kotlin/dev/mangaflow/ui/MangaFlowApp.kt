@@ -1788,6 +1788,8 @@ private fun MangaFlowContent(
             frame !is Frame.Reader && !animeImmersive),
     ) {
     var settingsFindRequest by remember(section, frame.key) { mutableIntStateOf(0) }
+    var downloadFindRequest by remember { mutableIntStateOf(0) }
+    var downloadFindAvailable by remember(frame.key) { mutableStateOf(false) }
     val shellOverlayOpen = sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
         recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
         sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
@@ -1900,6 +1902,8 @@ private fun MangaFlowContent(
                         frame is Frame.Detail && frame.state.rankedWork == null)
                     if (event.key == Key.F && frame is Frame.Root && section == Section.SETTINGS) {
                         settingsFindRequest++
+                    } else if (event.key == Key.F && frame is Frame.Root && section == Section.DOWNLOADS && downloadFindAvailable) {
+                        downloadFindRequest++
                     } else if (event.key == Key.F && section == Section.NOVEL && novelFindAvailable) {
                         novelFindRequest++
                     } else if (findInBook) {
@@ -2639,10 +2643,10 @@ private fun MangaFlowContent(
                                                     }
                                                 }
                                             },
-                                            moduleBar = { overArtwork, selectedModule ->
+                                            moduleBar = { layout, selectedModule ->
                                                 KayoHomeOverview(homeRecords.recent, active = homeActive, loading = homeRecords.loading,
                                                     unavailable = homeRecords.unavailable,
-                                                    overArtwork = overArtwork, selectedModule = selectedModule,
+                                                    layout = layout, selectedModule = selectedModule,
                                                     onOpenModule = { module -> if (homeActive) openHomeModule(module) })
                                             },
                                             navigation = if (desktopNavigationVisible) null else navigation)
@@ -2857,7 +2861,7 @@ private fun MangaFlowContent(
                                         } else null,
                                         favorites = ordinaryFavorites, history = ordinaryHistory,
                                         libraryStore = model.library, onOpenPageCollection = model::openPageCollection,
-                                        repository = model.repository, opening = libraryOpening, active = rootActive,
+                                        repository = model.repository, opening = libraryOpening, active = rootActive && !shellOverlayOpen,
                                         backdrop = searchBackdrop, navigation = navigation, toolbar = toolbar,
                                         backgroundInParent = true,
                                         onOpen = model::readFromLibrary, onDetails = { model.openManga(it) },
@@ -2876,7 +2880,11 @@ private fun MangaFlowContent(
                                         onRetryForQueue = model.downloads::retryCommand,
                                         backdrop = searchBackdrop, navigation = navigation, toolbar = toolbar,
                                         backgroundInParent = true,
-                                        active = rootActive && !searchVisible, refreshingIds = refreshingDownloads,
+                                        active = rootActive && !shellOverlayOpen && !searchVisible, refreshingIds = refreshingDownloads,
+                                        chapterFindRequest = downloadFindRequest,
+                                        onChapterFindAvailable = { available ->
+                                            if (current.key == frame.key) downloadFindAvailable = available
+                                        },
                                         history = ordinaryHistory, excludedSourceIds = profileExcludes,
                                         includedSourceIds = profileIncludes,
                                         preparations = chapterPreparations,
@@ -3177,6 +3185,7 @@ private fun MangaFlowContent(
                             },
                             focusInputOnExpand = !retainAndroidSearch || !androidSearchReturnedFromDetail,
                             landscapeWorkspace = platformKind == PlatformKind.ANDROID && landscapeWindow,
+                            splitResultsWhileTyping = true,
                             collapsedTriggerInk = DiscoverySceneInk.takeIf { discoveryArtwork },
                             onPresenceChange = { searchPresent = it },
                             onForegroundState = { searchForeground = it },

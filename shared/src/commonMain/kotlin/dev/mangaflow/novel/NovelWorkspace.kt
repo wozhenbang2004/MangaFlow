@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,13 +24,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileOpen
@@ -68,6 +70,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -772,18 +775,25 @@ private fun NovelPersonalPane(
     onCancelDownload: (NovelDownloadJob) -> Unit,
 ) {
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
-    val gridState = rememberLazyGridState()
+    var bookmarkTab by rememberSaveable { mutableStateOf(false) }
+    val showBookmarks = tab == NovelTab.HISTORY && library.bookmarks.isNotEmpty() &&
+        (bookmarkTab || library.progress.isEmpty())
+    val gridState = if (tab == NovelTab.HISTORY) {
+        val historyGrid = rememberLazyGridState()
+        val bookmarkGrid = rememberLazyGridState()
+        if (showBookmarks) bookmarkGrid else historyGrid
+    } else rememberLazyGridState()
     val backdrop = rememberHazeState()
     val filterLabels = listOf("全部", "未完成", "已下载")
     val pendingDownloads = downloads.takeUnless { downloadFilter == 2 }.orEmpty()
     val savedDownloads = library.downloads.takeUnless { downloadFilter == 1 }.orEmpty()
     val shelfKeys = remember(library.saved) { library.saved.mapTo(mutableSetOf()) { it.key } }
-    val latestReading = remember(tab, library.progress, shelfKeys, resumableBooks) {
+    val latestReading = remember(tab, library.progress, shelfKeys, resumableBooks, showBookmarks) {
         library.progress.firstOrNull {
-            it.book.key in resumableBooks && (tab == NovelTab.HISTORY || tab == NovelTab.SHELF && it.book.key in shelfKeys)
+            !showBookmarks && it.book.key in resumableBooks && (tab == NovelTab.HISTORY || tab == NovelTab.SHELF && it.book.key in shelfKeys)
         }
     }
-    val featuredBookmark = library.bookmarks.firstOrNull().takeIf { tab == NovelTab.HISTORY && latestReading == null }
+    val featuredBookmark = library.bookmarks.firstOrNull().takeIf { showBookmarks }
     val featuredBook = latestReading?.book ?: featuredBookmark?.book ?: library.saved.firstOrNull().takeIf { tab == NovelTab.SHELF }
     BoxWithConstraints(Modifier.fillMaxSize()
         .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
@@ -795,15 +805,21 @@ private fun NovelPersonalPane(
         val usesSideFilter = landscape && tab == NovelTab.DOWNLOADS
         val filterWidth = maxOf(100.dp, 84.dp * scale.coerceAtMost(1.5f))
         val showFeaturedBook = featuredBook != null && landscape && !library.readUnavailable && !importing &&
-            width >= 552.dp + 100.dp * (scale - 1f)
-        val featureWidth = (width * .54f).coerceAtMost(width - 245.dp * scale.coerceAtMost(1.6f))
+            width >= 960.dp + 130.dp * (scale - 1f) && height >= 414.dp + 40.dp * (scale - 1f)
+        val featureWidth = (width * .34f).coerceAtMost(470.dp)
         val laneWidth = when {
             usesSideFilter -> width - filterWidth - 20.dp
             showFeaturedBook -> width - featureWidth
             else -> width
         }
-        val columns = if (landscape) MangaLayout.columns(laneWidth, 3,
-            if (tab == NovelTab.DOWNLOADS) 274.dp * scale else 242.dp * scale, 12.dp, 12.dp) else 1
+        val shelfTiles = landscape && tab == NovelTab.SHELF && height >= 202.dp + 32.dp * (scale - 1f)
+        val coverHeight = (height * .47f).coerceIn(90.dp, if (compact) 166.dp else 206.dp)
+        val columns = when {
+            shelfTiles -> MangaLayout.columns(laneWidth, 8, 110.dp + 44.dp * (scale - 1f), 12.dp, 12.dp)
+            landscape -> MangaLayout.columns(laneWidth, 3,
+                if (tab == NovelTab.DOWNLOADS) 274.dp * scale else 242.dp * scale, 12.dp, 12.dp)
+            else -> 1
+        }
         val actions: (@Composable () -> Unit)? = if (tab == NovelTab.SHELF) ({
             val glyph = if (compact) 16.dp else 24.dp
             val tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current
@@ -815,6 +831,11 @@ private fun NovelPersonalPane(
             }
             MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.MoreVert, "轻小说书架工具", Modifier.size(glyph), tint = tint)
+            }
+        }) else if (tab == NovelTab.HISTORY && library.progress.isNotEmpty() && library.bookmarks.isNotEmpty()) ({
+            BrowseTabs(if (showBookmarks) 1 else 0, listOf("最近", "书签"), backdrop,
+                modifier = Modifier.width((114.dp + 42.dp * (scale - 1f)).coerceAtMost(width * .46f)), quiet = true) {
+                bookmarkTab = it == 1
             }
         }) else null
         val populated = when (tab) {
@@ -841,7 +862,7 @@ private fun NovelPersonalPane(
                 columns = GridCells.Fixed(columns),
                 modifier = area.widthIn(max = if (landscape) MangaLayout.DesktopWorkspaceWidth else MangaLayout.ListWidth)
                     .fillMaxSize().padding(horizontal = if (landscape) 12.dp else 16.dp),
-                state = gridState, verticalArrangement = Arrangement.spacedBy(4.dp),
+                state = gridState, verticalArrangement = Arrangement.spacedBy(if (shelfTiles) 12.dp else 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 when (tab) {
@@ -855,30 +876,39 @@ private fun NovelPersonalPane(
                             book.key in library.following -> "追更"
                             else -> null
                         }
-                        val subtitle = listOfNotNull(resume?.chapter?.title, tracking)
-                            .joinToString(" · ").ifBlank { book.author }
-                        NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), compact, onOpen = { onOpenBook(book) }) {
+                        val progress = resume?.let { it.chapter.title + " · 第 " + (it.blockIndex + 1L) + " 段" }
+                        val subtitle = listOfNotNull(progress, tracking).joinToString(" · ").ifBlank { book.author }
+                        val openBookAction: () -> Unit = { if (resume != null) onResume(resume) else onOpenBook(book) }
+                        val label = if (resume != null) "继续阅读" else "打开目录"
+                        val directory: (() -> Unit)? = if (resume != null) ({ onOpenBook(book) }) else null
+                        if (shelfTiles) NovelShelfTile(book, subtitle, sourceLabel(book.sourceId), coverHeight,
+                            label, openBookAction, directory)
+                        else if (landscape) NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), compact,
+                            onOpen = openBookAction, onOpenLabel = label) {
+                            if (directory != null) NovelShelfDirectoryAction(directory)
+                        }
+                        else NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), compact, onOpen = { onOpenBook(book) }) {
                             if (resume != null) MotionTextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
                         }
                     }
                     NovelTab.HISTORY -> {
-                        items(library.progress, key = { "h/" + it.book.sourceId + "/" + it.book.id }) { entry ->
-                            NovelPersonalRow(entry.book, entry.chapter.title, sourceLabel(entry.book.sourceId), compact,
-                                onOpen = { onResume(entry) }) {
+                        if (!showBookmarks) items(library.progress, key = { "h/" + it.book.sourceId + "/" + it.book.id }) { entry ->
+                            val resumable = entry.book.key in resumableBooks
+                            val position = if (entry.blockIndex >= 0) " · 第 " + (entry.blockIndex + 1L) + " 段" else ""
+                            NovelPersonalRow(entry.book, entry.chapter.title + position, sourceLabel(entry.book.sourceId), compact,
+                                onOpen = { if (resumable) onResume(entry) else onOpenBook(entry.book) },
+                                onOpenLabel = if (resumable) "继续阅读" else "打开目录") {
                                 MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Outlined.DeleteOutline, "删除历史", Modifier.size(if (compact) 16.dp else 24.dp),
                                         tint = if (compact) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current)
                                 }
                             }
                         }
-                        if (library.bookmarks.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text("书签", Modifier.padding(top = 16.dp, bottom = 6.dp), style = MaterialTheme.typography.titleMedium)
-                        }
-                        items(library.bookmarks, key = {
+                        if (showBookmarks) items(library.bookmarks, key = {
                             "b/" + it.book.sourceId + "/" + it.book.id + "/" + it.chapter.id + "/" + it.blockIndex
                         }) { entry ->
                             NovelPersonalRow(entry.book, entry.chapter.title + " · 第 " + (entry.blockIndex + 1) + " 段",
-                                sourceLabel(entry.book.sourceId), compact, onOpen = { onOpenBookmark(entry) }) { }
+                                sourceLabel(entry.book.sourceId), compact, onOpen = { onOpenBookmark(entry) }, onOpenLabel = "打开书签") { }
                         }
                     }
                     NovelTab.DOWNLOADS -> {
@@ -986,14 +1016,47 @@ private fun NovelPersonalPane(
 }
 
 @Composable
+private fun NovelShelfTile(book: NovelBook, progress: String, source: String, coverHeight: Dp,
+    actionLabel: String, onOpen: () -> Unit, onDirectory: (() -> Unit)?) {
+    val interaction = remember(book.key) { MutableInteractionSource() }
+    Column(Modifier.fillMaxWidth().clickable(interactionSource = interaction, indication = null,
+        role = Role.Button, onClickLabel = actionLabel, onClick = onOpen).motionPress(interaction, pressedScale = .98f),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().height(coverHeight), contentAlignment = Alignment.Center) {
+            val bookWidth = minOf(maxWidth, coverHeight * .72f)
+            NovelCover(book, Modifier.size(bookWidth, coverHeight).mangaCoverCard(4.dp, shadowRadius = 3.dp),
+                contentScale = ContentScale.Fit)
+            if (onDirectory != null) NovelShelfDirectoryAction(onDirectory, Modifier.align(Alignment.BottomEnd), overCover = true)
+        }
+        Text(book.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            ChapterSourceLogo(book.sourceId, source, Modifier.size(15.dp), muted = true)
+            Text(progress, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun NovelShelfDirectoryAction(onClick: () -> Unit, modifier: Modifier = Modifier, overCover: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    MotionIconButton(onClick, modifier = modifier.size(48.dp), tooltip = "打开目录") {
+        val plate = if (overCover) Modifier.background(colors.surfaceContainerHigh, CircleShape).padding(5.dp) else Modifier
+        Icon(Icons.AutoMirrored.Outlined.MenuBook, "打开目录", plate.size(18.dp), tint = colors.onSurface)
+    }
+}
+
+@Composable
 private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, compact: Boolean, onOpen: () -> Unit,
-                             actions: @Composable () -> Unit) {
+                             onOpenLabel: String? = null, actions: @Composable () -> Unit) {
     val interaction = remember(book.key) { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 48.dp)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
-                onClick = onOpen)
+                onClickLabel = onOpenLabel, onClick = onOpen)
             .motionPress(interaction, pressedScale = .985f)
             .padding(vertical = if (compact) 3.dp else 6.dp),
             horizontalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {

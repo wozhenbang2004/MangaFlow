@@ -8,8 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,7 +53,9 @@ private val DockPaper = Color(0xFFF7F8F5)
 internal val KayoHomeModuleOrder = listOf(KayoHomeModule.MANGA, KayoHomeModule.ADULT, KayoHomeModule.NOVEL,
     KayoHomeModule.ANIME, KayoHomeModule.GALGAME)
 
-/** All three placements open the same five destinations and expose the same real local activity. */
+internal enum class KayoHomeModuleLayout { RAIL, STRIP, INLINE, LAUNCHER }
+
+/** Each placement opens the same five destinations and exposes the same real local activity. */
 @Composable
 internal fun KayoHomeOverview(
     items: List<KayoHomeItem>,
@@ -62,7 +64,7 @@ internal fun KayoHomeOverview(
     onOpenModule: (KayoHomeModule) -> Unit,
     modifier: Modifier = Modifier,
     unavailable: Set<KayoHomeModule> = emptySet(),
-    overArtwork: Boolean = false,
+    layout: KayoHomeModuleLayout = KayoHomeModuleLayout.INLINE,
     selectedModule: KayoHomeModule? = null,
 ) {
     val feedback = rememberFeelFeedback()
@@ -71,8 +73,10 @@ internal fun KayoHomeOverview(
             .groupBy(KayoHomeItem::module)
             .mapValues { (_, records) -> records.maxWithOrNull(compareBy<KayoHomeItem> { it.updatedAt }.thenBy { it.key }) }
     }
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val dock = overArtwork && maxWidth <= 64.dp
+    Box(modifier.fillMaxWidth()) {
+        val strip = layout == KayoHomeModuleLayout.STRIP
+        val dock = strip || layout == KayoHomeModuleLayout.RAIL
+        val launcher = layout == KayoHomeModuleLayout.LAUNCHER
         val cell: @Composable (KayoHomeModule) -> Unit = { module ->
             key(module) {
                 val item = latest[module]
@@ -83,7 +87,7 @@ internal fun KayoHomeOverview(
                     loading -> "正在读取记录"
                     else -> "暂无活动"
                 }
-                KayoHomeModuleCell(module, caption, active, dock, launcher = !overArtwork,
+                KayoHomeModuleCell(module, caption, active, dock, launcher = launcher,
                     current = selectedModule == module, onClick = {
                         if (active) {
                             feedback.perform(FeelEvent.Confirm)
@@ -98,20 +102,29 @@ internal fun KayoHomeOverview(
             val marker = if (LocalMotionEnabled.current) animateDpAsState(targetOffset,
                 tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing), label = "kayo-home-current-module") else null
             val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-            Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 3.dp)) {
+            val dockModifier = if (strip) Modifier.fillMaxWidth().height(48.dp)
+                .horizontalScroll(rememberScrollState()).padding(horizontal = 3.dp)
+            else Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 3.dp)
+            Box(dockModifier) {
                 if (slot >= 0) {
                     val shape = RoundedCornerShape(12.dp)
-                    Box(Modifier.align(Alignment.TopCenter).offset { IntOffset(0, ((marker?.value ?: targetOffset) + 7.dp).roundToPx()) }
-                        .size(34.dp).background(DockInk.copy(alpha = .13f), shape)
+                    Box(Modifier.align(if (strip) Alignment.CenterStart else Alignment.TopCenter).offset {
+                        val offset = ((marker?.value ?: targetOffset) + 7.dp).roundToPx()
+                        if (strip) IntOffset(offset, 0) else IntOffset(0, offset)
+                    }.size(34.dp).background(DockInk.copy(alpha = .13f), shape)
                         .border(if (contrast) 2.dp else 1.dp, DockInk.copy(alpha = if (contrast) 1f else .48f), shape))
                 }
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    KayoHomeModuleOrder.forEach { cell(it) }
+                if (strip) {
+                    Row(verticalAlignment = Alignment.CenterVertically) { KayoHomeModuleOrder.forEach { cell(it) } }
+                } else {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        KayoHomeModuleOrder.forEach { cell(it) }
+                    }
                 }
             }
         } else {
             Row(Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(if (overArtwork) 3.dp else 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (launcher) 8.dp else 3.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 KayoHomeModuleOrder.forEach { cell(it) }
             }

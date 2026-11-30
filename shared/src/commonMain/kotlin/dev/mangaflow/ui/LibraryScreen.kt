@@ -102,6 +102,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -155,6 +156,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.motionInputGate
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.ui.glass.mangaHazeSource
 import kotlinx.coroutines.NonCancellable
@@ -318,6 +320,7 @@ fun LibraryScreen(
         UnifiedShelfScope.SITE -> siteBooksPosition ?: localBooksPosition
     }
     val historyPosition = rememberLazyListState()
+    val historyViews = key(adultProfile) { rememberSaveableStateHolder() }
     var recentPreviewKey by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var selectedHistoryBook by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     LaunchedEffect(active, showHistory, shelfScope, siteSource?.id) {
@@ -449,18 +452,29 @@ fun LibraryScreen(
     val recentWorks = remember(visibleHistory) { visibleHistory.take(8) }
     val preview = recentWorks.firstOrNull { it.historyBookKey() == recentPreviewKey } ?: recentWorks.firstOrNull()
     val shelfLandscape = (desktop || phoneLandscape) && maxWidth > usableHeight
-    val resumeLane = if (shelfLandscape && shelfScope == UnifiedShelfScope.LOCAL && preview != null &&
+    val collectionShelf = phoneLandscape && compactLandscape && visibleFavorites.isNotEmpty()
+    val headerResume = preview?.takeIf {
+        collectionShelf && shelfScope == UnifiedShelfScope.LOCAL &&
+            maxWidth >= shelfWidth + 238.dp + 135.dp * historyFontScale
+    }
+    val iconShelfScopes = phoneLandscape && shelfWidth >= 148.dp &&
+        siteSources.all { it.id == "jmcomic" || it.id == "picacg" }
+    val countInHeader = collectionShelf && hasShelfTabs && iconShelfScopes
+    val timelineRoom = shelfRoom - if (copyNotice != null && importCopy != null) 52.dp * historyFontScale else 0.dp
+    val coverHistory = compactLandscape && visibleHistory.isNotEmpty() &&
+        hasReadingHistoryTimelineRoom(maxWidth, timelineRoom, historyFontScale)
+    val resumeLane = if (!collectionShelf && shelfLandscape && shelfScope == UnifiedShelfScope.LOCAL && preview != null &&
         shelfRoom >= 184.dp + 58.dp * (historyFontScale - 1f)) {
         MangaLayout.landscapeLeadingWidth(maxWidth,
             leadingMin = 204.dp + 54.dp * (historyFontScale - 1f),
             mainMin = 236.dp + 56.dp * (historyFontScale - 1f),
             leadingMax = 456.dp, fraction = if (compactLandscape) .38f else .34f)
     } else null
-    val splitHistory = visibleHistory.isNotEmpty() && (phoneHistory ||
+    val splitHistory = !coverHistory && visibleHistory.isNotEmpty() && (phoneHistory ||
         desktop && maxWidth >= 720.dp * historyFontScale && maxHeight - headerPadding > 300.dp)
-    val warmCovers = active && libraryReady && ordinaryCovers &&
-        !showCollections && !showStats && !libraryActionsOpen && chapterHistoryManga == null &&
-        managedId == null && draggedFavorite == null && opening?.loading != true
+    val collectionActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
+        chapterHistoryManga == null && managedId == null && opening?.loading != true
+    val warmCovers = collectionActive && ordinaryCovers && draggedFavorite == null
     Box(Modifier.fillMaxSize().mangaHazeSource(backdrop)
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)) {
         wallpaper()
@@ -469,8 +483,22 @@ fun LibraryScreen(
             if (!libraryReady) LibraryRestoreStatus(libraryStore, Modifier.padding(top = headerPadding))
             else CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
-                if (tab == 1 && splitHistory) {
-                    LandscapeReadingHistory(visibleHistory, repository, libraryStore, historyPosition, active && showHistory,
+                if (tab == 1 && coverHistory) {
+                    historyViews.SaveableStateProvider("timeline") {
+                        Column(Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp,
+                            top = headerPadding + 3.dp, bottom = bottomInset + 4.dp)) {
+                            if (copyNotice != null && importCopy != null)
+                                CopyShelfImportHint(copyNotice, collectionActive && showHistory, importCopy)
+                            ReadingHistoryTimeline(visibleHistory, repository, backdrop,
+                                active = collectionActive && showHistory, warmCovers = warmCovers && showHistory,
+                                selection = selectedHistoryBook, onSelect = { selectedHistoryBook = it },
+                                onContinue = onContinue, onChapters = { chapterHistoryManga = it },
+                                onRemove = ::removeHistoryWithUndo, onDetails = onDetails,
+                                modifier = Modifier.fillMaxWidth().weight(1f))
+                        }
+                    }
+                } else if (tab == 1 && splitHistory) {
+                    LandscapeReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
                         onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(
                             start = if (phoneHistory) 12.dp else 20.dp, end = if (phoneHistory) 12.dp else 20.dp,
                             top = headerPadding + if (phoneHistory) 3.dp else 8.dp,
@@ -540,8 +568,7 @@ fun LibraryScreen(
                     if (resumeLane != null && preview != null) {
                         LandscapeResumeShelf(
                             progress = preview, recent = recentWorks, repository = repository,
-                            active = active && !showHistory && chapterHistoryManga == null &&
-                                !libraryActionsOpen && !showCollections && !showStats && managedId == null,
+                            active = collectionActive && !showHistory,
                             onSelect = { recentPreviewKey = it.historyBookKey() },
                             onContinue = onContinue, onDetails = onDetails,
                             onHistory = { chapterHistoryManga = it },
@@ -583,7 +610,7 @@ fun LibraryScreen(
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(perShelf),
                             state = favoritesPosition,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().motionInputGate(collectionActive && !showHistory),
                             contentPadding = PaddingValues(start = shelfInset, end = shelfInset,
                                 top = if (resumeLane != null) 4.dp else headerPadding + if (desktop) 16.dp else 8.dp,
                                 bottom = 32.dp + bottomInset),
@@ -591,7 +618,7 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(if (desktop) 14.dp else 8.dp),
                         ) {
                             val recent = visibleHistory.take(if (desktop) 3 else 1)
-                            if (resumeLane == null && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
+                            if (resumeLane == null && headerResume == null && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -613,7 +640,7 @@ fun LibraryScreen(
                                 }
                             }
                             val showCollectionHeading = desktop || adultProfile || shelfScope == UnifiedShelfScope.LOCAL && androidManga
-                            if (showCollectionHeading && visibleFavorites.isNotEmpty()) item(
+                            if (showCollectionHeading && !countInHeader && visibleFavorites.isNotEmpty()) item(
                                 key = if (adultProfile) "adult-shelf-section" else "shelf-collection-section", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -898,7 +925,7 @@ fun LibraryScreen(
                 }
             }
             }
-            if (desktop && libraryReady && (!showHistory || !splitHistory)) {
+            if (desktop && libraryReady && (!showHistory || !splitHistory && !coverHistory)) {
                 val track = Modifier.align(Alignment.CenterEnd).padding(top = headerPadding, bottom = bottomInset)
                 if (showHistory) DesktopVerticalScrollbar(historyPosition, track)
                 else DesktopVerticalScrollbar(favoritesPosition, track)
@@ -933,8 +960,6 @@ fun LibraryScreen(
                     }
                 }) else null)
         }
-        val iconShelfScopes = phoneLandscape && shelfWidth >= 148.dp &&
-            siteSources.all { it.id == "jmcomic" || it.id == "picacg" }
         val scopeIcons: @Composable () -> Unit = {
             val colors = MaterialTheme.colorScheme
             val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
@@ -976,7 +1001,13 @@ fun LibraryScreen(
                             })
                     }
                 }
-                Text(shelfLabels[selectedShelfIndex], Modifier.widthIn(max = labelLimit).clearAndSetSemantics {},
+                val scopeLabel = if (countInHeader) {
+                    val suffix = if (siteShelf?.nextPage != null) "+" else ""
+                    "${shelfLabels[selectedShelfIndex]} · ${visibleFavorites.size}$suffix"
+                } else shelfLabels[selectedShelfIndex]
+                Text(mangaNumberText(scopeLabel), Modifier.widthIn(max = labelLimit).then(
+                    if (countInHeader) Modifier.semantics { contentDescription = "已显示 ${visibleFavorites.size} 本收藏" }
+                    else Modifier.clearAndSetSemantics { }),
                     style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -1048,13 +1079,22 @@ fun LibraryScreen(
                         scopeTabs(Modifier.fillMaxWidth(), 40.dp)
                     }
                 }) else null,
-                summary = if (hasLeading) null else ({
+                summary = if (!showHistory && headerResume != null) ({
+                    key(headerResume.historyBookKey()) {
+                        ShelfReadingShortcut(headerResume, repository, collectionActive && draggedFavorite == null,
+                            onContinue = { onContinue(headerResume) })
+                    }
+                }) else if (hasLeading) null else ({
                     Text(shelfTitle,
                         style = if (compactLandscape) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }),
                 actions = {
                     toolbar {
+                        if (!showHistory && phoneLandscape) MotionIconButton(onClick = { onCancelOpen(); showHistory = true },
+                            enabled = active && libraryReady, modifier = Modifier.size(48.dp), tooltip = "阅读记录") {
+                            Icon(Icons.Outlined.History, "阅读记录", Modifier.size(19.dp))
+                        }
                         if (showHistory && onAdultProgressSync != null) MotionIconButton(onClick = onAdultProgressSync,
                             enabled = active, modifier = Modifier.size(44.dp), tooltip = "同步成人阅读进度") {
                             Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(if (compactLandscape) 17.dp else 19.dp))
@@ -1084,7 +1124,7 @@ fun LibraryScreen(
                                         }
                                     }
                                 }) {
-                                if (!showHistory) LibraryToolAction(Icons.Outlined.History, "阅读记录") {
+                                if (!showHistory && !phoneLandscape) LibraryToolAction(Icons.Outlined.History, "阅读记录") {
                                     pendingLibraryTool = LibraryToolDestination.HISTORY
                                     libraryActionsOpen = false
                                 }
@@ -1139,6 +1179,26 @@ fun LibraryScreen(
         }
         MangaSnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 12.dp))
+    }
+}
+
+@Composable
+private fun ShelfReadingShortcut(record: ReadingProgress, repository: MangaRepository, active: Boolean, onContinue: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Row(Modifier.widthIn(max = 312.dp).heightIn(min = 48.dp)
+        .clip(RoundedCornerShape(12.dp)).clickable(enabled = active, role = Role.Button,
+            interactionSource = interaction, indication = null, onClickLabel = "继续阅读", onClick = onContinue)
+        .motionPress(interaction, enabled = active).padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        MangaCover(record.manga, repository, Modifier.size(25.dp, 36.dp).clip(RoundedCornerShape(3.dp))
+            .clearAndSetSemantics { }, decodeSize = LocalDensity.current.coverDecodeSize(25.dp, .70f))
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(record.manga.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(mangaNumberText("续读 · " + recentReadingLocation(record)), style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

@@ -20,6 +20,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -83,6 +84,7 @@ internal fun RecentReadingSheet(
     var browseHeightPx by remember { mutableIntStateOf(0) }
     val allPosition = rememberLazyListState()
     val matchesPosition = rememberLazyListState()
+    val historyViews = rememberSaveableStateHolder()
     val terms = remember(query) { normalizeNfkc(query).lowercase().split(termBreak).filter(String::isNotBlank) }
     val searchIndex = remember(records, searching) {
         if (searching) records.map { row -> normalizeNfkc(
@@ -120,6 +122,12 @@ internal fun RecentReadingSheet(
             val density = LocalDensity.current
             val split = desktop && maxWidth >= 630.dp * density.fontScale.coerceAtLeast(1f) &&
                 maxHeight >= 340.dp && records.isNotEmpty()
+            val window = LocalMangaWindow.current
+            val compactWindow = (platformKind == PlatformKind.ANDROID || desktop) &&
+                window.width > window.height && isCompactLandscapeViewport(maxWidth, maxHeight)
+            val timelineHeight = (maxHeight - 52.dp * density.fontScale.coerceAtLeast(1f)).coerceAtLeast(1.dp)
+            val useTimeline = !split && !searching && matches.isNotEmpty() && backdrop != null && compactWindow &&
+                hasReadingHistoryTimelineRoom(maxWidth, timelineHeight, density.fontScale)
             val selected = remember(matches, selection) { matches.firstOrNull { it.historyBookKey() == selection } }
             val chapter = selected?.takeIf { !split && showChapters }?.manga
             fun stepBack() { if (chapter != null) showChapters = false else closeSearch() }
@@ -160,6 +168,13 @@ internal fun RecentReadingSheet(
                         fillContent = false, soft = true) { work ->
                         if (work != null) ChapterHistoryContent(work, library, onContinue = resume,
                             onBack = { showChapters = false }, onClose = if (desktop) dismiss else null)
+                        else if (useTimeline && backdrop != null) historyViews.SaveableStateProvider("timeline") {
+                            ReadingHistoryTimeline(matches, repository, backdrop, active = resumeAfterClose == null && chapter == null,
+                                warmCovers = warmCovers, selection = selection, onSelect = { selection = it },
+                                onContinue = resume, onChapters = { manga -> select(manga.sourceId + ":" + manga.id) },
+                                onRemove = { removals.request(it, onRemoveHistory) },
+                                modifier = Modifier.fillMaxWidth().height(timelineHeight).padding(horizontal = 12.dp))
+                        }
                         else RecentReadingList(matches, terms.isNotEmpty(), position, repository, warmCovers, resume, select,
                             onRemove = { removals.request(it, onRemoveHistory) })
                     }

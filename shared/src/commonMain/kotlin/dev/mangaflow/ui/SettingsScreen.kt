@@ -26,6 +26,9 @@ import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.layout.navigationBarsPadding
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -90,6 +93,8 @@ import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.ViewDay
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Tune
@@ -191,6 +196,7 @@ import dev.mangaflow.storage.WallpaperStore
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -273,14 +279,10 @@ fun SettingsScreen(
     val appearanceManga = appearancePreview.takeIf { desktop || androidLandscape }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
     val settingsScroll = rememberLazyListState()
-    val androidCategoryScrolls = if (platformKind == PlatformKind.ANDROID) List(4) { rememberLazyListState() } else emptyList()
-    var displayedCategory by rememberSaveable { mutableStateOf(settingsCategory) }
-    LaunchedEffect(settingsCategory, desktop) {
-        if (desktop && displayedCategory != settingsCategory) {
-            settingsScroll.scrollToItem(0)
-            displayedCategory = settingsCategory
-        }
-    }
+    val categoriesAvailable = desktop || platformKind == PlatformKind.ANDROID
+    val categoryScrolls = if (categoriesAvailable) List(4) { rememberLazyListState() } else emptyList()
+    val settingsWorkspace = desktop || androidLandscape
+    val visibleScroll = if (settingsWorkspace) categoryScrolls[settingsCategory] else settingsScroll
     val cacheScope = rememberCoroutineScope()
     var showStorage by remember { mutableStateOf(false) }
     var showStorageModels by remember { mutableStateOf(false) }
@@ -308,10 +310,10 @@ fun SettingsScreen(
     var webDavConnectionOnly by remember { mutableStateOf(false) }
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
     val defaultExpandedSetting = rememberSaveable { mutableStateOf<String?>(null) }
-    val androidExpandedSettings = if (platformKind == PlatformKind.ANDROID) List(4) {
+    val categoryExpandedSettings = if (categoriesAvailable) List(4) {
         rememberSaveable { mutableStateOf<String?>(null) }
     } else emptyList()
-    var expandedSetting by (if (androidLandscape) androidExpandedSettings[settingsCategory] else defaultExpandedSetting)
+    var expandedSetting by (if (settingsWorkspace) categoryExpandedSettings[settingsCategory] else defaultExpandedSetting)
     var showBodySources by remember { mutableStateOf(false) }
     val openBodySources = onOpenBodySources ?: { showBodySources = true }
     var showAnimeSources by remember { mutableStateOf(false) }
@@ -332,7 +334,8 @@ fun SettingsScreen(
     val arrival = remember { Animatable(0f) }
     val motion = LocalMotionEnabled.current
     fun openSetting(key: String) {
-        expandedSetting = key
+        // The finder can select another category and open a control in the same input event.
+        if (settingsWorkspace) categoryExpandedSettings[settingsCategory].value = key else defaultExpandedSetting.value = key
         foundSetting = key
         findRequest++
     }
@@ -522,7 +525,7 @@ fun SettingsScreen(
     val inset = if (compactLandscape) 14.dp else 20.dp
     val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
     Box(Modifier.fillMaxSize()) {
-    LazyColumn(state = if (androidLandscape) androidCategoryScrolls[settingsCategory] else settingsScroll,
+    LazyColumn(state = visibleScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
             if (LocalWallpaperActive.current) Color.Transparent else colors.background),
         contentPadding = PaddingValues(start = inset, end = inset, top = paneTopPadding,
@@ -535,40 +538,49 @@ fun SettingsScreen(
                 RetainedSettingsCategory(0, selected) {
                 SettingsSection("阅读", sourceBackdrop, compactLandscape) {
                     if (desktop || androidLandscape) SettingsGroupLabel("翻页方式")
-                    SettingsDisclosure("阅读顺序", when (preferences.mode) {
-                        ReadingMode.VERTICAL -> "纵向滚动"
-                        ReadingMode.LEFT_TO_RIGHT -> "从左至右"
-                        ReadingMode.RIGHT_TO_LEFT -> "从右至左"
-                    }, Icons.Outlined.SwapVert, expandedSetting == "mode", { toggleSetting("mode") }, headerModifier = searchTarget("mode")) {
-                        SettingsChoices(
-                            choices = listOf(ReadingMode.VERTICAL to "纵向",
-                                ReadingMode.LEFT_TO_RIGHT to "左至右", ReadingMode.RIGHT_TO_LEFT to "右至左"),
-                            selected = preferences.mode,
-                            onSelected = { libraryStore.updatePreferences(preferences.copy(mode = it)) },
-                        )
+                    ReadingChoiceSetting("阅读顺序", Icons.Outlined.SwapVert, preferences.mode,
+                        choices = readingModeChoices, summary = when (preferences.mode) {
+                            ReadingMode.VERTICAL -> "纵向滚动"
+                            ReadingMode.LEFT_TO_RIGHT -> "从左至右"
+                            ReadingMode.RIGHT_TO_LEFT -> "从右至左"
+                        }, showChoices = settingsWorkspace, expanded = expandedSetting == "mode",
+                        onToggle = { toggleSetting("mode") }, target = searchTarget("mode")) {
+                        libraryStore.updatePreferences(libraryStore.preferences.value.copy(mode = it))
                     }
-                    SettingsDisclosure("横向翻页手势", when (preferences.pageTurnGesture) {
-                        PageTurnGesture.FOLLOW_READING_ORDER -> "跟随阅读顺序"
-                        PageTurnGesture.SWIPE_LEFT_NEXT -> "左滑下一页"
-                        PageTurnGesture.SWIPE_RIGHT_NEXT -> "右滑下一页"
-                    }, Icons.Outlined.SwapHoriz, expandedSetting == "page-turn", { toggleSetting("page-turn") }, headerModifier = searchTarget("page-turn")) {
-                        SettingsChoices(choices = listOf(
-                            PageTurnGesture.FOLLOW_READING_ORDER to "跟随顺序",
-                            PageTurnGesture.SWIPE_LEFT_NEXT to "左滑下一页",
-                            PageTurnGesture.SWIPE_RIGHT_NEXT to "右滑下一页"),
-                            selected = preferences.pageTurnGesture,
-                            onSelected = { libraryStore.updatePageTurnGesture(it) })
-                    }
-                    if (desktop || androidLandscape) SettingsGroupLabel("阅读画面", Modifier.padding(top = 12.dp))
-                    SettingsDisclosure("阅读底色", when (preferences.theme) {
+                    ReadingChoiceSetting("横向翻页手势", Icons.Outlined.SwapHoriz, preferences.pageTurnGesture,
+                        choices = pageTurnChoices, summary = when (preferences.pageTurnGesture) {
+                            PageTurnGesture.FOLLOW_READING_ORDER -> "跟随阅读顺序"
+                            PageTurnGesture.SWIPE_LEFT_NEXT -> "左滑下一页"
+                            PageTurnGesture.SWIPE_RIGHT_NEXT -> "右滑下一页"
+                        }, showChoices = settingsWorkspace, expanded = expandedSetting == "page-turn",
+                        onToggle = { toggleSetting("page-turn") }, target = searchTarget("page-turn"),
+                        onSelected = { libraryStore.updatePageTurnGesture(it) })
+                    if (settingsWorkspace) {
+                        SettingsGroupLabel("阅读画面", Modifier.padding(top = 12.dp))
+                        val showPaper = expandedSetting == "paper"
+                        ReadingControlRow("阅读底色", Icons.Outlined.Palette, searchTarget("paper"),
+                            auxiliary = {
+                                val label = if (showPaper) "收起底色预览" else "预览阅读底色"
+                                MotionIconButton(onClick = { toggleSetting("paper") }, modifier = Modifier.size(48.dp), tooltip = label) {
+                                    Icon(if (showPaper) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        label, Modifier.size(18.dp))
+                                }
+                            }) {
+                            PaperSwatchTabs(preferences.theme, compact = true) { theme ->
+                                libraryStore.updatePreferences(libraryStore.preferences.value.copy(theme = theme))
+                            }
+                        }
+                        AnimatedVisibility(showPaper,
+                            enter = expandVertically(animationSpec = if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap()),
+                            exit = shrinkVertically(animationSpec = if (motion) tween(MangaMotion.Quick, easing = MangaMotion.ExitEasing) else snap())) {
+                            ReadingPaperPreview(preferences.theme, appearanceManga, sourceRepository)
+                        }
+                    } else SettingsDisclosure("阅读底色", when (preferences.theme) {
                         ReaderTheme.PAPER -> "纸白"
                         ReaderTheme.SEPIA -> "暖纸"
                         ReaderTheme.INK -> "墨黑"
                     }, Icons.Outlined.Palette, expandedSetting == "paper", { toggleSetting("paper") }, headerModifier = searchTarget("paper")) {
-                        PaperThemePicker(preferences.theme, showWorkPreview = desktop || androidLandscape, manga = appearanceManga,
-                            repository = sourceRepository) { theme ->
-                            libraryStore.updatePreferences(preferences.copy(theme = theme))
-                        }
+                        PaperThemePicker(preferences.theme) { theme -> libraryStore.updatePreferences(libraryStore.preferences.value.copy(theme = theme)) }
                     }
                     Column {
                         Box(searchTarget("awake")) { SettingsToggle("阅读时保持亮屏", preferences.keepScreenOn, Icons.Outlined.LightMode) {
@@ -782,7 +794,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 14.dp else 24.dp)) { sections() }
         }
     }
-    if (desktop) DesktopVerticalScrollbar(settingsScroll,
+    if (desktop) DesktopVerticalScrollbar(visibleScroll,
         Modifier.align(Alignment.CenterEnd).padding(top = paneTopPadding))
     }
     }
@@ -1298,29 +1310,96 @@ private fun AndroidLandscapeSettingsLayout(
     }
     val colors = MaterialTheme.colorScheme
     val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-    Row(Modifier.fillMaxSize().padding(top = topPadding, start = 8.dp).imePadding()) {
-        Column(Modifier.width(48.dp).fillMaxHeight().padding(bottom = bottom)
-            .verticalScroll(rememberScrollState()).selectableGroup()) {
-            categories.forEachIndexed { index, (label, icon) ->
-                val current = index == selected
-                val interaction = remember { MutableInteractionSource() }
-                Box(Modifier.size(48.dp).landscapeManagementSelection(current)
-                    .selectable(current, enabled = active, interactionSource = interaction, indication = null,
-                        role = Role.Tab, onClick = { onSelect(index) })
-                    .motionPress(interaction, enabled = active, pressedScale = .98f),
-                    contentAlignment = Alignment.Center) {
-                    Icon(icon, label, Modifier.size(if (current) 22.dp else 18.dp),
-                        tint = if (current) colors.primary else colors.onSurfaceVariant)
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding).imePadding()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val showLabels = maxWidth >= 520.dp + 170.dp * (scale - 1f)
+        val railWidth = if (showLabels) 76.dp + 30.dp * scale else 48.dp
+        Row(Modifier.fillMaxSize().padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.width(railWidth).fillMaxHeight().padding(bottom = bottom).verticalScroll(rememberScrollState())) {
+                MotionNavigationColumn(selected, categories.size, Modifier.fillMaxWidth(), routeMarker = true) { index, slot ->
+                    val (label, icon) = categories[index]
+                    val current = index == selected
+                    val interaction = remember { MutableInteractionSource() }
+                    val ink = if (current) colors.primary else colors.onSurfaceVariant
+                    Row(slot.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                        .selectable(current, enabled = active, interactionSource = interaction, indication = null,
+                            role = Role.Tab, onClick = { onSelect(index) })
+                        .motionPress(interaction, enabled = active, pressedScale = .98f)
+                        .padding(horizontal = if (showLabels) 12.dp else 0.dp),
+                        horizontalArrangement = if (showLabels) Arrangement.spacedBy(8.dp) else Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(icon, if (showLabels) null else label, Modifier.size(19.dp), tint = ink)
+                        if (showLabels) Text(label, style = MaterialTheme.typography.labelLarge, color = ink,
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                if (!showLabels) Text(categories[selected].first, Modifier.padding(start = paneInset, end = paneInset, top = 5.dp)
+                    .semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.weight(1f).fillMaxWidth()) { content(6.dp) }
+            }
         }
-        Spacer(Modifier.width(6.dp))
-        Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .30f)))
-        Column(Modifier.weight(1f).fillMaxHeight()) {
-            Text(categories[selected].first, Modifier.padding(start = paneInset, end = paneInset, top = 5.dp)
-                .semantics { heading() }, style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Box(Modifier.weight(1f).fillMaxWidth()) { content(6.dp) }
+    }
+}
+
+private val readingModeChoices = listOf(
+    ReadingMode.VERTICAL to "纵向", ReadingMode.LEFT_TO_RIGHT to "左至右", ReadingMode.RIGHT_TO_LEFT to "右至左",
+)
+private val pageTurnChoices = listOf(
+    PageTurnGesture.FOLLOW_READING_ORDER to "跟随顺序", PageTurnGesture.SWIPE_LEFT_NEXT to "左滑",
+    PageTurnGesture.SWIPE_RIGHT_NEXT to "右滑",
+)
+
+@Composable
+private fun <T> ReadingChoiceSetting(
+    title: String, icon: ImageVector, selected: T, choices: List<Pair<T, String>>, summary: String,
+    showChoices: Boolean, expanded: Boolean, onToggle: () -> Unit, target: Modifier, onSelected: (T) -> Unit,
+) {
+    if (!showChoices) {
+        SettingsDisclosure(title, summary, icon, expanded, onToggle, headerModifier = target) {
+            SettingsChoices(choices, selected, onSelected)
+        }
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    ReadingControlRow(title, icon, target) {
+        MotionTabs(choices.indexOfFirst { it.first == selected }, choices.map { it.second },
+            onSelect = { index -> if (choices[index].first != selected) onSelected(choices[index].first) },
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
+            foreground = colors.onSecondaryContainer, track = colors.surfaceContainerLow, indicator = colors.secondaryContainer,
+            role = Role.RadioButton, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
+            controlHeight = 48.dp, fontSize = MaterialTheme.typography.labelLarge.fontSize,
+            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
+    }
+}
+
+@Composable
+private fun ReadingControlRow(
+    title: String, icon: ImageVector, modifier: Modifier,
+    auxiliary: (@Composable () -> Unit)? = null, controls: @Composable () -> Unit,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val label: @Composable (Modifier) -> Unit = { area ->
+            Row(area.heightIn(min = 48.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                SettingsRowIcon(icon)
+                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                auxiliary?.invoke()
+            }
+        }
+        if (maxWidth >= 410.dp * scale) {
+            val controlsWidth = (maxWidth * .52f).coerceIn(216.dp * scale, 336.dp * scale)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                label(Modifier.weight(1f))
+                Box(Modifier.width(controlsWidth)) { controls() }
+            }
+        } else Column(Modifier.fillMaxWidth()) {
+            label(Modifier.fillMaxWidth())
+            controls()
         }
     }
 }
