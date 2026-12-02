@@ -128,21 +128,6 @@ internal fun DownloadTaskDetails(
                     .padding(top = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val tone = downloadStatusColor(shown.status)
                     val hasMessage = shown.error.isNotBlank() || shown.status == DownloadStatus.FAILED
-                    if (hasMessage) {
-                        val failed = shown.status == DownloadStatus.FAILED
-                        val ink = if (failed) colors.onErrorContainer else colors.onSurface
-                        Column(Modifier.fillMaxWidth().background(if (failed) colors.errorContainer.copy(alpha = .6f)
-                            else colors.surfaceContainerLow, RoundedCornerShape(10.dp))
-                            .padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text(if (failed) "失败详情" else "最近一次传输", style = MaterialTheme.typography.titleSmall, color = ink)
-                            val cause = shown.error.ifBlank { shown.progress.failureReason?.label ?: "未记录具体原因" }
-                            SelectionContainer {
-                                Text(cause, Modifier.semantics { if (enabled && failed) liveRegion = LiveRegionMode.Polite },
-                                    style = MaterialTheme.typography.bodySmall, color = ink)
-                            }
-                            shown.progress.httpStatus?.let { Text("HTTP $it", style = MaterialTheme.typography.labelMedium, color = ink) }
-                        }
-                    }
                     Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
                         .padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -180,7 +165,21 @@ internal fun DownloadTaskDetails(
                         Text("原始下载 · ${downloadBytes(shown.downloadedBytes)}", style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
-                    if (!hasMessage) shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
+                    if (hasMessage) {
+                        val failed = shown.status == DownloadStatus.FAILED
+                        val ink = if (failed) colors.onErrorContainer else colors.onSurface
+                        Column(Modifier.fillMaxWidth().background(if (failed) colors.errorContainer.copy(alpha = .6f)
+                            else colors.surfaceContainerLow, RoundedCornerShape(10.dp))
+                            .padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(if (failed) "失败详情" else "最近一次传输", style = MaterialTheme.typography.titleSmall, color = ink)
+                            val cause = shown.error.ifBlank { shown.progress.failureReason?.label ?: "未记录具体原因" }
+                            SelectionContainer {
+                                Text(cause, Modifier.semantics { if (enabled && failed) liveRegion = LiveRegionMode.Polite },
+                                    style = MaterialTheme.typography.bodySmall, color = ink)
+                            }
+                            shown.progress.httpStatus?.let { Text("HTTP $it", style = MaterialTheme.typography.labelMedium, color = ink) }
+                        }
+                    } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
                     downloadTransferByteLabel(shown, now).takeIf(String::isNotBlank)?.let {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             val receiving = shown.status == DownloadStatus.RUNNING && shown.progress.activePages > 0

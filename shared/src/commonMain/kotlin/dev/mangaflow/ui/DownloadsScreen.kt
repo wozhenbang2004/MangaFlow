@@ -23,7 +23,6 @@ import dev.mangaflow.ui.platform.*
 
 import dev.mangaflow.ui.motion.BackHandler
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.stopScroll
@@ -45,10 +44,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -68,8 +67,6 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -123,12 +120,10 @@ import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -158,10 +153,8 @@ import dev.mangaflow.storage.DownloadStore
 import dev.mangaflow.storage.localPdfImportSupported
 import dev.mangaflow.storage.ChapterPreparationPhase
 import dev.mangaflow.storage.ChapterPreparationState
-import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.ui.motion.LocalMotionEnabled
-import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionDialog
@@ -169,7 +162,6 @@ import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
@@ -313,13 +305,11 @@ fun DownloadsScreen(
         mutableStateOf<Map<String, DownloadEntry>>(emptyMap())
     }
     var expandedBooks by rememberSaveable { mutableStateOf(listOf<String>()) }
-    val touchChoices = DownloadFilter.entries.map { page ->
-        key(page) { rememberSaveable(adultProfile) { mutableStateOf<String?>(null) } }
-    }
-    var selectedTouchBook by touchChoices[filter.ordinal]
-    var fullTouchDirectory by rememberSaveable(adultProfile) { mutableStateOf(false) }
-    var searchWork by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
-    var fieldRequest by remember(downloadScope, filter) { mutableIntStateOf(0) }
+    var inlineSearchWork by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
+    var inlineQuery by remember(downloadScope, filter, inlineSearchWork) { mutableStateOf("") }
+    var inlineFocusRequest by rememberSaveable { mutableIntStateOf(0) }
+    var desktopFindRequest by rememberSaveable { mutableIntStateOf(0) }
+    var desktopFindTarget by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
     val chapterPositions = key(store, adultProfile, includedSourceIds, excludedSourceIds) { rememberSaveableStateHolder() }
     val reportChapterFind by rememberUpdatedState(onChapterFindAvailable)
     val keyboard = LocalSoftwareKeyboardController.current
@@ -734,7 +724,7 @@ fun DownloadsScreen(
         }
     }
 
-    val queueActions: @Composable (Boolean) -> Unit = { quiet ->
+    val queueActions: @Composable () -> Unit = {
                     if (managing) {
                         MotionIconButton(onClick = {
                             val visible = when (filter) {
@@ -762,7 +752,7 @@ fun DownloadsScreen(
                                 .semantics { contentDescription = "正在导入" }, strokeWidth = 1.5.dp, color = secondary)
                             else Icon(Icons.Outlined.Add,
                                 if (localImportAllowed) "导入漫画" else "本地导入保存在普通分区",
-                                Modifier.size(if (quiet) 17.dp else 21.dp), tint = if (quiet) secondary else foreground)
+                                Modifier.size(21.dp), tint = foreground)
                         }
                         Box {
                             MotionIconButton(onClick = {
@@ -770,7 +760,7 @@ fun DownloadsScreen(
                                 filterMenuExpanded = false
                                 showQueueActions = !showQueueActions
                             }, enabled = active, modifier = Modifier.size(44.dp)) {
-                                Icon(Icons.Outlined.MoreHoriz, "存储与下载管理", Modifier.size(if (quiet) 18.dp else 21.dp), tint = secondary)
+                                Icon(Icons.Outlined.MoreHoriz, "存储与下载管理", Modifier.size(21.dp), tint = secondary)
                             }
                             CompactGlassPopover(visible = showQueueActions && active, backdrop = backdrop,
                                 onDismiss = { showQueueActions = false },
@@ -849,88 +839,66 @@ fun DownloadsScreen(
             true
         } else false
     }.background(if (LocalWallpaperActive.current) Color.Transparent else MaterialTheme.colorScheme.background)) {
-        val menuFilterWidth = preferredFilterWidth.coerceAtMost(
+        val filterWidth = preferredFilterWidth.coerceAtMost(
             (maxWidth - if (managing) 224.dp else 180.dp).coerceAtLeast(70.dp))
         val contentInset = MangaLayout.sidePadding(maxWidth)
+        val listTop = if (desktop) 0.dp else contentTopPadding
         val desktopScale = density.fontScale.coerceAtLeast(1f)
         val workspaceHeight = maxHeight - contentTopPadding - bottomInset
-        val usableHeight = maxHeight - topInset - bottomInset
-        val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(maxWidth, usableHeight)
-        val desktopSplit = desktop && maxWidth >= 780.dp * desktopScale && workspaceHeight >= 230.dp * desktopScale &&
-            orderedBooks.getValue(filter).isNotEmpty()
-        val touchLandscape = platformKind == PlatformKind.ANDROID && maxWidth > usableHeight * 1.08f
-        // The same pane must survive the height the landscape IME takes from its window.
-        val touchDirectory = if (touchLandscape && (searchWork != null || workspaceHeight >= 132.dp + 36.dp * (desktopScale - 1f)) &&
-            orderedBooks.getValue(filter).isNotEmpty()) MangaLayout.landscapeLeadingWidth(
-                maxWidth, leadingMin = 176.dp + 44.dp * (desktopScale - 1f),
-                mainMin = 276.dp + 60.dp * (desktopScale - 1f), leadingMax = 300.dp, fraction = .36f,
-            ) else null
-        val androidSplit = touchDirectory != null
-        val splitQueue = desktopSplit || androidSplit
-        val listTop = if (desktop || androidSplit) 0.dp else contentTopPadding
         val paneFilter = filter
         val paneWorks = orderedBooks.getValue(paneFilter)
-        val importNotice = localImportAllowed && importOperation != null && (importOperation.active ||
-            importOperation.phase in setOf(ApplicationOperationPhase.FAILED, ApplicationOperationPhase.INTERRUPTED))
-        // Preparation, import recovery and multi-select all keep the complete task directory.
-        val compactDirectory = androidSplit && compactLandscape && !managing && !loading &&
-            (paneFilter == DownloadFilter.SAVED || visiblePreparations.isEmpty() && !importNotice)
-        val jacketIndex = compactDirectory && !fullTouchDirectory
-        val directoryWidth = when {
-            jacketIndex -> if (paneWorks.size > 1) 76.dp + 16.dp * (desktopScale - 1f) else 0.dp
-            touchDirectory != null -> touchDirectory
-            else -> (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
-        }
-        val filterIconWidth = 44.dp * filterChoices.size
-        val inlineFilterWidth = filterIconWidth + 60.dp + 44.dp * (desktopScale - 1f)
-        val inlineFilters = touchLandscape && !managing && maxWidth >= inlineFilterWidth + 182.dp
-        val filterWidth = if (inlineFilters) inlineFilterWidth else menuFilterWidth
-        LaunchedEffect(inlineFilters) { if (inlineFilters) filterMenuExpanded = false }
-        val alignedChapters = if (androidSplit) maxWidth - directoryWidth >= 438.dp * desktopScale
-            else desktopSplit && maxWidth - directoryWidth >= 576.dp * desktopScale &&
-                workspaceHeight >= 300.dp * desktopScale
-        val inPane = desktopSplit && workspaceHeight >= 240.dp * desktopScale ||
-            androidSplit && maxWidth - directoryWidth >= 430.dp * desktopScale &&
-                workspaceHeight >= 192.dp + 56.dp * (desktopScale - 1f)
-        fun selectedWork(taskWorkId: String?): String? = taskWorkId
-            ?: selectedTouchBook?.takeIf { androidSplit && it in paneWorks } ?: expandedBooks.lastOrNull { it in paneWorks }
+        val desktopSplit = desktop && maxWidth >= 780.dp * desktopScale && workspaceHeight >= 230.dp * desktopScale &&
+            paneWorks.isNotEmpty()
+        val directoryWidth = (maxWidth * .32f).coerceIn(282.dp * desktopScale, 368.dp * desktopScale)
+        val alignedChapters = desktopSplit && maxWidth - directoryWidth >= 576.dp * desktopScale &&
+            workspaceHeight >= 300.dp * desktopScale
+        val inPane = desktopSplit && workspaceHeight >= 240.dp * desktopScale
+        fun selectedWork(taskWorkId: String?): String? = taskWorkId ?: expandedBooks.lastOrNull { it in paneWorks }
             ?: paneWorks.keys.firstOrNull()
         val inspectedBook = selectedWork(inspectedTask?.manga?.id)
         val inspectedChapters = inspectedBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
-        val searchOpen = inspectedBook != null && searchWork == inspectedBook
         val overlayFree = !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
             !showEnhancement && !showImportSources && pendingImport == null && pendingDeletion == null
-        val canFind = splitQueue && !managing && (inspectedChapters.size >= 6 || searchOpen)
         val canUseChapters = active && overlayFree && inspectedTask == null
-        val findAvailable = canFind && canUseChapters
-        val openSearch: () -> Unit = {
-            if (findAvailable && inspectedBook != null && currentDownloadScope === downloadScope) {
-                searchWork = inspectedBook
-                fieldRequest++
+        val desktopFindAvailable = desktopSplit && !managing && inspectedChapters.size >= 6 && canUseChapters
+        val requestDesktopFind: () -> Unit = {
+            if (desktopFindAvailable && currentDownloadScope === downloadScope) {
+                desktopFindTarget = inspectedBook
+                desktopFindRequest++
             }
         }
-        val closeSearch: () -> Unit = {
-            if (searchWork != null && chapterFieldFocused) keyboard?.hide()
-            searchWork = null
+        LaunchedEffect(inspectedBook) {
+            if (desktopFindTarget != inspectedBook) desktopFindTarget = null
         }
-        LaunchedEffect(inspectedBook, managing, splitQueue) {
-            if (managing || !splitQueue || searchWork != inspectedBook) closeSearch()
+        DisposableEffect(desktopFindAvailable) {
+            reportChapterFind(desktopFindAvailable)
+            onDispose { if (desktopFindAvailable) reportChapterFind(false) }
         }
-        DisposableEffect(findAvailable) {
-            reportChapterFind(findAvailable)
-            onDispose { if (findAvailable) reportChapterFind(false) }
+        var handledFind by remember(downloadScope, paneFilter, inspectedBook, desktopFindAvailable) {
+            mutableIntStateOf(chapterFindRequest)
         }
-        // A request arriving across a filter, work or dialog handoff belongs to the former receiver.
-        var handledFind by remember(downloadScope, paneFilter, inspectedBook, findAvailable) { mutableIntStateOf(chapterFindRequest) }
         LaunchedEffect(chapterFindRequest) {
             if (handledFind != chapterFindRequest) {
                 handledFind = chapterFindRequest
-                openSearch()
+                requestDesktopFind()
             }
         }
-        BackHandler(enabled = canUseChapters && compactDirectory && fullTouchDirectory && !searchOpen) {
-            fullTouchDirectory = false
+        val inlineBook = inlineSearchWork?.takeIf { it in expandedBooks && !desktopSplit && !managing && it in paneWorks }
+        val inlineChapters = inlineBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
+        val inlineMatches = if (inlineQuery.isBlank()) inlineChapters else {
+            val matches = rememberMatchingChapters(inlineChapters.map { it.chapter }, inlineQuery)
+            val ids = remember(matches) { matches.map { it.id }.toSet() }
+            inlineChapters.filter { it.chapter.id in ids }
         }
+        val closeInlineSearch: () -> Unit = {
+            keyboard?.hide()
+            inlineSearchWork = null
+        }
+        LaunchedEffect(inlineBook) {
+            if (inlineBook == null && inlineSearchWork != null) closeInlineSearch()
+        }
+        val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        BackHandler(enabled = canUseChapters && inlineBook != null && !imeVisible, onBack = closeInlineSearch)
         BackHandler(enabled = inPane && inspectedTask != null) {
             if (inspection === shownInspection) inspection = null
         }
@@ -941,38 +909,11 @@ fun DownloadsScreen(
         // The captured scene contains the wallpaper and scrolling list, never the header itself.
         Box(Modifier.fillMaxSize().mangaHazeSource(backdrop).background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)) {
             wallpaper()
-            // Both lists occupy the same measured viewport below the global controls.
-            Row(Modifier.fillMaxSize().padding(top = if (desktop || androidSplit) contentTopPadding else 0.dp)) {
-            val directoryBounds = if (splitQueue) Modifier
-                .then(if (compactDirectory && motion) Modifier.animateContentSize(
-                    tween(MangaMotion.Content, easing = MangaMotion.EnterEasing)) else Modifier)
-                .width(directoryWidth).fillMaxHeight() else Modifier.weight(1f).fillMaxHeight()
-            Box(directoryBounds.background(when {
-                jacketIndex || !splitQueue -> Color.Transparent
-                androidSplit -> colors.onSurface.copy(alpha = .025f)
-                else -> colors.surfaceContainerLow.copy(alpha = .70f)
-            })) {
-            if (jacketIndex) {
-                if (paneWorks.size > 1) DownloadWorkIndex(paneWorks, entriesById, inspectedBook, repository,
-                    enabled = canUseChapters, bottomInset = bottomInset, onRead = { group ->
-                        if (currentDownloadScope === downloadScope && paneFilter == filter) {
-                            val resume = group.firstOrNull()?.manga?.id?.let { historyById[it]?.chapterId }
-                            downloadReadingTarget(group, resume)?.let(onRead)
-                        }
-                    },
-                    onSelect = { id ->
-                        if (currentDownloadScope === downloadScope && paneFilter == filter && selectedWork(null) != id) {
-                            closeSearch()
-                            selectedTouchBook = id
-                        }
-                    }, onManage = { targets ->
-                        if (currentDownloadScope === downloadScope && paneFilter == filter) {
-                            closeSearch()
-                            managing = true
-                            selectTasks(targets)
-                        }
-                    })
-            } else MotionTabContent(filter.ordinal, Modifier.fillMaxSize()) { index ->
+            // On desktop the toolbar occupies its own row above both scrolling panes.
+            Row(Modifier.fillMaxSize().padding(top = if (desktop) contentTopPadding else 0.dp)) {
+            Box(Modifier.then(if (desktopSplit) Modifier.width(directoryWidth).background(colors.surfaceContainerLow.copy(alpha = .70f))
+                else Modifier.weight(1f)).fillMaxSize()) {
+            MotionTabContent(filter.ordinal, Modifier.fillMaxSize()) { index ->
                 val pageFilter = DownloadFilter.entries[index]
                 val visible = when (pageFilter) {
                     DownloadFilter.ALL -> manageableEntries
@@ -993,13 +934,13 @@ fun DownloadsScreen(
                     DownloadQueueSummary(manageableEntries, onPause = { dispatchQueue(QueueCommand.PAUSE, activeEntries) },
                         onResume = { dispatchQueue(QueueCommand.RESUME, pausedEntries) },
                         onRetry = { dispatchQueue(QueueCommand.RETRY, retryableEntries) },
-                        hasPaused = pausedEntries.isNotEmpty(), hasRetryable = retryableEntries.isNotEmpty(),
-                        compact = androidSplit && compactLandscape)
+                        hasPaused = pausedEntries.isNotEmpty(), hasRetryable = retryableEntries.isNotEmpty())
                 }
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(), state = scroll,
-                    contentPadding = PaddingValues(start = if (androidSplit) 8.dp else if (desktopSplit) 16.dp else contentInset,
-                        end = if (splitQueue) 10.dp else contentInset, top = listTop, bottom = 32.dp + bottomInset),
+                    modifier = Modifier.fillMaxSize().then(if (inlineBook != null) Modifier.imePadding() else Modifier),
+                    state = scroll,
+                    contentPadding = PaddingValues(start = if (desktopSplit) 16.dp else contentInset,
+                        end = if (desktopSplit) 10.dp else contentInset, top = listTop, bottom = 32.dp + bottomInset),
                 ) {
                     if (desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") { summary() }
                     if (pageFilter != DownloadFilter.SAVED && localImportAllowed && importOperation != null &&
@@ -1029,8 +970,7 @@ fun DownloadsScreen(
                     }
                     if (loading) {
                         item {
-                            Row(Modifier.fillMaxWidth().padding(vertical = if (compactLandscape) 20.dp else 48.dp),
-                                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 48.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                                     if (showLoading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = foreground)
                                 }
@@ -1041,15 +981,12 @@ fun DownloadsScreen(
                     } else if (visible.isEmpty() &&
                         (pageFilter == DownloadFilter.SAVED || visiblePreparations.isEmpty())) {
                         item {
-                            Column(Modifier.fillMaxWidth().padding(top = if (compactLandscape) 22.dp else 72.dp,
-                                bottom = if (compactLandscape) 16.dp else 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Box(Modifier.size(if (compactLandscape) 40.dp else 64.dp)
-                                    .clip(RoundedCornerShape(if (compactLandscape) 12.dp else 22.dp)).background(colors.surfaceVariant),
+                            Column(Modifier.fillMaxWidth().padding(top = 72.dp, bottom = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(Modifier.size(64.dp).clip(RoundedCornerShape(22.dp)).background(colors.surfaceVariant),
                                     contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Outlined.Download, contentDescription = null,
-                                        modifier = Modifier.size(if (compactLandscape) 21.dp else 30.dp), tint = secondary)
+                                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(30.dp), tint = secondary)
                                 }
-                                Spacer(Modifier.height(if (compactLandscape) 8.dp else 18.dp))
+                                Spacer(Modifier.height(18.dp))
                                 Text(
                                     when (pageFilter) {
                                         DownloadFilter.ALL -> "暂时没有下载"
@@ -1089,8 +1026,9 @@ fun DownloadsScreen(
                             }
                         }
                         orderedBooks.getValue(pageFilter).forEach { (mangaId, chapterIds) ->
-                            val expanded = if (splitQueue) mangaId == inspectedBook
+                            val expanded = if (desktopSplit) mangaId == inspectedBook
                                 else mangaId in expandedBooks && chapterIds.size > 1
+                            val finding = pageFilter == paneFilter && inlineBook == mangaId
                             item(key = "work:$mangaId", contentType = "download-work") {
                                 // Byte progress changes the entry map, not the directory. Resolve
                                 // rows only when this work is composed, including lazy prefetch.
@@ -1099,9 +1037,9 @@ fun DownloadsScreen(
                                     fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                     fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
-                                Box(placement) {
+                                Column(placement) {
                                     DownloadRemovalSwipe(chapters, pageFilter, downloadScope,
-                                        enabled = active && pageFilter == filter && !managing && !desktop,
+                                        enabled = active && pageFilter == filter && !managing && !desktop && !finding,
                                         label = "删除这部作品的 ${chapters.size} 话下载", onRemove = ::removeWithUndo) {
                                         DownloadBookRow(chapters, repository, expanded, managing,
                                             selected = chapters.all { it.id in selectedIds }, refreshingIds = refreshingIds,
@@ -1111,25 +1049,55 @@ fun DownloadsScreen(
                                             onSelect = { toggleSelection(chapters) },
                                             onManage = { if (managing) toggleSelection(chapters) else { managing = true; selectTasks(chapters) } },
                                             onExpand = {
-                                                if (splitQueue) {
-                                                    if (active && currentDownloadScope === downloadScope && pageFilter == filter) {
+                                                if (active && currentDownloadScope === downloadScope && pageFilter == filter) {
+                                                    if (desktopSplit) {
                                                         clearInspection()
-                                                        if (desktopSplit) expandedBooks = listOf(mangaId) else selectedTouchBook = mangaId
+                                                        expandedBooks = listOf(mangaId)
+                                                    } else {
+                                                        if (expanded && inlineBook == mangaId) closeInlineSearch()
+                                                        expandedBooks = if (expanded) expandedBooks - mangaId else expandedBooks + mangaId
                                                     }
-                                                } else expandedBooks = if (expanded) expandedBooks - mangaId else expandedBooks + mangaId
+                                                }
                                             },
                                             onPause = { group -> dispatchQueue(QueueCommand.PAUSE, group) },
                                             onRetry = { group -> retrySelection(group) },
                                             onDetails = onDetails?.let { open -> { open(chapters.first().manga) } },
-                                            onRemove = { pendingDeletion = DownloadDeletionRequest(chapters, visibleFilter = pageFilter) }, inspectMode = splitQueue,
+                                            onRemove = { pendingDeletion = DownloadDeletionRequest(chapters, visibleFilter = pageFilter) }, inspectMode = desktopSplit,
                                             active = active && pageFilter == filter,
-                                            onInspect = { inspectDownload(it, pageFilter, selectWork = splitQueue) },
-                                            enhancementTasks = enhancementTasks)
+                                            onInspect = { inspectDownload(it, pageFilter, selectWork = desktopSplit) },
+                                            enhancementTasks = enhancementTasks,
+                                            onFind = if (!desktopSplit && expanded && chapters.size >= 6 && !managing && !finding) {
+                                                {
+                                                    if (canUseChapters && pageFilter == filter && currentDownloadScope === downloadScope) {
+                                                        inlineSearchWork = mangaId
+                                                        inlineFocusRequest++
+                                                    }
+                                                }
+                                            } else null)
+                                    }
+                                    if (finding) {
+                                        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 4.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically) {
+                                            ChapterSearchField(inlineQuery, { inlineQuery = it }, inlineFocusRequest,
+                                                active = canUseChapters, modifier = Modifier.weight(1f), showKeyboardOnOpen = !desktop,
+                                                onOpenMatch = inlineMatches.firstOrNull()?.takeIf { inlineQuery.isNotBlank() }?.let { match -> {
+                                                    keyboard?.hide()
+                                                    inspectDownload(match, pageFilter, selectWork = false)
+                                                } })
+                                            MotionIconButton(onClick = closeInlineSearch, enabled = canUseChapters,
+                                                modifier = Modifier.size(48.dp), tooltip = "结束查找") {
+                                                Icon(Icons.Outlined.Close, "结束查找", Modifier.size(18.dp))
+                                            }
+                                        }
+                                        if (inlineMatches.isEmpty() && inlineQuery.isNotBlank()) {
+                                            Text("没有匹配的章节", Modifier.padding(start = 26.dp, top = 4.dp, bottom = 8.dp),
+                                                style = MaterialTheme.typography.bodySmall, color = secondary)
+                                        }
                                     }
                                 }
                             }
-                            if (expanded && !splitQueue) items(
-                                chapterIds.mapNotNull(entriesById::get).chunked(downloadChapterColumns),
+                            if (expanded && !desktopSplit) items(
+                                (if (finding) inlineMatches else chapterIds.mapNotNull(entriesById::get)).chunked(downloadChapterColumns),
                                 key = { "chapters:" + it.first().id }, contentType = { "download-chapter-grid" }) { row ->
                                 Row(Modifier.fillMaxWidth().animateItem(
                                     fadeInSpec = if (motion) tween(MangaMotion.Quick) else null,
@@ -1174,24 +1142,19 @@ fun DownloadsScreen(
                 DownloadFilter.SAVED -> savedScroll
             }, Modifier.align(Alignment.CenterEnd).padding(top = listTop, bottom = bottomInset))
             }
-            if (splitQueue) {
+            if (desktopSplit) {
                 chapterPositions.SaveableStateProvider("${paneFilter.name}:${inspectedBook.orEmpty()}") {
-                    DownloadChapterPane(
-                        entries = inspectedChapters, alignedColumns = alignedChapters, managing = managing, selectedIds = selectedIds, repository = repository,
-                        showCover = !androidSplit || jacketIndex && paneWorks.size == 1,
-                        expandedDirectory = fullTouchDirectory,
-                        onToggleDirectory = if (compactDirectory) ({ fullTouchDirectory = !fullTouchDirectory }) else null,
-                        canFind = canFind, searchOpen = searchOpen, fieldRequest = fieldRequest,
-                        findActive = canUseChapters, onFind = openSearch, onCloseFind = closeSearch,
-                        touchLayout = androidSplit, owner = downloadScope, filter = paneFilter,
+                    DesktopDownloadChapterPane(
+                        entries = inspectedChapters, alignedColumns = alignedChapters, managing = managing,
+                        selectedIds = selectedIds, repository = repository, filter = paneFilter,
+                        fieldRequest = if (desktopFindTarget == inspectedBook) desktopFindRequest else 0,
+                        findActive = canUseChapters, onFind = requestDesktopFind,
                         refreshingIds = refreshingIds, resumeChapterId = inspectedBook?.let { historyById[it]?.chapterId },
-                        topPadding = listTop,
-                        bottomPadding = (if (androidSplit) 8.dp else 32.dp) + bottomInset,
+                        topPadding = listTop, bottomPadding = 32.dp + bottomInset,
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         onRead = onRead, onSelect = { toggleSelection(listOf(it)) },
                         onManage = { managing = true; selectTasks(listOf(it)) },
                         onRemove = { pendingDeletion = DownloadDeletionRequest(listOf(it), visibleFilter = paneFilter) },
-                        onSwipeRemove = if (androidSplit) ::removeWithUndo else null,
                         onPause = { dispatchQueue(QueueCommand.PAUSE, listOf(it)) }, onRetry = { retrySelection(listOf(it)) },
                         onFindFocus = { chapterFieldFocused = it },
                         active = active, onInspect = { entry ->
@@ -1221,65 +1184,24 @@ fun DownloadsScreen(
                 if (!stackedTools) Spacer(Modifier.weight(1f))
                 if (!managing) TextButton(enabled = manageableEntries.isNotEmpty(),
                     onClick = { managing = true; selectedTasks = emptyMap() }) { Text("选择") }
-                queueActions(false)
+                queueActions()
             }
         } else Column(Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .padding(horizontal = 8.dp, vertical = 2.dp)) {
-            val primaryQueueAction = if (!jacketIndex || filter == DownloadFilter.SAVED) null else when {
-                retryableEntries.isNotEmpty() -> QueueCommand.RETRY to retryableEntries
-                activeEntries.isNotEmpty() -> QueueCommand.PAUSE to activeEntries
-                pausedEntries.isNotEmpty() -> QueueCommand.RESUME to pausedEntries
-                else -> null
-            }
             PageTitleHeader("下载", backdrop, navigation,
                 leadingWidth = filterWidth,
-                summary = primaryQueueAction?.let { (command, targets) -> {
-                    val icon = when (command) {
-                        QueueCommand.PAUSE -> Icons.Outlined.Pause
-                        QueueCommand.RESUME -> Icons.Outlined.PlayArrow
-                        QueueCommand.RETRY -> Icons.Outlined.Refresh
-                    }
-                    TextButton(onClick = { dispatchQueue(command, targets) }, enabled = canUseChapters,
-                        contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.heightIn(min = 48.dp)) {
-                        Icon(icon, null, Modifier.size(16.dp), tint = if (command == QueueCommand.RETRY) colors.error else colors.primary)
-                        Spacer(Modifier.width(4.dp))
-                        Text("${command.label} ${targets.size} 话", style = MaterialTheme.typography.labelMedium,
-                            color = if (command == QueueCommand.RETRY) colors.error else colors.onSurface,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                } },
                 leading = {
-                    if (inlineFilters) {
-                        val labels = filterChoices.map(GlassTabChoice::label)
-                        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-                        Row(Modifier.width(filterWidth), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            MotionTabs(filter.ordinal, labels,
-                                { index -> if (active) selectFilter(DownloadFilter.entries[index]) },
-                                modifier = Modifier.width(filterIconWidth).motionInputGate(active),
-                                muted = if (highContrast) colors.onSurface else secondary,
-                                treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
-                                fontSize = 10.sp, indicatorHeight = 1.5.dp,
-                                indicator = colors.onSurface.copy(alpha = if (highContrast) 1f else .75f),
-                                tooltips = labels, itemContent = { index, selected, ink ->
-                                    val choice = filterChoices[index]
-                                    Icon(choice.icon, choice.label, Modifier.size(if (selected) 20.dp else 17.dp), tint = ink)
-                                })
-                            Text(filter.label, Modifier.weight(1f).clearAndSetSemantics {},
-                                style = MaterialTheme.typography.labelMedium, color = secondary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    } else Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
+                    Spacer(Modifier.width(filterWidth).height(morphGlassTabHeight()))
                 }, actions = {
                 toolbar {
-                    queueActions(compactLandscape)
+                    queueActions()
                 }
             })
 
         }
 
-        if (!desktop && !inlineFilters) MorphGlassTabSelector(backdrop, filterChoices, filter.ordinal, filterWidth,
+        if (!desktop) MorphGlassTabSelector(backdrop, filterChoices, filter.ordinal, filterWidth,
             maximumHeight = maxHeight,
             onToggle = { if (active) {
                 pendingNetworkSettings = false
@@ -1460,17 +1382,22 @@ private fun ChapterPreparationRow(
             if (failed && state.error.isNotBlank()) Text(state.error, style = MaterialTheme.typography.bodySmall,
                 color = colors.error)
         }
-        Box(Modifier.width(if (failed || retryPresent) 48.dp else 0.dp).height(48.dp)) {
+        Box(Modifier.width(if (failed || retryPresent) 44.dp else 0.dp).height(44.dp)) {
             if (failed) MotionIconButton(onClick = { retryMenu = !retryMenu }, enabled = active,
-                modifier = Modifier.size(48.dp), tooltip = "选择重试线路") {
+                modifier = Modifier.size(44.dp), tooltip = "选择重试线路") {
                 Icon(Icons.Outlined.Refresh, "选择 ${state.chapter.title} 的重试线路", Modifier.size(20.dp), tint = colors.error)
             }
-            AnchoredActionMenu(retryMenu && failed && active, listOf(
-                ActionMenuEntry("原线路重试", enabled = failed && active && state.route != null,
-                    icon = Icons.Outlined.Refresh, onClick = onRetry),
-                ActionMenuEntry("使用当前设置重试", enabled = failed && active,
-                    icon = Icons.Outlined.Tune, onClick = onRetryUsingLatestRoute),
-            ), onDismiss = { retryMenu = false }, backdrop = backdrop, onPresenceChange = { retryPresent = it })
+            CompactGlassPopover(visible = retryMenu && failed && active, backdrop = backdrop,
+                onDismiss = { retryMenu = false }, onPresenceChange = { retryPresent = it }, maximumWidth = 240.dp) {
+                CompactMenuAction(Icons.Outlined.Refresh, "原线路重试", enabled = failed && active && state.route != null) {
+                    retryMenu = false
+                    onRetry()
+                }
+                CompactMenuAction(Icons.Outlined.Refresh, "使用当前设置重试", enabled = failed && active) {
+                    retryMenu = false
+                    onRetryUsingLatestRoute()
+                }
+            }
         }
         MotionIconButton(onClick = onCancel, enabled = active && !committing, modifier = Modifier.size(44.dp),
             tooltip = if (committing) "加入下载后可暂停" else if (failed) "移除准备记录" else "取消准备") {
@@ -1489,7 +1416,6 @@ private fun DownloadQueueSummary(
     onRetry: () -> Unit,
     hasPaused: Boolean,
     hasRetryable: Boolean,
-    compact: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val running = entries.count { it.status == DownloadStatus.RUNNING }
@@ -1502,22 +1428,18 @@ private fun DownloadQueueSummary(
     val (count, phase) = statuses.firstOrNull() ?: return
     val desktop = platformKind == PlatformKind.DESKTOP
     Row(Modifier.fillMaxWidth().padding(start = if (desktop) 8.dp else 0.dp, top = if (desktop) 14.dp else 4.dp,
-        bottom = if (desktop) 14.dp else if (compact) 3.dp else 9.dp).heightIn(min = if (compact) 48.dp else 52.dp),
+        bottom = if (desktop) 14.dp else 9.dp).heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) {},
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(count.toString(), Modifier.alignByBaseline(), style = mangaMetricValueStyle(
-                    if (compact) 16.sp else if (desktop) 33.sp else 29.sp,
-                    if (compact) 21.sp else if (desktop) 40.sp else 35.sp),
+                Text(count.toString(), Modifier.alignByBaseline(), style = mangaMetricValueStyle(if (desktop) 33.sp else 29.sp, if (desktop) 40.sp else 35.sp),
                     color = if (!working && failed > 0) colors.error else colors.onSurface)
-                Text(phase, Modifier.alignByBaseline(),
-                    style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleSmall)
+                Text(phase, Modifier.alignByBaseline(), style = MaterialTheme.typography.titleSmall)
             }
             if (statuses.size > 1) Text(mangaNumberText(statuses.drop(1).joinToString(" · ") { "${it.first} ${it.second}" }),
-                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                maxLines = if (compact) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
         val action = when {
             working -> "全部暂停" to onPause
@@ -1560,22 +1482,16 @@ private fun downloadReadingTarget(entries: List<DownloadEntry>, resumeChapterId:
         ?: entries.firstOrNull { it.completedPages > 0 }
         ?: entries.firstOrNull()
 
-/** The queue and the selected work's real chapters keep separate scrollers. */
+/** A selected work's real chapters stay beside the queue on wide desktop windows. */
 @Composable
-private fun DownloadChapterPane(
+private fun DesktopDownloadChapterPane(
     entries: List<DownloadEntry>,
     alignedColumns: Boolean,
-    touchLayout: Boolean,
     repository: MangaRepository,
-    showCover: Boolean,
-    expandedDirectory: Boolean,
-    onToggleDirectory: (() -> Unit)?,
-    canFind: Boolean,
-    searchOpen: Boolean,
+    filter: DownloadFilter,
     fieldRequest: Int,
     findActive: Boolean,
     onFind: () -> Unit,
-    onCloseFind: () -> Unit,
     managing: Boolean,
     selectedIds: Set<String>,
     refreshingIds: Set<String>,
@@ -1587,9 +1503,6 @@ private fun DownloadChapterPane(
     onSelect: (DownloadEntry) -> Unit,
     onManage: (DownloadEntry) -> Unit,
     onRemove: (DownloadEntry) -> Unit,
-    owner: Any,
-    filter: DownloadFilter,
-    onSwipeRemove: ((DownloadDeletionRequest) -> Unit)?,
     onPause: (DownloadEntry) -> Unit,
     onRetry: (DownloadEntry) -> Unit,
     active: Boolean,
@@ -1600,117 +1513,76 @@ private fun DownloadChapterPane(
 ) {
     val workId = entries.firstOrNull()?.manga?.id
     val chapterList = rememberLazyListState()
-    val searchList = if (searchOpen) rememberLazyListState() else null
-    val scroll = searchList ?: chapterList
-    var query by remember(workId, filter, searchOpen) { mutableStateOf("") }
+    val searchResults = rememberLazyListState()
+    var query by remember(workId) { mutableStateOf("") }
+    val scroll = if (query.isBlank()) chapterList else searchResults
+    val canFind = entries.size >= 6 || query.isNotBlank()
     val visible = if (query.isBlank()) entries else {
         val matches = rememberMatchingChapters(entries.map { it.chapter }, query)
         val ids = remember(matches) { matches.map { it.id }.toSet() }
         entries.filter { it.chapter.id in ids }
     }
     val colors = MaterialTheme.colorScheme
-    val keyboard = LocalSoftwareKeyboardController.current
-    val imeUp = touchLayout && WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val keys = rememberKeyboardNavigation()
-    val searchButton = remember { FocusRequester() }
-    val statusButton = remember { FocusRequester() }
+    val statusFocus = remember { FocusRequester() }
     var returnToTask by remember { mutableStateOf<DownloadInspection?>(null) }
-    var deliveredFieldRequest by remember { mutableIntStateOf(0) }
-    var restoreSearchFocus by remember { mutableStateOf(false) }
-    fun finishFind() {
-        restoreSearchFocus = keys()
-        onCloseFind()
-    }
-    LaunchedEffect(searchOpen, query) {
-        if (searchList != null && visible.isNotEmpty()) searchList.scrollToItem(0)
-    }
-    LaunchedEffect(searchOpen, restoreSearchFocus, findActive) {
-        if (!searchOpen && restoreSearchFocus && canFind && findActive) {
-            restoreSearchFocus = false
-            withFrameNanos { }
-            if (keys()) runCatching { searchButton.requestFocus() }
-        }
-    }
     val taskAnchor = returnToTask
     val anchorIndex = if (findActive && taskAnchor != null) visible.indexOfFirst(taskAnchor::matches) else -1
+    LaunchedEffect(query) {
+        if (query.isNotBlank() && visible.isNotEmpty()) searchResults.scrollToItem(0)
+    }
     LaunchedEffect(taskAnchor, anchorIndex, findActive) {
         if (taskAnchor != null && findActive) {
             if (anchorIndex >= 0 && keys()) {
                 if (scroll.layoutInfo.visibleItemsInfo.none { it.key == taskAnchor.id }) scroll.scrollToItem(anchorIndex)
                 withFrameNanos { }
-                if (keys()) runCatching { statusButton.requestFocus() }
+                if (keys()) runCatching { statusFocus.requestFocus() }
             }
             returnToTask = null
         }
     }
-    BackHandler(enabled = findActive && inspection == null && searchOpen && !imeUp) { finishFind() }
+    fun inspect(entry: DownloadEntry) {
+        returnToTask = if (keys()) DownloadInspection(filter, entry) else null
+        onInspect(entry)
+    }
     Column(modifier.onPreviewKeyEvent { event ->
-        if (findActive && inspection == null && canFind && event.type == KeyEventType.KeyDown &&
+        if (findActive && !managing && entries.size >= 6 && event.type == KeyEventType.KeyDown &&
             (event.isCtrlPressed || event.isMetaPressed) && event.key == Key.F) {
             onFind()
             true
         } else false
-    }.padding(start = if (touchLayout) 8.dp else if (alignedColumns) 28.dp else 18.dp,
-        end = if (touchLayout) 8.dp else if (alignedColumns) 28.dp else 16.dp, top = topPadding)) {
-        if (inspection == null) Row(Modifier.fillMaxWidth().padding(top = if (touchLayout) 0.dp else 8.dp,
-            bottom = if (touchLayout) 2.dp else 8.dp).heightIn(min = 48.dp),
+    }.padding(start = if (alignedColumns) 28.dp else 18.dp, end = if (alignedColumns) 28.dp else 16.dp, top = topPadding)) {
+        Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (touchLayout) 6.dp else 12.dp)) {
-            if (searchOpen) {
-                // Remounting after a task dialog must not replay the tap which first opened the IME.
-                val atMount = remember { deliveredFieldRequest }
-                SideEffect { if (findActive) deliveredFieldRequest = fieldRequest }
-                DisposableEffect(Unit) { onDispose { onFindFocus(false) } }
-                ChapterSearchField(query, { query = it }, if (fieldRequest == atMount) 0 else fieldRequest, findActive,
-                    modifier = Modifier.weight(1f).onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
-                    showKeyboardOnOpen = touchLayout, showFindShortcut = !touchLayout,
-                    onOpenMatch = visible.firstOrNull()?.takeIf { findActive && query.isNotBlank() }?.let { entry -> {
-                        keyboard?.hide()
-                        onInspect(entry)
-                    } })
-                MotionIconButton(onClick = ::finishFind, enabled = findActive,
-                    modifier = Modifier.size(48.dp), tooltip = "结束查找") {
-                    Icon(Icons.Outlined.Close, "结束查找", Modifier.size(18.dp))
-                }
-            } else {
-                if (onToggleDirectory != null) {
-                    val label = if (expandedDirectory) "收起作品队列" else "展开作品队列"
-                    MotionIconButton(onClick = onToggleDirectory, enabled = findActive, modifier = Modifier.size(48.dp), tooltip = label) {
-                        Icon(Icons.Outlined.ViewList, label, Modifier.size(20.dp),
-                            tint = if (expandedDirectory) colors.primary else colors.onSurface)
-                    }
-                }
-                if (showCover) entries.firstOrNull()?.manga?.let { manga ->
-                    DownloadWorkCover(manga, repository, Modifier.size(if (touchLayout) 32.dp else 42.dp,
-                        if (touchLayout) 44.dp else 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp))
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(entries.firstOrNull()?.manga?.title.orEmpty(),
-                        fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), style = when {
-                            touchLayout -> browseTitleStyle(18.sp, 22.sp)
-                            alignedColumns -> MaterialTheme.typography.headlineSmall
-                            else -> MaterialTheme.typography.titleLarge
-                        }, maxLines = if (touchLayout) 1 else 2, overflow = TextOverflow.Ellipsis)
-                    val saved = entries.count { it.status == DownloadStatus.COMPLETED }
-                    Text("已保存 $saved / ${entries.size} 话 · ${downloadedSizeLabel(entries)}",
-                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (canFind) {
-                    MotionIconButton(onClick = onFind, enabled = findActive, modifier = Modifier.size(48.dp).focusRequester(searchButton),
-                        tooltip = "查找章节") { Icon(Icons.Outlined.Search, "查找章节", Modifier.size(19.dp)) }
-                }
-                if (entries.isNotEmpty() && !managing) {
-                    val label = if (resumeChapterId != null) "继续阅读" else "阅读"
-                    val read: () -> Unit = { downloadReadingTarget(entries, resumeChapterId)?.let(onRead) }
-                    if (touchLayout) MotionButton(onClick = read, enabled = findActive, shape = RoundedCornerShape(9.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)) {
-                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else TextButton(onClick = read, enabled = findActive) { Text(label) }
-                }
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            entries.firstOrNull()?.manga?.let { manga ->
+                val cover = Modifier.size(if (alignedColumns) 58.dp else 44.dp, if (alignedColumns) 80.dp else 61.dp)
+                    .mangaCoverCard(7.dp, shadowRadius = 3.dp)
+                if (manga.sourceUrl == LOCAL_SOURCE_URL)
+                    coil3.compose.AsyncImage(manga.coverUrl, null, cover, contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                else MangaCover(manga, repository, cover)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(entries.firstOrNull()?.manga?.title.orEmpty(),
+                    fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), style = if (alignedColumns) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleLarge,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val saved = entries.count { it.status == DownloadStatus.COMPLETED }
+                Text("已保存 $saved / ${entries.size} 话 · ${downloadedSizeLabel(entries)}",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (entries.isNotEmpty() && !managing && inspection == null) TextButton(
+                onClick = { downloadReadingTarget(entries, resumeChapterId)?.let(onRead) }, enabled = findActive) {
+                Text(if (resumeChapterId != null) "继续阅读" else "阅读")
             }
         }
-        if (touchLayout && entries.isNotEmpty() && inspection == null) HorizontalDivider(color = colors.onSurface.copy(alpha = .08f))
-        if (alignedColumns && !touchLayout && inspection == null) {
+        if (inspection == null && canFind) {
+            DisposableEffect(workId) { onDispose { onFindFocus(false) } }
+            ChapterSearchField(query, { query = it }, fieldRequest, findActive && !managing,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp).onFocusChanged { onFindFocus(it.hasFocus) }.focusGroup(),
+                onOpenMatch = visible.firstOrNull()?.takeIf { !managing && query.isNotBlank() }?.let { entry -> { inspect(entry) } },
+                showFindShortcut = true)
+        }
+        if (alignedColumns && inspection == null) {
             Row(Modifier.fillMaxWidth().padding(start = 13.dp, end = 4.dp, top = 14.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("章节", Modifier.weight(1.1f), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
@@ -1721,7 +1593,7 @@ private fun DownloadChapterPane(
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (inspection != null) {
-                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding)) { inspection() }
+                Box(Modifier.fillMaxSize().padding(top = 10.dp, bottom = bottomPadding)) { inspection() }
             } else {
                 LazyColumn(Modifier.fillMaxSize(), state = scroll,
                     contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
@@ -1731,22 +1603,15 @@ private fun DownloadChapterPane(
                             color = colors.onSurfaceVariant)
                     }
                     items(visible, key = DownloadEntry::id, contentType = { "desktop-download-chapter" }) { entry ->
-                        val row: @Composable () -> Unit = {
-                            DownloadChapterRow(entry, managing, entry.id in selectedIds, refreshingIds,
-                                onRead = { onRead(entry) }, onSelect = { onSelect(entry) },
-                                onManage = { onManage(entry) }, onPause = onPause, onRetry = onRetry,
-                                onRemove = { onRemove(entry) }, active = active, onInspect = { task ->
-                                    returnToTask = if (keys()) DownloadInspection(filter, task) else null
-                                    onInspect(task)
-                                }, statusFocus = statusButton.takeIf { taskAnchor?.matches(entry) == true },
-                                enhancementTasks = enhancementTasks, alignedStatus = alignedColumns, compact = touchLayout)
-                        }
-                        if (onSwipeRemove == null) row()
-                        else DownloadRemovalSwipe(listOf(entry), filter, owner, enabled = active && !managing,
-                            label = "删除 ${entry.chapter.title} 下载", onRemove = onSwipeRemove, content = row)
+                        DownloadChapterRow(entry, managing, entry.id in selectedIds, refreshingIds,
+                            onRead = { onRead(entry) }, onSelect = { onSelect(entry) },
+                            onManage = { onManage(entry) }, onPause = onPause, onRetry = onRetry,
+                            onRemove = { onRemove(entry) }, active = active, onInspect = ::inspect,
+                            statusFocus = statusFocus.takeIf { taskAnchor?.matches(entry) == true },
+                            enhancementTasks = enhancementTasks, alignedStatus = alignedColumns)
                     }
                 }
-                if (!touchLayout) DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))
+                DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))
             }
         }
     }

@@ -367,48 +367,41 @@ internal fun AnimeSelection(
     enabled: Boolean = true,
     titleMaxLines: Int = 2,
     detailMaxLines: Int = 3,
-    compact: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
-    val access = LocalGlassAccessibilitySettings.current
-    val quiet = compact && !access.increaseContrast && !access.reduceTransparency
-    val selectedInk = if (quiet) colors.onSurface else colors.onPrimaryContainer
     val interaction = remember { MutableInteractionSource() }
     val choice = animateFloatAsState(if (selected) 1f else 0f,
         if (LocalMotionEnabled.current) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
         label = "anime-choice")
-    Row(modifier.fillMaxWidth().heightIn(min = if (compact) 44.dp else 48.dp)
-        .clip(RoundedCornerShape(if (compact) 8.dp else 12.dp))
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
         .drawBehind {
             val amount = choice.value.coerceIn(0f, 1f)
-            if (amount > 0f) drawRect(if (quiet) colors.onSurface else colors.primaryContainer,
-                alpha = amount * if (quiet) .085f else 1f)
+            if (amount > 0f) drawRect(colors.primaryContainer, alpha = amount)
         }
         .motionPress(interaction, enabled = enabled, pressedScale = .99f)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.RadioButton, onClick = onClick)
         .semantics { this.selected = selected }
-        .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = if (compact) 5.dp else 9.dp),
+        .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium,
+            Text(title, style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = (if (selected) selectedInk else if (quiet) colors.onSurfaceVariant else colors.onSurface)
-                    .copy(alpha = if (enabled) 1f else .45f),
+                color = (if (selected) colors.onPrimaryContainer else colors.onSurface).copy(alpha = if (enabled) 1f else .45f),
                 maxLines = titleMaxLines, overflow = TextOverflow.Ellipsis)
             if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.labelSmall,
                 color = colors.onSurfaceVariant, maxLines = detailMaxLines, overflow = TextOverflow.Ellipsis)
         }
-        Canvas(Modifier.size(if (compact) 14.dp else 18.dp).clearAndSetSemantics { }) {
+        Canvas(Modifier.size(18.dp).clearAndSetSemantics { }) {
             val amount = choice.value.coerceIn(0f, 1f)
             if (amount > 0f) {
                 val start = Offset(size.width * .16f, size.height * .51f)
                 val bend = Offset(size.width * .40f, size.height * .74f)
                 val end = Offset(size.width * .86f, size.height * .25f)
                 val stroke = 1.8.dp.toPx()
-                drawLine(selectedInk, start, start + (bend - start) * (amount / .34f).coerceAtMost(1f),
+                drawLine(colors.onPrimaryContainer, start, start + (bend - start) * (amount / .34f).coerceAtMost(1f),
                     stroke, StrokeCap.Round)
-                if (amount > .34f) drawLine(selectedInk, bend, bend + (end - bend) * ((amount - .34f) / .66f),
+                if (amount > .34f) drawLine(colors.onPrimaryContainer, bend, bend + (end - bend) * ((amount - .34f) / .66f),
                     stroke, StrokeCap.Round)
             }
         }

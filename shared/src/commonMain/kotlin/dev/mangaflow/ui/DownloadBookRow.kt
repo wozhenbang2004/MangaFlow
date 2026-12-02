@@ -23,7 +23,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -31,8 +30,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,17 +38,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Downloading
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.Search
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,7 +52,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -69,14 +61,12 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -86,7 +76,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
@@ -98,88 +87,6 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
-import dev.mangaflow.ui.motion.rememberKeyboardNavigation
-
-@Composable
-internal fun DownloadWorkCover(manga: Manga, repository: MangaRepository, modifier: Modifier) {
-    if (manga.sourceUrl == LOCAL_SOURCE_URL) AsyncImage(manga.coverUrl, null,
-        modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentScale = ContentScale.Crop)
-    else MangaCover(manga, repository, modifier, scale = ContentScale.Crop)
-}
-
-/** On a short landscape screen the current book owns the chapter area, adjacent jackets select another book. */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-internal fun DownloadWorkIndex(
-    works: Map<String, List<String>>,
-    entriesById: Map<String, DownloadEntry>,
-    selectedWork: String?,
-    repository: MangaRepository,
-    enabled: Boolean,
-    bottomInset: Dp,
-    onRead: (List<DownloadEntry>) -> Unit,
-    onSelect: (String) -> Unit,
-    onManage: (List<DownloadEntry>) -> Unit,
-) {
-    val ids = remember(works) { works.keys.toList() }
-    val list = rememberLazyListState()
-    val keys = rememberKeyboardNavigation()
-    LaunchedEffect(ids, selectedWork) {
-        val index = ids.indexOfFirst { it == selectedWork }
-        if (index >= 0 && list.layoutInfo.visibleItemsInfo.none { it.key == selectedWork }) list.scrollToItem(index)
-    }
-    val colors = MaterialTheme.colorScheme
-    LazyColumn(Modifier.fillMaxSize().selectableGroup(), state = list,
-        contentPadding = PaddingValues(start = 4.dp, end = 2.dp, top = 2.dp, bottom = 6.dp + bottomInset),
-        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        items(ids, key = { it }) { id ->
-            val entries = works[id].orEmpty().mapNotNull(entriesById::get)
-            val manga = entries.firstOrNull()?.manga
-            if (manga != null) {
-                val chosen = selectedWork == id
-                val interaction = remember { MutableInteractionSource() }
-                val saved = entries.count { it.status == DownloadStatus.COMPLETED }
-                val failed = entries.count { it.status == DownloadStatus.FAILED }
-                val phase = if (failed > 0) DownloadStatus.FAILED else downloadObservedEntry(entries)?.status
-                val status = if (failed > 0) "$failed 话失败，已保存 $saved / ${entries.size} 话"
-                    else "已保存 $saved / ${entries.size} 话"
-                val shape = RoundedCornerShape(10.dp)
-                Column(Modifier.fillMaxWidth().clip(shape)
-                    .then(if (chosen) Modifier.background(colors.primaryContainer.copy(alpha = .70f), shape) else Modifier)
-                    .onFocusChanged { if (it.isFocused && enabled && !chosen && keys()) onSelect(id) }
-                    .combinedClickable(enabled = enabled, role = Role.Tab,
-                        interactionSource = interaction, indication = null, onClickLabel = "查看作品下载",
-                        onClick = { onSelect(id) }, onDoubleClick = { onRead(entries) },
-                        onLongClickLabel = "选择这部作品的下载", onLongClick = { onManage(entries) })
-                    .semantics { selected = chosen; stateDescription = status }
-                    .motionPress(interaction, pressedScale = .97f)
-                    .padding(horizontal = 3.dp, vertical = 5.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Box {
-                        val edge = if (chosen) Modifier.border(1.5.dp, colors.primary, RoundedCornerShape(5.dp)) else Modifier
-                        DownloadWorkCover(manga, repository, Modifier.size(34.dp, 46.dp)
-                            .then(edge).mangaCoverCard(5.dp, shadowRadius = 1.dp))
-                        if (phase != null && phase != DownloadStatus.COMPLETED) {
-                            Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(colors.surface, RoundedCornerShape(50)),
-                                contentAlignment = Alignment.Center) {
-                                val icon = when (phase) {
-                                    DownloadStatus.FAILED -> Icons.Outlined.Info
-                                    DownloadStatus.PAUSED -> Icons.Outlined.Pause
-                                    else -> Icons.Outlined.Downloading
-                                }
-                                Icon(icon, null, Modifier.size(10.dp), tint = downloadStatusColor(phase))
-                            }
-                        }
-                    }
-                    Text(manga.title, style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (chosen) colors.onPrimaryContainer else colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
-    }
-}
 
 /** One cover per actual work; disclosure and queue actions keep separate tap targets. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -203,6 +110,7 @@ internal fun DownloadBookRow(
     active: Boolean = true,
     onInspect: ((DownloadEntry) -> Unit)? = null,
     enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
+    onFind: (() -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val actions = buildList {
@@ -220,17 +128,11 @@ internal fun DownloadBookRow(
     val manga = entries.first().manga
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val touchDirectory = inspectMode && !desktop
-    val coverFrame = when {
-        touchDirectory -> Modifier.size(32.dp, 44.dp).mangaCoverCard(5.dp, shadowRadius = 2.dp)
-        inspectMode -> Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
-        else -> Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
-    }
+    val coverFrame = if (inspectMode) Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
+        else Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
     val chosen = if (managing) selected else expanded
     val directoryRow = if (!inspectMode) Modifier else Modifier.clip(RoundedCornerShape(9.dp))
-        .then(if (chosen) Modifier.background(
-            if (touchDirectory && !managing) colors.onSurface.copy(alpha = .08f) else colors.primary.copy(alpha = .105f))
-        else Modifier)
+        .then(if (chosen) Modifier.background(colors.primary.copy(alpha = .105f)) else Modifier)
         .semantics { this.selected = chosen }
     val rotation by animateFloatAsState(if (expanded && !inspectMode) 180f else 0f,
         if (LocalMotionEnabled.current) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(),
@@ -244,16 +146,20 @@ internal fun DownloadBookRow(
             onClick = if (managing) onSelect else if (inspectMode) onExpand else onRead,
             onDoubleClick = if (inspectMode && !managing) onRead else null,
             onLongClickLabel = "管理这部作品的下载", onLongClick = onManage,
-        ).motionPress(interaction, pressedScale = .99f).heightIn(min = 48.dp)
-            .padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = if (touchDirectory) 4.dp else 8.dp),
+        ).motionPress(interaction, pressedScale = .99f).padding(horizontal = if (inspectMode) 8.dp else 0.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            DownloadWorkCover(manga, repository, coverFrame)
-            Spacer(Modifier.width(if (touchDirectory) 8.dp else 13.dp))
+            if (manga.sourceUrl == LOCAL_SOURCE_URL) {
+                AsyncImage(manga.coverUrl, null, contentScale = ContentScale.Crop,
+                    modifier = coverFrame
+                        .background(colors.surfaceVariant))
+            } else {
+                MangaCover(manga, repository, coverFrame,
+                    scale = ContentScale.Crop)
+            }
+            Spacer(Modifier.width(13.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
-                    fontSize = if (touchDirectory) 14.sp else if (inspectMode) 15.sp else 17.sp,
-                    lineHeight = if (touchDirectory) 19.sp else if (inspectMode) 21.sp else 23.sp,
-                    fontWeight = if (touchDirectory && !chosen) FontWeight.Medium else FontWeight.SemiBold,
+                Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontSize = if (inspectMode) 15.sp else 17.sp,
+                    lineHeight = if (inspectMode) 21.sp else 23.sp, fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (inspectMode) {
                     val complete = entries.count { it.status == DownloadStatus.COMPLETED }
@@ -262,7 +168,7 @@ internal fun DownloadBookRow(
                         downloadTransferPhaseLabel(it, downloadObservationTime(entries, active))
                     }
                     Text(mangaNumberText(listOfNotNull(phase, "$complete/${entries.size} 话已保存").joinToString(" · ")),
-                        style = if (touchDirectory) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall,
                         color = if (observed?.status == DownloadStatus.FAILED)
                             colors.error else colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 } else DownloadInlineTransferSummary(entries, active, if (managing) null else onInspect)
@@ -271,6 +177,10 @@ internal fun DownloadBookRow(
             }
             if (managing) DownloadSelection(selected, active, onSelect)
             else DownloadTransferAction(entries, refreshingIds, active, onPause, onRetry)
+            if (onFind != null) MotionIconButton(onClick = onFind, enabled = active, tooltip = "查找章节",
+                modifier = Modifier.size(if (desktop) 36.dp else 48.dp)) {
+                Icon(Icons.Outlined.Search, "查找章节", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            }
             if (!inspectMode && entries.size > 1) {
                 val label = if (expanded) "收起章节" else "展开 ${entries.size} 话"
                 MotionIconButton(onClick = onExpand, enabled = active, tooltip = label,
@@ -314,7 +224,6 @@ internal fun DownloadChapterRow(
     onInspect: ((DownloadEntry) -> Unit)? = null,
     enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
     alignedStatus: Boolean = false,
-    compact: Boolean = false,
     statusFocus: FocusRequester? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -335,16 +244,14 @@ internal fun DownloadChapterRow(
         .clip(RoundedCornerShape(10.dp))
         .then(when {
             selected -> Modifier.background(if (desktop) colors.primary.copy(alpha = .11f) else colors.primaryContainer)
-            !desktop && !compact -> Modifier.background(colors.surfaceContainerLow)
+            !desktop -> Modifier.background(colors.surfaceContainerLow)
             else -> Modifier
         })
-        .padding(start = if (compact) 8.dp else 13.dp, end = 4.dp,
-            top = if (compact) 3.dp else 6.dp, bottom = if (compact) 3.dp else 6.dp)) {
+        .padding(start = 13.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = if (alignedStatus) 48.dp else 44.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(if (alignedStatus) 1.1f else 1f).padding(end = if (alignedStatus) 16.dp else 0.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(entry.chapter.title, fontSize = if (compact) 14.sp else 15.sp,
-                    lineHeight = if (compact) 19.sp else 20.sp, fontWeight = FontWeight.Medium,
+                Text(entry.chapter.title, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
                     color = colors.onSurface, maxLines = if (alignedStatus) 2 else 1, overflow = TextOverflow.Ellipsis)
                 val source = dev.mangaflow.data.sourceDisplayName(
                     dev.mangaflow.data.SourceKeys.decodeChapter(chapterSourceMangaId(entry.manga.id, entry.chapter), entry.chapter.id).sourceId)

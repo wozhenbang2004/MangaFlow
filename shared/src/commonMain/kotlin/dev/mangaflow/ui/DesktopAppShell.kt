@@ -3,10 +3,13 @@ package dev.mangaflow.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -31,10 +34,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.Label
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ViewSidebar
+import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -94,7 +103,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
-import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -102,11 +110,11 @@ import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
-import dev.mangaflow.ui.motion.MotionTabTreatment
-import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionNavigationColumn
+import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.motionInputGate
 import kotlinx.coroutines.delay
@@ -404,8 +412,22 @@ internal fun DesktopNavigationPane(
                     } else if (!roomy && toggleLabel != null) Box(Modifier.align(Alignment.CenterHorizontally)) { toggle() }
                     ContentProfileSwitch(profile, onSelectProfile, onManage = null, compact = !roomy, enabled = enabled,
                         modifier = Modifier.padding(top = 3.dp, bottom = if (roomy) 10.dp else 6.dp))
-                    if (!roomy && showHistory) Column(Modifier.align(Alignment.CenterHorizontally)) {
+                    if (!roomy && showHistory && pinTools) Column(Modifier.align(Alignment.CenterHorizontally)) {
                         historyButtons()
+                    } else if (!roomy && showHistory) Box(Modifier.align(Alignment.CenterHorizontally)) {
+                        var historyOpen by remember { mutableStateOf(false) }
+                        MotionIconButton(onClick = { historyOpen = true }, enabled = onBack != null || onForward != null,
+                            modifier = Modifier.size(36.dp), tooltip = "导航历史") {
+                            Icon(Icons.Outlined.History, "导航历史", Modifier.size(17.dp))
+                        }
+                        DesktopActionPopup(historyOpen, listOf(
+                            DesktopMenuAction("后退 · Alt+←", enabled = onBack != null, icon = Icons.AutoMirrored.Outlined.ArrowBack) {
+                                onBack?.invoke()
+                            },
+                            DesktopMenuAction("前进 · Alt+→", enabled = onForward != null, icon = Icons.AutoMirrored.Outlined.ArrowForward) {
+                                onForward?.invoke()
+                            },
+                        ), onDismiss = { historyOpen = false }, alignToStart = true)
                     }
                     if (onSearch != null) DesktopNavigationAction("搜索", Icons.Outlined.Search, labels, onSearch,
                         shortcut = "Ctrl+K", keyboardFocus = keyboardFocus)
@@ -502,6 +524,22 @@ private val SearchTarget.scopeTitle get() = when (this) {
     SearchTarget.TRANSLATION_GROUP -> "汉化组"
 }
 
+private val SearchTarget.scopeIcon get() = when (this) {
+    SearchTarget.TITLE -> Icons.AutoMirrored.Outlined.MenuBook
+    SearchTarget.AUTHOR -> Icons.Outlined.PersonOutline
+    SearchTarget.TAG -> Icons.AutoMirrored.Outlined.Label
+    SearchTarget.TRANSLATION_GROUP -> Icons.Outlined.Translate
+}
+
+@Composable
+private fun DesktopMenuChevron(open: Boolean) {
+    val turn = animateFloatAsState(if (open) 180f else 0f,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+        label = "desktop-menu-chevron")
+    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(15.dp).graphicsLayer { rotationZ = turn.value },
+        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 @Composable
 internal fun Modifier.desktopFieldFocusLine(focused: Boolean, accent: Color): Modifier {
     val amount = animateFloatAsState(if (focused) 1f else 0f,
@@ -560,6 +598,7 @@ internal fun DesktopSearchField(
         if (searchFocus != null && active) searchFocus.field = requester
         onDispose { if (searchFocus != null && searchFocus.field === requester) searchFocus.field = null }
     }
+    var scopeOpen by remember { mutableStateOf(false) }
     val inputInteraction = remember { MutableInteractionSource() }
     val focused by inputInteraction.collectIsFocusedAsState()
     val colors = MaterialTheme.colorScheme
@@ -577,45 +616,20 @@ internal fun DesktopSearchField(
             if (takeFocusRequest(focusRequest)) requester.requestFocus()
         }
     }
+    LaunchedEffect(active, showScopeSelector) { if (!active || !showScopeSelector) scopeOpen = false }
     val submit = {
+        scopeOpen = false
         onOpen()
         onSubmit()
         requester.requestFocus()
     }
-    val scopes = remember(translationGroupAvailable) {
-        SearchTarget.entries.filter { translationGroupAvailable || it != SearchTarget.TRANSLATION_GROUP }
+    val toggleScope = {
+        if (!scopeOpen) onOpen()
+        scopeOpen = !scopeOpen
     }
-    val labels = remember(scopes) { scopes.map { it.scopeTitle } }
-    val scopeWidth = maxOf(48.dp, 39.dp * fontScale + 14.dp) * scopes.size
-    BoxWithConstraints(modifier.fillMaxWidth()) {
-        val inline = showScopeSelector && maxWidth >= scopeWidth + 220.dp * fontScale
-        val fieldWidth = if (inline) maxWidth - scopeWidth else maxWidth
-        val hintRoom = fieldWidth >= 416.dp * fontScale
-        val scopeTabs: @Composable (Modifier) -> Unit = { placement ->
-            val selected = scopes.indexOf(target)
-            SectionTabViewport(selected, scopes.size, scopeWidth, placement, enabled = active) { rail ->
-                MotionTabs(selected = selected, labels = labels, modifier = Modifier.width(rail),
-                    onSelect = { index ->
-                        scopes.getOrNull(index)?.let { scope ->
-                            onOpen()
-                            onTarget(scope)
-                        }
-                    },
-                    enabled = active, selectionVisible = selected >= 0, controlHeight = height,
-                    foreground = colors.onSurface, muted = colors.onSurfaceVariant, indicator = colors.primary,
-                    track = Color.Transparent, treatment = MotionTabTreatment.Underline,
-                    indicatorHeight = 2.dp, fontSize = 12.sp,
-                    itemContent = { index, current, ink ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (scopes[index] == SearchTarget.TRANSLATION_GROUP || current && copyOnly)
-                                BodySourceMark("copy", "拷贝", Modifier.size(10.dp))
-                            Text(labels[index], color = ink, style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                        }
-                    })
-            }
-        }
+    BoxWithConstraints(modifier.height(height)) {
+        val showScopeName = showScopeSelector && maxWidth >= 332.dp * fontScale
+        val hintRoom = maxWidth >= 416.dp * fontScale
         val keyHint = when {
             focused && searchFocus?.results != null -> "F6 结果"
             !focused && query.isBlank() -> "Ctrl+K"
@@ -624,48 +638,80 @@ internal fun DesktopSearchField(
         val fieldPaper by animateColorAsState(if (focused) lerp(colors.surface, colors.primary, .085f)
             else colors.surfaceContainerLow, if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
             label = "desktop-search-paper")
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-            Box(Modifier.fillMaxWidth().height(height)) {
-                Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper)
-                    .desktopFieldFocusLine(focused && active, colors.primary))
-                Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
-                    MotionIconButton(onClick = { if (query.isBlank()) requester.requestFocus() else submit() },
-                        modifier = Modifier.size(44.dp), enabled = active, tooltip = searchAction) {
-                        Icon(Icons.Outlined.Search, searchAction, Modifier.size(19.dp), tint = if (focused) colors.primary else colors.onSurfaceVariant)
+        Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper)
+            .desktopFieldFocusLine(focused && active, colors.primary))
+        Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
+            MotionIconButton(onClick = { if (query.isBlank()) requester.requestFocus() else submit() },
+                modifier = Modifier.size(44.dp), enabled = active, tooltip = searchAction) {
+                Icon(Icons.Outlined.Search, searchAction, Modifier.size(19.dp), tint = if (focused) colors.primary else colors.onSurfaceVariant)
+            }
+            BasicTextField(value = query, onValueChange = { onOpen(); onQuery(it) },
+                enabled = active, singleLine = true, interactionSource = inputInteraction,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
+                cursorBrush = SolidColor(colors.primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { submit() }),
+                modifier = Modifier.weight(1f).height(height).padding(end = 8.dp)
+                    .desktopSearchPaneKey(searchFocus?.results)
+                    .focusRequester(requester).onFocusChanged { if (it.isFocused) onOpen() }
+                    .semantics { contentDescription = searchLabel },
+                decorationBox = { input ->
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) Text(searchLabel, style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        input()
                     }
-                    BasicTextField(value = query, onValueChange = { onOpen(); onQuery(it) },
-                        enabled = active, singleLine = true, interactionSource = inputInteraction,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-                        cursorBrush = SolidColor(colors.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submit() }),
-                        modifier = Modifier.weight(1f).height(height).padding(end = 8.dp)
-                            .desktopSearchPaneKey(searchFocus?.results)
-                            .focusRequester(requester).onFocusChanged { if (it.isFocused) onOpen() }
-                            .semantics { contentDescription = searchLabel },
-                        decorationBox = { input ->
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                                if (query.isEmpty()) Text(searchLabel, style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                input()
-                            }
-                        })
-                    if (hintRoom) Box(Modifier.width(54.dp * fontScale).clearAndSetSemantics {},
-                        contentAlignment = Alignment.Center) {
-                        MotionSwap(keyHint, scaleContent = false) { hint ->
-                            if (hint != null) DesktopShortcutHint(hint)
-                        }
-                    }
-                    DesktopFieldClear(query.isNotEmpty() || copyOnly, active, "清空搜索", 40.dp) {
-                        onClear()
-                        requester.requestFocus()
-                    }
-                    if (inline) scopeTabs(Modifier.width(scopeWidth))
+                })
+            if (hintRoom) Box(Modifier.width(54.dp * fontScale).clearAndSetSemantics {},
+                contentAlignment = Alignment.Center) {
+                MotionSwap(keyHint, scaleContent = false) { hint ->
+                    if (hint != null) DesktopShortcutHint(hint)
                 }
             }
-            if (showScopeSelector && !inline) scopeTabs(Modifier.widthIn(max = scopeWidth).fillMaxWidth())
+            DesktopFieldClear(query.isNotEmpty() || copyOnly, active, "清空搜索", 40.dp) {
+                scopeOpen = false
+                onClear()
+                requester.requestFocus()
+            }
+            if (showScopeSelector) {
+                Box {
+                    if (showScopeName) {
+                        val interaction = remember { MutableInteractionSource() }
+                        Row(Modifier.clip(RoundedCornerShape(9.dp))
+                            .background(if (scopeOpen) colors.primaryContainer else colors.surface)
+                            .clickable(enabled = active, role = Role.Button, interactionSource = interaction,
+                                indication = null, onClick = toggleScope).motionPress(interaction, enabled = active)
+                            .semantics { contentDescription = "搜索范围，当前" + target.scopeTitle }
+                            .heightIn(min = 32.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            if (copyOnly || target == SearchTarget.TRANSLATION_GROUP) BodySourceMark("copy", "拷贝", Modifier.size(10.dp))
+                            Text(target.scopeTitle, style = MaterialTheme.typography.labelMedium, color = colors.onSurface, maxLines = 1)
+                            DesktopMenuChevron(scopeOpen)
+                        }
+                    } else MotionIconButton(onClick = toggleScope, enabled = active,
+                        modifier = Modifier.size(44.dp).semantics { contentDescription = "搜索范围：" + target.scopeTitle },
+                        tooltip = "搜索范围：" + target.scopeTitle) {
+                        Box(Modifier.size(32.dp).background(
+                            if (scopeOpen) colors.primaryContainer else colors.surface.copy(alpha = 0f), RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center) {
+                            MotionSwap(target, Modifier.align(Alignment.Center)) { scope ->
+                                Icon(scope.scopeIcon, null, Modifier.size(18.dp))
+                            }
+                            if (copyOnly || target == SearchTarget.TRANSLATION_GROUP)
+                                BodySourceMark("copy", "拷贝", Modifier.align(Alignment.BottomEnd).padding(4.dp).size(8.dp))
+                        }
+                    }
+                    val scopes = SearchTarget.entries.filter { translationGroupAvailable || it != SearchTarget.TRANSLATION_GROUP }
+                    DesktopActionPopup(scopeOpen, scopes.map { scope ->
+                        DesktopMenuAction(scope.scopeTitle, icon = scope.scopeIcon, selected = scope == target) {
+                            onOpen()
+                            onTarget(scope)
+                        }
+                    }, onDismiss = { scopeOpen = false })
+                }
+            }
         }
     }
 }
@@ -695,9 +741,15 @@ private fun desktopTabContentWidth(labels: List<String>): Dp {
 internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier, minimumWidth: Dp? = null) {
     if (labels.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val minimum = minimumWidth ?: desktopTabContentWidth(labels)
     SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
-        BrowseTabs(selected, labels, modifier = Modifier.width(rail), onSelect = onSelect)
+        MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
+            fullWidthIndicator = true, controlHeight = 36.dp, fontSize = 14.sp,
+            track = colors.surfaceContainerLow, foreground = if (contrast) colors.onSurface else colors.primary,
+            indicator = if (contrast) colors.primaryContainer else colors.surfaceContainerHighest,
+            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
     }
 }
 
@@ -732,79 +784,98 @@ internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modif
 
 @Composable
 internal fun DesktopDiscoveryHeader(
-    title: String, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
+    title: String, searching: Boolean, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
     onEnterSearch: () -> Unit, onLeaveSearch: () -> Unit, navigation: @Composable () -> Unit, input: @Composable (Modifier) -> Unit,
-    recent: @Composable () -> Unit, ranking: @Composable () -> Unit, backdrop: HazeState, modifier: Modifier = Modifier,
-    overArtwork: Boolean = false,
+    recent: @Composable () -> Unit, ranking: @Composable () -> Unit, modifier: Modifier = Modifier,
 ) {
-    val searchTrigger = remember { FocusRequester() }
-    var returnFocus by remember { mutableStateOf(false) }
-    var escapePressed by remember(editingSearch) { mutableStateOf(false) }
-    val leaveSearch = {
-        returnFocus = true
-        onLeaveSearch()
-    }
-    val tabContentWidth = destinationTabsWidth(tabLabels)
-    BoxWithConstraints(modifier.fillMaxWidth().semantics { paneTitle = if (editingSearch) "搜索漫画" else title }
-        .onKeyEvent { event ->
-            if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
-                event.isShiftPressed || event.isMetaPressed) return@onKeyEvent false
-            if (event.type == KeyEventType.KeyDown) escapePressed = true
-            else if (event.type == KeyEventType.KeyUp && escapePressed) {
-                escapePressed = false
-                leaveSearch()
-            } else return@onKeyEvent false
-            true
-        }) {
-        val inset = if (overArtwork) discoverySceneGutter(maxWidth) else MangaLayout.sidePadding(maxWidth)
-        val available = maxWidth - inset * 2
-        Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 5.dp),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            if (editingSearch) {
-                Row(Modifier.widthIn(max = 660.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) {
-                        MotionIconButton(onClick = leaveSearch, modifier = Modifier.size(44.dp),
-                            tooltip = "返回发现，保留搜索") {
-                            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
+    val motion = LocalMotionEnabled.current
+    val inputContent = rememberUpdatedState(input)
+    // Move the existing text field (selection, composition and focus) across breakpoint rows.
+    val field = remember { movableContentOf<Modifier> { bounds -> inputContent.value(bounds) } }
+    val displayed = if (searching) "搜索结果" else title
+    val tabContentWidth = desktopTabContentWidth(tabLabels)
+    BoxWithConstraints(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).pointerInput(Unit) {}) {
+        val window = LocalMangaWindow.current
+        val scale = window.fontScale.coerceAtLeast(1f)
+        val inset = MangaLayout.sidePadding(maxWidth)
+        val available = (maxWidth - inset * 2).coerceAtLeast(1.dp)
+        val tabWidth = (tabContentWidth + 8.dp).coerceAtMost(available)
+        val titleBudget = 132.dp * scale + 78.dp
+        val compact = available < titleBudget + 240.dp * scale
+        val compactEditor = compact && editingSearch
+        val hideBrowseTools = searching || compactEditor
+        val inlineTabs = available >= titleBudget + tabWidth + if (compact) 44.dp else 290.dp * scale
+        var returnToSearchButton by remember(compact) { mutableStateOf(false) }
+        val leaveSearch = {
+            returnToSearchButton = compact
+            onLeaveSearch()
+        }
+        var escapePressed by remember(editingSearch) { mutableStateOf(false) }
+        val tabs: @Composable () -> Unit = {
+            DesktopSectionTabs(selectedTab, tabLabels, { index ->
+                if (index != selectedTab || editingSearch) onSelectTab(index)
+            }, Modifier.width(tabWidth).motionInputGate(!hideBrowseTools), minimumWidth = tabContentWidth)
+        }
+        Column(Modifier.fillMaxWidth().semantics { paneTitle = if (compactEditor && !searching) "搜索漫画" else displayed }
+            .onKeyEvent { event ->
+                // An IME or scope popup gets the first chance to handle Escape.
+                if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
+                    event.isShiftPressed || event.isMetaPressed) return@onKeyEvent false
+                if (event.type == KeyEventType.KeyDown) escapePressed = true
+                else if (event.type == KeyEventType.KeyUp && escapePressed) {
+                    escapePressed = false
+                    leaveSearch()
+                } else return@onKeyEvent false
+                true
+            }.padding(horizontal = inset, vertical = if (window.shortHeight) 5.dp else 9.dp)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = if (window.shortHeight) 40.dp else 46.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (hideBrowseTools) MotionIconButton(onClick = leaveSearch, modifier = Modifier.size(36.dp),
+                    tooltip = "返回发现，保留搜索") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
+                } else navigation()
+                if (compactEditor) field(Modifier.weight(1f)) else {
+                    DesktopPageHeading(displayed, Modifier.weight(1f))
+                    if (inlineTabs && !hideBrowseTools) tabs()
+                    if (compact) {
+                        val trigger = remember { FocusRequester() }
+                        MotionIconButton(onClick = onEnterSearch, modifier = Modifier.size(36.dp).focusRequester(trigger),
+                            tooltip = "搜索 · Ctrl+K") { Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp)) }
+                        LaunchedEffect(returnToSearchButton) {
+                            if (returnToSearchButton) { trigger.requestFocus(); returnToSearchButton = false }
                         }
+                    } else {
+                        val fieldBudget = (available - titleBudget - if (inlineTabs && !searching) tabWidth else 0.dp).coerceAtLeast(1.dp)
+                        val fieldWidth = animateDpAsState((if (searching) (available * .60f).coerceAtMost(620.dp)
+                            else (available * .43f).coerceIn(220.dp, 470.dp)).coerceAtMost(fieldBudget),
+                            animationSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
+                            label = "workspace-search-width")
+                        field(Modifier.layout { measurable, bounds ->
+                            val width = fieldWidth.value.coerceAtMost(fieldBudget).roundToPx().coerceIn(bounds.minWidth, bounds.maxWidth)
+                            val body = measurable.measure(bounds.copy(minWidth = width, maxWidth = width))
+                            layout(body.width, body.height) { body.placeRelative(0, 0) }
+                        })
                     }
-                    input(Modifier.weight(1f))
+                    recent()
                 }
-            } else {
-                val menuInHeader = navigation !== EdgeHostedNavigation
-                val leadingWidth = if (available >= 360.dp) 88.dp else 44.dp
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (menuInHeader) Box(Modifier.width(leadingWidth), contentAlignment = Alignment.CenterStart) {
-                        if (overArtwork) Box(Modifier.size(44.dp)) { navigation() }
-                        else HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow = true) { navigation() }
-                    }
-                    Box(Modifier.weight(1f), contentAlignment = if (menuInHeader) Alignment.Center else Alignment.CenterStart) {
-                        DiscoveryModeRail(DiscoveryMode.entries.getOrNull(selectedTab) ?: DiscoveryMode.RECOMMENDED,
-                            tabLabels, overArtwork, Modifier.width(tabContentWidth)) { onSelectTab(it.ordinal) }
-                    }
-                    val controls: @Composable () -> Unit = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            recent()
-                            MotionIconButton(onClick = onEnterSearch,
-                                modifier = Modifier.size(44.dp).focusRequester(searchTrigger), tooltip = "搜索 · Ctrl+K") {
-                                Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp),
-                                    tint = if (overArtwork) DiscoverySceneInk else androidx.compose.material3.LocalContentColor.current)
-                            }
-                        }
-                    }
-                    if (overArtwork) controls()
-                    else HeaderGlassSurface(backdrop, Modifier, quietShadow = true) { controls() }
-                }
-                LaunchedEffect(returnFocus) {
-                    if (returnFocus) {
-                        searchTrigger.requestFocus()
-                        returnFocus = false
-                    }
-                }
-                ranking()
             }
+            if (!inlineTabs) AnimatedVisibility(!hideBrowseTools,
+                enter = expandVertically(if (motion) tween(MangaMotion.Content) else snap()) + fadeIn(if (motion) tween(MangaMotion.Quick) else snap()),
+                exit = shrinkVertically(if (motion) tween(MangaMotion.Quick) else snap()) + fadeOut(if (motion) tween(MangaMotion.Quick) else snap())) {
+                Column(Modifier.fillMaxWidth().padding(top = if (window.shortHeight) 3.dp else 7.dp)) {
+                    if (available >= tabWidth + 470.dp * scale) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            tabs()
+                            Box(Modifier.weight(1f).motionInputGate(!hideBrowseTools)) { ranking() }
+                        }
+                    } else {
+                        tabs()
+                        if (!hideBrowseTools) ranking()
+                    }
+                }
+            } else if (!hideBrowseTools) ranking()
         }
     }
 }

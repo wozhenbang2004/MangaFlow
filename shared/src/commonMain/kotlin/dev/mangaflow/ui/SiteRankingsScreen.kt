@@ -57,7 +57,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -142,8 +141,6 @@ internal fun SiteRankingsScreen(
         }
     }
     val colors = MaterialTheme.colorScheme
-    val window = LocalMangaWindow.current
-    val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(window.width, window.height)
     val positions = rememberSaveableStateHolder()
     val ready = active && !state.restoringSelection
     val contentReady = ready && !filtersPresent && !infoPresent
@@ -161,10 +158,9 @@ internal fun SiteRankingsScreen(
         }
         val density = LocalDensity.current
         val scroll = rememberScrollState()
-        val labelSize = if (compactLandscape) 12.sp else 13.sp
-        val minimumCell = with(density) { labelSize.toDp() * 2 + 24.dp }.coerceAtLeast(44.dp)
+        val minimumCell = with(density) { 13.sp.toDp() * 2 + 24.dp }.coerceAtLeast(44.dp)
         BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(enabled)) {
-            val width = if (compactLandscape) minimumCell * 2 else maxWidth.coerceAtLeast(minimumCell * 2)
+            val width = maxWidth.coerceAtLeast(minimumCell * 2)
             LaunchedEffect(awards, width, maxWidth, density, scroll.maxValue) {
                 val cell = with(density) { width.toPx() / 2 }
                 val viewport = with(density) { maxWidth.toPx() }
@@ -180,9 +176,7 @@ internal fun SiteRankingsScreen(
             Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
                 MotionTabs(if (awards) 1 else 0, listOf("榜单", "获奖"), onSelect = {
                     if (enabled) awards = it == 1
-                }, treatment = if (compactLandscape) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
-                    compact = compactLandscape, controlHeight = 44.dp, fontSize = labelSize,
-                    indicator = if (compactLandscape) colors.onSurface.copy(alpha = .52f) else colors.onSurface.copy(alpha = .10f),
+                }, treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
                     modifier = Modifier.width(width))
             }
         }
@@ -200,9 +194,7 @@ internal fun SiteRankingsScreen(
         .semantics { paneTitle = "漫画榜单" }, header = {
         Column {
             RankingCatalogueHeader("漫画榜单", backdrop,
-                navigation = if (navigation === EdgeHostedNavigation) navigation else {
-                    { Box(Modifier.motionInputGate(contentReady)) { navigation() } }
-                },
+                navigation = { Box(Modifier.motionInputGate(contentReady)) { navigation() } },
                 summary = sectionTabs,
                 actions = {
                     MotionIconButton(onClick = {
@@ -211,16 +203,14 @@ internal fun SiteRankingsScreen(
                         infoPresent = true
                         infoVisible = true
                     }, enabled = contentReady, modifier = Modifier.size(44.dp), tooltip = "榜单口径与更新时间") {
-                        Icon(Icons.Outlined.Info, "榜单口径与更新时间", Modifier.size(if (compactLandscape) 16.dp else 18.dp),
-                            tint = colors.onSurfaceVariant)
+                        Icon(Icons.Outlined.Info, "榜单口径与更新时间", Modifier.size(18.dp))
                     }
                     Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                         if (state.refreshing) MotionBusyIndicator(Modifier.size(17.dp))
                         else MotionIconButton(onClick = controller::refresh,
                             enabled = contentReady && !state.loading && !state.loadingMore,
                             modifier = Modifier.size(44.dp), tooltip = "刷新当前榜单") {
-                            Icon(Icons.Outlined.Refresh, "刷新当前榜单", Modifier.size(if (compactLandscape) 16.dp else 19.dp),
-                                tint = colors.onSurfaceVariant)
+                            Icon(Icons.Outlined.Refresh, "刷新当前榜单", Modifier.size(19.dp))
                         }
                     }
                 })
@@ -228,42 +218,28 @@ internal fun SiteRankingsScreen(
             val conditionCount = selection.activeFilterCount
             val orderLabel = if (selection.site == RankingSite.BANGUMI && selection.filters.query.isNotBlank())
                 "搜索匹配" else selection.kind.label
-            if (!indexed) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp,
-                top = if (compactLandscape) 0.dp else 4.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 2.dp else 8.dp)) {
+            if (!indexed) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RankingSourceTabs(selection.site, contentReady, !state.restoringSelection,
-                    onSelect = controller::selectSite, modifier = Modifier.weight(1f), compact = compactLandscape)
-                val filterText = when {
-                    compactLandscape && conditionCount > 0 && !state.restoringSelection -> "$orderLabel · $conditionCount"
-                    compactLandscape && !state.restoringSelection -> "$orderLabel · ${selection.scopeLabel}"
-                    conditionCount > 0 && !state.restoringSelection -> "筛选 $conditionCount"
-                    else -> "筛选"
-                }
-                val filterWidth = if (compactLandscape) Modifier.widthIn(max = 166.dp) else Modifier
+                    onSelect = controller::selectSite, modifier = Modifier.weight(1f))
                 MotionTextButton(onClick = openFilters, enabled = contentReady,
-                    contentPadding = PaddingValues(horizontal = if (compactLandscape) 6.dp else 10.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     colors = ButtonDefaults.textButtonColors(
-                        containerColor = if (compactLandscape) Color.Transparent
-                            else colors.onSurface.copy(alpha = if (conditionCount == 0) .06f else .11f),
-                        contentColor = if (compactLandscape && conditionCount == 0) colors.onSurfaceVariant else colors.onSurface),
-                    modifier = filterWidth.heightIn(min = 44.dp).semantics {
+                        containerColor = colors.onSurface.copy(alpha = if (conditionCount == 0) .06f else .11f),
+                        contentColor = colors.onSurface),
+                    modifier = Modifier.heightIn(min = 44.dp).semantics {
                         contentDescription = "筛选与排序"
                         stateDescription = if (state.restoringSelection) "正在恢复筛选"
-                            else "$orderLabel，${selection.scopeLabel}，${conditionCount} 项附加条件" +
-                                if (conditionCount > 0) "，${selection.filterSummary}" else ""
+                            else "$orderLabel，${selection.scopeLabel}，${conditionCount} 项附加条件"
                     }) {
                     Icon(Icons.Outlined.FilterList, null, Modifier.size(16.dp))
-                    Text(filterText, Modifier.padding(start = 5.dp), style = if (compactLandscape)
-                        MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (compactLandscape && conditionCount > 0 && !state.restoringSelection) MotionIconButton(
-                    onClick = { controller.applySelection(selection.copy(filters = SiteRankingFilters())) },
-                    enabled = contentReady, modifier = Modifier.size(44.dp), tooltip = "清除附加筛选条件") {
-                    Icon(Icons.Outlined.Close, "清除附加筛选条件", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Text(if (conditionCount > 0 && !state.restoringSelection) "筛选 $conditionCount" else "筛选",
+                        Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium, maxLines = 1)
                 }
             }
-            if (!indexed && !compactLandscape && !state.restoringSelection) Row(
+            if (!indexed && !state.restoringSelection) Row(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -394,7 +370,6 @@ private fun RankingSourceTabs(
     selectionVisible: Boolean,
     onSelect: (RankingSite) -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false,
 ) {
     val sites = RankingSite.entries
     val labels = sites.map { if (it == RankingSite.MYANIMELIST) "MAL" else it.title }
@@ -404,8 +379,7 @@ private fun RankingSourceTabs(
     val index = sites.indexOf(selected)
     val selectionColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .52f)
     BoxWithConstraints(modifier) {
-        val preferred = (if (compact) 72.dp else 78.dp) * scale * sites.size
-        val width = if (compact) preferred else maxWidth.coerceAtLeast(preferred)
+        val width = maxWidth.coerceAtLeast(78.dp * scale * sites.size)
         LaunchedEffect(index, width, maxWidth, density, scroll.maxValue) {
             val cell = with(density) { width.toPx() / sites.size }
             val viewport = with(density) { maxWidth.toPx() }
@@ -421,15 +395,13 @@ private fun RankingSourceTabs(
         Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
             MotionTabs(index, labels, onSelect = { if (enabled) onSelect(sites[it]) },
                 modifier = Modifier.width(width).motionInputGate(enabled),
-                treatment = MotionTabTreatment.Underline, indicator = selectionColor, controlHeight = 44.dp,
-                compact = compact, fontSize = if (compact) 11.sp else 12.sp,
+                treatment = MotionTabTreatment.Underline, indicator = selectionColor, controlHeight = 44.dp, fontSize = 12.sp,
                 role = Role.Tab, selectionVisible = selectionVisible,
                 tooltips = sites.map { it.title }, itemContent = { index, chosen, color ->
                     Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        ReviewSourceMark(sites[index].id, size = if (compact) 12.dp else 15.dp)
-                        Text(labels[index], style = if (compact) MaterialTheme.typography.labelSmall
-                            else MaterialTheme.typography.labelMedium,
+                        ReviewSourceMark(sites[index].id, size = 15.dp)
+                        Text(labels[index], style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
                             color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -533,18 +505,13 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             DesktopIndexLabels(rankingValueLabel(selection.kind),
                 if (selection.kind == SiteRankingKind.NEWEST) "站点评分" else "首发日期", ordinalWidth)
         }
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val landscape = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight + maxOf(top, 44.dp)
-        val shortLandscape = landscape && maxHeight < 380.dp
-        val minimumColumn = if (landscape) 266.dp + 76.dp * (fontScale - 1f).coerceIn(0f, 1f)
-            else 344.dp * fontScale
-        LazyVerticalGrid(columns = if (indexed) GridCells.Fixed(1) else GridCells.Adaptive(minimumColumn),
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+        LazyVerticalGrid(columns = if (indexed) GridCells.Fixed(1)
+            else GridCells.Adaptive(344.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)),
             state = grid, modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = if (indexed) 20.dp else 16.dp, end = if (indexed) 26.dp else if (desktop) 24.dp else 16.dp,
                 top = if (indexed) top else top + 6.dp, bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
-            horizontalArrangement = Arrangement.spacedBy(if (landscape) 14.dp else 28.dp),
-            verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else if (shortLandscape) 8.dp else 14.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(28.dp), verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else 14.dp)) {
             if (empty || state.refreshing || firstError != null) item(key = "rank-status", span = { GridItemSpan(maxLineSpan) }) {
                 val site = state.selection.site.title
                 val observed = state.fetchedAt.takeIf { it > 0 }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
@@ -578,7 +545,7 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
                 if (indexed) DesktopRankingRow(entry, selection.kind, selectionKey, entry.work.key in state.linkedIds, ordinalWidth,
                     onOpen, onInspect, item)
                 else SiteRankingRow(entry, selection.kind, entry.work.key in state.linkedIds, ordinalWidth,
-                    selectionKey, onOpen, onInspect, modifier = item, compact = shortLandscape)
+                    selectionKey, onOpen, onInspect, modifier = item)
             }
             if (!empty && (state.loadingMore || state.error != null && firstError == null ||
                     state.hasMore && firstError == null)) item(
@@ -664,15 +631,14 @@ private fun rankingValueLabel(kind: SiteRankingKind): String = when (kind) {
 
 @Composable
 private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linked: Boolean, ordinalWidth: Dp,
-    selectionKey: String, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit,
-    modifier: Modifier, compact: Boolean) {
+    selectionKey: String, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
     val w = entry.work
     val colors = MaterialTheme.colorScheme
     val lead = entry.position == 1
     val coverEmphasis by animateFloatAsState(if (lead) 1f else 0f, if (LocalMotionEnabled.current)
         spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap(), label = "rank-cover-size")
-    val coverHeight = (if (compact) 70.dp else 96.dp) + (if (compact) 8.dp else 16.dp) * coverEmphasis
-    val coverWidth = (if (compact) 48.dp else 66.dp) + (if (compact) 6.dp else 12.dp) * coverEmphasis
+    val coverHeight = 96.dp + 16.dp * coverEmphasis
+    val coverWidth = 66.dp + 12.dp * coverEmphasis
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
     val placement = "ranking-site-" + selectionKey
@@ -688,20 +654,15 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
         verticalAlignment = Alignment.Top) {
         Text(entry.position.toString().padStart(2, '0'),
             Modifier.width(ordinalWidth).padding(end = 4.dp, top = 2.dp),
-            style = if (compact) mangaMetricValueStyle(13.sp, 18.sp) else mangaMetricValueStyle(16.sp, 22.sp), maxLines = 1,
+            style = mangaMetricValueStyle(16.sp, 22.sp), maxLines = 1,
             fontWeight = if (entry.position <= 3) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (entry.position <= 3 && !compact) colors.primary else colors.onSurfaceVariant)
+            color = if (entry.position <= 3) colors.primary else colors.onSurfaceVariant)
         CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
             .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
-        Column(Modifier.weight(1f).padding(start = if (compact) 8.dp else 13.dp).heightIn(min = coverHeight),
+        Column(Modifier.weight(1f).padding(start = 13.dp).heightIn(min = coverHeight),
             verticalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(w.manga.title, style = when {
-                    compact && lead -> browseTitleStyle(18.sp, 23.sp)
-                    compact -> browseTitleStyle(16.sp, 21.sp)
-                    lead -> browseTitleStyle(20.sp, 25.sp)
-                    else -> browseTitleStyle(17.sp, 22.sp)
-                },
+                Text(w.manga.title, style = if (lead) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(17.sp, 22.sp),
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (w.manga.authors.isNotEmpty()) Text(w.manga.authors.take(2).joinToString(" / "),
                     style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -777,8 +738,6 @@ internal fun RankedWorkDetailScreen(
     val work = state.rankedWork ?: return
     val backdrop = rememberHazeState()
     val colors = MaterialTheme.colorScheme
-    val window = LocalMangaWindow.current
-    val compactLandscape = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(window.width, window.height)
     val focus = LocalFocusManager.current
     var query by rememberSaveable(work.key) { mutableStateOf(work.manga.title.take(120)) }
     var info by remember(work.key) { mutableStateOf(false) }
@@ -814,33 +773,27 @@ internal fun RankedWorkDetailScreen(
             onSearch(work.key, query)
         }
     }
-    Box(Modifier.fillMaxSize().background(colors.background).motionInputGate(active)) {
+    Box(Modifier.fillMaxSize().background(colors.background).screenFitViewport().motionInputGate(active)) {
         // Wallpaper supplies atmosphere; dense text never shares its contrast with the artwork.
         Box(Modifier.matchParentSize().graphicsLayer { alpha = .08f }) { wallpaper() }
-        Box(Modifier.fillMaxSize().screenFitViewport()
-            .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Horizontal)),
-            contentAlignment = Alignment.TopCenter) {
-        RankingPageFrame(Modifier.widthIn(max = 880.dp).fillMaxSize()
+        RankingPageFrame(Modifier.widthIn(max = 880.dp).fillMaxSize().align(Alignment.TopCenter)
             .background(colors.background.copy(alpha = .96f)).semantics { paneTitle = work.manga.title },
             header = {
                 RankingCatalogueHeader("作品资料", backdrop, navigation = {
                     MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回榜单", Modifier.size(if (compactLandscape) 17.dp else 21.dp),
-                            tint = colors.onSurfaceVariant)
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回榜单", Modifier.size(21.dp))
                     }
                 }, summary = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        ReviewSourceMark(work.site.id, size = if (compactLandscape) 14.dp else 17.dp)
-                        Text(work.site.title, style = if (compactLandscape) MaterialTheme.typography.labelMedium
-                            else MaterialTheme.typography.bodyMedium, color = if (compactLandscape) colors.onSurfaceVariant else colors.onSurface,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        ReviewSourceMark(work.site.id, size = 17.dp)
+                        Text(work.site.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
                     }
                 }, actions = {
                     Box {
                         MotionIconButton(onClick = { info = !info }, enabled = active, modifier = Modifier.size(44.dp),
                             tooltip = "作品资料与评分说明") {
-                            Icon(Icons.Outlined.Info, "作品资料与评分说明", Modifier.size(if (compactLandscape) 16.dp else 19.dp),
-                                tint = colors.onSurfaceVariant)
+                            Icon(Icons.Outlined.Info, "作品资料与评分说明", Modifier.size(19.dp))
                         }
                         CompactGlassPopover(info, backdrop, onDismiss = { info = false }, maximumWidth = 320.dp) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -886,37 +839,35 @@ internal fun RankedWorkDetailScreen(
                 }
             }
             val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-            val workSummary: @Composable (Boolean) -> Unit = { compact ->
-                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(if (compact) 9.dp else 14.dp), verticalAlignment = Alignment.Top) {
-                    CatalogueCover(work.manga, Modifier.size(if (compact) 72.dp else 92.dp, if (compact) 106.dp else 134.dp)
-                        .mangaSharedCover(work.manga.id).mangaCoverCard(11.dp, shadowRadius = 8.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                        Text(work.manga.title, style = if (compact) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(23.sp, 30.sp),
-                            maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        if (work.manga.authors.isNotEmpty()) Text(work.manga.authors.take(2).joinToString(" / "),
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            work.score?.let {
-                                Text(it.toString().removeSuffix(".0"), Modifier.alignByBaseline(),
-                                    style = mangaMetricValueStyle(18.sp, 24.sp))
-                                Text("/ " + work.scoreScale, Modifier.alignByBaseline(),
-                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Box(Modifier.fillMaxSize()) {
+                LazyColumn(state = scroll, modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 24.dp + bottom),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item(key = "catalogue-work") {
+                        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+                            CatalogueCover(work.manga, Modifier.width(92.dp).height(134.dp)
+                                .mangaSharedCover(work.manga.id).mangaCoverCard(11.dp, shadowRadius = 8.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                Text(work.manga.title, style = browseTitleStyle(23.sp, 30.sp),
+                                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                if (work.manga.authors.isNotEmpty()) Text(work.manga.authors.take(2).joinToString(" / "),
+                                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    work.score?.let {
+                                        Text(it.toString().removeSuffix(".0"), Modifier.alignByBaseline(),
+                                            style = mangaMetricValueStyle(18.sp, 24.sp))
+                                        Text("/ " + work.scoreScale, Modifier.alignByBaseline(),
+                                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                    }
+                                    work.ratingCount?.let { Text(rankingCount(it.toLong()) + "人评分", Modifier.alignByBaseline(),
+                                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+                                }
                             }
-                            work.ratingCount?.let { Text(rankingCount(it.toLong()) + "人评分", Modifier.alignByBaseline(),
-                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
                         }
                     }
-                }
-            }
-            val sourceList: @Composable (Modifier, Boolean) -> Unit = { listModifier, split ->
-                LazyColumn(state = scroll, modifier = listModifier,
-                    contentPadding = PaddingValues(start = if (split) 8.dp else 20.dp, end = if (split) 12.dp else 20.dp,
-                        top = if (split) 8.dp else 14.dp, bottom = 24.dp + bottom),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!split) item(key = "catalogue-work") { workSummary(false) }
                     item(key = "source-search") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1038,23 +989,9 @@ internal fun RankedWorkDetailScreen(
                         }
                     }
                 }
-            }
-            BoxWithConstraints(Modifier.fillMaxSize().mangaHazeSource(backdrop)) {
-                val largeText = (LocalDensity.current.fontScale - 1f).coerceIn(0f, 1f)
-                val split = platformKind == PlatformKind.ANDROID && maxWidth > maxHeight + 48.dp &&
-                    maxWidth >= 500.dp + 80.dp * largeText && maxHeight >= 112.dp
-                if (split) Row(Modifier.fillMaxSize().imePadding().padding(horizontal = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(.36f).fillMaxHeight().verticalScroll(rememberScrollState())
-                        .padding(start = 6.dp, top = 12.dp, bottom = bottom + 8.dp)) {
-                        workSummary(true)
-                    }
-                    sourceList(Modifier.weight(.64f).fillMaxHeight(), true)
-                } else sourceList(Modifier.fillMaxSize(), false)
                 if (platformKind == PlatformKind.DESKTOP) DesktopVerticalScrollbar(scroll,
                     Modifier.align(Alignment.CenterEnd).padding(bottom = bottom))
             }
-        }
         }
     }
 }

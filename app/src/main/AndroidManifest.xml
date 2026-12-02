@@ -57,7 +57,7 @@
         android:theme="@style/Theme.MangaFlow">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:theme="@style/Theme.MangaFlow.Starting"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="portrait"
             android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:resizeableActivity="true" android:windowSoftInputMode="adjustResize">
@@ -88,7 +88,6 @@
         <activity android:name=".WallpaperImportActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:screenOrientation="sensorLandscape"
             android:label="@string/wallpaper_import_target">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

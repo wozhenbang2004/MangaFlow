@@ -1,8 +1,6 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -57,95 +55,60 @@ internal fun AnimeSourceBrowsePane(controller: AnimeController, backdrop: HazeSt
     LaunchedEffect(active) { if (!active) filtersVisible = false }
     LaunchedEffect(state.sourceId, state.sourceRevision, state.categoryKey) { filtersVisible = false }
     val contentActive = active && !sourcePresent && !filtersPresent
-    val sections = buildList<Pair<String?, String>> {
-        if (state.categories.isNotEmpty()) {
-            if (source?.capabilities?.any { it == "homeSections" || it == "latest" } == true) add(null to defaultSection)
-            addAll(state.categories.map { it.key to it.title })
-        }
-    }
-    val picker: @Composable (Modifier) -> Unit = { modifier ->
-        AnimeDirectoryPicker(controller, state.sources, source, state.recentSourceIds, backdrop,
-            active = active && !filtersPresent, modifier = modifier, onPresenceChange = { sourcePresent = it })
-    }
-    val actions: @Composable (Dp) -> Unit = { gridWidth ->
-        AnimeCatalogueGridActions(gridWidth, columns, backdrop, contentActive,
-            controller::setDiscoveryColumns)
-        if (category?.filters?.isNotEmpty() == true) {
-            val filterLabel = if (appliedFilters > 0) "目录筛选，已选 $appliedFilters 项" else "目录筛选"
-            MotionIconButton(onClick = { filtersPresent = true; filtersVisible = true }, enabled = contentActive,
-                modifier = Modifier.size(44.dp), tooltip = filterLabel) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(1.dp)) {
-                    val ink = if (appliedFilters > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    Icon(Icons.Outlined.FilterList, filterLabel, Modifier.size(18.dp), tint = ink)
-                    if (appliedFilters > 0) Text(appliedFilters.toString(), Modifier.clearAndSetSemantics { },
-                        style = MaterialTheme.typography.labelSmall, color = ink)
-                }
-            }
-        }
-        if (source != null) MotionIconButton(onClick = owner::refresh,
-            enabled = contentActive && !state.loading && !state.homeLoading && !state.categoriesLoading,
-            modifier = Modifier.size(44.dp), tooltip = "刷新当前片源") {
-            Icon(Icons.Outlined.Refresh, "刷新当前片源", Modifier.size(20.dp))
-        }
-    }
-    val body: @Composable (Modifier) -> Unit = { modifier ->
-        Box(modifier) {
-            if (source == null && state.sources.isEmpty()) AnimeMessage("暂无可浏览的片源", "可以在侧边栏管理片源。")
-            else if (source == null) AnimeDiscoveryLoading("正在打开片源目录")
-            else MotionTabContent(source to state,
-                contentKey = { (selected, snapshot) -> selected.id + ":" + selected.revision + ":" + (snapshot.selectedTitle?.id ?: "catalog") },
-                order = { (_, snapshot) -> if (snapshot.selectedTitle == null) 0 else 1 },
-                modifier = Modifier.fillMaxSize().motionInputGate(contentActive)) { (shownSource, snapshot) ->
-                val title = snapshot.selectedTitle
-                val openTitle: (AnimeSourceTitle) -> Unit = { candidate ->
-                    if (!shownSource.videoSource && candidate.sourceId in setOf("anime-douban", "anime-lanerc-douban"))
-                        onChooseTitle(candidate, false)
-                    else if (shownSource.videoSource && "related" !in shownSource.capabilities) onChooseTitle(candidate, true)
-                    else owner.openTitle(candidate)
-                }
-                if (title != null) AnimeSourcePreview(title, shownSource.name, shownSource.videoSource,
-                    "related" in shownSource.capabilities, snapshot,
-                    columns, scrolls, contentBottomPadding, onChooseTitle, onOpen = openTitle, onRetry = owner::retryRelated)
-                else AnimeSourceCatalogue(snapshot, columns, scrolls, contentBottomPadding, onOpen = openTitle,
-                    onRetry = owner::retryPage, onMore = owner::loadMore)
-            }
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxSize().motionInputGate(active)) {
-        val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-        val contentWidth = maxWidth
-        val rail = state.sources.isNotEmpty() &&
-            animeCompactControlRail(contentWidth, (maxHeight - safeBottom).coerceAtLeast(0.dp))
-        if (rail) {
-            val railWidth = (contentWidth * .31f).coerceIn(172.dp, 236.dp)
-            val gridWidth = contentWidth - railWidth - 22.dp
-            Row(Modifier.fillMaxSize().padding(start = 12.dp, top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (state.selectedTitle == null) Column(Modifier.width(railWidth).fillMaxHeight().focusGroup()) {
-                    picker(Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) { actions(gridWidth) }
-                    LazyColumn(Modifier.weight(1f).fillMaxWidth(), userScrollEnabled = contentActive,
-                        contentPadding = PaddingValues(bottom = safeBottom + 8.dp)) {
-                        items(sections, key = { it.first?.let { key -> "category:$key" } ?: "directory:home" }) { (key, label) ->
-                            AnimeSelection(label, selected = key == state.categoryKey, onClick = { owner.selectCategory(key) },
-                                enabled = contentActive, titleMaxLines = 1, compact = true)
+    Column(Modifier.fillMaxSize().motionInputGate(active)) {
+        if (state.selectedTitle == null && state.sources.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                AnimeDirectoryPicker(controller, state.sources, source, state.recentSourceIds, backdrop,
+                    active = active && !filtersPresent, modifier = Modifier.weight(1f),
+                    onPresenceChange = { sourcePresent = it })
+                AnimeCatalogueGridActions(LocalMangaWindow.current.width, columns, backdrop, contentActive,
+                    controller::setDiscoveryColumns)
+                if (category?.filters?.isNotEmpty() == true) {
+                    val filterLabel = if (appliedFilters > 0) "目录筛选，已选 $appliedFilters 项" else "目录筛选"
+                    MotionIconButton(onClick = { filtersPresent = true; filtersVisible = true }, enabled = contentActive,
+                        modifier = Modifier.size(44.dp), tooltip = filterLabel) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                            val ink = if (appliedFilters > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            Icon(Icons.Outlined.FilterList, filterLabel, Modifier.size(18.dp), tint = ink)
+                            if (appliedFilters > 0) Text(appliedFilters.toString(), Modifier.clearAndSetSemantics { },
+                                style = MaterialTheme.typography.labelSmall, color = ink)
                         }
                     }
                 }
-                body(Modifier.weight(1f).fillMaxHeight())
-            }
-        } else Column(Modifier.fillMaxSize()) {
-            if (state.selectedTitle == null && state.sources.isNotEmpty()) {
-                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    picker(Modifier.weight(1f))
-                    actions(contentWidth)
+                if (source != null) MotionIconButton(onClick = owner::refresh,
+                    enabled = contentActive && !state.loading && !state.homeLoading && !state.categoriesLoading,
+                    modifier = Modifier.size(44.dp), tooltip = "刷新当前片源") {
+                    Icon(Icons.Outlined.Refresh, "刷新当前片源", Modifier.size(20.dp))
                 }
-                AnimeChoiceStrip(sections.map { it.second }, sections.indexOfFirst { it.first == state.categoryKey },
-                    onSelect = { owner.selectCategory(sections[it].first) }, active = contentActive,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
             }
-            body(Modifier.weight(1f).fillMaxWidth())
+        }
+        if (state.selectedTitle == null && state.categories.isNotEmpty()) {
+            val sections = buildList<Pair<String?, String>> {
+                if (source?.capabilities?.any { it == "homeSections" || it == "latest" } == true) add(null to defaultSection)
+                addAll(state.categories.map { it.key to it.title })
+            }
+            AnimeChoiceStrip(sections.map { it.second }, sections.indexOfFirst { it.first == state.categoryKey },
+                onSelect = { owner.selectCategory(sections[it].first) }, active = contentActive,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        }
+        if (source == null && state.sources.isEmpty()) AnimeMessage("暂无可浏览的片源", "可以在侧边栏管理片源。")
+        else if (source == null) AnimeDiscoveryLoading("正在打开片源目录")
+        else MotionTabContent(source to state,
+            contentKey = { (selected, snapshot) -> selected.id + ":" + selected.revision + ":" + (snapshot.selectedTitle?.id ?: "catalog") },
+            order = { (_, snapshot) -> if (snapshot.selectedTitle == null) 0 else 1 }, modifier = Modifier.weight(1f).motionInputGate(contentActive)) { (shownSource, snapshot) ->
+            val title = snapshot.selectedTitle
+            val openTitle: (AnimeSourceTitle) -> Unit = { candidate ->
+                if (!shownSource.videoSource && candidate.sourceId in setOf("anime-douban", "anime-lanerc-douban"))
+                    onChooseTitle(candidate, false)
+                else if (shownSource.videoSource && "related" !in shownSource.capabilities) onChooseTitle(candidate, true)
+                else owner.openTitle(candidate)
+            }
+            if (title != null) AnimeSourcePreview(title, shownSource.name, shownSource.videoSource,
+                "related" in shownSource.capabilities, snapshot,
+                columns, scrolls, contentBottomPadding, onChooseTitle, onOpen = openTitle, onRetry = owner::retryRelated)
+            else AnimeSourceCatalogue(snapshot, columns, scrolls, contentBottomPadding, onOpen = openTitle,
+                onRetry = owner::retryPage, onMore = owner::loadMore)
         }
     }
     AnimeSourceFilters(filtersVisible, category, state.filters, backdrop,
@@ -225,12 +188,9 @@ private fun AnimeSourcePreview(title: AnimeSourceTitle, sourceName: String, vide
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val desktop = platformKind == PlatformKind.DESKTOP
         val compact = maxHeight < 410.dp * scale
-        val safeBottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-        val compactRail = animeCompactControlRail(maxWidth, (maxHeight - safeBottom).coerceAtLeast(0.dp))
-        val wide = related && (compactRail || maxWidth >= (if (desktop) 802.dp else 824.dp) * scale &&
-            maxHeight >= 240.dp * scale && maxWidth >= maxHeight * 1.20f)
-        val sideWidth = if (compactRail) (maxWidth * .33f).coerceIn(192.dp, 272.dp)
-            else (maxWidth * .30f).coerceIn(230.dp, 350.dp)
+        val wide = related && maxWidth >= (if (desktop) 802.dp else 824.dp) * scale &&
+            maxHeight >= 240.dp * scale && maxWidth >= maxHeight * 1.20f
+        val sideWidth = (maxWidth * .30f).coerceIn(230.dp, 350.dp)
         val catalogueWidth = if (wide) maxWidth - sideWidth - 28.dp else maxWidth
         val columns = animeDiscoveryColumns(catalogueWidth, preferred)
         val scrollKey = "preview:${title.sourceId}:${title.sourceRevision}:${title.id}"

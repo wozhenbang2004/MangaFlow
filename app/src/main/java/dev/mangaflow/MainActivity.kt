@@ -13,18 +13,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.painter.BitmapPainter
-import androidx.compose.ui.res.imageResource
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.MangaFlowHost
 import androidx.compose.runtime.CompositionLocalProvider
 import dev.mangaflow.platform.LocalMangaContext
-import dev.mangaflow.ui.LocalKayoHomePortrait
 import dev.mangaflow.ui.MangaFlowTheme
 import dev.mangaflow.experience.ExperiencePolicyStore
 import android.os.Handler
@@ -91,14 +84,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            CompositionLocalProvider(LocalKayoHomePortrait provides {
-                val bitmap = ImageBitmap.imageResource(R.drawable.kayoko_launcher_portrait)
-                // export_brand.py adds extruded pixels around this rectangle for adaptive-icon masks.
-                remember(bitmap) { BitmapPainter(bitmap, srcOffset = IntOffset(90, 90), srcSize = IntSize(462, 462)) }
-            }) {
-                MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
-                    ::requestNotificationPermission, animateLaunch = false)
-            }
+            MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
+                ::requestNotificationPermission, animateLaunch = false)
         }
     }
 

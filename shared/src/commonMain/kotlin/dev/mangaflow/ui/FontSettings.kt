@@ -112,7 +112,7 @@ internal fun FontSettings(modifier: Modifier = Modifier) {
         MotionTabContent(selected = scene, modifier = Modifier.fillMaxWidth(),
             contentKey = { it.name }, order = { it.ordinal }, fillContent = false, soft = true) { shown ->
             val currentId = state.selections[shown] ?: MangaFontCatalog.defaultId(shown)
-            val options: @Composable (Boolean) -> Unit = { hasSpecimen ->
+            val options: @Composable () -> Unit = {
               Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(if (state.loading) "正在读取字库…" else shown.description,
                     color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 18.sp,
@@ -122,15 +122,16 @@ internal fun FontSettings(modifier: Modifier = Modifier) {
                     for (option in MangaFontCatalog.forScene(shown)) {
                         FontChoiceRow(shown, option, currentId == option.id, state, store,
                             managedId == option.id,
-                            compact = hasSpecimen,
+                            compact = desktop,
                             onManage = { managedId = if (managedId == option.id) null else option.id })
                     }
                 }
               }
             }
-            PreferenceWorkspace(compactControls = { options(false) }, preview = {
+            if (desktop) PreferenceWorkspace(preview = {
                 samples.SaveableStateProvider(shown.name) { FontSpecimen(shown, currentId, state, store) }
-            }, controls = { options(true) })
+            }, controls = options)
+            else options()
         }
         DownloadRouteControl(DownloadCategory.FONTS, enabled = state.transfers.values.none { it.active })
         if (background != null) {
@@ -343,7 +344,7 @@ private fun FontChoiceRow(
             }
             if (!builtIn) {
                 if (compact && !downloaded) MotionIconButton(onClick = onManage, enabled = enabled,
-                    modifier = Modifier.size(if (platformKind == PlatformKind.ANDROID) 48.dp else 36.dp), tooltip = "字库详情") {
+                    modifier = Modifier.size(36.dp), tooltip = "字库详情") {
                     Icon(Icons.Outlined.Info, "${option.name}详情与许可", Modifier.size(17.dp),
                         tint = if (managementOpen) colors.primary else colors.onSurfaceVariant)
                 }

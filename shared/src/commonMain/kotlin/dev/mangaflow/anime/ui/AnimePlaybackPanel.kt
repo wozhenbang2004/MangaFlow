@@ -3,7 +3,6 @@ package dev.mangaflow.anime.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -111,17 +110,6 @@ internal fun AnimePlayFace(modifier: Modifier, content: @Composable (Color) -> U
         else Modifier.background(colors.onSurface, CircleShape)
     Box(modifier.then(face), contentAlignment = Alignment.Center) {
         content(if (clear) VideoControlInk else colors.surface)
-    }
-}
-
-@Composable
-internal fun AnimePlaybackUtilityFace(artwork: HazeState?, content: @Composable () -> Unit) {
-    val accessibility = LocalGlassAccessibilitySettings.current
-    val clear = !accessibility.reduceTransparency && !accessibility.increaseContrast
-    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-        AnimePlaybackSurface(artwork, Modifier.size(28.dp), cornerRadius = 14.dp) { }
-        CompositionLocalProvider(LocalContentColor provides if (clear) VideoControlInk else MaterialTheme.colorScheme.onSurface,
-            LocalClearVideoGlass provides clear, content = content)
     }
 }
 

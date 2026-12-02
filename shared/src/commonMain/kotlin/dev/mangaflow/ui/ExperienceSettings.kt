@@ -43,7 +43,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
@@ -60,7 +59,6 @@ import dev.mangaflow.MangaApplicationServices
 import dev.mangaflow.anime.AnimePlaybackSettings
 import dev.mangaflow.enhancement.EnhancementContent
 import dev.mangaflow.enhancement.ui.EnhancementNavigation
-import dev.mangaflow.enhancement.ui.EnhancementPage
 import dev.mangaflow.enhancement.ui.EnhancementSettingsContent
 import dev.mangaflow.enhancement.ui.enhancementPrimaryPages
 import dev.mangaflow.enhancement.ui.titleFor
@@ -507,8 +505,6 @@ private fun ExperienceOverviewLink(icon: ImageVector, title: String, value: Stri
 private fun ExperienceEnhancementSettings(content: EnhancementContent, active: Boolean) {
     val navigation = remember(content) { EnhancementNavigation() }
     val primary = enhancementPrimaryPages(content)
-    val window = LocalMangaWindow.current
-    val androidLandscape = platformKind == PlatformKind.ANDROID && window.width > window.height * 1.10f
     MotionBackHandler(active && navigation.parent != null, state = null, onBack = { navigation.back() })
     Column(Modifier.fillMaxWidth().motionInputGate(active), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         navigation.parent?.let { parent ->
@@ -519,28 +515,9 @@ private fun ExperienceEnhancementSettings(content: EnhancementContent, active: B
             }
             Text(navigation.page.titleFor(false), style = MaterialTheme.typography.titleSmall)
         }
-        if (navigation.page.isPrimary) {
-            val labels = primary.map { it.titleFor(false) }
-            val selected = primary.indexOf(navigation.page)
-            if (androidLandscape) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MotionTabs(selected, labels, onSelect = { navigation.open(primary[it]) },
-                    modifier = Modifier.width(48.dp * primary.size), controlHeight = 48.dp,
-                    treatment = MotionTabTreatment.Underline, indicator = MaterialTheme.colorScheme.primary,
-                    itemContent = { index, current, color ->
-                        val icon = when (primary[index]) {
-                            EnhancementPage.QUALITY -> Icons.Outlined.HighQuality
-                            EnhancementPage.FRAME -> Icons.Outlined.Speed
-                            EnhancementPage.PREPARATION -> Icons.Outlined.Layers
-                            else -> Icons.Outlined.Visibility
-                        }
-                        Icon(icon, labels[index], Modifier.size(if (current) 22.dp else 18.dp), tint = color)
-                    })
-                Text(navigation.page.titleFor(false), Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            } else MotionTabs(selected, labels, onSelect = { navigation.open(primary[it]) },
-                modifier = Modifier.fillMaxWidth(), controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
-        }
+        if (navigation.page.isPrimary) MotionTabs(primary.indexOf(navigation.page), primary.map { it.titleFor(false) },
+            onSelect = { navigation.open(primary[it]) }, modifier = Modifier.fillMaxWidth(),
+            controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
         EnhancementSettingsContent(content, page = navigation.page, onPageChange = navigation::open,
             showContentRecords = false)
     }

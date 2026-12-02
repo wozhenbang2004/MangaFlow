@@ -14,7 +14,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
@@ -30,7 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -90,12 +88,8 @@ internal fun SourceCapabilityBrowseControls(
     val current by controller.controls.collectAsStateWithLifecycle()
     val browse by controller.state.collectAsStateWithLifecycle()
     val preparation = starters?.state?.collectAsStateWithLifecycle()?.value
-    val selectedSource = current.sources.firstOrNull { it.id == current.selectedSource }
-    val revision = selectedSource?.revision
+    val revision = current.sources.firstOrNull { it.id == current.selectedSource }?.revision
     val searching = inSearch || browse.isSearch
-    val compactHome = !searching && compactHomeToolbar
-    val window = LocalMangaWindow.current
-    val landscapeContext = compactHome && window.width > window.height
     val owner = listOf(current.selectedSource, revision, current.feedId, searching, browse.searchTarget)
     var feedPicker by remember(owner) { mutableStateOf(false) }
     var pendingFeed by remember(owner) { mutableStateOf<String?>(null) }
@@ -125,7 +119,7 @@ internal fun SourceCapabilityBrowseControls(
     val modifiedFilters = visibleFilters.count { (index, filter) ->
         filter.normalize(current.options.getOrNull(index)) != filter.normalize()
     }
-    val sourceName = selectedSource?.name ?: if (current.selectedSource == "*") "全部来源" else "当前来源"
+    val sourceName = current.sources.firstOrNull { it.id == current.selectedSource }?.name ?: "全部来源"
     val hasFeeds = !searching && current.feeds.size > 1
     val tagProvider = current.sources.firstOrNull {
         it.id == "jmcomic" && (current.selectedSource == "*" || current.selectedSource == it.id)
@@ -181,9 +175,7 @@ internal fun SourceCapabilityBrowseControls(
     }
     val colors = MaterialTheme.colorScheme
     val controlColors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)
-    val selectedPeriod = nativePeriods.indexOf(browse.period)
-    val hasPeriods = !searching && browse.mode == DiscoveryMode.RANKING && current.sources.isNotEmpty() &&
-        nativePeriods.size > 1 && selectedPeriod >= 0
+    val compactHome = !searching && compactHomeToolbar
     val status = when {
         failed.size == 1 -> failed.single().let { lane ->
             lane.sourceName + if (sourceAccountRequired(lane.error)) "需要登录" else "暂不可用"
@@ -194,7 +186,7 @@ internal fun SourceCapabilityBrowseControls(
         preparation?.running == true && current.sources.isEmpty() -> "正在准备来源"
         else -> null
     }
-    val fontScale = window.fontScale.coerceAtLeast(1f)
+    val fontScale = LocalMangaWindow.current.fontScale.coerceAtLeast(1f)
     val failureCount = failed.size.takeIf { it > 0 }?.toString().orEmpty()
     val statusWidth = (30.dp + 9.dp * failureCount.length * fontScale).coerceAtLeast(44.dp)
     val sourceControl: @Composable (Modifier) -> Unit = { placement ->
@@ -265,67 +257,8 @@ internal fun SourceCapabilityBrowseControls(
             }
         }
     }
-    Column(if (landscapeContext) Modifier else Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (landscapeContext) {
-            val enabled = active && !present
-            val canChangeFeed = enabled && !current.loading
-            LandscapeSourceChoices(current, nativePeriods.takeIf { hasPeriods }.orEmpty(), browse.period,
-                enabled, canChangeFeed, onSource = { source ->
-                    if (currentOwner() && (source == null || controller.controls.value.sources.any {
-                        it.id == source.id && it.revision == source.revision
-                    })) controller.selectSource(source?.id ?: "*")
-                },
-                onFeed = { id ->
-                    if (currentOwner() && controller.controls.value.feeds.any { it.id == id }) controller.selectFeed(id)
-                },
-                onPeriod = { period ->
-                    if (currentOwner() && controller.state.value.mode == DiscoveryMode.RANKING)
-                        controller.selectDiscovery(DiscoveryMode.RANKING, period = period)
-                }) {
-                if (hasFilters) {
-                    val first = visibleFilters.singleOrNull()
-                    val label = first?.value?.title ?: "筛选与排序"
-                    val description = if (modifiedFilters == 0) label else "$label，已调整 $modifiedFilters 项"
-                    Box {
-                        MotionIconButton(onClick = {
-                            if (currentOwner()) {
-                                if (first == null) filtersVisible = true else filterIndex = first.index
-                            }
-                        }, enabled = canChangeFeed, modifier = Modifier.size(48.dp), tooltip = description) {
-                            Icon(Icons.Outlined.Tune, description, Modifier.size(17.dp))
-                        }
-                        if (modifiedFilters > 0) Box(Modifier.align(Alignment.TopEnd).padding(9.dp).size(4.dp)
-                            .background(colors.primary, CircleShape))
-                    }
-                }
-                if (status != null) {
-                    val summary = when {
-                        failed.size > 1 -> "${failed.size} 项异常"
-                        failed.size == 1 -> if (sourceAccountRequired(failed.single().error)) "需登录" else "来源异常"
-                        else -> status
-                    }
-                    MotionTextButton(onClick = { if (currentOwner()) failuresOpen = true },
-                        enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)
-                            .semantics { contentDescription = status },
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                        colors = ButtonDefaults.textButtonColors(contentColor = androidx.compose.material3.LocalContentColor.current)) {
-                        Icon(Icons.Outlined.Info, null, Modifier.size(15.dp))
-                        Text(summary, Modifier.widthIn(max = 68.dp).padding(start = 4.dp).clearAndSetSemantics {},
-                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                if (current.sources.isEmpty()) MotionTextButton(onClick = { if (currentOwner()) onSources() },
-                    enabled = enabled, modifier = Modifier.heightIn(min = 48.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                    colors = ButtonDefaults.textButtonColors(contentColor = androidx.compose.material3.LocalContentColor.current)) {
-                    Icon(Icons.Outlined.ManageAccounts, null, Modifier.size(17.dp))
-                    Text("选择来源", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
-                } else MotionIconButton(onClick = { if (currentOwner()) onSources() }, enabled = enabled,
-                    modifier = Modifier.size(48.dp), tooltip = "管理来源与账号") {
-                    Icon(Icons.Outlined.ManageAccounts, "管理来源与账号", Modifier.size(17.dp))
-                }
-            }
-        } else if (compactHome) BoxWithConstraints(Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (compactHome) BoxWithConstraints(Modifier.fillMaxWidth()) {
             val iconCount = (if (hasFeeds) 1 else 0) + (if (hasFilters) 1 else 0)
             val toolsWidth = 46.dp * iconCount + (if (status != null) statusWidth + 6.dp else 0.dp)
             if (maxWidth >= toolsWidth + 52.dp + 56.dp * fontScale) {
@@ -373,7 +306,9 @@ internal fun SourceCapabilityBrowseControls(
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("查看", style = MaterialTheme.typography.labelMedium)
         }
-        if (!landscapeContext && hasPeriods && !current.loading) {
+        val selectedPeriod = nativePeriods.indexOf(browse.period)
+        if (!searching && browse.mode == DiscoveryMode.RANKING && !current.loading &&
+            nativePeriods.size > 1 && selectedPeriod >= 0) {
             MotionTabs(selected = selectedPeriod, labels = nativePeriods.map { it.label },
                 onSelect = { index -> if (active && !present) nativePeriods.getOrNull(index)?.let { period ->
                     controller.selectDiscovery(DiscoveryMode.RANKING, period = period)
@@ -599,99 +534,6 @@ internal fun SourceCapabilityBrowseControls(
 }
 
 private fun sourceAccountRequired(message: String?): Boolean = message?.contains("需要登录") == true
-
-@Composable
-private fun LandscapeSourceChoices(
-    current: ScopedSourceControls,
-    periods: List<RankPeriod>,
-    period: RankPeriod,
-    enabled: Boolean,
-    canChangeFeed: Boolean,
-    onSource: (BodySourceInfo?) -> Unit,
-    onFeed: (String) -> Unit,
-    onPeriod: (RankPeriod) -> Unit,
-    actions: @Composable RowScope.() -> Unit,
-) {
-    val hasFeeds = current.feeds.size > 1
-    val moreChoices = hasFeeds || periods.isNotEmpty()
-    val ink = androidx.compose.material3.LocalContentColor.current
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        // With very little width, give the whole strip one scroll owner so a trailing
-        // action can never reduce a source or a category to a zero-width target.
-        val oneStrip = maxWidth < 294.dp * LocalMangaWindow.current.fontScale.coerceIn(1f, 1.5f)
-        val scroll = if (oneStrip) Modifier.horizontalScroll(rememberScrollState()) else Modifier
-        Row(Modifier.fillMaxWidth().then(scroll), verticalAlignment = Alignment.CenterVertically) {
-            if (current.sources.isNotEmpty()) {
-                Row(Modifier.then(if (oneStrip) Modifier else Modifier.weight(if (moreChoices) .53f else 1f, fill = false))
-                    .discoveryToolbarFace().then(if (oneStrip) Modifier else Modifier.horizontalScroll(rememberScrollState()))
-                    .selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
-                    SourceRailChoice("全部", "全部来源", current.selectedSource == "*", enabled, onClick = { onSource(null) }) {
-                        Icon(Icons.Outlined.Layers, null, Modifier.size(15.dp))
-                    }
-                    current.sources.forEach { source -> key(source.id) {
-                        SourceRailChoice(source.name, source.name, source.id == current.selectedSource, enabled,
-                            onClick = { onSource(source) }) {
-                            ChapterSourceLogo(source.id, source.name, Modifier.size(15.dp))
-                        }
-                    } }
-                }
-            }
-            if (moreChoices) {
-                Spacer(Modifier.padding(horizontal = 3.dp).size(1.dp, 14.dp).background(ink.copy(alpha = .22f)))
-                key(current.selectedSource) {
-                    Row(Modifier.then(if (oneStrip) Modifier else Modifier.weight(.47f, fill = false))
-                        .discoveryToolbarFace().then(if (oneStrip) Modifier else Modifier.horizontalScroll(rememberScrollState())),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        if (periods.isNotEmpty()) Row(Modifier.selectableGroup()) {
-                            periods.forEach { value ->
-                                SourceRailChoice(value.label, "榜期，${value.label}", value == period, canChangeFeed,
-                                    onClick = { onPeriod(value) })
-                            }
-                        }
-                        if (hasFeeds) Row(Modifier.selectableGroup()) {
-                            current.feeds.forEach { feed -> key(feed.id) {
-                                SourceRailChoice(feed.title, "栏目，${feed.title}", feed.id == current.feedId,
-                                    canChangeFeed, onClick = { onFeed(feed.id) })
-                            } }
-                        }
-                    }
-                }
-            }
-            Row(Modifier.discoveryToolbarFace(), verticalAlignment = Alignment.CenterVertically, content = actions)
-        }
-    }
-}
-
-@Composable
-private fun SourceRailChoice(label: String, accessibilityLabel: String, chosen: Boolean, enabled: Boolean,
-    onClick: () -> Unit, logo: (@Composable () -> Unit)? = null) {
-    val interaction = remember { MutableInteractionSource() }
-    val ink = androidx.compose.material3.LocalContentColor.current
-    val feel = rememberFeelFeedback()
-    Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
-        .selectable(selected = chosen, enabled = enabled, role = Role.Tab,
-            interactionSource = interaction, indication = null, onClick = {
-                if (!chosen) {
-                    feel.perform(FeelEvent.Selection)
-                    onClick()
-                }
-            })
-        .semantics { contentDescription = accessibilityLabel }
-        .motionPress(interaction, enabled = enabled, feedbackInk = ink),
-        contentAlignment = Alignment.Center) {
-        Row(Modifier.widthIn(max = 152.dp).padding(horizontal = 7.dp, vertical = 4.dp)
-            .clearAndSetSemantics {}, verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            logo?.invoke()
-            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal,
-                color = if (enabled) ink else ink.copy(alpha = .55f))
-        }
-        if (chosen) Spacer(Modifier.align(Alignment.BottomCenter).padding(bottom = 7.dp)
-            .size(15.dp, 2.dp).background(ink, CircleShape))
-    }
-}
 
 /** Same quiet selected surface and press response as the adopted source-choice rows. */
 @Composable

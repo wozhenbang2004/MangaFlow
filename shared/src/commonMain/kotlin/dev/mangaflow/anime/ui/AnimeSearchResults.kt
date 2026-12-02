@@ -135,7 +135,7 @@ private fun AnimeSearchTerms(
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
     onOpenGroup: (AnimeSearchGroup) -> Unit, onManage: (AnimeSubject) -> Unit,
-    onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false, compact: Boolean = false,
+    onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
@@ -202,13 +202,12 @@ internal fun LazyListScope.animeSearchResults(
         }
         DesktopContextMenuArea(manage?.let { listOf(DesktopMenuAction("番剧操作", icon = Icons.Outlined.MoreHoriz, onClick = it)) }.orEmpty()) {
             AnimeSearchWorkRow(subject, facts, original, sources, active, { onOpenGroup(group) },
-                if (matchingReference) "选择这部番剧" else "查看番剧详情", manage, ratings,
-                showSourceNames = twoColumns && !compact, compact = compact)
+                if (matchingReference) "选择这部番剧" else "查看番剧详情", manage, ratings, showSourceNames = twoColumns)
         }
     }
     if (twoColumns) {
         items((groups.size + 1) / 2, key = { row -> groups[row * 2].key }, contentType = { "anime-result-pair" }) { row ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 18.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 for (index in row * 2..row * 2 + 1) {
                     val group = groups.getOrNull(index)
                     if (group == null) Spacer(Modifier.weight(1f)) else key(group.key) {
@@ -241,7 +240,7 @@ internal fun AnimeSearchWorkRow(
     subject: AnimeSubject, facts: String, original: String?, sources: List<Pair<String, String>>,
     active: Boolean, onOpen: () -> Unit, openLabel: String, onLongClick: (() -> Unit)? = null,
     ratings: (@Composable () -> Unit)? = null,
-    showSourceNames: Boolean = false, compact: Boolean = false,
+    showSourceNames: Boolean = false,
 ) {
     val interaction = remember(subject.id) { MutableInteractionSource() }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -250,9 +249,9 @@ internal fun AnimeSearchWorkRow(
         .combinedClickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,
             onLongClickLabel = if (onLongClick == null) null else "番剧操作")
-        .padding(horizontal = 4.dp, vertical = if (compact) 5.dp else 9.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 13.dp)) {
-        AnimePoster(subject, Modifier.size(if (compact) 42.dp else 54.dp, if (compact) 63.dp else 81.dp))
+        .padding(horizontal = 4.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+        AnimePoster(subject, Modifier.size(54.dp, 81.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(subject.title, style = animeWorkTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (original != null) Text(original, style = MaterialTheme.typography.labelSmall,

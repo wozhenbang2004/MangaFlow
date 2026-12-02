@@ -20,15 +20,10 @@ import dev.mangaflow.background.webDav
 
 import androidx.compose.foundation.layout.asPaddingValues
 
-import kotlinx.coroutines.IO
 
 import dev.mangaflow.ui.platform.*
 
-import androidx.compose.foundation.layout.navigationBarsPadding
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -52,7 +47,6 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -61,11 +55,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -77,14 +68,11 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
-import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Explore
-import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.NotificationsNone
@@ -93,8 +81,6 @@ import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.ViewDay
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Tune
@@ -123,11 +109,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -154,10 +137,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -196,7 +177,6 @@ import dev.mangaflow.storage.WallpaperStore
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
-import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -204,16 +184,10 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.motionInputGate
-import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.update.UpdateState
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-
-private val LocalAndroidSettingsWorkspace = staticCompositionLocalOf { false }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -242,7 +216,6 @@ fun SettingsScreen(
     desktopFindRequest: Int = 0,
     appearancePreview: Manga? = null,
     onOpenBodySources: (() -> Unit)? = null,
-    compactLandscape: Boolean = false,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     if (!libraryReady) {
@@ -272,17 +245,12 @@ fun SettingsScreen(
     val foreground = colors.onSurface
     val secondary = colors.onSurfaceVariant
     val desktop = platformKind == PlatformKind.DESKTOP
-    val window = LocalMangaWindow.current
-    val androidLandscape = platformKind == PlatformKind.ANDROID &&
-        (compactLandscape || window.width > window.height * 1.10f)
     // The root resolves the profile before supplying a real preview work.
-    val appearanceManga = appearancePreview.takeIf { desktop || androidLandscape }
+    val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
     val settingsScroll = rememberLazyListState()
-    val categoriesAvailable = desktop || platformKind == PlatformKind.ANDROID
-    val categoryScrolls = if (categoriesAvailable) List(4) { rememberLazyListState() } else emptyList()
-    val settingsWorkspace = desktop || androidLandscape
-    val visibleScroll = if (settingsWorkspace) categoryScrolls[settingsCategory] else settingsScroll
+    val categoryScrolls = if (desktop) List(4) { rememberLazyListState() } else emptyList()
+    val visibleScroll = if (desktop) categoryScrolls[settingsCategory] else settingsScroll
     val cacheScope = rememberCoroutineScope()
     var showStorage by remember { mutableStateOf(false) }
     var showStorageModels by remember { mutableStateOf(false) }
@@ -310,10 +278,10 @@ fun SettingsScreen(
     var webDavConnectionOnly by remember { mutableStateOf(false) }
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
     val defaultExpandedSetting = rememberSaveable { mutableStateOf<String?>(null) }
-    val categoryExpandedSettings = if (categoriesAvailable) List(4) {
+    val categoryExpandedSettings = if (desktop) List(4) {
         rememberSaveable { mutableStateOf<String?>(null) }
     } else emptyList()
-    var expandedSetting by (if (settingsWorkspace) categoryExpandedSettings[settingsCategory] else defaultExpandedSetting)
+    var expandedSetting by (if (desktop) categoryExpandedSettings[settingsCategory] else defaultExpandedSetting)
     var showBodySources by remember { mutableStateOf(false) }
     val openBodySources = onOpenBodySources ?: { showBodySources = true }
     var showAnimeSources by remember { mutableStateOf(false) }
@@ -335,7 +303,7 @@ fun SettingsScreen(
     val motion = LocalMotionEnabled.current
     fun openSetting(key: String) {
         // The finder can select another category and open a control in the same input event.
-        if (settingsWorkspace) categoryExpandedSettings[settingsCategory].value = key else defaultExpandedSetting.value = key
+        if (desktop) categoryExpandedSettings[settingsCategory].value = key else defaultExpandedSetting.value = key
         foundSetting = key
         findRequest++
     }
@@ -522,65 +490,55 @@ fun SettingsScreen(
             backupOperation.message ?: "操作记录未保存", PreferenceNoticeKind.INFO)
         else -> null
     }
-    val inset = if (compactLandscape) 14.dp else 20.dp
     val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
     Box(Modifier.fillMaxSize()) {
     LazyColumn(state = visibleScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
             if (LocalWallpaperActive.current) Color.Transparent else colors.background),
-        contentPadding = PaddingValues(start = inset, end = inset, top = paneTopPadding,
-            bottom = (if (compactLandscape) 20.dp else 32.dp) + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = paneTopPadding,
+            bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
     ) {
         item {
             // Keep the import controls composed while scrolling; their in-progress copy owns this lifetime.
-            val selected = if (desktop || androidLandscape) settingsCategory else null
+            val selected = if (desktop) settingsCategory else null
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
-                SettingsSection("阅读", sourceBackdrop, compactLandscape) {
-                    if (desktop || androidLandscape) SettingsGroupLabel("翻页方式")
-                    ReadingChoiceSetting("阅读顺序", Icons.Outlined.SwapVert, preferences.mode,
-                        choices = readingModeChoices, summary = when (preferences.mode) {
-                            ReadingMode.VERTICAL -> "纵向滚动"
-                            ReadingMode.LEFT_TO_RIGHT -> "从左至右"
-                            ReadingMode.RIGHT_TO_LEFT -> "从右至左"
-                        }, showChoices = settingsWorkspace, expanded = expandedSetting == "mode",
-                        onToggle = { toggleSetting("mode") }, target = searchTarget("mode")) {
-                        libraryStore.updatePreferences(libraryStore.preferences.value.copy(mode = it))
+                SettingsSection("阅读", sourceBackdrop) {
+                    if (desktop) PreferenceSectionLabel("翻页方式")
+                    SettingsDisclosure("阅读顺序", when (preferences.mode) {
+                        ReadingMode.VERTICAL -> "纵向滚动"
+                        ReadingMode.LEFT_TO_RIGHT -> "从左至右"
+                        ReadingMode.RIGHT_TO_LEFT -> "从右至左"
+                    }, Icons.Outlined.SwapVert, expandedSetting == "mode", { toggleSetting("mode") }, headerModifier = searchTarget("mode")) {
+                        SettingsChoices(
+                            choices = listOf(ReadingMode.VERTICAL to "纵向",
+                                ReadingMode.LEFT_TO_RIGHT to "左至右", ReadingMode.RIGHT_TO_LEFT to "右至左"),
+                            selected = preferences.mode,
+                            onSelected = { libraryStore.updatePreferences(libraryStore.preferences.value.copy(mode = it)) },
+                        )
                     }
-                    ReadingChoiceSetting("横向翻页手势", Icons.Outlined.SwapHoriz, preferences.pageTurnGesture,
-                        choices = pageTurnChoices, summary = when (preferences.pageTurnGesture) {
-                            PageTurnGesture.FOLLOW_READING_ORDER -> "跟随阅读顺序"
-                            PageTurnGesture.SWIPE_LEFT_NEXT -> "左滑下一页"
-                            PageTurnGesture.SWIPE_RIGHT_NEXT -> "右滑下一页"
-                        }, showChoices = settingsWorkspace, expanded = expandedSetting == "page-turn",
-                        onToggle = { toggleSetting("page-turn") }, target = searchTarget("page-turn"),
-                        onSelected = { libraryStore.updatePageTurnGesture(it) })
-                    if (settingsWorkspace) {
-                        SettingsGroupLabel("阅读画面", Modifier.padding(top = 12.dp))
-                        val showPaper = expandedSetting == "paper"
-                        ReadingControlRow("阅读底色", Icons.Outlined.Palette, searchTarget("paper"),
-                            auxiliary = {
-                                val label = if (showPaper) "收起底色预览" else "预览阅读底色"
-                                MotionIconButton(onClick = { toggleSetting("paper") }, modifier = Modifier.size(48.dp), tooltip = label) {
-                                    Icon(if (showPaper) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                        label, Modifier.size(18.dp))
-                                }
-                            }) {
-                            PaperSwatchTabs(preferences.theme, compact = true) { theme ->
-                                libraryStore.updatePreferences(libraryStore.preferences.value.copy(theme = theme))
-                            }
-                        }
-                        AnimatedVisibility(showPaper,
-                            enter = expandVertically(animationSpec = if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap()),
-                            exit = shrinkVertically(animationSpec = if (motion) tween(MangaMotion.Quick, easing = MangaMotion.ExitEasing) else snap())) {
-                            ReadingPaperPreview(preferences.theme, appearanceManga, sourceRepository)
-                        }
-                    } else SettingsDisclosure("阅读底色", when (preferences.theme) {
+                    SettingsDisclosure("横向翻页手势", when (preferences.pageTurnGesture) {
+                        PageTurnGesture.FOLLOW_READING_ORDER -> "跟随阅读顺序"
+                        PageTurnGesture.SWIPE_LEFT_NEXT -> "左滑下一页"
+                        PageTurnGesture.SWIPE_RIGHT_NEXT -> "右滑下一页"
+                    }, Icons.Outlined.SwapHoriz, expandedSetting == "page-turn", { toggleSetting("page-turn") }, headerModifier = searchTarget("page-turn")) {
+                        SettingsChoices(choices = listOf(
+                            PageTurnGesture.FOLLOW_READING_ORDER to "跟随顺序",
+                            PageTurnGesture.SWIPE_LEFT_NEXT to "左滑下一页",
+                            PageTurnGesture.SWIPE_RIGHT_NEXT to "右滑下一页"),
+                            selected = preferences.pageTurnGesture,
+                            onSelected = { libraryStore.updatePageTurnGesture(it) })
+                    }
+                    if (desktop) PreferenceSectionLabel("阅读画面", Modifier.padding(top = 12.dp))
+                    SettingsDisclosure("阅读底色", when (preferences.theme) {
                         ReaderTheme.PAPER -> "纸白"
                         ReaderTheme.SEPIA -> "暖纸"
                         ReaderTheme.INK -> "墨黑"
                     }, Icons.Outlined.Palette, expandedSetting == "paper", { toggleSetting("paper") }, headerModifier = searchTarget("paper")) {
-                        PaperThemePicker(preferences.theme) { theme -> libraryStore.updatePreferences(libraryStore.preferences.value.copy(theme = theme)) }
+                        PaperThemePicker(preferences.theme, desktopPreview = desktop, manga = appearanceManga,
+                            repository = sourceRepository) { theme ->
+                            libraryStore.updatePreferences(libraryStore.preferences.value.copy(theme = theme))
+                        }
                     }
                     Column {
                         Box(searchTarget("awake")) { SettingsToggle("阅读时保持亮屏", preferences.keepScreenOn, Icons.Outlined.LightMode) {
@@ -593,12 +551,12 @@ fun SettingsScreen(
                 }
                 }
                 RetainedSettingsCategory(1, selected) {
-                SettingsSection("外观", sourceBackdrop, compactLandscape) {
-                    if (desktop || androidLandscape) SettingsGroupLabel("作品详情")
+                SettingsSection("外观", sourceBackdrop) {
+                    if (desktop) PreferenceSectionLabel("作品详情")
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
-                    if (desktop || androidLandscape) SettingsGroupLabel("界面个性化", Modifier.padding(top = 12.dp))
-                    SettingsDisclosure("字体", if (desktop || androidLandscape) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
+                    if (desktop) PreferenceSectionLabel("界面个性化", Modifier.padding(top = 12.dp))
+                    SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
                         FontSettings()
                     }
@@ -614,7 +572,7 @@ fun SettingsScreen(
                 }
                 }
                 RetainedSettingsCategory(2, selected) {
-                SettingsSection("数据", sourceBackdrop, compactLandscape) {
+                SettingsSection("数据", sourceBackdrop) {
                     val lanReadingSyncEntry: @Composable () -> Unit = {
                         onOpenLanReadingSync?.let { open ->
                             SettingsLinkRow("局域网阅读同步", when {
@@ -640,9 +598,9 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    if (desktop || androidLandscape) {
-                        SettingsGroupLabel("备份、同步与存储")
-                        if (desktop) lanReadingSyncEntry()
+                    if (desktop) {
+                        PreferenceSectionLabel("备份、同步与存储")
+                        lanReadingSyncEntry()
                     } else sourceActions()
                     SettingsDisclosure("备份与同步", when {
                         expandedSetting != "backup" && (backupBusy != null || backupFeedback?.kind == PreferenceNoticeKind.ERROR) ->
@@ -687,22 +645,22 @@ fun SettingsScreen(
                     }
                     SettingsLinkRow("存储管理", "阅读缓存、离线下载与模型", Icons.Outlined.Storage,
                         inlineDetail = true) { showStorage = true }
-                    if ((desktop || androidLandscape) && (sourceRegistry != null || animeController != null)) {
-                        SettingsGroupLabel("内容来源", Modifier.padding(top = 12.dp))
+                    if ((desktop) && (sourceRegistry != null || animeController != null)) {
+                        PreferenceSectionLabel("内容来源", Modifier.padding(top = 12.dp))
                         sourceActions()
                     }
                 }
                 }
                 RetainedSettingsCategory(3, selected) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsSection("应用", sourceBackdrop, compactLandscape) {
-                        if (desktop || androidLandscape) SettingsGroupLabel("播放与连接")
+                    SettingsSection("应用", sourceBackdrop) {
+                        if (desktop) PreferenceSectionLabel("播放与连接")
                         SettingsLinkRow("体验策略", if (desktop) experienceModeLabel(experienceMode)
                             else "画质、补帧、缓冲与预读 · ${experienceModeLabel(experienceMode)}", Icons.Outlined.Tune,
                             inlineDetail = true) { showExperience = true }
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
-                        if (desktop || androidLandscape) SettingsGroupLabel("版本与更新", Modifier.padding(top = 12.dp))
+                        if (desktop) PreferenceSectionLabel("版本与更新", Modifier.padding(top = 12.dp))
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
                             .animateContentSize(if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -783,15 +741,14 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Box(searchTarget("project").fillMaxWidth().padding(horizontal = if (desktop || androidLandscape) 0.dp else 16.dp)) {
+                    Box(searchTarget("project").fillMaxWidth().padding(horizontal = if (desktop) 0.dp else 16.dp)) {
                         SettingsLinkRow("项目主页", "", Icons.Outlined.Code, external = true, compact = true) { if (!openUrl(context, "https://github.com/${UpdateManager.REPOSITORY}")) showPlatformMessage(context, "暂时无法打开项目主页") }
                     }
                 }
                 }
             }
-            if (desktop || androidLandscape) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
-            else Column(Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(if (compactLandscape) 14.dp else 24.dp)) { sections() }
+            if (desktop) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
+            else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) { sections() }
         }
     }
     if (desktop) DesktopVerticalScrollbar(visibleScroll,
@@ -824,21 +781,7 @@ fun SettingsScreen(
             foundSetting = null
             settingsCategory = index
         }, contentTopPadding, links, desktopFindRequest, settingsContent)
-    } else {
-        val latestSettingsContent by rememberUpdatedState(settingsContent)
-        val pane = remember { movableContentOf<Dp> { inset -> latestSettingsContent(inset) } }
-        if (androidLandscape) {
-            val keyboard = LocalSoftwareKeyboardController.current
-            AndroidLandscapeSettingsLayout(settingsCategory, contentTopPadding, inset, screenActive, onSelect = { index ->
-                if (index != settingsCategory) {
-                    keyboard?.hide()
-                    settingsCategory = index
-                }
-            }) { inset ->
-                CompositionLocalProvider(LocalAndroidSettingsWorkspace provides true) { pane(inset) }
-            }
-        } else pane(contentTopPadding)
-    }
+    } else settingsContent(contentTopPadding)
 
     if (showBodySources && sourceRegistry != null) {
         BodySourceSettingsSheet(sourceRegistry, sourceBackdrop, plugins = sourcePlugins,
@@ -1013,8 +956,6 @@ private fun WebDavBackupDialog(
     }
     val colors = MaterialTheme.colorScheme
     val dismissStep = { if (pendingUpload != null) pendingUpload = null else onDismiss() }
-    val appWindow = LocalMangaWindow.current
-    val androidLandscape = platformKind == PlatformKind.ANDROID && appWindow.width > appWindow.height * 1.10f
     val connectionActions: @Composable () -> Unit = {
         CopyShelfReveal(editing) {
             Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1032,7 +973,7 @@ private fun WebDavBackupDialog(
     MotionDialog(visible = visible, onDismissRequest = dismissStep, onClosed = onClosed, maximumWidth = 520.dp) {
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp).imePadding()) {
             val height = minOf(maxHeight, LocalMangaWindow.current.height * .88f, 680.dp)
-            val actionsScrollWithForm = androidLandscape && height < 240.dp
+            val actionsScrollWithForm = height < 240.dp
             ReadingBackupPanel(backdrop, Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().heightIn(max = height).padding(horizontal = 16.dp, vertical = 8.dp)) dialogBody@{
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1296,155 +1237,26 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 }
 
 @Composable
-private fun AndroidLandscapeSettingsLayout(
-    selected: Int,
-    topPadding: Dp,
-    paneInset: Dp,
-    active: Boolean,
-    onSelect: (Int) -> Unit,
-    content: @Composable (Dp) -> Unit,
-) {
-    val categories = remember {
-        listOf("阅读" to Icons.AutoMirrored.Outlined.MenuBook, "外观" to Icons.Outlined.Palette,
-            "数据" to Icons.Outlined.Storage, "应用" to Icons.Outlined.Tune)
-    }
+private fun SettingsSection(title: String, backdrop: HazeState?, content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val bottom = screenFitContentInsets().asPaddingValues().calculateBottomPadding()
-    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding).imePadding()) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val showLabels = maxWidth >= 520.dp + 170.dp * (scale - 1f)
-        val railWidth = if (showLabels) 76.dp + 30.dp * scale else 48.dp
-        Row(Modifier.fillMaxSize().padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(Modifier.width(railWidth).fillMaxHeight().padding(bottom = bottom).verticalScroll(rememberScrollState())) {
-                MotionNavigationColumn(selected, categories.size, Modifier.fillMaxWidth(), routeMarker = true) { index, slot ->
-                    val (label, icon) = categories[index]
-                    val current = index == selected
-                    val interaction = remember { MutableInteractionSource() }
-                    val ink = if (current) colors.primary else colors.onSurfaceVariant
-                    Row(slot.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
-                        .selectable(current, enabled = active, interactionSource = interaction, indication = null,
-                            role = Role.Tab, onClick = { onSelect(index) })
-                        .motionPress(interaction, enabled = active, pressedScale = .98f)
-                        .padding(horizontal = if (showLabels) 12.dp else 0.dp),
-                        horizontalArrangement = if (showLabels) Arrangement.spacedBy(8.dp) else Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Icon(icon, if (showLabels) null else label, Modifier.size(19.dp), tint = ink)
-                        if (showLabels) Text(label, style = MaterialTheme.typography.labelLarge, color = ink,
-                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal, maxLines = 2,
-                            overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                if (!showLabels) Text(categories[selected].first, Modifier.padding(start = paneInset, end = paneInset, top = 5.dp)
-                    .semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Box(Modifier.weight(1f).fillMaxWidth()) { content(6.dp) }
-            }
-        }
-    }
-}
-
-private val readingModeChoices = listOf(
-    ReadingMode.VERTICAL to "纵向", ReadingMode.LEFT_TO_RIGHT to "左至右", ReadingMode.RIGHT_TO_LEFT to "右至左",
-)
-private val pageTurnChoices = listOf(
-    PageTurnGesture.FOLLOW_READING_ORDER to "跟随顺序", PageTurnGesture.SWIPE_LEFT_NEXT to "左滑",
-    PageTurnGesture.SWIPE_RIGHT_NEXT to "右滑",
-)
-
-@Composable
-private fun <T> ReadingChoiceSetting(
-    title: String, icon: ImageVector, selected: T, choices: List<Pair<T, String>>, summary: String,
-    showChoices: Boolean, expanded: Boolean, onToggle: () -> Unit, target: Modifier, onSelected: (T) -> Unit,
-) {
-    if (!showChoices) {
-        SettingsDisclosure(title, summary, icon, expanded, onToggle, headerModifier = target) {
-            SettingsChoices(choices, selected, onSelected)
-        }
-        return
-    }
-    val colors = MaterialTheme.colorScheme
-    ReadingControlRow(title, icon, target) {
-        MotionTabs(choices.indexOfFirst { it.first == selected }, choices.map { it.second },
-            onSelect = { index -> if (choices[index].first != selected) onSelected(choices[index].first) },
-            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
-            foreground = colors.onSecondaryContainer, track = colors.surfaceContainerLow, indicator = colors.secondaryContainer,
-            role = Role.RadioButton, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
-            controlHeight = 48.dp, fontSize = MaterialTheme.typography.labelLarge.fontSize,
-            selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
-    }
-}
-
-@Composable
-private fun ReadingControlRow(
-    title: String, icon: ImageVector, modifier: Modifier,
-    auxiliary: (@Composable () -> Unit)? = null, controls: @Composable () -> Unit,
-) {
-    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp)) {
-        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val label: @Composable (Modifier) -> Unit = { area ->
-            Row(area.heightIn(min = 48.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                SettingsRowIcon(icon)
-                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                auxiliary?.invoke()
-            }
-        }
-        if (maxWidth >= 410.dp * scale) {
-            val controlsWidth = (maxWidth * .52f).coerceIn(216.dp * scale, 336.dp * scale)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                label(Modifier.weight(1f))
-                Box(Modifier.width(controlsWidth)) { controls() }
-            }
-        } else Column(Modifier.fillMaxWidth()) {
-            label(Modifier.fillMaxWidth())
-            controls()
-        }
-    }
-}
-
-@Composable
-private fun SettingsGroupLabel(title: String, modifier: Modifier = Modifier) {
-    if (!LocalAndroidSettingsWorkspace.current) {
-        PreferenceSectionLabel(title, modifier)
-        return
-    }
-    Text(title, modifier.padding(start = 6.dp).semantics { heading() },
-        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
-@Composable
-private fun SettingsSection(title: String, backdrop: HazeState?, compact: Boolean,
-    content: @Composable ColumnScope.() -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val desktop = platformKind == PlatformKind.DESKTOP
-    if (LocalAndroidSettingsWorkspace.current) {
-        Column(Modifier.fillMaxWidth().semantics { paneTitle = title },
-            verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
-        return
-    }
-    if (desktop) {
+    if (platformKind == PlatformKind.DESKTOP) {
         Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.semantics { heading() })
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp), content = content)
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp),
+                content = content)
         }
         return
     }
-    val radius = if (compact) 16.dp else 22.dp
-    val inset = if (compact) 12.dp else 16.dp
-    val shape = RoundedCornerShape(radius)
+    val shape = RoundedCornerShape(22.dp)
     val body: @Composable () -> Unit = {
-        Column(Modifier.padding(horizontal = inset, vertical = 4.dp),
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
-        if (compact) Text(title, Modifier.padding(start = inset).semantics { heading() },
-            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-        else PreferenceHeading(title, Modifier.padding(start = inset))
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PreferenceHeading(title, Modifier.padding(start = 16.dp))
         if (backdrop != null) {
-            LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(), cornerRadius = radius,
+            LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp,
                 role = GlassSurfaceRole.PANEL, elevation = 0.dp) { body() }
         } else {
             Surface(Modifier.fillMaxWidth(), shape = shape, color = colors.surface,
@@ -1470,9 +1282,6 @@ internal fun SettingsDisclosure(
     val motion = LocalMotionEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val workspace = LocalAndroidSettingsWorkspace.current
-    val compactLabels = compact || workspace && LocalDensity.current.fontScale <= 1.3f
-    val titleInk = if (workspace && expanded) colors.primary else colors.onSurface
     val reveal = animateFloatAsState(if (expanded) 1f else 0f,
         if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(), label = "setting-disclosure")
     Column(Modifier.fillMaxWidth().then(if (desktop) Modifier.drawBehind {
@@ -1482,7 +1291,6 @@ internal fun SettingsDisclosure(
     } else Modifier)) {
         val header: @Composable (Boolean) -> Unit = { stacked ->
             Row(headerModifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).preferencePointerSurface(interaction)
-                .then(if (workspace && expanded) Modifier.background(colors.primary.copy(alpha = .055f)) else Modifier)
                 .semantics(mergeDescendants = compact) {
                     stateDescription = listOf(if (compact) "" else value,
                         if (modified) "已自定义" else "", if (expanded) "已展开" else "已收起")
@@ -1491,25 +1299,24 @@ internal fun SettingsDisclosure(
                 .clickable(interactionSource = interaction, indication = null,
                     role = if (compact) Role.Button else null, onClick = onToggle)
                 .motionPress(interaction, pressedScale = .99f)
-                .heightIn(min = if (desktop) 54.dp else if (workspace) 48.dp else if (compact) 44.dp else 52.dp)
-                .padding(horizontal = if (desktop) 10.dp else if (workspace) 6.dp else 0.dp,
-                    vertical = if (workspace) 4.dp else 6.dp),
+                .heightIn(min = if (desktop) 54.dp else if (compact) 44.dp else 52.dp)
+                .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compact || workspace) 10.dp else 12.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)) {
                 SettingsRowIcon(icon, selected = expanded)
                 if (stacked) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(title, style = MaterialTheme.typography.titleSmall, color = titleInk)
+                        Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
                         if (value.isNotBlank()) Text(value, style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
                 } else {
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                        color = titleInk, maxLines = if (compactLabels) 1 else if (workspace) 2 else Int.MAX_VALUE,
-                        overflow = if (compact || workspace) TextOverflow.Ellipsis else TextOverflow.Clip)
-                    if (value.isNotBlank()) Text(value, Modifier.weight(if (workspace) .70f else .85f), textAlign = TextAlign.End,
+                        color = colors.onSurface, maxLines = if (compact) 1 else Int.MAX_VALUE,
+                        overflow = if (compact) TextOverflow.Ellipsis else TextOverflow.Clip)
+                    if (value.isNotBlank()) Text(value, Modifier.weight(.85f), textAlign = TextAlign.End,
                         style = MaterialTheme.typography.bodySmall, color = if (expanded) colors.primary else colors.onSurfaceVariant,
-                            maxLines = if (compactLabels) 1 else 2, overflow = TextOverflow.Ellipsis)
+                        maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (compact && modified) Box(Modifier.size(4.dp).clip(CircleShape)
                     .background(colors.primary))
@@ -1520,7 +1327,7 @@ internal fun SettingsDisclosure(
             }
         }
         if (value.isBlank()) header(false) else BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val minimum = if (desktop) 396.dp else if (compact || workspace) 300.dp else 260.dp
+            val minimum = if (desktop) 396.dp else if (compact) 300.dp else 260.dp
             header(maxWidth < minimum * LocalDensity.current.fontScale.coerceAtLeast(1f))
         }
         Column(Modifier.fillMaxWidth().clipToBounds().motionInputGate(expanded)
@@ -1541,8 +1348,8 @@ internal fun SettingsDisclosure(
                 }
             }
             .padding(start = if (desktop) 14.dp else 0.dp, end = if (desktop) 14.dp else 0.dp,
-                top = if (desktop) 8.dp else 4.dp, bottom = if (desktop) 16.dp else if (compact || workspace) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compact || workspace) 4.dp else 10.dp), content = content)
+                top = if (desktop) 8.dp else 4.dp, bottom = if (desktop) 16.dp else if (compact) 8.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 10.dp), content = content)
     }
 }
 
@@ -1561,7 +1368,7 @@ internal fun SettingsRowIcon(icon: ImageVector, selected: Boolean = false) {
             Icon(icon, null, Modifier.size(18.dp), tint = ink)
         }
     } else Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
-        Icon(icon, null, Modifier.size(if (LocalAndroidSettingsWorkspace.current) 16.dp else 19.dp), tint = ink)
+        Icon(icon, null, Modifier.size(19.dp), tint = ink)
     }
 }
 
@@ -1583,18 +1390,12 @@ internal fun Modifier.preferencePointerSurface(interaction: MutableInteractionSo
 @Composable
 internal fun <T> SettingsChoices(choices: List<Pair<T, String>>, selected: T, onSelected: (T) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val workspace = LocalAndroidSettingsWorkspace.current
-    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     MotionTabs(
         selected = choices.indexOfFirst { it.first == selected }, labels = choices.map { it.second },
         onSelect = { onSelected(choices[it].first) }, role = Role.RadioButton,
-        modifier = if (workspace) Modifier.widthIn(max = 340.dp * scale) else Modifier,
-        foreground = if (workspace) colors.primary else colors.onSurface,
-        track = if (workspace) Color.Transparent else colors.onSurface.copy(alpha = .045f),
-        indicator = if (workspace) colors.primary else colors.surface,
-        fullWidthIndicator = !workspace, controlHeight = if (workspace) 48.dp else 44.dp,
-        treatment = if (workspace) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
-        fontSize = if (workspace) MaterialTheme.typography.bodySmall.fontSize else MaterialTheme.typography.bodyMedium.fontSize,
+        track = colors.onSurface.copy(alpha = .045f), indicator = colors.surface,
+        fullWidthIndicator = true, controlHeight = 44.dp, treatment = MotionTabTreatment.Soft,
+        fontSize = MaterialTheme.typography.bodyMedium.fontSize,
         selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal,
     )
 }
@@ -1604,14 +1405,13 @@ internal fun SettingsToggle(title: String, checked: Boolean, icon: ImageVector, 
     onCheckedChange: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val workspace = LocalAndroidSettingsWorkspace.current
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).preferencePointerSurface(interaction)
             .toggleable(checked, enabled = enabled, interactionSource = interaction, indication = null,
                 role = Role.Switch, onValueChange = onCheckedChange)
             .motionPress(interaction, enabled = enabled, pressedScale = .99f)
-            .graphicsLayer { alpha = if (enabled) 1f else .45f }.heightIn(min = if (workspace) 48.dp else 52.dp)
-            .padding(horizontal = if (platformKind == PlatformKind.DESKTOP) 10.dp else if (workspace) 6.dp else 0.dp),
+            .graphicsLayer { alpha = if (enabled) 1f else .45f }.heightIn(min = 52.dp)
+            .padding(horizontal = if (platformKind == PlatformKind.DESKTOP) 10.dp else 0.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1629,15 +1429,13 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val workspace = LocalAndroidSettingsWorkspace.current
     val row: @Composable (Boolean) -> Unit = { trailing ->
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).preferencePointerSurface(interaction)
             .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .motionPress(interaction, enabled = enabled, pressedScale = .99f)
             .then(if (enabled) Modifier else Modifier.graphicsLayer { alpha = .5f })
-            .heightIn(min = if (desktop) 54.dp else if (compact || workspace) 48.dp else 56.dp)
-            .padding(horizontal = if (desktop) 10.dp else if (workspace) 6.dp else 0.dp,
-                vertical = if (workspace) 4.dp else if (compact) 6.dp else 8.dp),
+            .heightIn(min = if (desktop) 54.dp else if (compact) 48.dp else 56.dp)
+            .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = if (compact) 6.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             SettingsRowIcon(icon)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1645,16 +1443,15 @@ internal fun SettingsLinkRow(title: String, detail: String, icon: ImageVector, e
                 if (!trailing && detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant)
             }
-            if (trailing) Text(detail, Modifier.weight(if (workspace) .70f else .85f), textAlign = TextAlign.End,
+            if (trailing) Text(detail, Modifier.weight(.85f), textAlign = TextAlign.End,
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Icon(if (external) Icons.AutoMirrored.Outlined.OpenInNew else Icons.Outlined.ChevronRight,
-                contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(if (workspace) 14.dp else 16.dp))
+                contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
         }
     }
-    if ((inlineDetail || workspace) && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val minimum = if (desktop) 396.dp else if (workspace) 300.dp else 260.dp
-        row(maxWidth >= minimum * LocalDensity.current.fontScale.coerceAtLeast(1f))
+    if (inlineDetail && detail.isNotBlank()) BoxWithConstraints(Modifier.fillMaxWidth()) {
+        row(maxWidth >= (if (desktop) 396.dp else 260.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f))
     } else row(false)
 }
 

@@ -34,39 +34,28 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 
-/** Passing compact controls opts a settings editor into a two-pane Android landscape layout.
- * The measured width is the actual editor lane, after the settings rail and insets. */
+/** Reflow the same live editors when a desktop window resizes; retain edits and focus targets. */
 @Composable
 internal fun PreferenceWorkspace(
     modifier: Modifier = Modifier,
     splitWidth: Dp = 584.dp,
-    compactControls: (@Composable () -> Unit)? = null,
     preview: @Composable () -> Unit,
     controls: @Composable () -> Unit,
 ) {
+    val currentPreview by rememberUpdatedState(preview)
+    val currentControls by rememberUpdatedState(controls)
+    val showPreview = remember { movableContentOf { currentPreview() } }
+    val showControls = remember { movableContentOf { currentControls() } }
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val desktop = platformKind == PlatformKind.DESKTOP
-    val landscapeEditor = if (compactControls != null && platformKind == PlatformKind.ANDROID) {
-        val window = LocalMangaWindow.current
-        window.width > window.height * 1.10f
-    } else false
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val split = (desktop || landscapeEditor) && maxWidth >= splitWidth * fontScale
-        val compact = !desktop && !split && compactControls != null
-        val currentPreview by rememberUpdatedState(preview)
-        val currentControls by rememberUpdatedState(if (compact) compactControls ?: controls else controls)
-        val showPreview = remember { movableContentOf { currentPreview() } }
-        val showControls = remember { movableContentOf { currentControls() } }
+        val split = desktop && maxWidth >= splitWidth * fontScale
         if (split) {
-            val gap = if (desktop) 28.dp else 16.dp
-            val previewWidth = if (desktop) (maxWidth * .43f).coerceAtMost(388.dp * fontScale)
-                else ((maxWidth - gap) * .40f).coerceAtMost(310.dp * fontScale)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            val previewWidth = (maxWidth * .43f).coerceAtMost(388.dp * fontScale)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
                 Box(Modifier.width(previewWidth)) { showPreview() }
                 Box(Modifier.weight(1f)) { showControls() }
             }
-        } else if (compact) {
-            showControls()
         } else {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (desktop) 16.dp else 8.dp)) {
                 showPreview()

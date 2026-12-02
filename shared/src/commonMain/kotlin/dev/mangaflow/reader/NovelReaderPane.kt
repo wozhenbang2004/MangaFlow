@@ -15,25 +15,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -99,7 +94,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInputModeManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -109,7 +103,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -128,7 +121,6 @@ import dev.mangaflow.experience.readerPreviewSize
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.novel.NovelBlock
 import dev.mangaflow.novel.NovelDocument
-import dev.mangaflow.novel.isNovelLandscapeWorkspace
 import dev.mangaflow.novel.novelMediaUrl
 import dev.mangaflow.novel.novelRouteId
 import dev.mangaflow.platform.LocalMangaContext
@@ -149,7 +141,6 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
-import dev.mangaflow.ui.screenFitViewportInsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -241,7 +232,6 @@ internal fun NovelReaderPane(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NovelChapterReadingSurface(
     bookTitle: String,
@@ -550,41 +540,18 @@ private fun NovelChapterReadingSurface(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(paper)) {
-        val density = LocalDensity.current
-        val direction = LocalLayoutDirection.current
-        val cutout = WindowInsets.displayCutout
-        val headingInsets = readerStatusInsets().union(cutout)
+        val canDock = desktop && maxWidth >= 920.dp
+        val compactLandscape = maxWidth >= 640.dp && maxWidth > maxHeight * 1.15f && maxHeight < 480.dp
+        val spreadChrome = desktop || compactLandscape
+        val headingInsets = readerStatusInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-        val dockInsets = readerNavigationInsets().union(cutout)
+        val dockInsets = readerNavigationInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-        val safeInsets = headingInsets.union(dockInsets)
-        val remainingInsets = safeInsets.exclude(screenFitViewportInsets())
-        val safeWidth = maxWidth - with(density) {
-            (remainingInsets.getLeft(this, direction) + remainingInsets.getRight(this, direction)).toDp()
-        }
-        val topInset = with(density) { remainingInsets.getTop(this).toDp() }
-        val bottomInset = with(density) { remainingInsets.getBottom(this).toDp() }
-        val safeHeight = maxHeight - topInset - bottomInset
-        val compactLandscape = platformKind == PlatformKind.ANDROID &&
-            isNovelLandscapeWorkspace(safeWidth, safeHeight, density.fontScale)
-        // Keyboard insets can reduce the reader's height while its search field is focused.
-        val dockMobileInspector = compactLandscape &&
-            safeWidth >= 570.dp + 64.dp * (density.fontScale - 1f).coerceIn(0f, 1f)
-        val canDock = (desktop && maxWidth >= 920.dp) || dockMobileInspector
-        val panelWidth = if (dockMobileInspector) (safeWidth * .35f).coerceIn(196.dp, 276.dp) else 314.dp
-        ReaderWorkspace(canDock, inspector != null, panelWidth, panel = {
-            if (dockMobileInspector) {
-                Box(Modifier.fillMaxSize().windowInsetsPadding(
-                    safeInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.End),
-                ).imePadding()) { inspectorContent() }
-            } else inspectorContent()
-        }) { inspectorMounted ->
-            val readingSides = if (dockMobileInspector && inspectorMounted) WindowInsetsSides.Start
-                else WindowInsetsSides.Horizontal
+        ReaderWorkspace(canDock, inspector != null, 314.dp, panel = inspectorContent) { inspectorMounted ->
             LaunchedEffect(inspectorMounted, inspector, pendingFindReturn) {
                 val request = pendingFindReturn ?: return@LaunchedEffect
                 if (inspectorMounted || inspector != null) return@LaunchedEffect
-                // Restore the reading position after the inspector releases its column.
+                // Wait until the reader regains the space occupied by the desktop inspector.
                 withFrameNanos { }
                 if (pendingFindReturn == request) {
                     pendingFindReturn = null
@@ -626,15 +593,15 @@ private fun NovelChapterReadingSurface(
                         }
                     },
                     contentAlignment = Alignment.TopCenter) {
-                    val sidePadding = if (desktop) 38.dp else if (compactLandscape) 20.dp else 24.dp
+                    val sidePadding = if (desktop) 38.dp else if (compactLandscape) 28.dp else 24.dp
                     val textWidth = (appearance.textSize * 39 + if (desktop) 76 else 48).dp
                     LazyColumn(
-                        modifier = Modifier.windowInsetsPadding(cutout.only(readingSides))
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                             .widthIn(max = textWidth).fillMaxSize().nestedScroll(nativeScroll),
                         state = list,
                         contentPadding = PaddingValues(start = sidePadding, end = sidePadding,
-                            top = if (compactLandscape) topInset + 58.dp else 90.dp,
-                            bottom = if (compactLandscape) bottomInset + 58.dp else 120.dp),
+                            top = if (compactLandscape) 72.dp else 90.dp,
+                            bottom = if (compactLandscape) 98.dp else 120.dp),
                         verticalArrangement = Arrangement.spacedBy((8 + appearance.leading * 4).dp),
                     ) {
                         itemsIndexed(document.blocks, key = { index, _ -> index }) { index, block ->
@@ -682,124 +649,76 @@ private fun NovelChapterReadingSurface(
                 }
                 val chrome = updateTransition(controlsVisible, label = "novel-reader-chrome")
                 ReaderToolPresence(chrome, top = true, modifier = Modifier.align(Alignment.TopCenter)) { interactive ->
-                    val heading = Modifier.windowInsetsPadding(headingInsets.only(WindowInsetsSides.Top + readingSides))
-                        .widthIn(max = 1120.dp).fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = if (compactLandscape) 3.dp else 8.dp)
-                    val utilityGlyph = if (compactLandscape) 16.dp else 21.dp
-                    val identity: @Composable RowScope.() -> Unit = {
-                        NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack, "返回", interactive,
-                            glyphSize = if (compactLandscape) 17.dp else 21.dp) { leave(onBack) }
-                        Column(Modifier.weight(1f, fill = !desktop).padding(end = 8.dp)) {
-                            Text(chapterTitle, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (!compactLandscape || bookTitle != chapterTitle) {
+                    ReaderHeadingBar(spreadChrome, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
+                        modifier = Modifier.windowInsetsPadding(headingInsets).widthIn(max = 1120.dp).fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        identity = {
+                            NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack, "返回", interactive) { leave(onBack) }
+                            Column(Modifier.weight(1f, fill = !desktop).padding(end = 8.dp)) {
+                                Text(chapterTitle, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(bookTitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                        }
-                    }
-                    val tools: @Composable RowScope.() -> Unit = {
-                        NovelReaderAction(Icons.Outlined.Search, "查找章内正文", interactive && textPositions.isNotEmpty(),
-                            glyphSize = utilityGlyph) { toggleInspector(NovelInspector.SEARCH) }
-                        if (onBookmark != null) NovelReaderAction(
-                            if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
-                            else Icons.Outlined.BookmarkBorder,
-                            "段落书签", interactive && textPositions.isNotEmpty(), glyphSize = utilityGlyph,
-                        ) { toggleInspector(NovelInspector.BOOKMARKS) }
-                        NovelReaderAction(Icons.Rounded.Tune, "阅读设置", interactive, glyphSize = utilityGlyph) {
-                            toggleInspector(NovelInspector.SETTINGS)
-                        }
-                    }
-                    if (compactLandscape) {
-                        Box(heading) {
-                            LiquidGlassSurface(backdrop, Modifier.matchParentSize()
-                                .padding(vertical = if (density.fontScale > 1.25f) 2.dp else 6.dp),
-                                cornerRadius = 15.dp, role = GlassSurfaceRole.READING_DOCK,
-                                elevation = 0.dp, preferSource = true) {}
-                            Row(Modifier.fillMaxWidth().motionInputGate(interactive).readerControlContact(chromeContacts),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                identity()
-                                tools()
+                        }, tools = {
+                            NovelReaderAction(Icons.Outlined.Search, "查找章内正文", interactive && textPositions.isNotEmpty()) {
+                                toggleInspector(NovelInspector.SEARCH)
                             }
-                        }
-                    } else ReaderHeadingBar(desktop, backdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
-                        modifier = heading, identity = identity, tools = tools)
+                            if (onBookmark != null) NovelReaderAction(
+                                if (currentParagraph != null && currentParagraph in bookmarkedPositions) Icons.Filled.Bookmark
+                                else Icons.Outlined.BookmarkBorder,
+                                "段落书签", interactive && textPositions.isNotEmpty()
+                            ) { toggleInspector(NovelInspector.BOOKMARKS) }
+                            NovelReaderAction(Icons.Rounded.Tune, "阅读设置", interactive) { toggleInspector(NovelInspector.SETTINGS) }
+                        })
                 }
                 ReaderToolPresence(chrome, top = false, modifier = Modifier.align(Alignment.BottomCenter)) { interactive ->
-                    val dock = Modifier.windowInsetsPadding(dockInsets.only(WindowInsetsSides.Bottom + readingSides))
-                        .widthIn(max = 820.dp).fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = if (compactLandscape) 6.dp else 12.dp)
-                    val dockContent: @Composable () -> Unit = {
-                        val progress: @Composable () -> Unit = {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                if (lastIndex > 0) {
-                                    ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
-                                        onValueChange = { pendingSeek = it },
-                                        onValueChangeFinished = {
-                                            val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
-                                            pendingSeek = null
-                                            if (destination != null) goToBlock(destination)
-                                        }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
-                                        valueRange = 0f..lastIndex.toFloat(),
-                                        valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
-                                }
-                                if (returnAfterFind != null) {
-                                    if (compactLandscape) NovelReaderAction(Icons.AutoMirrored.Rounded.ArrowBack,
-                                        "返回查找前", interactive, glyphSize = 16.dp, onClick = ::returnToSearchStart)
-                                    else MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
+                    LiquidGlassSurface(backdrop, Modifier.windowInsetsPadding(dockInsets).widthIn(max = 820.dp)
+                        .fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                        cornerRadius = 28.dp, role = GlassSurfaceRole.READING_DOCK, trackPointer = true,
+                        softCard = true, preferSource = true) {
+                        ReaderDockGroups(spreadChrome, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
+                            progress = {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    if (lastIndex > 0) {
+                                        ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
+                                            onValueChange = { pendingSeek = it },
+                                            onValueChangeFinished = {
+                                                val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
+                                                pendingSeek = null
+                                                if (destination != null) goToBlock(destination)
+                                            }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
+                                            valueRange = 0f..lastIndex.toFloat(),
+                                            valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
+                                    }
+                                    if (returnAfterFind != null) MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
                                         Text("返回查找前")
                                     }
                                 }
-                            }
-                        }
-                        val actions: @Composable () -> Unit = {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                                NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                                    if (loadingChapterDirection < 0) "正在读取上一卷目录" else "上一章",
-                                    interactive && onPrevious != null, emphasized = compactLandscape, busy = loadingChapterDirection < 0) {
-                                    onPrevious?.let { leave(it) }
-                                }
-                                NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive,
-                                    glyphSize = if (compactLandscape) 18.dp else 21.dp) { leave(onDirectory) }
-                                if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive,
-                                    glyphSize = if (compactLandscape) 16.dp else 21.dp, onClick = onDownload)
-                                if (onNext != null) {
-                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                        if (loadingChapterDirection > 0) "正在读取下一卷目录" else "下一章", interactive,
-                                        emphasized = compactLandscape, busy = loadingChapterDirection > 0) {
-                                        completeChapter()
-                                        leave(onNext)
+                            }, actions = {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                                    NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                        if (loadingChapterDirection < 0) "正在读取上一卷目录" else "上一章",
+                                        interactive && onPrevious != null, busy = loadingChapterDirection < 0) {
+                                        onPrevious?.let { leave(it) }
                                     }
-                                } else if (onChapterRead != null && atChapterEnd) {
-                                    NovelReaderAction(Icons.Outlined.Check,
-                                        if (completed) "已请求追踪" else "记录读完", interactive && !completed,
-                                        emphasized = compactLandscape, onClick = ::completeChapter)
+                                    NovelReaderAction(Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive) { leave(onDirectory) }
+                                    if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive, onClick = onDownload)
+                                    if (onNext != null) {
+                                        NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            if (loadingChapterDirection > 0) "正在读取下一卷目录" else "下一章",
+                                            interactive, busy = loadingChapterDirection > 0) {
+                                            completeChapter()
+                                            leave(onNext)
+                                        }
+                                    } else if (onChapterRead != null && atChapterEnd) {
+                                        NovelReaderAction(Icons.Outlined.Check,
+                                            if (completed) "已请求追踪" else "记录读完",
+                                            interactive && !completed, onClick = ::completeChapter)
+                                    }
                                 }
-                            }
-                        }
-                        val inputs = Modifier.motionInputGate(interactive).readerControlContact(chromeContacts)
-                        if (compactLandscape) {
-                            val hasProgress = lastIndex > 0 || returnAfterFind != null
-                            val actionCount = 2 + (if (canDownload) 1 else 0) +
-                                (if (onNext != null || onChapterRead != null && atChapterEnd) 1 else 0)
-                            Row(inputs.fillMaxWidth().pointerInput(Unit) {}.padding(horizontal = 6.dp, vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                if (hasProgress) Box(Modifier.weight(1f)) { progress() }
-                                Box(if (hasProgress) Modifier.width(ReaderDockActionSize * actionCount)
-                                    else Modifier.fillMaxWidth()) { actions() }
-                            }
-                        } else ReaderDockGroups(desktop, inputs, progress, actions)
+                            })
                     }
-                    if (compactLandscape) {
-                        Box(dock) {
-                            LiquidGlassSurface(backdrop, Modifier.matchParentSize().padding(vertical = 7.dp),
-                                cornerRadius = 16.dp, role = GlassSurfaceRole.READING_DOCK,
-                                elevation = 0.dp, preferSource = true) {}
-                            dockContent()
-                        }
-                    } else LiquidGlassSurface(backdrop, dock, cornerRadius = 28.dp, role = GlassSurfaceRole.READING_DOCK,
-                        trackPointer = true, softCard = true, preferSource = true) { dockContent() }
                 }
             }
         }
@@ -990,16 +909,13 @@ private fun NovelReaderAction(
     icon: ImageVector,
     label: String,
     enabled: Boolean,
-    glyphSize: Dp = 21.dp,
-    emphasized: Boolean = false,
     busy: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val tint = if (emphasized) colors.onSurface else colors.onSurfaceVariant
+    val tint = MaterialTheme.colorScheme.onSurfaceVariant
     MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled && !busy, tooltip = label) {
-        if (busy) MotionBusyIndicator(Modifier.size(glyphSize).semantics { contentDescription = label }, color = tint, strokeWidth = 2.dp)
-        else Icon(icon, label, Modifier.size(glyphSize), tint = tint)
+        if (busy) MotionBusyIndicator(Modifier.size(21.dp).semantics { contentDescription = label }, color = tint, strokeWidth = 2.dp)
+        else Icon(icon, label, Modifier.size(21.dp), tint = tint)
     }
 }
 

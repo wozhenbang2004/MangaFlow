@@ -19,9 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -54,20 +54,17 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
-import dev.mangaflow.ui.LocalMangaWindow
-import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
-import dev.mangaflow.ui.motion.motionFocusVisible
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
-    continuationLabel: (AnimeLibraryEntry) -> String,
-    onArtwork: Boolean = false,
+    onOpenHistory: () -> Unit, continuationLabel: (AnimeLibraryEntry) -> String,
     onResume: (AnimeLibraryEntry) -> Unit) {
     if (entries.isEmpty()) return
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -106,20 +103,18 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compactLandscape = platformKind == PlatformKind.ANDROID &&
-            isCompactLandscapeViewport(maxWidth, LocalMangaWindow.current.height)
         val wide = maxWidth >= 600.dp * scale
-        val gap = if (compactLandscape) 8.dp else if (wide) 14.dp else 10.dp
-        val targetWidth = (if (compactLandscape) 172.dp else if (wide) 200.dp else 264.dp) * scale
+        val gap = if (wide) 14.dp else 10.dp
+        val targetWidth = (if (wide) 200.dp else 264.dp) * scale
         val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
         val cardWidth = when {
-            compactLandscape && entries.size == 1 -> minOf(maxWidth, 220.dp * scale)
             entries.size == 1 -> minOf(maxWidth, (if (wide) 260.dp else 344.dp) * scale)
             across > 1 -> (maxWidth - gap * (across - 1)) / across
             else -> (maxWidth - 64.dp).coerceAtLeast(targetWidth).coerceAtMost(344.dp * scale).coerceAtMost(maxWidth)
         }
         val paged = platformKind == PlatformKind.DESKTOP && entries.size > across
         val separateControls = paged && maxWidth < 200.dp * scale
+        val useHistoryIcon = maxWidth < 160.dp * scale || paged && maxWidth < 250.dp * scale
         val pageControls: @Composable () -> Unit = {
             MotionIconButton({ turn(-1) }, Modifier.size(40.dp), enabled = active && scroll.canScrollBackward,
                 tooltip = "较新的观看记录") {
@@ -130,34 +125,18 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 Icon(Icons.AutoMirrored.Outlined.ArrowForward, "较早的观看记录", Modifier.size(18.dp))
             }
         }
-        if (onArtwork) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 7.dp else 12.dp)) {
-                Text("续看", Modifier.semantics { heading() }, color = AnimeStageInk,
-                    style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                LazyRow(state = scroll, modifier = Modifier.weight(1f), userScrollEnabled = active,
-                    horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    items(entries, key = { it.subject.id }) { entry ->
-                        Box(Modifier.width(minOf(targetWidth, (if (compactLandscape) 190.dp else 248.dp) * scale))) {
-                            AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide = true,
-                                compactLandscape = true, reflow = true, onArtwork = true, onResume = { onResume(entry) })
-                        }
-                    }
-                }
-                if (platformKind == PlatformKind.DESKTOP && (scroll.canScrollForward || scroll.canScrollBackward))
-                    CompositionLocalProvider(LocalContentColor provides AnimeStageInk) {
-                        Row { pageControls() }
-                    }
-            }
-            return@BoxWithConstraints
-        }
         Column {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 32.dp else 46.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("继续观看", Modifier.weight(1f).semantics { heading() },
-                    style = if (compactLandscape) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold, maxLines = if (compactLandscape) 1 else 2, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("继续观看", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (paged && !separateControls) pageControls()
+                if (useHistoryIcon) {
+                    MotionIconButton(onOpenHistory, Modifier.size(44.dp), enabled = active, tooltip = "全部观看历史") {
+                        Icon(Icons.Outlined.History, "全部观看历史", Modifier.size(20.dp))
+                    }
+                } else MotionTextButton(onOpenHistory, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("全部历史", style = MaterialTheme.typography.labelLarge)
+                }
             }
             if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 pageControls()
@@ -166,7 +145,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
-                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide, compactLandscape,
+                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide,
                             reflow = cardWidth < 205.dp * scale, onResume = { onResume(entry) })
                     }
                 }
@@ -178,7 +157,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
-    wide: Boolean, compactLandscape: Boolean, reflow: Boolean, onArtwork: Boolean = false, onResume: () -> Unit) {
+    wide: Boolean, reflow: Boolean, onResume: () -> Unit) {
     val progress = entry.resume ?: return
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
@@ -191,39 +170,6 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         .clickable(interactionSource = interaction, indication = LocalIndication.current,
             enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
-    if (compactLandscape) {
-        val episode = animeWatchedEpisodeName(entry, progress)
-        val playbackPosition = animeWatchPosition(progress)
-        val surface = if (onArtwork && !opaque) colors.surface.copy(alpha = .90f) else colors.surfaceContainerLow
-        Row(click.heightIn(min = if (onArtwork) 48.dp else 50.dp).background(surface).padding(horizontal = 6.dp, vertical = 3.dp)
-            .semantics { stateDescription = "$episode，$playbackPosition" },
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            Box(Modifier.size(32.dp, if (onArtwork) 40.dp else 46.dp), contentAlignment = Alignment.Center) {
-                AnimeResumePoster(entry, title, Modifier.matchParentSize(), wide = false, preserveAspect = true)
-                val pointed by interaction.collectIsHoveredAsState()
-                val pressed by interaction.collectIsPressedAsState()
-                val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
-                val affordance = animateFloatAsState(if (active && (pointed || pressed || focused)) 1f else 0f,
-                    if (motion && !opaque) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
-                    label = "anime-resume-affordance")
-                Box(Modifier.size(24.dp).graphicsLayer { alpha = affordance.value }
-                    .background(colors.surface, RoundedCornerShape(50)).clearAndSetSemantics { },
-                    contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(17.dp), tint = colors.onSurface)
-                }
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (progress.completed) action else "$episode · $playbackPosition", Modifier.clearAndSetSemantics { },
-                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (!progress.completed) animeWatchFraction(progress)?.let { fraction ->
-                    key(progress.episodeId) { AnimeWatchProgressLine(fraction, Modifier) }
-                }
-            }
-        }
-        return
-    }
     if (wide) {
         val hovered by interaction.collectIsHoveredAsState()
         val focused by interaction.collectIsFocusedAsState()
@@ -303,8 +249,7 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
 }
 
 @Composable
-private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean,
-    preserveAspect: Boolean = false) {
+private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier: Modifier, wide: Boolean) {
     val subject = entry.subject
     val detail = entry.catalogDetail?.takeIf { it.subject.id == subject.id }
     val candidates = remember(subject, detail?.subject, entry.nativeMetadata, detail?.metadataSubject, entry.metadataAutoMatchDisabled) {
@@ -342,8 +287,7 @@ private fun AnimeResumePoster(entry: AnimeLibraryEntry, title: String, modifier:
                 ImageRequest.Builder(imagePlatformContext(context)).animeArtwork(url, source).crossfade(false).build()
             }
             key(request) {
-                AsyncImage(request, null, Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha.value },
-                    contentScale = if (preserveAspect) ContentScale.Fit else ContentScale.Crop,
+                AsyncImage(request, null, Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha.value }, contentScale = ContentScale.Crop,
                     alignment = if (wide) BiasAlignment(0f, -.56f) else Alignment.Center,
                     onSuccess = {
                         if (selection == index) {

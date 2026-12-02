@@ -76,7 +76,8 @@ private val NavigationMenuInk = HeaderInkCells(0.dp, listOf(NavigationIconInk))
 @Composable
 internal fun useQuietLandscapeHeader(): Boolean {
     val window = LocalMangaWindow.current
-    return platformKind == PlatformKind.ANDROID && window.width > window.height * 1.10f
+    return platformKind == PlatformKind.ANDROID && window.width > window.height * 1.10f &&
+        (LocalLandscapeDock.current != null || LocalCutoutRoutes.current != null)
 }
 
 /** The navigation button keeps its existing hit box and focus bounds. Only its face is small. */

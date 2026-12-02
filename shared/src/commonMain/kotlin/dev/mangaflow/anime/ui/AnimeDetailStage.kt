@@ -1,9 +1,8 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.StarOutline
@@ -18,13 +17,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -73,6 +72,18 @@ internal class AnimeDetailDockTransfer {
     }
 }
 
+internal fun Modifier.animeDetailDockPresence(toolbar: Boolean, ownsAction: Boolean, motion: Boolean,
+    fraction: () -> Float): Modifier = graphicsLayer {
+    val presence = if (!motion) {
+        if (ownsAction) 1f else 0f
+    } else {
+        val position = fraction()
+        if (toolbar) position else 1f - position
+    }
+    alpha = presence
+    translationY = if (toolbar && motion) (1f - presence) * 6.dp.toPx() else 0f
+}.then(if (ownsAction) Modifier else Modifier.clearAndSetSemantics {})
+
 internal fun animeDetailFacts(subject: AnimeSubject, metadata: AnimeSubject?): String = listOfNotNull(
     (subject.year ?: metadata?.year)?.toString(),
     when (subject.format ?: metadata?.format) {
@@ -105,9 +116,7 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
-    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, artworkPane: Boolean = false,
-    bottomInset: Dp = 0.dp, safeStart: Dp = 0.dp, trailingControls: Dp = 0.dp, expandedInspector: Boolean = false,
-    caption: (@Composable () -> Unit)? = null) {
+    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, onSummary: () -> Unit) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -122,119 +131,52 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
     val imageState by painter.state.collectAsState()
     val image = (imageState as? AsyncImagePainter.State.Success)?.result?.image
     val aspect = image?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width.toFloat() / it.height }
+    val landscape = aspect != null && aspect >= 1.18f
     val expectsArtwork = url.isNotBlank() && imageState !is AsyncImagePainter.State.Error
     val hue = rememberAnimePosterTint(url, source, image)
     val accessibility = LocalGlassAccessibilitySettings.current
     val colors = MaterialTheme.colorScheme
     val opaque = accessibility.reduceTransparency || accessibility.increaseContrast
-    val paper = if (opaque || hue == null) colors.surface else lerp(colors.surface, hue, if (artworkPane) .28f else .14f)
+    val paper = if (opaque || hue == null) colors.surface else lerp(colors.surface, hue, .14f)
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
     val alternate = listOf(subject.originalTitle, metadata?.originalTitle.orEmpty(), metadata?.title.orEmpty())
         .firstOrNull { it.isNotBlank() && it != subject.title }
     val summary = subject.description.ifBlank { metadata?.description.orEmpty() }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val stageFrame = if (artworkPane) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
-        .heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp)
-    Box(stageFrame.clipToBounds()
+    Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(paper)) {
             if (expectsArtwork) {
-                BoxWithConstraints(Modifier.matchParentSize()) {
+                BoxWithConstraints(Modifier.align(Alignment.CenterEnd)
+                    .fillMaxWidth(if (landscape && !opaque) .74f else .45f).fillMaxHeight().clipToBounds()) {
                     val viewportRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
-                    val bleed = aspect != null && !opaque && (viewportRatio in (aspect * .77f)..(aspect * 1.30f) ||
-                        artworkPane && aspect >= 1.15f && viewportRatio <= aspect * 1.65f)
-                    val portraitBleed = artworkPane && !bleed && !opaque && image != null
-                    if (!bleed && hue != null && !opaque) Spacer(Modifier.matchParentSize().drawWithCache {
-                        val rtl = layoutDirection == LayoutDirection.Rtl
-                        val glow = Brush.radialGradient(listOf(lerp(paper, hue, .19f), paper),
-                            center = Offset(size.width * if (rtl) .23f else .77f, size.height * .52f),
-                            radius = size.width.coerceAtLeast(1f) * .70f)
-                        onDrawBehind { drawRect(glow) }
-                    })
-                    val portraitMargin = if (expandedInspector) trailingControls else trailingControls * .76f
-                    val portraitWidth = minOf((maxWidth - portraitMargin).coerceAtLeast(1.dp),
-                        maxHeight * ((aspect ?: .7f) * 1.34f))
-                    val artSlot = when {
-                        bleed -> Modifier.matchParentSize()
-                        portraitBleed -> Modifier.align(Alignment.CenterEnd).padding(end = portraitMargin).width(portraitWidth).fillMaxHeight()
-                        else -> Modifier.align(Alignment.CenterEnd).fillMaxWidth(if (artworkPane) .80f else .55f)
-                            .fillMaxHeight().padding(top = topInset + 6.dp, end = if (compact) 10.dp else 20.dp,
-                                bottom = if (artworkPane) bottomInset else 14.dp)
-                    }
+                    val bleed = aspect != null && landscape && !opaque && viewportRatio in (aspect * .76f)..(aspect * 1.32f)
+                    // A sideways image only bleeds when its original proportions fit the actual art region.
+                    // Otherwise it stays on its own side of the text, entirely visible.
+                    val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
+                        .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
+                        .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
                     Box(artSlot, contentAlignment = Alignment.Center) {
                         if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
                         Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
-                            alignment = if (portraitBleed) BiasAlignment(0f, -.70f) else if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
-                            contentScale = if (bleed || portraitBleed) ContentScale.Crop else ContentScale.Fit)
+                            alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
+                            contentScale = if (bleed) ContentScale.Crop else ContentScale.Fit)
                     }
-                    if (image != null && !opaque) Box(Modifier.matchParentSize().drawWithCache {
+                    if (bleed) Box(Modifier.matchParentSize().drawWithCache {
                         val rtl = layoutDirection == LayoutDirection.Rtl
-                        val width = size.width.coerceAtLeast(1f)
                         val protection = Brush.horizontalGradient(
-                            0f to paper.copy(alpha = if (artworkPane && bleed) .68f else .96f),
-                            .23f to paper.copy(alpha = if (portraitBleed) .86f else .52f),
-                            .60f to Color.Transparent,
-                            startX = if (rtl) width else 0f, endX = if (rtl) 0f else width)
-                        val throughHeader = Brush.verticalGradient(
-                            listOf(paper.copy(alpha = if (artworkPane) .36f else .61f), Color.Transparent),
-                            endY = (topInset + 18.dp).toPx().coerceAtLeast(1f))
-                        onDrawBehind {
-                            drawRect(throughHeader)
-                            drawRect(protection)
-                        }
+                            0f to paper, .38f to paper, .52f to paper.copy(alpha = .46f),
+                            .72f to paper.copy(alpha = 0f),
+                            startX = if (rtl) size.width else 0f, endX = if (rtl) 0f else size.width)
+                        onDrawBehind { drawRect(protection) }
                     })
                 }
             }
             if (!opaque) Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .then(if (artworkPane) Modifier.fillMaxHeight(.48f) else Modifier.height(if (compact) 38.dp else 66.dp))
-                .drawWithCache {
-                    val edge = Brush.verticalGradient(0f to Color.Transparent,
-                        .48f to paper.copy(alpha = if (artworkPane) .26f else .42f), 1f to paper.copy(alpha = if (artworkPane) .84f else 1f))
+                .height(if (compact) 12.dp else 22.dp).drawWithCache {
+                    val edge = Brush.verticalGradient(listOf(colors.surface.copy(alpha = 0f), colors.surface))
                     onDrawBehind { drawRect(edge) }
                 })
-        }
-        if (artworkPane) {
-            val margin = if (compact) 12.dp else 24.dp
-            BoxWithConstraints(Modifier.matchParentSize().padding(start = safeStart + margin, end = trailingControls + margin,
-                top = topInset + 4.dp, bottom = bottomInset + margin)) {
-                val followInCaption = caption == null && maxWidth < 352.dp * scale
-                val copyWidth = minOf(maxWidth, 510.dp * scale)
-                val titleSize = if (compact) 26.sp else if (maxWidth >= 590.dp) 42.sp else 34.sp
-                Column(Modifier.align(Alignment.BottomStart).width(copyWidth)
-                    .then(if (opaque) Modifier.background(paper) else Modifier),
-                    verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 8.dp)) {
-                    // Keep the primary action visible. Only the upper caption scrolls with oversized type.
-                    val captionScroll = key(subject.id) { rememberScrollState() }
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(captionScroll),
-                        verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 5.dp)) {
-                        Text(subject.title, Modifier.semantics { heading() }, color = colors.onSurface,
-                            style = animeWorkTitleStyle(large = true).copy(fontSize = titleSize, lineHeight = titleSize * 1.17f),
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (caption != null) caption() else {
-                            if (!compact && alternate != null) Text(alternate, color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                AnimeDetailRatingLinks(subject, metadata, scores, active, Modifier.weight(1f, fill = false))
-                                if (followInCaption) follow()
-                            }
-                            if (!compact && summary.isNotBlank()) Text(summary, color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (play != null) Box(Modifier.weight(1f, fill = false).widthIn(max = 280.dp * scale)) {
-                            play(if (caption == null) Modifier.fillMaxWidth() else Modifier)
-                        }
-                        if (!followInCaption) follow()
-                    }
-                }
-            }
-            return@Box
         }
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (expectsArtwork) .54f else .82f)
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
@@ -261,7 +203,8 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
                 follow()
             }
             if (!compact && summary.isNotBlank()) Text(summary,
-                Modifier.padding(vertical = 4.dp),
+                Modifier.clickable(enabled = active && !collapsed, role = Role.Button,
+                    onClickLabel = "查看完整简介", onClick = onSummary).padding(vertical = 4.dp),
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }

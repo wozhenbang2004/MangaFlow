@@ -153,13 +153,12 @@ actual fun imagePixelAt(image: Image, x: Int, y: Int): Int? = runCatching {
 }.getOrNull()
 
 @Composable
-internal actual fun AppOrientation(readingManga: Boolean): Boolean {
+internal actual fun AppOrientation(landscape: Boolean, immersiveLandscape: Boolean, awaitViewport: Boolean): Boolean {
     val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return true
     val configuration = LocalConfiguration.current
-    val phoneWidth = configuration.smallestScreenWidthDp in 1 until 600
-    val orientation = if (readingManga && phoneWidth) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-    val windowed = attachAndroidLandscapeSystemBars(activity)
+    val orientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    val windowed = attachAndroidLandscapeSystemBars(activity, immersiveLandscape)
     LaunchedEffect(activity, orientation, windowed) {
         // PiP and split-screen share their orientation with the other windows.
         if (!activity.inWindowedMode && activity.requestedOrientation != orientation) {
@@ -168,12 +167,12 @@ internal actual fun AppOrientation(readingManga: Boolean): Boolean {
     }
 
     val viewport = LocalMangaWindow.current
-    val awaitingOrientation = !windowed && !activity.inWindowedMode && if (readingManga && phoneWidth) {
-        configuration.orientation != Configuration.ORIENTATION_PORTRAIT || viewport.width > viewport.height
-    } else {
+    val awaitingOrientation = awaitViewport && !windowed && !activity.inWindowedMode && if (landscape) {
         configuration.orientation != Configuration.ORIENTATION_LANDSCAPE || viewport.width < viewport.height
+    } else {
+        configuration.orientation != Configuration.ORIENTATION_PORTRAIT || viewport.width > viewport.height
     }
-    val ready = remember(activity, orientation) { mutableStateOf(!awaitingOrientation) }
+    val ready = remember(activity, orientation, awaitViewport) { mutableStateOf(!awaitingOrientation) }
     LaunchedEffect(activity, orientation, awaitingOrientation) {
         if (!ready.value) {
             // Mount the destination in its intended viewport. Window managers that ignore
@@ -189,11 +188,11 @@ internal actual fun AppOrientation(readingManga: Boolean): Boolean {
 @Composable
 internal fun AndroidLandscapeSystemBars() {
     val activity = LocalContext.current.nativeActivity() as? ComponentActivity ?: return
-    attachAndroidLandscapeSystemBars(activity)
+    attachAndroidLandscapeSystemBars(activity, immersiveLandscape = true)
 }
 
 @Composable
-private fun attachAndroidLandscapeSystemBars(activity: ComponentActivity): Boolean {
+private fun attachAndroidLandscapeSystemBars(activity: ComponentActivity, immersiveLandscape: Boolean): Boolean {
     val orientation = LocalConfiguration.current.orientation
     val windowed = remember(activity) { mutableStateOf(activity.inWindowedMode) }
     val bars = remember(activity) { systemBarsFor(activity.window) }
@@ -209,7 +208,6 @@ private fun attachAndroidLandscapeSystemBars(activity: ComponentActivity): Boole
         val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (focused) updateWindowMode(reapply = true)
         }
-        bars.rootAttached = true
         activity.addOnMultiWindowModeChangedListener(multiWindowListener)
         activity.addOnPictureInPictureModeChangedListener(pipListener)
         observer.addOnWindowFocusChangeListener(focusListener)
@@ -219,12 +217,15 @@ private fun attachAndroidLandscapeSystemBars(activity: ComponentActivity): Boole
             activity.removeOnPictureInPictureModeChangedListener(pipListener)
             val currentObserver = if (observer.isAlive) observer else decor.viewTreeObserver
             if (currentObserver.isAlive) currentObserver.removeOnWindowFocusChangeListener(focusListener)
-            bars.rootAttached = false
+            bars.immersiveRequested = false
             bars.reconcile(activity)
         }
     }
     // Config changes are handled in place. This never participates in orientation readiness.
-    SideEffect { bars.reconcile(activity, orientation = orientation) }
+    SideEffect {
+        bars.immersiveRequested = immersiveLandscape
+        bars.reconcile(activity, orientation = orientation)
+    }
     return windowed.value
 }
 
@@ -254,7 +255,7 @@ internal fun WindowInsetsControllerCompat.hideAndroidLandscapeSystemBars() {
 }
 
 private class AndroidWindowSystemBars {
-    var rootAttached = false
+    var immersiveRequested = false
     val immersive = mutableStateOf(false)
     var reader: Pair<Any, Boolean>? = null
     private var original: AndroidBarVisibility? = null
@@ -266,7 +267,7 @@ private class AndroidWindowSystemBars {
         orientation: Int = activity.resources.configuration.orientation,
     ) {
         val windowed = activity.inWindowedMode
-        val landscape = rootAttached && !windowed && orientation == Configuration.ORIENTATION_LANDSCAPE
+        val landscape = immersiveRequested && !windowed && orientation == Configuration.ORIENTATION_LANDSCAPE
         immersive.value = landscape
         val controlsVisible = when {
             windowed -> null

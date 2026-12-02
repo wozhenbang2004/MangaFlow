@@ -1,18 +1,15 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.SwapHoriz
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -24,21 +21,13 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -48,13 +37,9 @@ import dev.mangaflow.anime.AnimeEpisodeAvailability
 import dev.mangaflow.anime.AnimeWatchProgress
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.downloads.AnimeDownloadsState
-import dev.mangaflow.ui.CompactGlassPopover
-import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.DetailActionDock
 import dev.mangaflow.ui.DetailDockContent
-import dev.mangaflow.ui.motion.MotionBusyIndicator
-import dev.mangaflow.ui.motion.MotionButton
-import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.DetailDockOption
 import dev.mangaflow.ui.motion.MotionSwap
 import kotlin.math.roundToInt
 
@@ -223,84 +208,36 @@ internal fun AnimeDetailPlayAction(
     control: AnimeDetailPlayControl,
     active: Boolean,
     persistent: Boolean,
-    compactLandscape: Boolean,
     collapseProgress: () -> Float,
     backdrop: HazeState,
     modifier: Modifier = Modifier,
     onHeightChanged: (Int) -> Unit,
-    playFocus: FocusRequester? = null,
-    sourceFocus: FocusRequester? = null,
     onActivate: () -> Unit,
+    onEpisodes: () -> Unit,
     onWorkSources: (() -> Unit)?,
     onLines: (() -> Unit)?,
 ) {
     val percent = control.fraction?.let { (it * 100).roundToInt().coerceIn(0, if (it == 1f) 100 else 99) }
-    val sourceAction = onLines ?: onWorkSources
-    val offersSourceScope = onLines != null && onWorkSources != null
-    var sourcesOpen by remember(subjectId) { mutableStateOf(false) }
-    LaunchedEffect(active, offersSourceScope) { if (!active || !offersSourceScope) sourcesOpen = false }
-    val actionIcon = when (control.mode) {
-        AnimeDetailPlayMode.FIND -> Icons.Outlined.Search
-        AnimeDetailPlayMode.SOURCES -> Icons.Outlined.Link
-        AnimeDetailPlayMode.UPCOMING -> Icons.Outlined.Schedule
-        else -> Icons.Filled.PlayArrow
-    }
-    val busy = control.mode == AnimeDetailPlayMode.WAIT
-    val clickLabel = if (control.mode == AnimeDetailPlayMode.UPCOMING) "查看放送与本集来源" else control.title
-    val description = listOfNotNull(control.title, control.caption, percent?.let { "上次看到 $it%" }).joinToString("，")
-    val sourceControl: @Composable () -> Unit = {
-        if (sourceAction != null) Box {
-            val label = if (offersSourceScope) "播放来源" else if (onLines != null) "本集来源" else "管理作品来源"
-            MotionIconButton(onClick = { if (offersSourceScope) sourcesOpen = true else sourceAction() },
-                enabled = active, modifier = Modifier.size(44.dp).then(sourceFocus?.let { Modifier.focusRequester(it) } ?: Modifier),
-                tooltip = label) {
-                Icon(Icons.Outlined.SwapHoriz, label, Modifier.size(if (compactLandscape) 17.dp else 19.dp))
-            }
-            if (onLines != null && onWorkSources != null) CompactGlassPopover(sourcesOpen && active, backdrop,
-                onDismiss = { sourcesOpen = false }) {
-                CompactMenuAction(Icons.Outlined.SwapHoriz, "本集来源", onClick = { sourcesOpen = false; onLines() })
-                CompactMenuAction(Icons.Outlined.Link, "管理作品来源", onClick = { sourcesOpen = false; onWorkSources() })
-            }
-        }
-    }
-    if (compactLandscape) {
-        val colors = MaterialTheme.colorScheme
-        Row(modifier.onSizeChanged { onHeightChanged(it.height) }, horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            MotionButton(onClick = onActivate, enabled = active && !busy,
-                modifier = Modifier.weight(1f).heightIn(min = 44.dp).then(playFocus?.let { Modifier.focusRequester(it) } ?: Modifier).semantics {
-                    contentDescription = description
-                    onClick(label = clickLabel, action = null)
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.inverseSurface, contentColor = colors.inverseOnSurface),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                MotionSwap(actionIcon.takeUnless { busy }, Modifier.size(18.dp).clearAndSetSemantics { }, scaleContent = false) { glyph ->
-                    if (glyph == null) MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
-                    else Icon(glyph, null, Modifier.size(17.dp))
-                }
-                Spacer(Modifier.width(6.dp))
-                Column(Modifier.weight(1f).clearAndSetSemantics { }) {
-                    Text(control.compactTitle, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (control.caption.isNotBlank()) Text(control.caption, style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            sourceControl()
-        }
-    } else DetailActionDock(subjectId, backdrop, DetailDockContent(
+    DetailActionDock(subjectId, backdrop, DetailDockContent(
         title = control.title,
         compactTitle = control.compactTitle,
         caption = control.caption,
-        description = description,
+        description = listOfNotNull(control.title, control.caption, percent?.let { "上次看到 $it%" }).joinToString("，"),
         fraction = control.fraction,
-        percent = percent.takeIf { sourceAction == null },
-        icon = actionIcon,
-        busy = busy,
-        clickLabel = clickLabel,
-    ), canActivate = !busy, active = active, persistent = persistent,
-        collapseProgress = { collapseProgress().coerceAtMost(if (sourceAction != null) .45f else 1f) },
-        modifier = modifier, onHeightChanged = onHeightChanged,
-        optionsLabel = "播放选项", options = emptyList(), onActivate = onActivate,
-        trailing = { sourceControl() })
+        percent = percent,
+        icon = when (control.mode) {
+            AnimeDetailPlayMode.FIND -> Icons.Outlined.Search
+            AnimeDetailPlayMode.SOURCES -> Icons.Outlined.Link
+            AnimeDetailPlayMode.UPCOMING -> Icons.Outlined.Schedule
+            else -> Icons.Filled.PlayArrow
+        },
+        busy = control.mode == AnimeDetailPlayMode.WAIT,
+        clickLabel = if (control.mode == AnimeDetailPlayMode.UPCOMING) "查看放送与本集来源" else control.title,
+    ), canActivate = control.mode != AnimeDetailPlayMode.WAIT, active = active, persistent = persistent,
+        collapseProgress = collapseProgress, modifier = modifier, onHeightChanged = onHeightChanged,
+        optionsLabel = "播放选项", options = listOfNotNull(
+            onLines?.let { DetailDockOption("本集来源", onClick = it) },
+            onWorkSources?.let { DetailDockOption("管理作品来源", onClick = it) },
+            DetailDockOption("集数列表", onClick = onEpisodes),
+        ), onActivate = onActivate)
 }

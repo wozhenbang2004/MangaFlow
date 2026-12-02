@@ -203,15 +203,8 @@ internal fun AnimePlayerSettings(
         }
     }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val viewport = LocalMangaWindow.current
-    val iconNavigation = useQuietLandscapeHeader()
-    val compact = platformKind == PlatformKind.ANDROID && isCompactLandscapeViewport(viewport.width, viewport.height)
     AnimePlaybackPanel(visible, overVideo, artwork, onDismiss,
-        maximumWidth = when {
-            desktop -> 684.dp
-            compact -> 300.dp * viewport.fontScale.coerceIn(1f, 1.28f)
-            else -> 456.dp
-        },
+        maximumWidth = if (desktop) 684.dp else 456.dp,
         onWindowBack = { if (desktop && section != AnimePlayerPanel.GENERAL) back() else onDismiss() },
         onClosed = {
         val request = pendingDownload
@@ -242,7 +235,7 @@ internal fun AnimePlayerSettings(
                     verticalAlignment = Alignment.CenterVertically) {
                     if (section != AnimePlayerPanel.GENERAL) MotionIconButton(onClick = ::back,
                         modifier = Modifier.size(44.dp), tooltip = backLabel) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(if (compact) 17.dp else 20.dp))
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                     }
                     val panelTitle = when (section) {
                         AnimePlayerPanel.GENERAL -> "播放设置"
@@ -265,10 +258,10 @@ internal fun AnimePlayerSettings(
                         AnimePlayerPanel.DANMAKU_ACCESS -> "弹幕服务配置"
                     }
                     Text(panelTitle, Modifier.weight(1f).padding(start = if (section == AnimePlayerPanel.GENERAL) 8.dp else 0.dp)
-                        .semantics { heading() }, style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
+                        .semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "关闭播放设置") {
-                        Icon(Icons.Outlined.Close, "关闭", Modifier.size(if (compact) 17.dp else 20.dp))
+                        Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                     }
                 }
                 MediaSettingsWorkspace(split, remember(capabilities) { playbackDestinations(capabilities) },
@@ -288,8 +281,7 @@ internal fun AnimePlayerSettings(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), active = visible)
                 }
                 if (section == AnimePlayerPanel.DOWNLOADS) AnimeDownloadsContent(controller, state, backdrop,
-                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false),
-                    iconNavigation = iconNavigation)
+                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false))
                 else if (section in setOf(AnimePlayerPanel.DANMAKU, AnimePlayerPanel.DANMAKU_SEARCH,
                     AnimePlayerPanel.DANMAKU_DISPLAY, AnimePlayerPanel.DANMAKU_ACCESS)) AnimeDanmakuPane(section, controller, state,
                     onSection = ::show, modifier = Modifier.weight(1f, fill = false))

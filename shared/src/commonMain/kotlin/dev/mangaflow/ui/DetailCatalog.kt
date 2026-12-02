@@ -110,10 +110,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -189,7 +189,6 @@ internal fun DetailCatalog(
     desktopFindRequest: Int = 0,
     onOpenMobileSearch: () -> Unit = {},
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
-    landscapeTools: Boolean = false,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
@@ -269,26 +268,14 @@ internal fun DetailCatalog(
     val volumeCovers = remember(mangaId) { linkedMapOf<String, MutableState<VolumeCoverState>>() }
     val coverPermits = remember(mangaId) { if (desktop) null else Semaphore(2) }
 
-    val groupControl: @Composable (Modifier) -> Unit = { placement ->
-        ChapterGroups(groups = groups, total = chapters.size, selected = group,
-            active = active && (!landscapeTools || !sourcePresent), onSelect = {
-                if (group != it) groupVisit++
-                appliedLocate = locateRevision
-                chosenGroup = it
-            }, modifier = placement, landscapeBackdrop = backdrop.takeIf { landscapeTools })
-    }
-    val inlineDesktopGroups = desktop && landscapeTools && groups.size > 1 && !searching
     val motion = LocalMotionEnabled.current
     val showBusy = rememberDelayedBusy(loading)
     Column(Modifier.fillMaxSize()) {
-        if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(
-            start = if (landscapeTools) 10.dp else 16.dp, end = if (landscapeTools) 8.dp else 14.dp, bottom = 5.dp)) {
+        if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp, bottom = 5.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val roomy = maxWidth >= 390.dp * fontScale
-            val groupWidth = (maxWidth * .24f).coerceIn(44.dp, 116.dp)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (landscapeTools) 4.dp else 8.dp),
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                if (inlineDesktopGroups) groupControl(Modifier.width(groupWidth))
                 val single = searchResults.singleOrNull()?.takeUnless { downloadMode }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     ChapterSearchField(chapterQuery, ::editSearch, desktopFindRequest,
@@ -305,7 +292,7 @@ internal fun DetailCatalog(
                 if (searching) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
                 if (progress != null) {
-                    if (roomy && !landscapeTools) TextButton(onClick = onLocate, enabled = active && !sourcePresent,
+                    if (roomy) TextButton(onClick = onLocate, enabled = active && !sourcePresent,
                         contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
@@ -328,11 +315,8 @@ internal fun DetailCatalog(
                 }
             }
         }
-        val catalogActionSize = if (landscapeTools) 48.dp else 44.dp
-        if (groups.size > 1 && !searching && !inlineDesktopGroups ||
-            !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
-            Modifier.fillMaxWidth().heightIn(min = catalogActionSize)
-                .padding(horizontal = if (landscapeTools) 8.dp else 16.dp),
+        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
+            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -341,30 +325,33 @@ internal fun DetailCatalog(
                     Modifier.weight(1f), showKeyboardOnOpen = true)
                 if (searching) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
-                DetailAction(Icons.Outlined.Close, "收起章节搜索", enabled = active && !sourcePresent,
-                    hitSize = catalogActionSize, compactGlyph = landscapeTools, onClick = ::closeSearch)
+                DetailAction(Icons.Outlined.Close, "收起章节搜索", enabled = active && !sourcePresent, onClick = ::closeSearch)
             } else {
                 val openSearch: () -> Unit = {
                     onOpenMobileSearch()
                     mobileSearch = true
                     mobileFindRequest++
                 }
-                if (groups.size > 1) groupControl(Modifier.weight(1f))
-                if (!desktop && (groups.size > 1 || chapters.size > 1)) {
-                    if (groups.size > 1 || landscapeTools) DetailAction(Icons.Outlined.Search, "查找章节",
-                        enabled = active && !sourcePresent, hitSize = catalogActionSize, compactGlyph = landscapeTools,
-                        onClick = openSearch)
-                    else TextButton(onClick = openSearch,
+                if (groups.size > 1) {
+                    ChapterGroups(groups = groups, total = chapters.size, selected = group, active = active,
+                        onSelect = {
+                            if (group != it) groupVisit++
+                            appliedLocate = locateRevision
+                            chosenGroup = it
+                        }, modifier = Modifier.weight(1f))
+                    if (!desktop) DetailAction(Icons.Outlined.Search, "查找章节",
+                        enabled = active && !sourcePresent, onClick = openSearch)
+                } else {
+                    if (!desktop && chapters.size > 1) TextButton(onClick = openSearch,
                         enabled = active && !sourcePresent, contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text("查找章节", style = MaterialTheme.typography.labelMedium)
                     }
+                    Spacer(Modifier.weight(1f))
                 }
-                if (groups.size <= 1 && !landscapeTools) Spacer(Modifier.weight(1f))
                 if (!desktop && progress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次阅读",
-                    enabled = active && !sourcePresent, hitSize = catalogActionSize, compactGlyph = landscapeTools,
-                    onClick = onLocate)
+                    enabled = active && !sourcePresent, onClick = onLocate)
             }
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
@@ -484,7 +471,7 @@ internal fun DetailCatalog(
             } else {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val showGroup = (searching || targetGroup == null) && groups.size > 1
-                val tileHeight = ((if (desktop && !landscapeTools) 60f else 40f) * fontScale + 8f).dp
+                val tileHeight = ((if (desktop) 60f else 40f) * fontScale + 8f).dp
                 // Source groups are consecutive. Keep that exact order and give each run
                 // its own grid row so a book cover never stretches a normal chapter row.
                 val runs = remember(visibleChapters) {
@@ -522,20 +509,14 @@ internal fun DetailCatalog(
                     }
                 }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
+                    // Phones retain their compact four-column layout. Desktop uses the
+                    // remaining pane width, including the actual scrollbar gutter.
                     val gridWidth = (maxWidth - (if (desktop) 12.dp else 0.dp)).coerceAtLeast(1.dp)
-                    val gridInset = if (landscapeTools) 10.dp else 16.dp
-                    val gridGap = when {
-                        desktop && landscapeTools -> 10.dp
-                        desktop -> 16.dp
-                        landscapeTools -> 4.dp
-                        else -> 6.dp
-                    }
-                    val chapterColumns = if (desktop) MangaLayout.columns(gridWidth, 3,
-                        (if (landscapeTools) 178.dp else 235.dp) * fontScale, gridGap, gridInset)
-                    else MangaLayout.columns(gridWidth, 4, (if (landscapeTools) 60.dp else 64.dp) * fontScale,
-                        gridGap, gridInset)
+                    val chapterColumns = if (desktop)
+                        MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
+                    else MangaLayout.columns(gridWidth, 4, 64.dp * fontScale, 6.dp, 16.dp)
                     val volumeColumns = if (desktop)
-                        MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, gridGap, gridInset)
+                        MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, 16.dp, 16.dp)
                     else chapterColumns
                     // Separate book/text densities share one scroll state and full-width group breaks.
                     val gridUnits = detailCatalogGridUnits(chapterColumns, volumeColumns)
@@ -543,8 +524,8 @@ internal fun DetailCatalog(
                         columns = GridCells.Fixed(gridUnits),
                         state = grid, userScrollEnabled = paneActive,
                         modifier = Modifier.fillMaxSize().padding(end = if (desktop) 12.dp else 0.dp),
-                        contentPadding = PaddingValues(start = gridInset, end = gridInset, top = 5.dp, bottom = bottomPadding),
-                        horizontalArrangement = Arrangement.spacedBy(gridGap),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp, bottom = bottomPadding),
+                        horizontalArrangement = Arrangement.spacedBy(if (desktop) 16.dp else 6.dp),
                         // Reading and source marks share the compact secondary line.
                         verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {
@@ -813,17 +794,12 @@ private fun ChapterGroups(
     active: Boolean,
     onSelect: (String?) -> Unit,
     modifier: Modifier = Modifier,
-    landscapeBackdrop: HazeState? = null,
 ) {
     val allChoices = remember(groups, total) {
         buildList<Pair<String?, Int>> {
             add(null to total)
             groups.forEach { (name, count) -> add(name to count) }
         }
-    }
-    if (landscapeBackdrop != null) {
-        LandscapeChapterGroups(allChoices, selected, active, landscapeBackdrop, modifier, onSelect)
-        return
     }
     var expanded by remember { mutableStateOf(false) }
     var closeAfterChoice by remember { mutableStateOf(false) }
@@ -921,63 +897,6 @@ private fun ChapterGroups(
                             Text(count.toString(), color = DetailMuted, fontSize = 11.sp)
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LandscapeChapterGroups(
-    choices: List<Pair<String?, Int>>,
-    selected: String?,
-    active: Boolean,
-    backdrop: HazeState,
-    modifier: Modifier,
-    onSelect: (String?) -> Unit,
-) {
-    val label = selected?.let(::chapterGroupLabel) ?: "全部"
-    var open by remember { mutableStateOf(false) }
-    var present by remember { mutableStateOf(false) }
-    var restoreFocus by remember { mutableStateOf(false) }
-    val triggerFocus = remember { FocusRequester() }
-    val keyboardInput = rememberKeyboardNavigation()
-    val interaction = remember { MutableInteractionSource() }
-    LaunchedEffect(active, open, present) {
-        if (!active) {
-            open = false
-            restoreFocus = false
-        } else if (!open && !present && restoreFocus) {
-            withFrameNanos { }
-            if (keyboardInput()) runCatching { triggerFocus.requestFocus() }
-            restoreFocus = false
-        }
-    }
-    Box(modifier) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .focusRequester(triggerFocus)
-            .clickable(enabled = active, interactionSource = interaction, indication = null,
-                role = Role.Button, onClickLabel = "选择章节分组") {
-                restoreFocus = keyboardInput()
-                open = true
-            }
-            .motionPress(interaction, enabled = active, pressedScale = .98f)
-            .semantics(mergeDescendants = true) {
-                contentDescription = "章节分组"
-                stateDescription = "当前：$label"
-            }.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp), tint = DetailSecondary)
-            if (label != "章节") Text(label, Modifier.weight(1f, fill = false), color = DetailSecondary,
-                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        CompactGlassPopover(open && active, backdrop, onDismiss = { open = false },
-            onPresenceChange = { present = it }, alignToStart = true, maximumWidth = 240.dp) {
-            choices.forEach { (name, count) ->
-                val choice = name?.let(::chapterGroupLabel) ?: "全部"
-                RankingMenuChoice("$choice · $count 章", selected = name == selected, enabled = active && open) {
-                    onSelect(name)
-                    open = false
                 }
             }
         }
