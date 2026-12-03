@@ -163,7 +163,9 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.isCompactLandscapeViewport
-import dev.mangaflow.ui.kayoHomeActivityTime
+import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.ui.platform.localDateAt
+import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -1433,7 +1435,9 @@ private fun GalRecentList(
                             modifier = Modifier.fillMaxSize())
                     }
                     val activity = remember(game.lastOpenedAt, game.playtimeMillis) {
-                        val time = kayoHomeActivityTime(game.lastOpenedAt)
+                        val pattern = if (localDateAt(game.lastOpenedAt).year == localToday().year)
+                            "MM-dd HH:mm" else "yyyy-MM-dd HH:mm"
+                        val time = formatInstantMillis(game.lastOpenedAt, pattern)
                         if (game.playtimeMillis > 0) "$time · 已玩 ${galTrackedTime(game.playtimeMillis)}" else time
                     }
                     Column(Modifier.weight(1f)) {

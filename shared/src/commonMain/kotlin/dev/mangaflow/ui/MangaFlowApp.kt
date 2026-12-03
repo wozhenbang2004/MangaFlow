@@ -2,22 +2,7 @@ package dev.mangaflow.ui
 
 import androidx.compose.material.icons.outlined.ViewList
 import dev.mangaflow.APP_DISPLAY_NAME
-import dev.mangaflow.BrowseState
 import dev.mangaflow.anime.ui.AnimeWorkspace
-import dev.mangaflow.anime.AnimeLibraryStore
-import dev.mangaflow.anime.ui.animeWatchLocation
-import dev.mangaflow.anime.ui.animeArtwork
-import dev.mangaflow.anime.ui.animePosterSourceId
-import dev.mangaflow.experience.sourceNetwork
-import dev.mangaflow.novel.novelCoverUrl
-import dev.mangaflow.novel.novelRouteId
-import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.imagePlatformContext
-import dev.mangaflow.storage.ReadingProgress
-import coil3.request.ImageRequest
-import dev.mangaflow.novel.homeResumeCheckpoints
-import dev.mangaflow.novel.homeResumeKey
-import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.AutoStories
 import dev.mangaflow.galgame.GalGameLibrary
 import dev.mangaflow.galgame.GalgameWorkspace
@@ -243,7 +228,7 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-internal enum class KayoHomeModule(val title: String, val icon: ImageVector) {
+private enum class ContentModule(val title: String, val icon: ImageVector) {
     MANGA("漫画", Icons.AutoMirrored.Outlined.MenuBook),
     ADULT("成人漫", Icons.Outlined.AutoStories),
     ANIME("番剧", Icons.Outlined.Tv),
@@ -251,199 +236,58 @@ internal enum class KayoHomeModule(val title: String, val icon: ImageVector) {
     NOVEL("轻小说", Icons.AutoMirrored.Outlined.Article),
 }
 
-internal data class KayoHomeItem(
-    val key: String,
-    val title: String,
-    val artworkUrl: String?,
-    val detail: String?,
-    val actionLabel: String,
-    val updatedAt: Long,
-    val manga: Manga? = null,
-    val module: KayoHomeModule,
-    val targetId: String,
-    val resumeChapterId: String? = null,
-    val artworkSource: String? = null,
-    val canResume: Boolean = true,
-)
-
-private data class KayoHomeSnapshot(
-    val items: List<KayoHomeItem>,
-    val recent: List<KayoHomeItem> = emptyList(),
-    val recommendations: List<KayoHomeItem> = emptyList(),
-    val loading: Boolean = false,
-    val unavailable: Set<KayoHomeModule> = emptySet(),
-)
-
-@Composable
-private fun kayoHomeRecords(
-    context: PlatformContext,
-    games: GalGameLibrary,
-    model: MangaViewModel,
-    mangaHistory: List<ReadingProgress>,
-    mangaReady: Boolean,
-    adultSources: Set<String>,
-    recommendations: BrowseState,
-    adultRecommendations: BrowseState,
-): KayoHomeSnapshot {
-    val animeLibrary = remember(context) { AnimeLibraryStore.get(context) }
-    val novelServices = model.services.novels
-    val animeState by animeLibrary.state.collectAsStateWithLifecycle()
-    val novelState by novelServices.library.state.collectAsStateWithLifecycle()
-    var mediaReady by remember(animeLibrary, novelServices, games) { mutableStateOf(false) }
-    LaunchedEffect(animeLibrary, novelServices, games) {
-        coroutineScope {
-            launch { animeLibrary.awaitLoaded() }
-            launch { novelServices.library.awaitLoaded() }
-            launch { games.load() }
-        }
-        mediaReady = true
-    }
-    // A slow collection load must not hold back a usable checkpoint from another section.
-    val readyHistory = if (mangaReady) mangaHistory else emptyList()
-    val loadingHistory = !mediaReady || !mangaReady
-    val gameItems = games.items
-    val gameHistoryUnavailable = games.unreadable
-    return remember(readyHistory, loadingHistory, adultSources, animeState, novelState, gameItems,
-        gameHistoryUnavailable, recommendations, adultRecommendations) {
-        val records = buildList {
-            readyHistory.forEach { point ->
-                val work = point.manga
-                if (work.id.isBlank() || point.chapterId.isBlank() || point.pageIndex < 0 || point.updatedAt <= 0L)
-                    return@forEach
-                val module = if (work.sourceId in adultSources) KayoHomeModule.ADULT else KayoHomeModule.MANGA
-                add(KayoHomeItem(
-                    key = "${module.name}:${work.id}", title = work.title,
-                    artworkUrl = work.coverUrl,
-                    detail = listOf(point.chapterTitle, "第 ${point.pageIndex + 1} 页").filter(String::isNotBlank).joinToString(" · "),
-                    actionLabel = "继续阅读", updatedAt = point.updatedAt, manga = work, module = module,
-                    targetId = work.id, resumeChapterId = point.chapterId,
-                ))
-            }
-            if (!animeState.readUnavailable) animeState.entries.values.forEach { entry ->
-                val point = entry.resume ?: return@forEach
-                val id = entry.subject.id
-                val bound = animeState.progress[point.episodeId]
-                val cleared = animeState.clearedHistoryAt[id] ?: -1L
-                val dismissed = animeState.dismissedResume[id] ?: -1L
-                val checkpoint = bound?.takeIf { it.subjectId == id } ?: animeState.legacyResumeOffsets[point.episodeId]
-                val current = checkpoint ?: point.takeIf { it.subjectId == id && it.completed } ?: return@forEach
-                if (id.isBlank() || current.updatedAt <= maxOf(cleared, 0L)) return@forEach
-                val resumable = checkpoint != null && !checkpoint.completed && checkpoint.positionMs > 0L &&
-                    checkpoint.updatedAt > dismissed
-                add(KayoHomeItem(
-                    key = "anime:$id", title = entry.subject.title, artworkUrl = entry.subject.coverUrl,
-                    detail = animeWatchLocation(entry, current),
-                    actionLabel = if (resumable) "继续观看" else "查看观看历史", updatedAt = current.updatedAt,
-                    module = KayoHomeModule.ANIME, targetId = id, artworkSource = animePosterSourceId(entry.subject),
-                    canResume = resumable,
-                ))
-            }
-            novelServices.homeResumeCheckpoints(novelState).forEach { point ->
-                val id = point.book.key.homeResumeKey()
-                add(KayoHomeItem(
-                    key = "novel:$id", title = point.book.title, artworkUrl = novelCoverUrl(point.book),
-                    detail = point.chapter.title, actionLabel = "继续阅读", updatedAt = point.updatedAt,
-                    module = KayoHomeModule.NOVEL, targetId = id, artworkSource = point.book.sourceId,
-                ))
-            }
-            gameItems.orEmpty().filterNot { it.hidden }.forEach { game ->
-                if (game.id.isBlank() || game.lastOpenedAt <= 0L) return@forEach
-                add(KayoHomeItem(
-                    key = "gal:${game.id}", title = game.title, artworkUrl = game.artwork ?: game.cover,
-                    detail = "最近启动", actionLabel = "查看游戏", updatedAt = game.lastOpenedAt,
-                    module = KayoHomeModule.GALGAME, targetId = game.id,
-                ))
-            }
-        }.filter { it.title.isNotBlank() }
-            .sortedWith(compareByDescending<KayoHomeItem> { it.updatedAt }.thenBy { it.key })
-            .distinctBy(KayoHomeItem::key)
-        val recentKeys = records.asSequence().map { it.key }.toHashSet()
-        fun availableRecommendations(feed: BrowseState, module: KayoHomeModule): List<KayoHomeItem> {
-            if (feed.mode != DiscoveryMode.RECOMMENDED || feed.isSearch) return emptyList()
-            return feed.items.asSequence().filter { work ->
-                work.title.isNotBlank() && work.id.isNotBlank() &&
-                    (work.sourceId in adultSources) == (module == KayoHomeModule.ADULT) &&
-                    "${module.name}:${work.id}" !in recentKeys
-            }.distinctBy(Manga::id).take(3).map { work ->
-                KayoHomeItem(key = "featured:${module.name}:${work.id}", title = work.title, artworkUrl = work.coverUrl,
-                    detail = "${module.title}精选", actionLabel = "查看作品", updatedAt = 0L, manga = work,
-                    module = module, targetId = work.id)
-            }.toList()
-        }
-        val feeds = listOf(
-            recommendations.updatedAt to availableRecommendations(recommendations, KayoHomeModule.MANGA),
-            adultRecommendations.updatedAt to availableRecommendations(adultRecommendations, KayoHomeModule.ADULT),
-        ).filter { it.second.isNotEmpty() }
-            .sortedWith(compareByDescending<Pair<Long, List<KayoHomeItem>>> { it.first }
-                .thenBy { it.second.first().title })
-        // Each available catalogue contributes at the same rank before any moves to the next.
-        val picks = (0 until (feeds.maxOfOrNull { it.second.size } ?: 0)).flatMap { rank ->
-            feeds.mapNotNull { (_, feed) -> feed.getOrNull(rank) }
-        }
-        // An actual continuation goes first. Recently launched games remain available as
-        // previews, with no promise about loading their external save. Completed/dismissed
-        // anime stays visible in history without displacing a real reading/watch checkpoint.
-        val continuations = records.filter { it.canResume && it.module != KayoHomeModule.GALGAME }
-        val gamePreviews = records.filter { it.module == KayoHomeModule.GALGAME }
-        val selected = (continuations + gamePreviews + picks).take(8)
-        val unreadable = buildSet {
-            if (animeState.readUnavailable) add(KayoHomeModule.ANIME)
-            if (novelState.readUnavailable) add(KayoHomeModule.NOVEL)
-            if (gameHistoryUnavailable) add(KayoHomeModule.GALGAME)
-        }
-        KayoHomeSnapshot(selected, records, picks, loading = loadingHistory || selected.isEmpty() && recommendations.loading,
-            unavailable = unreadable)
-    }
-}
-
-private val kayoHomeAvailable: Boolean
+private val isAndroidOrWindows: Boolean
     get() = platformKind == PlatformKind.ANDROID || (platformKind == PlatformKind.DESKTOP && galPlatformAvailable)
 
-private val KayoHomeModule.profile: ContentProfile
+private val ContentModule.profile: ContentProfile
     get() = when (this) {
-        KayoHomeModule.ADULT -> ContentProfile.RESTRICTED
-        KayoHomeModule.ANIME -> ContentProfile.ANIME
-        KayoHomeModule.GALGAME -> ContentProfile.GALGAME
-        KayoHomeModule.MANGA, KayoHomeModule.NOVEL -> ContentProfile.ORDINARY
+        ContentModule.ADULT -> ContentProfile.RESTRICTED
+        ContentModule.ANIME -> ContentProfile.ANIME
+        ContentModule.GALGAME -> ContentProfile.GALGAME
+        ContentModule.MANGA, ContentModule.NOVEL -> ContentProfile.ORDINARY
     }
 
-private val KayoHomeModule.section: Section
+private val ContentModule.section: Section
     get() = when (this) {
-        KayoHomeModule.MANGA, KayoHomeModule.ADULT -> Section.DISCOVER
-        KayoHomeModule.ANIME -> Section.ANIME
-        KayoHomeModule.GALGAME -> Section.GALGAME
-        KayoHomeModule.NOVEL -> Section.NOVEL
+        ContentModule.MANGA, ContentModule.ADULT -> Section.DISCOVER
+        ContentModule.ANIME -> Section.ANIME
+        ContentModule.GALGAME -> Section.GALGAME
+        ContentModule.NOVEL -> Section.NOVEL
     }
 
 private enum class Section(val title: String, val icon: ImageVector) {
-    HOME("首页", Icons.Outlined.Home),
     DISCOVER("漫画", Icons.Outlined.Explore), ANIME("番剧", Icons.Outlined.Tv),
-    NOVEL("轻小说", KayoHomeModule.NOVEL.icon),
+    NOVEL("轻小说", ContentModule.NOVEL.icon),
     GALGAME("Galgame 游戏库", Icons.Outlined.SportsEsports),
     BOARDS("漫画榜单", Icons.Outlined.Leaderboard), LIBRARY("书架", Icons.Outlined.Bookmarks),
     DOWNLOADS("下载", Icons.Outlined.FileDownload), ACCOUNT("账号", Icons.Outlined.AccountCircle),
     SETTINGS("设置", Icons.Outlined.Settings),
 }
 private data class RootPage(val profile: ContentProfile, val section: Section, val anime: AnimeWorkspaceDestination? = null) {
-    val module: KayoHomeModule? get() = when (section) {
-        Section.HOME, Section.SETTINGS -> null
-        Section.ANIME -> KayoHomeModule.ANIME
-        Section.NOVEL -> KayoHomeModule.NOVEL
-        Section.GALGAME -> KayoHomeModule.GALGAME
-        else -> if (profile == ContentProfile.RESTRICTED) KayoHomeModule.ADULT else KayoHomeModule.MANGA
+    val module: ContentModule? get() = when (section) {
+        Section.SETTINGS -> null
+        Section.ANIME -> ContentModule.ANIME
+        Section.NOVEL -> ContentModule.NOVEL
+        Section.GALGAME -> ContentModule.GALGAME
+        else -> if (profile == ContentProfile.RESTRICTED) ContentModule.ADULT else ContentModule.MANGA
     }
 
     fun encode() = listOf(profile.name, section.name, anime?.name.orEmpty()).joinToString("/")
 
     companion object {
-        fun home(profile: ContentProfile) = if (kayoHomeAvailable) RootPage(ContentProfile.ORDINARY, Section.HOME)
-            else RootPage(profile, profile.homeSection(), AnimeWorkspaceDestination.HOME.takeIf { profile == ContentProfile.ANIME })
+        fun startPage(profile: ContentProfile): RootPage {
+            val startProfile = if (isAndroidOrWindows) ContentProfile.ORDINARY else profile
+            return RootPage(startProfile, startProfile.homeSection(),
+                AnimeWorkspaceDestination.HOME.takeIf { startProfile == ContentProfile.ANIME })
+        }
 
         fun decode(value: String): RootPage? {
             val parts = value.split('/')
             if (parts.size != 3) return null
             val profile = ContentProfile.entries.firstOrNull { it.name == parts[0] } ?: return null
-            val section = Section.entries.firstOrNull { it.name == parts[1] && it.availableIn(profile) } ?: return null
+            // Saved navigation from before removal of the dashboard still returns to Discover.
+            val name = if (parts[1] == "HOME" && profile == ContentProfile.ORDINARY) Section.DISCOVER.name else parts[1]
+            val section = Section.entries.firstOrNull { it.name == name && it.availableIn(profile) } ?: return null
             val anime = if (section == Section.ANIME) AnimeWorkspaceDestination.entries.firstOrNull {
                 it.name == parts[2] && it.desktopPage() == it
             } ?: return null else null
@@ -452,9 +296,9 @@ private data class RootPage(val profile: ContentProfile, val section: Section, v
     }
 }
 
-/** Only committed pages enter history. Each explicit module launch starts its own path at Home. */
+/** Only committed pages enter history. Profile switches start from the platform's default destination. */
 private class RootSectionTrail(initial: RootPage) {
-    private var pages by mutableStateOf(listOf(RootPage.home(initial.profile), initial).distinct())
+    private var pages by mutableStateOf(listOf(RootPage.startPage(initial.profile), initial).distinct())
     private var cursor by mutableIntStateOf(pages.lastIndex)
     private var requested: Int? = null
 
@@ -467,7 +311,7 @@ private class RootSectionTrail(initial: RootPage) {
     }
 
     fun start(page: RootPage) {
-        pages = listOf(RootPage.home(page.profile), page).distinct()
+        pages = listOf(RootPage.startPage(page.profile), page).distinct()
         cursor = pages.lastIndex
         requested = null
     }
@@ -478,7 +322,6 @@ private class RootSectionTrail(initial: RootPage) {
         when {
             replay != null && pages.getOrNull(replay) == page -> cursor = replay
             page == current -> return
-            page.section == Section.HOME -> start(page)
             replaceAnimeTab && current.section == Section.ANIME && page.section == Section.ANIME ->
                 pages = pages.toMutableList().also { it[cursor] = page }
             else -> {
@@ -490,13 +333,13 @@ private class RootSectionTrail(initial: RootPage) {
         requested = null
     }
 
-    fun moduleAt(page: RootPage): KayoHomeModule? {
+    fun moduleAt(page: RootPage): ContentModule? {
         if (page.section != Section.SETTINGS) return page.module
         val previous = pages.take(cursor + 1).lastOrNull { it.section != Section.SETTINGS }
         return previous?.takeIf { it.profile == page.profile }?.module ?: when (page.profile) {
-            ContentProfile.ANIME -> KayoHomeModule.ANIME
-            ContentProfile.GALGAME -> KayoHomeModule.GALGAME
-            ContentProfile.RESTRICTED -> KayoHomeModule.ADULT
+            ContentProfile.ANIME -> ContentModule.ANIME
+            ContentProfile.GALGAME -> ContentModule.GALGAME
+            ContentProfile.RESTRICTED -> ContentModule.ADULT
             ContentProfile.ORDINARY -> null
         }
     }
@@ -510,7 +353,13 @@ private class RootSectionTrail(initial: RootPage) {
                 val position = saved.firstOrNull()?.toIntOrNull()
                 val entries = saved.drop(1).mapNotNull { RootPage.decode(it) }
                 if (position == null || position !in entries.indices || entries.size != saved.size - 1) null
-                else RootSectionTrail(entries.first()).also { it.pages = entries; it.cursor = position }
+                else {
+                    val indices = entries.indices.filter { index -> entries[index] != entries.getOrNull(index - 1) }
+                    RootSectionTrail(entries.first()).also {
+                        it.pages = indices.map(entries::get)
+                        it.cursor = indices.indexOfLast { index -> index <= position }
+                    }
+                }
             },
         )
     }
@@ -519,15 +368,12 @@ private class RootSectionTrail(initial: RootPage) {
 private val Section.usesCatalogueVeil: Boolean
     get() = this == Section.DISCOVER || this == Section.ANIME || this == Section.NOVEL || this == Section.LIBRARY || this == Section.BOARDS
 
-private fun Section.availableIn(profile: ContentProfile): Boolean = when {
-    this == Section.HOME -> kayoHomeAvailable && profile == ContentProfile.ORDINARY
-    else -> when (profile) {
+private fun Section.availableIn(profile: ContentProfile): Boolean = when (profile) {
     ContentProfile.ANIME -> this == Section.ANIME || this == Section.SETTINGS
     ContentProfile.GALGAME -> galPlatformAvailable && (this == Section.GALGAME || this == Section.SETTINGS)
     ContentProfile.RESTRICTED -> this != Section.ANIME && this != Section.BOARDS && this != Section.GALGAME && this != Section.NOVEL
     ContentProfile.ORDINARY -> this != Section.ANIME && this != Section.GALGAME &&
         (this != Section.NOVEL || platformKind != PlatformKind.IOS)
-    }
 }
 
 private fun ContentProfile.homeSection(): Section = when (this) {
@@ -546,7 +392,7 @@ private data class SidebarDestination(
     val section: Section,
     val anime: AnimeWorkspaceDestination? = null,
     val experience: Boolean = false,
-    val module: KayoHomeModule? = null,
+    val module: ContentModule? = null,
 ) {
     val icon: ImageVector get() = module?.icon ?: if (experience) Icons.Outlined.Tune else anime?.icon ?: section.icon
     fun title(profile: ContentProfile): String = module?.title ?: if (experience) "体验策略" else anime?.label
@@ -561,32 +407,26 @@ private data class KayoLandscapeRoutes(
     val cutoutLower: LandscapeRouteItem,
 )
 
-private val GalgameModuleShortcuts = listOf(KayoHomeModule.MANGA, KayoHomeModule.ADULT,
-    KayoHomeModule.NOVEL, KayoHomeModule.ANIME, KayoHomeModule.GALGAME)
+private val GalgameModuleShortcuts = listOf(ContentModule.MANGA, ContentModule.ADULT,
+    ContentModule.NOVEL, ContentModule.ANIME, ContentModule.GALGAME)
 
 /** Each item owns a destination. A real cutout relocates two of these items without duplicating them. */
 private fun galgameLandscapeRoutes(
     useCutout: Boolean,
-    openModule: (KayoHomeModule) -> Unit,
-    goHome: () -> Unit,
+    openModule: (ContentModule) -> Unit,
     openSettings: () -> Unit,
     goBack: () -> Unit,
 ): KayoLandscapeRoutes {
-    val home = LandscapeRouteItem(Section.HOME.name, Section.HOME.title, Section.HOME.icon, onClick = goHome)
     val back = LandscapeRouteItem("back", "返回", Icons.AutoMirrored.Outlined.ArrowBack, onClick = goBack)
     val settings = LandscapeRouteItem(Section.SETTINGS.name, Section.SETTINGS.title, Section.SETTINGS.icon,
         onClick = openSettings)
-    val modules = buildList {
-        if (!useCutout) add(home)
-        GalgameModuleShortcuts.forEach { module ->
-            add(LandscapeRouteItem("module-" + module.name, module.title, module.icon,
-                selected = module == KayoHomeModule.GALGAME) {
-                if (module != KayoHomeModule.GALGAME) openModule(module)
-            })
-        }
-    }
+    fun moduleRoute(module: ContentModule) = LandscapeRouteItem(
+        "module-" + module.name, module.title, module.icon, selected = module == ContentModule.GALGAME,
+    ) { if (module != ContentModule.GALGAME) openModule(module) }
+
+    val modules = GalgameModuleShortcuts.filterNot { useCutout && it == ContentModule.MANGA }.map(::moduleRoute)
     val actions = if (useCutout) listOf(settings) else listOf(back, settings)
-    return KayoLandscapeRoutes(modules, actions, home, back)
+    return KayoLandscapeRoutes(modules, actions, moduleRoute(ContentModule.MANGA), back)
 }
 
 private data class KayoDockLayout(val placement: LandscapeDockPlacement, val desktopPane: Boolean, val expandLabels: Boolean)
@@ -607,9 +447,9 @@ private fun kayoDockLayout(
             val height = size.height - with(density) { (safe.getTop(this) + safe.getBottom(this)).toDp() }
             val count = moduleCount + actionCount
             val desktop = platformKind == PlatformKind.DESKTOP
-            // Keep Galgame's existing top-rail breakpoint and reserve the camera slots for Home and Back.
+            // The camera slots can host the manga shortcut and Back.
             val hasCamera = cutout != null
-            val primarySlots = GalgameModuleShortcuts.size + if (hasCamera) 0 else 1
+            val primarySlots = GalgameModuleShortcuts.size
             val fullRowSlots = primarySlots + if (hasCamera) 6 else 7
             val top = height < 48.dp * primarySlots ||
                 !desktop && height < 400.dp && width >= 48.dp * fullRowSlots + 12.dp
@@ -662,7 +502,7 @@ private fun AnimeWorkspaceDestination.sidebarEntry(): AnimeWorkspaceDestination?
 }
 
 private val SidebarDestination.isAppShortcut: Boolean
-    get() = module == null && anime == null && !experience && (section == Section.HOME || section == Section.SETTINGS)
+    get() = module == null && anime == null && !experience && section == Section.SETTINGS
 
 @Composable
 private fun DrawerDestinationLink(
@@ -1121,9 +961,7 @@ private fun MangaFlowContent(
     var profileAccountRevision by remember { mutableIntStateOf(0) }
     var sourceSettingsOpen by remember { mutableStateOf(false) }
     val profileKey = contentProfile.key
-    val ordinarySection = rememberSaveable {
-        mutableStateOf(if (kayoHomeAvailable) Section.HOME.name else Section.DISCOVER.name)
-    }
+    val ordinarySection = rememberSaveable { mutableStateOf(Section.DISCOVER.name) }
     val restrictedSection = rememberSaveable { mutableStateOf(Section.DISCOVER.name) }
     val animeSection = rememberSaveable { mutableStateOf(Section.ANIME.name) }
     val galSection = rememberSaveable { mutableStateOf(Section.GALGAME.name) }
@@ -1194,29 +1032,12 @@ private fun MangaFlowContent(
     val restrictedMetrics = remember(model) { MangaMetricState(model.metrics, { _ -> }, { _ -> }) }
     val displayedMetrics = if (restrictedMode) restrictedMetrics else metricState
     var drawerAction by remember { mutableStateOf<DrawerAction?>(null) }
-    var homeRequest by remember { mutableStateOf<KayoHomeItem?>(null) }
-    var homeReturnRequest by rememberSaveable { mutableIntStateOf(0) }
-    fun goHome() {
-        if (section != Section.HOME) homeReturnRequest++
-        homeRequest = null
-        if (animeMode) {
-            model.services.anime.closePlayback()
-            model.services.anime.closeDetail()
-        }
-        model.cancelLibraryReading()
-        drawerAction = DrawerAction(DrawerValue.Closed, Section.HOME, ContentProfile.ORDINARY)
-    }
-    fun openHomeModule(module: KayoHomeModule, item: KayoHomeItem? = null, startBranch: Boolean = true) {
-        if (item != null && item.module != module) return
-        val animeHistory = module == KayoHomeModule.ANIME && item?.canResume == false
-        homeRequest = item.takeUnless { animeHistory }
+    fun openContentModule(module: ContentModule) {
         copyExploreOpen = false
         copyExploreReturnManga = null
         model.cancelLibraryReading()
         drawerAction = DrawerAction(DrawerValue.Closed, module.section, module.profile,
-            if (module != KayoHomeModule.ANIME) null
-            else if (animeHistory) AnimeWorkspaceDestination.HISTORY else AnimeWorkspaceDestination.HOME,
-            startBranch = startBranch)
+            AnimeWorkspaceDestination.HOME.takeIf { module == ContentModule.ANIME })
     }
     var experienceOpen by remember { mutableStateOf(false) }
     var drawerRootTransition by remember { mutableStateOf<Section?>(null) }
@@ -1224,12 +1045,7 @@ private fun MangaFlowContent(
     val rootHandoff by remember {
         derivedStateOf { drawerAction?.let { (it.destination != null || it.profile != null) && !it.rootCommitted } == true }
     }
-    val changeSection: (Section) -> Unit = change@{ destination ->
-        if (destination == Section.HOME) {
-            goHome()
-            return@change
-        }
-        homeRequest = null
+    val changeSection: (Section) -> Unit = { destination ->
         copyExploreOpen = false
         copyExploreReturnManga = null
         val animeTarget = if (animeMode) when (destination) {
@@ -1250,7 +1066,6 @@ private fun MangaFlowContent(
         drawerAction = DrawerAction(DrawerValue.Closed, target, targetProfile, animeTarget)
     }
     val navigateAnime: (AnimeWorkspaceDestination) -> Unit = { destination ->
-        homeRequest = null
         copyExploreOpen = false
         copyExploreReturnManga = null
         model.cancelLibraryReading()
@@ -1341,30 +1156,6 @@ private fun MangaFlowContent(
     }
     val ordinaryHistory = remember(history, privateSourceIds, restrictedMode) {
         history.filter { (it.manga.sourceId in privateSourceIds) == restrictedMode }
-    }
-    val historyReady by model.library.ready.collectAsStateWithLifecycle()
-    LaunchedEffect(homeRequest, drawerAction, section, contentProfile, historyReady, sourceEntries) {
-        val request = homeRequest ?: return@LaunchedEffect
-        if (drawerAction != null) return@LaunchedEffect
-        if (section != request.module.section || contentProfile != request.module.profile) {
-            homeRequest = null
-            return@LaunchedEffect
-        }
-        val work = request.manga ?: return@LaunchedEffect // Other workspace owners consume their own request.
-        if (!historyReady) return@LaunchedEffect
-        val restrictedWork = work.sourceId in privateSourceIds
-        val sourceStillMatches = restrictedWork == restrictedMode
-        val saved = model.library.progressFor(work.id)
-        homeRequest = null
-        if (!sourceStillMatches) return@LaunchedEffect
-        when {
-            request.resumeChapterId == null -> {
-                if (section == Section.DISCOVER) model.openManga(work)
-            }
-            saved != null && saved.manga.sourceId == work.sourceId && saved.chapterId == request.resumeChapterId ->
-                model.continueReading(saved)
-            else -> recentReadingOpen = true
-        }
     }
     val profileIncludes = if (restrictedMode) privateSourceIds else null
     val profileExcludes = if (restrictedMode) emptySet() else privateSourceIds
@@ -1576,7 +1367,7 @@ private fun MangaFlowContent(
         compact
     } else false
     val desktopNavigationVisible = desktop && reading == null && canDock &&
-        section != Section.HOME && section != Section.GALGAME &&
+        section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
     val desktopRoot = desktopNavigationVisible && frame is Frame.Root
@@ -1586,9 +1377,12 @@ private fun MangaFlowContent(
     val desktopNavigationWidth = if (desktopNavigationWide) desktopNavigationLabelWidth(density.fontScale.coerceAtLeast(1f))
         else DesktopNavigationRailWidth
     val owningModule = rootTrail.moduleAt(rootPage)
-    val profileSections = remember(contentProfile, galgameNavigation, restrictedMode) {
+    val profileSections = remember(contentProfile, galgameNavigation, landscapeLauncher, restrictedMode) {
         if (galgameNavigation) {
-            listOf(SidebarDestination(Section.HOME), SidebarDestination(Section.SETTINGS))
+            buildList {
+                if (!landscapeLauncher) add(SidebarDestination(Section.DISCOVER))
+                add(SidebarDestination(Section.SETTINGS))
+            }
         } else if (contentProfile == ContentProfile.ANIME) {
             animeSidebarGroups.flatMap(AnimeSidebarGroup::destinations) +
                 listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
@@ -1674,7 +1468,6 @@ private fun MangaFlowContent(
     LaunchedEffect(frame.key) { focus.clearFocus(force = true); keyboard?.hide() }
     val commitProfile: (ContentProfile) -> Unit = { profile ->
         if (profile != contentProfile) {
-            homeRequest = null
             copyExploreOpen = false
             copyExploreReturnManga = null
             if (animeMode) {
@@ -1806,7 +1599,7 @@ private fun MangaFlowContent(
         } else if (animeMode) {
             if (section != Section.ANIME) changeSection(Section.ANIME)
             animeSearchRequest++
-        } else if (owningModule == KayoHomeModule.NOVEL) {
+        } else if (owningModule == ContentModule.NOVEL) {
             if (section != Section.NOVEL) changeSection(Section.NOVEL)
             novelSearchRequest++
         } else {
@@ -1869,7 +1662,7 @@ private fun MangaFlowContent(
         }
     }
     val darkSystem = isSystemInDarkTheme()
-    val lightRootBars = !darkSystem && section != Section.GALGAME && section != Section.HOME
+    val lightRootBars = !darkSystem && section != Section.GALGAME
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
 
@@ -1932,12 +1725,12 @@ private fun MangaFlowContent(
                 drawerAction = DrawerAction(DrawerValue.Closed).also { it.pickedRow = destination }
                 return@selectDrawer
             }
-            if (animeMode && module != KayoHomeModule.ANIME) {
+            if (animeMode && module != ContentModule.ANIME) {
                 model.services.anime.closePlayback()
                 model.services.anime.closeDetail()
             }
             feedback.perform(FeelEvent.Selection)
-            openHomeModule(module, startBranch = section == Section.HOME)
+            openContentModule(module)
         } else if (destination in profileSections) {
             if ((pendingSidebarDestination ?: highlightedSection) != destination)
                 feedback.perform(FeelEvent.Selection)
@@ -1962,7 +1755,7 @@ private fun MangaFlowContent(
     val forwardSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     CompositionLocalProvider(
         LocalMangaMetrics provides displayedMetrics,
-        LocalWallpaperActive provides (frame is Frame.Root && section != Section.HOME && hasWallpaper &&
+        LocalWallpaperActive provides (frame is Frame.Root && hasWallpaper &&
             !(section == Section.ANIME && animeImmersive)),
         LocalMotionKeyboardFocus provides (platformKind == PlatformKind.ANDROID && frame !is Frame.Reader && !animeImmersive),
     ) {
@@ -1984,19 +1777,14 @@ private fun MangaFlowContent(
         (section != Section.DISCOVER || !searchExpanded) && nextSection != null
     fun revisitRoot(step: Int) {
         val page = rootTrail.request(step) ?: return
-        if (page.section == Section.HOME) {
-            goHome()
-        } else {
-            homeRequest = null
-            copyExploreOpen = false
-            copyExploreReturnManga = null
-            if (animeMode && page.section != Section.ANIME) {
-                model.services.anime.closePlayback()
-                model.services.anime.closeDetail()
-            }
-            model.cancelLibraryReading()
-            drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime)
+        copyExploreOpen = false
+        copyExploreReturnManga = null
+        if (animeMode && page.section != Section.ANIME) {
+            model.services.anime.closePlayback()
+            model.services.anime.closeDetail()
         }
+        model.cancelLibraryReading()
+        drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime)
     }
     val desktopBack: () -> Unit = {
         when {
@@ -2350,7 +2138,7 @@ private fun MangaFlowContent(
                         !shellOverlayOpen && !galOwnsBack &&
                         (if (desktop) desktopBackAction != null && (current !is Frame.Root || !animeOwnsBack)
                          else reading != null || detail != null || copyExploreOpen || novelOwnsBack ||
-                             (previousSection != null || current is Frame.Root && landscapeLauncher && section != Section.HOME) &&
+                             (previousSection != null || current is Frame.Root && landscapeLauncher) &&
                                  !animeOwnsBack && !(current is Frame.Root && section == Section.DISCOVER && searchExpanded)),
                     state = currentBack,
                 ) {
@@ -2361,7 +2149,7 @@ private fun MangaFlowContent(
                         copyExploreOpen -> backFromCopyExplore()
                         novelOwnsBack -> novelBackRequest++
                         previousSection != null -> revisitRoot(-1)
-                        else -> goHome()
+                        else -> changeSection(Section.DISCOVER)
                     }
                 }
                 CompositionLocalProvider(LocalMangaCoverTransition provides
@@ -2621,11 +2409,7 @@ private fun MangaFlowContent(
                             useCutout = edgePlacement != null,
                             openModule = { module ->
                                 rootTrail.cancelReplay()
-                                openHomeModule(module, startBranch = false)
-                            },
-                            goHome = {
-                                rootTrail.cancelReplay()
-                                goHome()
+                                openContentModule(module)
                             },
                             openSettings = {
                                 rootTrail.cancelReplay()
@@ -2636,7 +2420,7 @@ private fun MangaFlowContent(
                                     desktop && desktopHistoryBack != null -> desktopHistoryBack()
                                     !desktop && windowHistoryBack != null -> windowHistoryBack()
                                     previousSection != null -> revisitRoot(-1)
-                                    else -> goHome()
+                                    else -> changeSection(Section.DISCOVER)
                                 }
                             },
                         ) else null
@@ -2706,14 +2490,13 @@ private fun MangaFlowContent(
                         // sources and headers sample it without owning the player lifecycle.
                         if (!desktopRoot) Box(Modifier.fillMaxSize().mangaHazeSource(searchBackdrop, zIndex = -1f)
                             .background(MaterialTheme.colorScheme.background)) {
-                            if (!playerOwnsScreen && hasWallpaper &&
-                                current.section != Section.HOME && current.section != Section.GALGAME) {
+                            if (!playerOwnsScreen && hasWallpaper && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
                             }
                         }
                         val contentBounds = when {
-                            playerOwnsScreen || current.section == Section.GALGAME || current.section == Section.HOME -> Modifier
+                            playerOwnsScreen || current.section == Section.GALGAME -> Modifier
                             desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
                             desktop || current.section == Section.ANIME ->
                                 Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
@@ -2782,58 +2565,6 @@ private fun MangaFlowContent(
                                 // this host for every feed/filter discarded its in-flight UI state.
                                 savedState.SaveableStateProvider(current.key) {
                                 when (current.section) {
-                                    Section.HOME -> {
-                                        val homeActive = rootActive && !shellOverlayOpen && libraryOpening == null
-                                        val scopedHomeState by scopedBrowse.state.collectAsStateWithLifecycle()
-                                        val homeRecords = kayoHomeRecords(galContext, galLibrary.value, model, history,
-                                            historyReady, privateSourceIds, discoveryBackground, scopedBrowse.browseBackground(scopedHomeState))
-                                        val homeWorks = remember(homeRecords) {
-                                            (homeRecords.items.take(4) + homeRecords.recent.take(6) +
-                                                homeRecords.recommendations.take(4) + homeRecords.items)
-                                                .distinctBy { it.module to it.targetId }
-                                        }
-                                        KayoHomeScreen(items = homeWorks, loading = homeRecords.loading, mangaRepository = model.repository,
-                                            active = homeActive, returnRequest = homeReturnRequest,
-                                            onOpen = { item -> if (homeActive) openHomeModule(item.module, item) },
-                                            modifier = Modifier.fillMaxSize().motionInputGate(homeActive),
-                                            artworkRequest = { item ->
-                                                remember(galContext, item.key, item.artworkUrl, item.artworkSource) {
-                                                    val art = item.artworkUrl
-                                                    if (art.isNullOrBlank() || item.manga != null) null else {
-                                                        val request = ImageRequest.Builder(imagePlatformContext(galContext))
-                                                        when (item.module) {
-                                                            KayoHomeModule.ANIME -> request.animeArtwork(art, item.artworkSource).build()
-                                                            KayoHomeModule.NOVEL -> item.artworkSource?.let {
-                                                                request.data(art).sourceNetwork(novelRouteId(it)).build()
-                                                            }
-                                                            KayoHomeModule.GALGAME -> request.data(art).build()
-                                                            else -> null
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            moduleOverview = {
-                                                KayoHomeOverview(homeRecords.recent, homeRecords.loading, unavailable = homeRecords.unavailable,
-                                                    onOpenModule = { module -> if (homeActive) openHomeModule(module) })
-                                            },
-                                            homeShelves = if (homeRecords.loading && homeRecords.recent.isEmpty() &&
-                                                homeRecords.recommendations.isEmpty()) null else {
-                                                {
-                                                    KayoHomeShelves(homeRecords.recent, homeRecords.recommendations,
-                                                        onOpen = { item -> if (homeActive) openHomeModule(item.module, item) })
-                                                }
-                                            })
-                                        if (!desktopNavigationVisible) {
-                                            Box(Modifier.align(Alignment.TopStart)
-                                                .windowInsetsPadding(screenFitContentInsets()
-                                                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                                                .padding(6.dp)) {
-                                                androidx.compose.runtime.CompositionLocalProvider(
-                                                    androidx.compose.material3.LocalContentColor provides Color(0xFFFDFBF8)
-                                                ) { navigation() }
-                                            }
-                                        }
-                                    }
                                     Section.DISCOVER -> {
                                         val gallery: @Composable () -> Unit = {
                                             val sourceControls = if (restrictedMode) scopedBrowse.controls.collectAsStateWithLifecycle().value else null
@@ -2937,17 +2668,12 @@ private fun MangaFlowContent(
                                         backRequest = novelBackRequest, searchRequest = novelSearchRequest, findRequest = novelFindRequest,
                                         navigation = navigation, onNestedBackChange = { novelNestedBack = it },
                                         onFindAvailable = { novelFindAvailable = it },
-                                        homeResumeBookKey = homeRequest?.takeIf { it.module == KayoHomeModule.NOVEL }?.targetId,
-                                        onHomeResumeConsumed = { if (homeRequest?.module == KayoHomeModule.NOVEL) homeRequest = null },
-                                        onExitHomeResume = { revisitRoot(-1) },
                                     )
                                     Section.GALGAME -> GalgameWorkspace(
                                         library = galLibrary.value,
                                         onNavigate = { drawerAction = DrawerAction(DrawerValue.Open) },
                                         searchRequest = galSearchRequest, active = rootActive,
                                         modifier = Modifier.fillMaxSize(),
-                                        homeGameId = homeRequest?.takeIf { it.module == KayoHomeModule.GALGAME }?.targetId,
-                                        onHomeGameConsumed = { if (homeRequest?.module == KayoHomeModule.GALGAME) homeRequest = null },
                                         onExitToParent = { revisitRoot(-1) },
                                         onNestedBackChange = { galNestedBack = it },
                                         onBrowseRoutesVisible = { browseRoutesVisible = it },
@@ -2960,8 +2686,6 @@ private fun MangaFlowContent(
                                         browseRequest = animeBrowseRequest, onBrowseRequestConsumed = { animeBrowseRequest = 0 },
                                         requestedDestination = animeRequestedDestination,
                                         navigationRequest = animeNavigationRequest,
-                                        homeResumeId = homeRequest?.takeIf { it.module == KayoHomeModule.ANIME }?.targetId,
-                                        onHomeResumeConsumed = { if (homeRequest?.module == KayoHomeModule.ANIME) homeRequest = null },
                                         onDestinationChange = {
                                             if (it != AnimeWorkspaceDestination.SOURCES) animeDestinationName = it.name
                                             it.desktopPage()?.let { page ->
@@ -3136,7 +2860,7 @@ private fun MangaFlowContent(
                                         contentTopPadding = chromePadding,
                                         sourceBackdrop = searchBackdrop, sourceRegistry = model.bodySources,
                                         sourcePlugins = model.sourcePlugins, sourceRepository = model.repository,
-                                        onOpenBodySources = if (kayoHomeAvailable) ({
+                                        onOpenBodySources = if (isAndroidOrWindows) ({
                                             if (restrictedMode) profileSourcesOpen = true else sourceSettingsOpen = true
                                         }) else null,
                                         animeController = model.services.anime,
