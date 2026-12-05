@@ -33,6 +33,8 @@ data class AnimePlayerRequest(
     /** An opt-in native backend reports an unbroken opening wait, not a transport or decoder error. */
     val onStartupWaitExpired: (suspend (Long, Boolean) -> Unit)? = null,
     val catalogueDurationMs: Long? = null,
+    /** Prior playback can expose a station placeholder without defining the end of a different cut. */
+    val shortMediaReferenceDurationMs: Long? = catalogueDurationMs,
 )
 
 /** EOF can also come from a truncated stream or a server closing the connection early. */

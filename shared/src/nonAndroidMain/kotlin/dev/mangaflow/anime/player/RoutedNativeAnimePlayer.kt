@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.hazeSource
 import dev.mangaflow.anime.AnimePlaybackAsset
+import dev.mangaflow.anime.isAnimeUnexpectedShortMedia
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CoroutineScope
@@ -360,6 +361,25 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
             if (metadata?.subtitleTracks != null) add(AnimePlayerCapability.SUBTITLE_TRACKS)
         }) }
 
+        val directMp4 = request.localMedia == null &&
+            (request.asset.mimeType?.substringBefore(';')?.trim()?.equals("video/mp4", ignoreCase = true) == true ||
+                request.asset.url.substringBefore('?').substringBefore('#').endsWith(".mp4", ignoreCase = true))
+        var rejectedShortFile = false
+        fun rejectShortFile(durationMs: Long?): Boolean {
+            if (rejectedShortFile) return true
+            if (!directMp4 || durationMs == null ||
+                !isAnimeUnexpectedShortMedia(durationMs, request.shortMediaReferenceDurationMs)) return false
+            rejectedShortFile = true
+            startup?.let(::retireDecoderStartup)
+            fail(generation, IllegalStateException("当前线路只有 ${durationMs / 1_000L} 秒，与本集时长不符。"),
+                prematureEnd = true)
+            if (isCurrent(generation) && engine.value === native) {
+                native.pause()
+                onPlaybackStateNative()
+            }
+            return true
+        }
+
         child.launch(Dispatchers.Main.immediate) {
             native.state.collect { fact ->
                 if (!isCurrent(generation) || engine.value !== native || state.value.phase == AnimePlayerPhase.ERROR) return@collect
@@ -384,7 +404,10 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                     return@collect
                 }
                 val observedPosition = when (fact.mediaStatus) {
-                    MediaStatus.Ready -> playbackPosition()
+                    MediaStatus.Ready -> {
+                        if (rejectShortFile(native.mediaProperties.value?.durationMillis)) return@collect
+                        playbackPosition()
+                    }
                     MediaStatus.Ended -> {
                         val previous = state.value
                         val position = playbackPosition()
@@ -441,6 +464,9 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         if (transport != null) watchOnlineRebuffer(child, native, request, generation)
         child.launch(Dispatchers.Main.immediate) {
             native.mediaProperties.collect { properties ->
+                if (!isCurrent(generation) || engine.value !== native) return@collect
+                if (properties != null && state.value.phase == AnimePlayerPhase.READY &&
+                    rejectShortFile(properties.durationMillis)) return@collect
                 if (properties != null && state.value.phase != AnimePlayerPhase.ENDED &&
                     state.value.phase != AnimePlayerPhase.ERROR) {
                     longestDurationMs = maxOf(longestDurationMs, properties.durationMillis ?: -1L)
@@ -524,6 +550,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         if (!externalSubtitles && request.asset.subtitles.isNotEmpty()) publish(generation) {
             it.copy(notice = "iOS 使用系统播放器；当前支持 HLS 内嵌字幕，外挂 ASS / SRT 需要切换为内嵌字幕线路")
         }
+        if (!isCurrent(generation) || engine.value !== native || state.value.phase == AnimePlayerPhase.ERROR) return
         if (warm == null) loadMedia(native, transport, request, generation)
         else {
             onMediaOpeningNative()

@@ -174,6 +174,9 @@ internal fun AnimeSourcesPanel(
         lookupAttached = lookupVisit?.let(controller::attachLineLookup) == true
         onDispose { lookupVisit?.let(controller::releaseLineLookup) }
     }
+    LaunchedEffect(lookupVisit, lookupAttached) {
+        if (lookupAttached && lookupVisit != null) controller.continueLineLookup(lookupVisit)
+    }
     fun closeChooser() {
         lookupVisit?.let(controller::releaseLineLookup)
         onDismiss()
@@ -205,6 +208,7 @@ internal fun AnimeSourcesPanel(
             }
         }
     }
+    val eligibleEpisodeSources = lookupVisit?.let(controller::eligibleLineSources).orEmpty()
     val unfinishedSources = if (presenting && focusId != null && focusEpisode?.subjectId == subjectId) {
         val disabled = state.sourceExtensions.filterNot { it.installed && it.enabled }.mapTo(mutableSetOf()) { it.id }
         state.sourceAggregation.filter { (id, progress) ->
@@ -854,10 +858,20 @@ internal fun AnimeSourcesPanel(
                         }
                         if (overview && focusEpisode != null) {
                             val canContinue = lookupAttached && lookupVisit?.let(controller::canContinueLineLookup) == true
-                            if (unfinishedSources.isNotEmpty() || canContinue) item(key = "episode-source-coverage") {
+                            if (eligibleEpisodeSources.isNotEmpty() || unfinishedSources.isNotEmpty() || canContinue)
+                                item(key = "episode-source-coverage") {
+                                val cataloguesChecked = eligibleEpisodeSources.count { id ->
+                                    if (id in matchedSources) true else state.sourceAggregation[id]?.let {
+                                        (it.episodeId == null || it.episodeId == focusId) &&
+                                            !it.phase.checking && it.phase != AnimeAssociationPhase.PAUSED &&
+                                            it.phase != AnimeAssociationPhase.UNAVAILABLE
+                                    } == true
+                                }
                                 Column(Modifier.padding(horizontal = 8.dp)) {
-                                    if (unfinishedSources.isNotEmpty())
-                                        AnimeSourceDisclosure(unfinishedExpanded, "还有 ${unfinishedSources.size} 个来源没查完") {
+                                    if (eligibleEpisodeSources.isNotEmpty() || unfinishedSources.isNotEmpty())
+                                        AnimeSourceDisclosure(unfinishedExpanded, if (eligibleEpisodeSources.isEmpty())
+                                            "还有 ${unfinishedSources.size} 个来源没查完"
+                                        else "本集来源已核对 $cataloguesChecked/${eligibleEpisodeSources.size}") {
                                             unfinishedExpanded = !unfinishedExpanded
                                         }
                                     if (unfinishedExpanded) {
@@ -903,7 +917,9 @@ internal fun AnimeSourcesPanel(
                         }
                         val visibleCandidates = when {
                             candidatesExpanded -> pending
-                            overview && unfinishedExpanded -> pending.filter { it.sourceId in unfinishedSources }
+                            overview && unfinishedExpanded -> pending.filter {
+                                it.sourceId in unfinishedSources || it.sourceId in eligibleEpisodeSources
+                            }
                             else -> emptyList()
                         }
                         if (wide && tools == AnimeSourceTools.CANDIDATES && visibleCandidates.isEmpty()) {
@@ -962,7 +978,9 @@ internal fun AnimeSourcesPanel(
                         }
                         val visibleIssues = when {
                             showDiagnostics -> associationIssues
-                            overview && unfinishedExpanded -> associationIssues.filterKeys { it in unfinishedSources }
+                            overview && unfinishedExpanded -> associationIssues.filterKeys {
+                                it in unfinishedSources || it in eligibleEpisodeSources
+                            }
                             else -> emptyMap()
                         }
                         if (visibleIssues.isNotEmpty()) {

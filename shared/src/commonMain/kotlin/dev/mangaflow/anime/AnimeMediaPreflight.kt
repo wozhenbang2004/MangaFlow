@@ -38,7 +38,11 @@ private data class ProbeSample(val url: HttpUrl, val response: NetworkResponse, 
     fun rate() = bytes.size.takeIf { it >= 48 * 1024 && bodyMs >= 100L }?.toLong()?.times(1_000L)?.div(bodyMs)
 }
 
-internal suspend fun inspectAnimeMediaBeforePlayback(asset: AnimePlaybackAsset, openingHint: Boolean = false): AnimeMediaPreflight {
+internal suspend fun inspectAnimeMediaBeforePlayback(
+    asset: AnimePlaybackAsset,
+    openingHint: Boolean = false,
+    expectedDurationMs: Long? = null,
+): AnimeMediaPreflight {
     if (!animePlaybackFormatSupported(asset))
         return AnimeMediaPreflight(wallTimeMillis(), verified = false, failure = "当前平台暂不支持这条 DASH 线路")
     val origin = publicProbeUrl(asset.url)
@@ -99,14 +103,15 @@ internal suspend fun inspectAnimeMediaBeforePlayback(asset: AnimePlaybackAsset, 
         return sample(url, range, maximumBytes)
     }
 
-    suspend fun sampleMp4TrackHeight(root: ProbeSample): Int? {
+    suspend fun sampleMp4Metadata(root: ProbeSample): ByteArray? {
         if (root.bytes.size < 8 || fourCc(root.bytes, 4) != "ftyp") return null
         val total = (if (root.response.code == 200) root.response.header("Content-Length")
             else root.response.header("Content-Range")?.substringAfterLast('/'))?.toLongOrNull() ?: Long.MAX_VALUE
         val start = mp4MetadataOffset(root.bytes, total) ?: return null
-        val length = minOf(total - start, PROBE_TRACK_BYTES.toLong())
-        return sample(root.url, start..(start + length - 1L), PROBE_TRACK_BYTES)
-            ?.takeIf { it.response.code == 206 }?.let { mp4VideoHeight(it.bytes) }
+        val maximum = if (openingHint) PROBE_BYTES else PROBE_TRACK_BYTES
+        val length = minOf(total - start, maximum.toLong())
+        return sample(root.url, start..(start + length - 1L), maximum)
+            ?.takeIf { it.response.code == 206 }?.bytes
     }
 
     try {
@@ -116,8 +121,16 @@ internal suspend fun inspectAnimeMediaBeforePlayback(asset: AnimePlaybackAsset, 
             401, 403, 404, 410, 429 -> false
             else -> null
         }, probeHttpMessage(code))
-        if (isVideoPrefix(root.bytes, asset.sourceId)) return result(code, true, rate = root.rate(),
-            height = videoSampleHeight(root.bytes, asset.sourceId) ?: if (openingHint) null else sampleMp4TrackHeight(root))
+        if (isVideoPrefix(root.bytes, asset.sourceId)) {
+            val duration = mp4DurationMs(root.bytes)
+            val height = videoSampleHeight(root.bytes, asset.sourceId)
+            val needsDuration = expectedDurationMs != null && duration == null
+            val metadata = if (needsDuration || !openingHint && height == null) sampleMp4Metadata(root) else null
+            val observedDuration = duration ?: metadata?.let(::mp4DurationMs)
+            if (observedDuration != null && isAnimeUnexpectedShortMedia(observedDuration, expectedDurationMs))
+                return result(code, false, "媒体仅 ${observedDuration / 1_000L} 秒 · 与本集时长不符")
+            return result(code, true, rate = root.rate(), height = height ?: metadata?.let(::mp4VideoHeight))
+        }
         val text = root.text
         val hls = text.startsWith("#EXTM3U") && text.contains("#EXT-X-")
         val dash = text.startsWith("<MPD") || (text.startsWith("<?xml") && text.contains("<MPD"))
@@ -287,6 +300,30 @@ private fun mp4MetadataOffset(bytes: ByteArray, total: Long): Long? {
     }
     return next.takeIf { it > 0L && it < total }
 }
+
+/** A bounded MP4 movie header supplies the file duration without reading its media payload. */
+private fun mp4DurationMs(bytes: ByteArray): Long? {
+    val movie = mp4Boxes(bytes).firstOrNull { it.type == "moov" } ?: return null
+    val header = mp4Boxes(bytes, movie.payload, minOf(movie.end, bytes.size.toLong()).toInt())
+        .firstOrNull { it.type == "mvhd" && it.end <= movie.end && it.end <= bytes.size } ?: return null
+    if (header.end <= header.payload) return null
+    val version = bytes[header.payload].toInt()
+    val offset = header.payload + if (version == 1) 20 else 12
+    val needed = if (version == 1) 12 else 8
+    if (version !in 0..1 || offset.toLong() + needed > header.end) return null
+    val scale = bytes.int32(offset).toUInt().toLong().takeIf { it > 0L } ?: return null
+    val ticks = if (version == 0) bytes.int32(offset + 4).toUInt().toLong() else {
+        val high = bytes.int32(offset + 4).toLong()
+        if (high < 0L) return null
+        (high shl 32) or bytes.int32(offset + 8).toUInt().toLong()
+    }
+    if (ticks <= 0L || version == 0 && ticks == UInt.MAX_VALUE.toLong()) return null
+    return (ticks.toDouble() * 1_000.0 / scale).toLong().takeIf { it in 1L..86_400_000L }
+}
+
+/** Only use this guard against a known, substantially longer episode. */
+internal fun isAnimeUnexpectedShortMedia(actualMs: Long, expectedMs: Long?): Boolean =
+    expectedMs != null && expectedMs >= 120_000L && actualMs in 1L..45_000L && actualMs < expectedMs / 5L
 
 /** Only a complete track header and the video handler supply dimensions. */
 private fun mp4VideoHeight(bytes: ByteArray): Int? {

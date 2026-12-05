@@ -3972,7 +3972,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             library.state.value.let { !it.readUnavailable && it.restoreEpoch == visit.restoreEpoch } &&
             mutableState.value.detail?.episodes?.any { it.id == visit.episodeId && it.subjectId == visit.subjectId } == true
 
-    internal fun remainingLineSources(visit: EpisodeLineLookupVisit): Set<String> {
+    internal fun eligibleLineSources(visit: EpisodeLineLookupVisit): Set<String> {
         if (!ownsLineLookupVisit(visit)) return emptySet()
         val snapshot = mutableState.value
         val detail = snapshot.detail ?: return emptySet()
@@ -3982,16 +3982,39 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (nativeOrigin != null && stored.bindings.none {
                 it.subjectId == visit.subjectId && it.catalog.sourceId == nativeOrigin
             }) return emptySet()
-        val confirmedSources = confirmedPlaybackLines(visit.episodeId, snapshot).mapTo(mutableSetOf()) { it.sourceId }
         val excluded = stored.entries[visit.subjectId]?.excludedSourceIds.orEmpty()
         val saved = onlineBindings(stored, visit.subjectId).mapTo(mutableSetOf()) { it.catalog.sourceId }
+        val retiredOrigin = nativeOrigin?.let(::isRetiredAnimeSource) == true
         return sources.providers.map { it.id }.filterTo(linkedSetOf()) { id ->
-            val phase = snapshot.sourceAggregation[id]?.phase
-            id !in confirmedSources && id !in excluded &&
-                (nativeOrigin?.let(::isRetiredAnimeSource) != true || id in saved) &&
+            id !in excluded && (!retiredOrigin || id in saved)
+        }
+    }
+
+    internal fun remainingLineSources(visit: EpisodeLineLookupVisit): Set<String> {
+        val eligible = eligibleLineSources(visit)
+        if (eligible.isEmpty()) return emptySet()
+        val snapshot = mutableState.value
+        val confirmedSources = confirmedPlaybackLines(visit.episodeId, snapshot).mapTo(mutableSetOf()) { it.sourceId }
+        return eligible.filterTo(linkedSetOf()) { id ->
+            val phase = snapshot.sourceAggregation[id]
+                ?.takeIf { it.episodeId == null || it.episodeId == visit.episodeId }?.phase
+            id !in confirmedSources &&
                 (phase == null || phase == AnimeAssociationPhase.PAUSED || phase == AnimeAssociationPhase.UNAVAILABLE)
         }
     }
+
+    private fun referenceEpisodeDuration(episode: AnimeEpisode): Long? {
+        episode.durationMs?.takeIf { it > 0L }?.let { return it }
+        val saved = library.state.value.progress[episode.id] ?: return null
+        // A real same-episode watch position supports the duration even if the
+        // upstream catalogue omitted it. Short placeholder checkpoints cannot.
+        return saved.durationMs.takeIf {
+            saved.subjectId == episode.subjectId && saved.positionMs >= 60_000L && saved.positionMs <= it
+        }
+    }
+
+    private fun referenceEpisodeDuration(episodeId: String): Long? =
+        mutableState.value.detail?.episodes?.firstOrNull { it.id == episodeId }?.let(::referenceEpisodeDuration)
 
     private fun runningLineLookupSources(lookup: EpisodeLineLookup): Set<String> =
         lookup.attempts.keys.filterTo(mutableSetOf()) { id ->
@@ -4339,7 +4362,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val quality = declaredPlaybackQuality(selected)
         if (!sameConditions()) return null
         onResolved(elapsed, quality, addressAt)
-        val media = try { inspectAnimeMediaBeforePlayback(selected) }
+        val media = try { inspectAnimeMediaBeforePlayback(selected, expectedDurationMs = referenceEpisodeDuration(episodeId)) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { AnimeMediaPreflight(wallTimeMillis(), failure = "本集未取得限量媒体样本") }
         return PlaybackProbe(addressAt, elapsed, quality, media, preferredHeight)
@@ -5766,7 +5789,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     try {
                         policy.withBrowseWarmupAdmission<Unit>(line.sourceId, ANIME_OPENING_PROBE_BYTES) {
                             if (!eligible()) return@withBrowseWarmupAdmission
-                            val media = inspectAnimeMediaBeforePlayback(selected, openingHint = true)
+                            val media = inspectAnimeMediaBeforePlayback(selected, openingHint = true,
+                                expectedDurationMs = referenceEpisodeDuration(key.episodeId))
                             if (!eligible() || media.verified == null || media.verified && media.failure != null)
                                 return@withBrowseWarmupAdmission
                             storePlaybackProbe(key, line, PlaybackProbe(address.observedAt, address.elapsedMs,
@@ -6015,6 +6039,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val owner = active
         engine.open(AnimePlayerRequest(labelledAsset, position, playWhenReady, choice.localMedia,
             catalogueDurationMs = choice.episode.durationMs,
+            shortMediaReferenceDurationMs = referenceEpisodeDuration(choice.episode),
             bypassMediaCache = choice.bypassMediaCache, hasStartupAlternative = owner?.takeIf { it.localMedia == null }?.let { playback ->
                 { hasRecoveryAlternative(playback) }
             }, onStartupWaitExpired = owner?.takeIf { it.automaticIntent && it.localMedia == null }?.let { playback ->
