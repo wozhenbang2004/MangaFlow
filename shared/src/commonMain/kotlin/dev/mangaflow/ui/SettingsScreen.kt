@@ -55,6 +55,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
@@ -100,6 +101,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
+import dev.mangaflow.ui.glass.DesktopGradientPanel
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -242,8 +244,6 @@ fun SettingsScreen(
     }
     val experienceMode by experienceModeFlow.collectAsStateWithLifecycle(initialValue = experienceStore.state.value.mode)
     val colors = MaterialTheme.colorScheme
-    val foreground = colors.onSurface
-    val secondary = colors.onSurfaceVariant
     val desktop = platformKind == PlatformKind.DESKTOP
     // The root resolves the profile before supplying a real preview work.
     val appearanceManga = appearancePreview.takeIf { desktop }
@@ -491,10 +491,13 @@ fun SettingsScreen(
         else -> null
     }
     val settingsContent: @Composable (Dp) -> Unit = { paneTopPadding ->
+    val colors = MaterialTheme.colorScheme
+    val foreground = colors.onSurface
+    val secondary = colors.onSurfaceVariant
     Box(Modifier.fillMaxSize()) {
     LazyColumn(state = visibleScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
-            if (LocalWallpaperActive.current) Color.Transparent else colors.background),
+            if (desktop || LocalWallpaperActive.current) Color.Transparent else colors.background),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = paneTopPadding,
             bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
     ) {
@@ -777,10 +780,15 @@ fun SettingsScreen(
             add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关") { openSetting("update-options") })
             add(DesktopSettingsLink(3, "项目主页", "GitHub 仓库 源代码") { openSetting("project") })
         }
-        DesktopSettingsLayout(settingsCategory, { index ->
-            foundSetting = null
-            settingsCategory = index
-        }, contentTopPadding, links, desktopFindRequest, settingsContent)
+        Box(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = contentTopPadding + 8.dp, bottom = 12.dp),
+            contentAlignment = Alignment.TopCenter) {
+            DesktopGradientPanel(Modifier.widthIn(max = 1_200.dp).fillMaxSize()) {
+                DesktopSettingsLayout(settingsCategory, { index ->
+                    foundSetting = null
+                    settingsCategory = index
+                }, 0.dp, links, desktopFindRequest, settingsContent)
+            }
+        }
     } else settingsContent(contentTopPadding)
 
     if (showBodySources && sourceRegistry != null) {

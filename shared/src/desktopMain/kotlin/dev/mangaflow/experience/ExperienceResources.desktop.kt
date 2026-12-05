@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import oshi.SystemInfo
-import oshi.util.gpu.NvmlUtilJNA
 import oshi.util.platform.windows.WmiQueryHandler
 import oshi.util.platform.windows.WmiUtil
 
@@ -28,50 +27,51 @@ private val desktopSystemInfo by lazy { runCatching { SystemInfo() }.getOrNull()
 
 internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow {
     val os = ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean
-    val cards = runCatching { desktopSystemInfo?.hardware?.graphicsCards.orEmpty() }.getOrDefault(emptyList())
-    val nvidia = cards.mapNotNull { card ->
-        if (!card.name.contains("NVIDIA", ignoreCase = true)) return@mapNotNull null
-        runCatching { NvmlUtilJNA.findDeviceByName(card.name)?.takeIf { it.isNotBlank() }?.let { card.name to it } }.getOrNull()
-    }
-    val sessions = cards.mapNotNull { card ->
-        runCatching { card.name to card.createStatsSession() }.getOrNull()
-    }
-    fun reading(name: String, load: Double?) =
-        load?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { PlaybackGpuReading(name, it) }
-    try {
-        while (true) {
-            val driverReadings = nvidia.mapNotNull { (name, device) ->
-                reading(name, runCatching { NvmlUtilJNA.getGpuUtilization(device) }.getOrNull())
+    val prefix = "pid_${ProcessHandle.current().pid()}_"
+    var previous = emptyMap<String, GpuEngineTicks>()
+    while (true) {
+        val current = windowsPlaybackGpuTicks(prefix)
+        val gpu = current.mapNotNull { (name, sample) ->
+            val before = previous[name] ?: return@mapNotNull null
+            val elapsed = sample.timestamp - before.timestamp
+            val busy = sample.running - before.running
+            if (elapsed <= 0L || busy !in 0L..elapsed) return@mapNotNull null
+            val engine = when (val kind = name.substringAfter("_engtype_", "")) {
+                "VideoDecode" -> "视频解码"
+                "VideoEncode" -> "视频编码"
+                "Copy" -> "复制"
+                "" -> "GPU 引擎"
+                else -> kind
             }
-            val otherReadings = sessions.mapNotNull { (name, stats) ->
-                if (driverReadings.any { it.name == name }) null
-                else reading(name, runCatching { stats.gpuUtilization }.getOrNull())
-            }
-            val cpu = os?.cpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
-            val gpu = (driverReadings + otherReadings).maxByOrNull { it.percent } ?: windowsPlaybackGpuReading()
-            emit(PlaybackDeviceReading(cpu, gpu))
-            delay(1_500L)
-        }
-    } finally {
-        sessions.forEach { (_, session) -> runCatching { session.close() } }
+            PlaybackGpuReading(engine, busy.toDouble() / elapsed * 100.0)
+        }.maxByOrNull { it.percent }
+        previous = current
+        val cpu = os?.processCpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
+        emit(PlaybackDeviceReading(cpu, gpu))
+        delay(1_500L)
     }
 }.flowOn(Dispatchers.IO)
 
-private enum class WindowsGpuCounter { NAME, UTILIZATIONPERCENTAGE }
+private enum class WindowsGpuCounter { NAME, RUNNINGTIME, TIMESTAMP_SYS100NS }
+private data class GpuEngineTicks(val running: Long, val timestamp: Long)
 
-/** WDDM exposes one row per process and engine; sum each physical engine before taking the maximum. */
-private fun windowsPlaybackGpuReading(): PlaybackGpuReading? = runCatching {
-    val query = WmiQuery("Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine", WindowsGpuCounter::class.java)
-    val counters = WmiQueryHandler.createInstance().queryWMI(query)
-    val engines = mutableMapOf<String, Long>()
-    for (index in 0 until counters.resultCount) {
-        val name = WmiUtil.getString(counters, WindowsGpuCounter.NAME, index)
-        val engine = name.substringAfter("_luid_", "").takeIf { it.contains("_eng_") } ?: continue
-        val percent = WmiUtil.getUint64(counters, WindowsGpuCounter.UTILIZATIONPERCENTAGE, index)
-        if (percent in 0L..100L) engines[engine] = (engines[engine] ?: 0L) + percent
+/** WDDM running time and timestamp are both in 100 ns units. Keep only this process's engines. */
+private fun windowsPlaybackGpuTicks(prefix: String): Map<String, GpuEngineTicks> = runCatching {
+    val query = WmiQuery(
+        "Win32_PerfRawData_GPUPerformanceCounters_GPUEngine WHERE Name LIKE '${prefix}%'",
+        WindowsGpuCounter::class.java,
+    )
+    val counters = WmiQueryHandler.createInstance().apply { wmiTimeout = 1_000 }.queryWMI(query)
+    buildMap {
+        for (index in 0 until counters.resultCount) {
+            val name = WmiUtil.getString(counters, WindowsGpuCounter.NAME, index)
+            if (!name.startsWith(prefix)) continue
+            val running = WmiUtil.getUint64(counters, WindowsGpuCounter.RUNNINGTIME, index)
+            val timestamp = WmiUtil.getUint64(counters, WindowsGpuCounter.TIMESTAMP_SYS100NS, index)
+            if (running >= 0L && timestamp > 0L) put(name, GpuEngineTicks(running, timestamp))
+        }
     }
-    engines.values.maxOrNull()?.let { PlaybackGpuReading("Windows GPU 引擎", it.coerceAtMost(100L).toDouble()) }
-}.getOrNull()
+}.getOrElse { emptyMap() }
 
 private val desktopDeviceInfo by lazy {
     val hardware = runCatching { desktopSystemInfo?.hardware }.getOrNull()

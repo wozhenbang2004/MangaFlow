@@ -194,7 +194,7 @@ private fun PlaybackUsageMeter(active: Boolean, modifier: Modifier = Modifier) {
     val cpu = reading.cpuPercent?.let { "${it.roundToInt()}%" } ?: "—"
     val gpu = reading.gpu?.percent?.let { "${it.roundToInt()}%" } ?: "—"
     Column(modifier.widthIn(min = 58.dp).semantics {
-        contentDescription = "系统 CPU $cpu，${reading.gpu?.name ?: "GPU"} $gpu"
+        contentDescription = "Kayo 进程 CPU $cpu，GPU ${reading.gpu?.name.orEmpty()} $gpu"
     }, verticalArrangement = Arrangement.spacedBy(1.dp)) {
         AnimeGlassLabel("CPU $cpu", style = meterStyle, maxLines = 1)
         AnimeGlassLabel("GPU $gpu", style = meterStyle, maxLines = 1)

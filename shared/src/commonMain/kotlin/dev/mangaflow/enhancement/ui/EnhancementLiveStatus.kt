@@ -399,7 +399,7 @@ private fun AnimeEnhancementStatus(
                 AnimeMetricRow("进程堆 / 上限", (resources.processHeapBytes?.let(::enhancementBytes) ?: "—") +
                     " / " + (resources.processHeapLimitBytes?.let(::enhancementBytes) ?: "—"))
                 AnimeMetricRow("热压力", resources.thermalPressure?.takeIf { it in 0..3 }?.let(::thermalLabel) ?: "—")
-                if (platformKind == PlatformKind.DESKTOP) AnimeMetricRow("GPU 负载", playbackGpuLabel())
+                if (platformKind == PlatformKind.DESKTOP) AnimeMetricRow("Kayo GPU", playbackGpuLabel())
                 else AnimeMetricRow("GPU 负载 / 显存", "未采集")
                 resources.sampledAtMillis?.let { time ->
                     EnhancementQuiet("设备采样于 ${formatDecimal((monotonicTimeMillis() - time).coerceAtLeast(0) / 1000.0, 1)} 秒前。")

@@ -42,6 +42,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.softSurfaceShadow
+import dev.mangaflow.ui.glass.DesktopGradientPanel
 
 /** Only the Windows Direct3D player window supplies a sampleable live video layer. */
 internal val LocalWindowsVideoDock = compositionLocalOf { false }
@@ -142,7 +143,8 @@ internal fun AnimePlaybackPanel(
     EnhancementPanelHost(visible, artwork, onDismiss, onClosed, maximumWidth = maximumWidth,
         playbackOverlay = true, onWindowBack = onWindowBack,
         surface = { modifier, body ->
-            AnimePlaybackSurface(artwork.takeIf { overVideo }, modifier, overVideo = overVideo,
+            if (platformKind == PlatformKind.DESKTOP) DesktopGradientPanel(modifier, cornerRadius = 23.dp, content = body)
+            else AnimePlaybackSurface(artwork.takeIf { overVideo }, modifier, overVideo = overVideo,
                 panel = true, cornerRadius = 24.dp, content = body)
         }, content = content)
 }

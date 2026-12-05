@@ -6,6 +6,8 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.desktop.relay.registerWindowsRelayCompanion
 import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
+import dev.mangaflow.ui.glass.LocalDesktopPanelWallpaper
+import dev.mangaflow.ui.glass.readWindowsPanelWallpaper
 import dev.mangaflow.galgame.workspaceControllerKeys
 import dev.mangaflow.platform.storage.flushLocalPreferences
 import dev.mangaflow.platform.storage.getSharedPreferences
@@ -185,6 +187,7 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
+                    LocalDesktopPanelWallpaper provides ::readWindowsPanelWallpaper,
                     workspaceControllerKeys(window),
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
                         reportPlaybackVisibility, reportPlaybackTitle),

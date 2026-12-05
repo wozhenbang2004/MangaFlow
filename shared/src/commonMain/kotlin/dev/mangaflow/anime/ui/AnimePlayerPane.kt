@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -94,6 +95,7 @@ import dev.mangaflow.reader.ReaderWindow
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.glass.DesktopGradientPanel
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.delay
@@ -1178,19 +1180,25 @@ internal fun AnimePlayerPane(
                     exit = if (motion) fadeOut(tween(MangaMotion.Quick)) +
                         slideOutHorizontally(tween(MangaMotion.Quick, easing = MangaMotion.ExitEasing)) { end * it / 11 }
                         else ExitTransition.None) {
-                    AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab,
-                        { watchingTab = it }, episodeListState, onEpisode, { onSources(it) },
-                        active && inlineWatching && !obscured && !settingsPresent, true,
-                        Modifier.fillMaxSize().windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top)).background(colors.surface))
+                    DesktopGradientPanel(Modifier.fillMaxSize().windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
+                        .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp), cornerRadius = 19.dp) {
+                        AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab,
+                            { watchingTab = it }, episodeListState, onEpisode, { onSources(it) },
+                            active && inlineWatching && !obscured && !settingsPresent, true, Modifier.fillMaxSize())
+                    }
                 }
             } else if (inlineWatching && !watchPanelPresent) {
                 val episodePanel = if (sideBySide) Modifier.align(Alignment.TopEnd).offset(y = videoTop)
                     .width(railWidth).height(room).windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
                 else Modifier.offset(y = controlsTop).fillMaxWidth()
                     .height((maxHeight - controlsTop - bottomInset).coerceAtLeast(0.dp))
-                AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it }, episodeListState,
-                    onEpisode, { onSources(it) }, active && !obscured && !settingsPresent, desktop && sideBySide,
-                    episodePanel.background(colors.surface))
+                if (desktop) DesktopGradientPanel(episodePanel.padding(horizontal = 9.dp, vertical = 5.dp), cornerRadius = 19.dp) {
+                    AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
+                        episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
+                        sideBySide, Modifier.fillMaxSize())
+                } else AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
+                    episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
+                    false, episodePanel.background(colors.surface))
             }
             if (locked && !playback.inPictureInPicture) AnimePlaybackSurface(artwork, Modifier.align(Alignment.CenterStart)
                 .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Horizontal)).padding(start = 10.dp)) {
@@ -1305,7 +1313,7 @@ private fun AnimeWatchingPane(
     }
     val colors = MaterialTheme.colorScheme
     Column(modifier.motionInputGate(active)) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = if (rail) 6.dp else 3.dp)) {
             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val showSourceName = onClose == null && maxWidth >= 320.dp * fontScale
             val tabs = if (maxWidth < 278.dp * fontScale) listOf("选集", "评论") else listOf("选集", "本集评论")
@@ -1340,6 +1348,7 @@ private fun AnimeWatchingPane(
                 }
             }
         }
+        if (rail) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant.copy(alpha = .38f))
         MotionTabContent(tab, Modifier.weight(1f).fillMaxWidth(), soft = true) { item ->
             episodeListState.SaveableStateProvider(item) {
                 val paneActive = active && item == tab
