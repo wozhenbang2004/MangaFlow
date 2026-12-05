@@ -21,13 +21,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 
-/** The pointer always gets a full lane. Only the painted grip narrows at rest. */
+/** A full hit lane remains available while its grip fades in for hover, drag or scroll. */
 @Composable
 private fun DesktopScrollRail(adapter: ScrollbarAdapter, scrolling: Boolean, modifier: Modifier,
     navigationRail: Boolean = false) {
@@ -48,7 +50,10 @@ private fun DesktopScrollRail(adapter: ScrollbarAdapter, scrolling: Boolean, mod
         unhoverColor = ink.copy(alpha = if (strongContrast) .82f else .27f),
         hoverColor = ink.copy(alpha = if (strongContrast) 1f else .58f),
     ) }
-    VerticalScrollbar(adapter = adapter, interactionSource = input, style = style, modifier = modifier.drawWithContent {
+    VerticalScrollbar(adapter = adapter, interactionSource = input, style = style, modifier = modifier.graphicsLayer {
+        alpha = if (strongContrast) 1f else (opened.value / .42f).coerceIn(0f, 1f)
+        compositingStrategy = CompositingStrategy.ModulateAlpha
+    }.drawWithContent {
         if (size.width <= 0f) return@drawWithContent
         val amount = opened.value
         if (amount > 0f) drawRoundRect(ink.copy(alpha = amount * if (strongContrast) .12f else .046f),

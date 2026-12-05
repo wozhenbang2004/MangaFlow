@@ -646,7 +646,8 @@ internal fun DesktopSearchField(
             !focused && query.isBlank() -> "Ctrl+K"
             else -> null
         }
-        val fieldPaper by animateColorAsState(if (glass) colors.onSurface.copy(alpha = if (focused) .15f else .075f)
+        val fieldPaper by animateColorAsState(if (glass)
+            lerp(colors.surface, colors.primary, if (focused) .095f else .035f).copy(alpha = .87f)
             else if (focused) lerp(colors.surface, colors.primary, .085f) else colors.surfaceContainerLow,
             if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
             label = "desktop-search-paper")

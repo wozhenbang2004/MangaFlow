@@ -194,11 +194,9 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 ?.takeIf { it.isNotEmpty() } ?: metadataRepository.detail(metadata).let {
                     it.episodes ?: error(it.episodeError ?: "暂时无法读取 Bangumi 剧集目录。")
                 }
-            if (episode.subjectId.startsWith("douban:")) {
-                // The local work owns progress; only its separately confirmed remote episode owns comments.
+            val bound = if (episode.metadataEpisodeId != null || episode.subjectId.startsWith("douban:")) {
                 if (episode.metadataSubjectId != metadata.id || episode.metadataEpisodeId == null) return null
-                records.singleOrNull { it.id == episode.metadataEpisodeId && it.subjectId == metadata.id &&
-                    it.kind == episode.kind } ?: return null
+                episode
             } else {
             // A provider may number this season from 1 while Bangumi retains the series total.
             // Only a supplied season number is an alternate axis; never infer an offset or use position.
@@ -216,8 +214,12 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
             val sameNumbering = localNumbers.size > 1 && localNumbers.distinct().size == localNumbers.size &&
                 (localNumbers == canonicalNumbers || localNumbers == seasonNumbers)
             if (!sameTitle && !(episode.kind == AnimeEpisodeKind.MAIN && sameNumbering)) return null
-            candidate
+            // Bind the validated remote episode for this comment request without changing
+            // the local catalogue, playback keys, history or persisted progress.
+            episode.copy(metadataSubjectId = metadata.id, metadataEpisodeId = candidate.id)
             }
+            records.singleOrNull { it.id == bound.metadataEpisodeId && it.subjectId == metadata.id &&
+                it.kind == bound.kind } ?: return null
         }
         val id = canonical.id.removePrefix("bangumi:").toIntOrNull()?.takeIf {
             it > 0 && canonical.id == "bangumi:$it" && canonical.subjectId == metadata.id

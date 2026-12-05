@@ -1064,13 +1064,28 @@ internal fun AnimePlayerPane(
                         }
                     }
                     Spacer(Modifier.width(8.dp))
-                    val hasHeaderActions = !desktop || fullscreen && canControl && !touchExploration ||
+                    val showMiniAction = !fullscreen && showingCurrentPlayback &&
+                        (playback.phase == AnimePlayerPhase.READY || playback.phase == AnimePlayerPhase.OPENING)
+                    val hasHeaderActions = showMiniAction || !desktop || fullscreen && canControl && !touchExploration ||
                         !fillVideo && widePlayer && detail != null
                     if (hasHeaderActions) {
                         AnimePlaybackSurface(headerBackdrop,
                             Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
                             overVideo = headerOverVideo) {
                             Row(Modifier.padding(horizontal = 2.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (showMiniAction) {
+                                    val label = "小窗继续播放"
+                                    if (desktop && widePlayer) MotionTextButton(
+                                        onClick = onBack, modifier = Modifier.heightIn(min = 44.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                    ) {
+                                        AnimeGlassIcon(Icons.Outlined.PictureInPictureAlt, label, Modifier.size(17.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        AnimeGlassLabel("小窗", style = MaterialTheme.typography.labelMedium)
+                                    } else MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp), tooltip = label) {
+                                        AnimeGlassIcon(Icons.Outlined.PictureInPictureAlt, label, Modifier.size(19.dp))
+                                    }
+                                }
                                 if (fullscreen && canControl && !touchExploration) MotionIconButton(onClick = { locked = true },
                                     modifier = Modifier.size(44.dp), tooltip = "锁定触控") {
                                     AnimeGlassIcon(Icons.Outlined.LockOpen, "锁定触控", Modifier.size(20.dp))
@@ -1342,7 +1357,7 @@ private fun AnimeWatchingPane(
                         modifier = Modifier.widthIn(max = 208.dp).fillMaxWidth(),
                             controlHeight = 46.dp, treatment = MotionTabTreatment.Soft,
                         fontSize = 15.sp, selectedFontWeight = FontWeight.SemiBold,
-                        unselectedFontWeight = FontWeight.Normal, indicator = colors.primary,
+                        unselectedFontWeight = FontWeight.Normal, indicator = colors.primary.copy(alpha = .18f),
                         tooltips = listOf("选集", "本集评论"))
                 }
                 if (episode != null && tab == 0) {

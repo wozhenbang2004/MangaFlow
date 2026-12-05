@@ -1933,8 +1933,9 @@ private fun MangaFlowContent(
     val drawerAcceptsSwipes = frame is Frame.Root && !desktopNavigationVisible &&
         section != Section.ANIME && section != Section.GALGAME
     EdgeAnchoredNavigationDrawer(onLeft = cutoutMenuOnLeft,
-        modifier = Modifier.fillMaxSize().then(if (desktopRoot) Modifier
-            else Modifier.background(MaterialTheme.colorScheme.surfaceVariant))
+        modifier = Modifier.fillMaxSize().then(
+            // A windowed player hides the navigation rail, but still uses the live window backing.
+            if (desktopRoot || desktopGlass) Modifier else Modifier.background(MaterialTheme.colorScheme.surfaceVariant))
             .drawerTapInput(drawerTargets, canSelectDrawer,
                 { drawer.isAnimationRunning && !(if (landscapeLauncher) landscapeToolScroll else drawerScroll).isScrollInProgress }, selectDrawer,
                 // Material couples its scrim dismissal to horizontal gestures and only

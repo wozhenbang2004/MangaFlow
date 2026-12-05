@@ -18,6 +18,7 @@ import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.anime.enrichAnimeCatalogueSubject
 import dev.mangaflow.anime.projectAnimeMetadataEpisodes
+import dev.mangaflow.anime.verifiedNativeBangumiReference
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
@@ -338,6 +339,11 @@ class AnimeMetadataRepository(context: PlatformContext) {
         } }
         checkRoute()
         val native = !primary.externalIds["native-source"].isNullOrBlank()
+        verifiedNativeBangumiReference(primary)?.let { id ->
+            val full = subjectByBangumiId(id, route)
+            checkRoute()
+            return full?.takeIf { animeNativeMetadataSubjectsMatch(primary, it) }
+        }
         if (!native && (primary.year == null || primary.format == null)) return null
         val names = (listOf(primary.originalTitle) + animeCatalogueNames(primary))
             .map(String::trim).filter { it.isNotBlank() && it.length <= 500 }.distinct().take(3)

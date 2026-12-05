@@ -1,5 +1,6 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -14,7 +15,6 @@ import androidx.compose.material.icons.outlined.DeveloperBoard
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -26,14 +26,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.awt.SwingDialog
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.experience.PlaybackDeviceReading
 import dev.mangaflow.experience.playbackDeviceReadings
@@ -44,14 +47,16 @@ import java.awt.Window
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
 import java.beans.PropertyChangeListener
+import java.lang.management.ManagementFactory
+import com.sun.management.OperatingSystemMXBean
 import kotlin.math.roundToInt
 
 /** An owned, modeless desktop window positioned in the gap below the workspace. */
 @Composable
 fun DesktopResourceSatellite(owner: Window) {
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    val width = (264 * fontScale).roundToInt()
-    val height = (28 * fontScale).roundToInt()
+    val width = (118 * fontScale).roundToInt()
+    val height = (34 * fontScale).roundToInt()
     var bounds by remember(owner, width, height) { mutableStateOf<Rectangle?>(null) }
     DisposableEffect(owner, width, height) {
         fun position() {
@@ -109,6 +114,11 @@ internal fun DesktopAppResourcePill(modifier: Modifier = Modifier) {
     val cpu = usage.cpuPercent?.let { "${it.roundToInt()}%" } ?: "—"
     val gpu = usage.gpu?.percent?.let { "${it.roundToInt()}%" } ?: "—"
     val ram = usage.processWorkingSetBytes?.let { "${it / (1024 * 1024)} MB" } ?: "—"
+    val physicalMemory = remember {
+        runCatching { (ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean)?.totalMemorySize }
+            .getOrNull()?.takeIf { it > 0L }
+    }
+    val ramShare = usage.processWorkingSetBytes?.let { bytes -> physicalMemory?.let { bytes.toDouble() / it } }
     val shape = RoundedCornerShape(50)
     val edge = remember {
         Brush.verticalGradient(listOf(Color.White.copy(alpha = .23f), Color.White.copy(alpha = .06f)))
@@ -116,22 +126,32 @@ internal fun DesktopAppResourcePill(modifier: Modifier = Modifier) {
     val glass = remember { Brush.verticalGradient(listOf(Color(0xE5282C35), Color(0xEB101117))) }
     Row(
         modifier.background(glass, shape).border(Dp.Hairline, edge, shape)
-            .padding(horizontal = 11.dp, vertical = 5.dp)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
             .clearAndSetSemantics { contentDescription = "Kayo 占用，CPU $cpu，GPU $gpu，内存 $ram" },
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ResourcePillValue(Icons.Outlined.DeveloperBoard, "CPU", cpu)
-        ResourcePillValue(Icons.Outlined.Videocam, "GPU", gpu)
-        ResourcePillValue(Icons.Outlined.Memory, "内存", ram)
+        ResourcePillGauge(Icons.Outlined.DeveloperBoard, usage.cpuPercent?.div(100), Color(0xFF8DB8EF))
+        ResourcePillGauge(Icons.Outlined.Videocam, usage.gpu?.percent?.div(100), Color(0xFFA6DC82))
+        ResourcePillGauge(Icons.Outlined.Memory, ramShare, Color(0xFFC6AEF8), available = usage.processWorkingSetBytes != null)
     }
 }
 
 @Composable
-private fun ResourcePillValue(icon: ImageVector, label: String, value: String) {
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(12.dp), tint = Color(0xFFB7C4D8))
-        Text(label, color = Color(0xFFB7C4D8), style = mangaMetricValueStyle(9.sp, 14.sp), maxLines = 1)
-        Text(value, color = Color(0xFFF0F3F8), style = mangaMetricValueStyle(10.sp, 14.sp), maxLines = 1)
+private fun ResourcePillGauge(icon: ImageVector, fraction: Double?, accent: Color, available: Boolean = fraction != null) {
+    Box(Modifier.size(23.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.matchParentSize()) {
+            val stroke = Stroke(1.35.dp.toPx(), cap = StrokeCap.Round)
+            val inset = 1.65.dp.toPx()
+            val diameter = (size.minDimension - inset * 2).coerceAtLeast(0f)
+            drawCircle(accent.copy(alpha = if (available) .22f else .085f), diameter / 2, style = stroke)
+            val sweep = fraction?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.times(360)?.toFloat()
+            if (sweep != null && sweep > 0f) {
+                drawArc(accent, -90f, sweep, useCenter = false,
+                    topLeft = Offset(inset, inset), size = Size(diameter, diameter), style = stroke)
+            }
+        }
+        Icon(icon, contentDescription = null, modifier = Modifier.size(12.dp),
+            tint = if (available) accent else accent.copy(alpha = .36f))
     }
 }

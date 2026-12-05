@@ -1443,8 +1443,6 @@ private fun DiscoveryPane(
             }
         }
     }
-    if (desktop) DesktopVerticalScrollbar(grid,
-        Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 2.dp))
     }
     }
 }

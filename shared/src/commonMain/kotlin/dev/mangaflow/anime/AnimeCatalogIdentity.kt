@@ -57,8 +57,29 @@ internal fun animeNativeMetadataSubjectCandidate(primary: AnimeSubject, candidat
     return true
 }
 
-internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean =
-    (primary.format == null || primary.format == candidate.format) &&
+// AniCh records this season by its advance-screening year (2024). Bangumi follows the
+// TV broadcast (2026). Keep this crosswalk tied to AniCh's stable work URL and title.
+// Public confirmation: https://bgm.tv/subject/443831 and https://bgm.tv/subject/443831/ep.
+private val aniChStrangeFakeWorkId by lazy {
+    "native:anime-native-ani:" + animeHash("34558\nhttps://anich.sends.eu.org/bangumi/detail/34558")
+}
+
+internal fun verifiedNativeBangumiReference(primary: AnimeSubject): Int? =
+    443831.takeIf { primary.id == aniChStrangeFakeWorkId &&
+        primary.externalIds["native-source"] == "anime-native-ani" &&
+        animeWorkTitleKey(primary.title) == animeWorkTitleKey("命运-奇异赝品") }
+
+internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean {
+    val verified = verifiedNativeBangumiReference(primary)
+    if (verified != null) return candidate.canonicalBangumiId() == verified &&
+        candidate.format == AnimeDiscoveryFormat.SERIES &&
+        (candidate.year == null || candidate.year == 2026) &&
+        (candidate.episodeCount == null || candidate.episodeCount == 13) &&
+        animeCatalogueNames(candidate).any {
+            val key = animeWorkTitleKey(it)
+            key == animeWorkTitleKey("Fate/strange Fake") || key == animeWorkTitleKey("命运-奇异赝品")
+        }
+    return (primary.format == null || primary.format == candidate.format) &&
         // A known consecutive catalogue can be a partial season, but it cannot
         // belong to a same-name special with fewer episodes than already exist.
         (primary.episodeCount == null || candidate.episodeCount == null || primary.episodeCount <= candidate.episodeCount) &&
@@ -71,6 +92,7 @@ internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: 
                 animeNativeMetadataSubjectCandidate(primary.copy(year = null), candidate)
             else -> false
         }
+}
 
 /** Both catalogues must describe one complete work, not merely share an abbreviated series alias. */
 internal fun animeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean {
