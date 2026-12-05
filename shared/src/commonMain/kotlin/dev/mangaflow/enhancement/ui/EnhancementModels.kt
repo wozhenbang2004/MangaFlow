@@ -1,5 +1,13 @@
 package dev.mangaflow.enhancement.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -33,6 +41,8 @@ import dev.mangaflow.enhancement.enhancementModelSelectionPolicy
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -165,12 +175,51 @@ internal fun AnimeQuickPictureModelChoices(inventory: EngineInventory, policy: E
             row.selectionId?.let { enhancementModelSelectionPolicy(content, candidate, inventory, it) } != null
         }
     }
-    ModelChoiceRow("使用预设", "", policy.modelId == null, enabled, onClick = { onSelect(null) })
+    var explained by rememberSaveable { mutableStateOf<String?>(null) }
+    ModelChoiceRow("使用预设", policy.tier.label, policy.modelId == null, enabled,
+        onClick = { if (enabled) onSelect(null) },
+        guidance = if (platformKind == PlatformKind.DESKTOP) "日常可先试均衡，掉帧时换轻量" else null)
     choices.forEach { row ->
         key(row.key) {
-            ModelChoiceRow(row.title, row.scaleLabel, row.selectionId == policy.modelId, enabled,
-                onClick = { onSelect(row.selectionId) })
+            val guidance = animeModelGuidance(row)
+            GuidedPlaybackModelRow(
+                title = row.title,
+                summary = row.scaleLabel,
+                guidance = guidance?.summary ?: "本机模型 · 适用画面和性能未知",
+                detail = guidance?.detail
+                    ?: "用同一片段比较线条、纹理和流畅度；文件大小和输出倍率无法判断画质。",
+                expanded = explained == row.key,
+                selected = row.selectionId == policy.modelId,
+                enabled = enabled,
+                onExplain = { explained = row.key.takeUnless { explained == it } },
+                onSelect = { onSelect(row.selectionId) },
+            )
         }
+    }
+}
+
+@Composable
+internal fun GuidedPlaybackModelRow(
+    title: String, summary: String, guidance: String, detail: String, expanded: Boolean,
+    selected: Boolean, enabled: Boolean, onExplain: () -> Unit, onSelect: () -> Unit,
+) {
+    val motion = LocalMotionEnabled.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        ModelChoiceRow(title, summary, selected, enabled, onClick = { if (enabled) onSelect() },
+            modifier = Modifier.weight(1f), guidance = guidance)
+        val label = if (expanded) "收起 ${title} 说明" else "查看 ${title} 说明"
+        MotionIconButton(onClick = onExplain, modifier = Modifier.size(36.dp), tooltip = label) {
+            Icon(Icons.Outlined.Info, label, Modifier.size(18.dp),
+                tint = if (expanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    AnimatedVisibility(expanded,
+        enter = if (motion) expandVertically(tween(MangaMotion.Content, easing = MangaMotion.EnterEasing),
+            expandFrom = Alignment.Top) + fadeIn(tween(MangaMotion.StateSwapEnter)) else EnterTransition.None,
+        exit = if (motion) shrinkVertically(tween(MangaMotion.StateSwapEnter), shrinkTowards = Alignment.Top) +
+            fadeOut(tween(MangaMotion.StateSwapExit)) else ExitTransition.None,
+    ) {
+        Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp)) { EnhancementQuiet(detail) }
     }
 }
 
@@ -275,15 +324,15 @@ private fun animeModelGuidance(choice: ModelChoice): ModelGuidance? {
     val artCnnSource = "https://github.com/Artoriuz/ArtCNN"
     return when (choice.model?.id ?: choice.bundledModel?.id) {
         "artcnn:C4F16" -> ModelGuidance("实时 2× 亮度超分 · ArtCNN 轻量版",
-            "重建动画线条和亮度细节。C4F16 计算量较低，想比较 ArtCNN 时可从它试起。文件标注的 2× 是模型倍率，窗口大小由播放器决定。", artCnnSource)
+            "重建动画线条和亮度细节。C4F16 计算量较低，可和轻量补帧搭配。窗口大小仍由播放器决定。", artCnnSource)
         "artcnn:C4F32" -> ModelGuidance("实时 2× 亮度超分 · ArtCNN 细节版",
-            "与 C4F16 同属 2× 亮度超分，C4F32 使用更多特征通道，对显卡要求更高。可用同一片段比较线条、纹理和掉帧。", artCnnSource)
+            "比 C4F16 使用更多特征通道，适合显卡有余量时比较纹理。与补帧同时开时，留意掉帧。", artCnnSource)
         "animejanai-live:performance" -> ModelGuidance("实时 2× 动画修复 · 优先速度",
-            "HD V3.1 Performance 通过 Windows DirectML 放大和修复动画画面。想用 AnimeJaNai 实时播放时，先用这一档确认本机流畅度。", animeJaNaiSource)
+            "走 DirectML，适合先试 AnimeJaNai。若 1080p 需要同时补帧，可试均衡补帧；想用 NVIDIA 轻量补帧时，画质改选 Anime4K 或 ArtCNN。", animeJaNaiSource)
         "animejanai-live:balanced" -> ModelGuidance("实时 2× 动画修复 · 侧重细节",
-            "HD V3.1 Balanced 使用比 Performance 更大的网络，保留细节的能力与计算开销都更高。适合 Performance 还有余量时比较。", animeJaNaiSource)
+            "走 DirectML，计算开销高于 Performance，适合有余量时比较细线和纹理。1080p 可配均衡补帧，实际流畅度取决于显卡和片源。", animeJaNaiSource)
         "animejanai-live:temporalfix-s1" -> ModelGuidance("实时 1× 时序修复 · 原尺寸",
-            "利用相邻帧减轻细线抖动或纹理闪烁，保持原分辨率和源帧率。适合想稳定画面细节时试用。", "https://github.com/pifroggi/vs_temporalfix")
+            "利用相邻帧减轻细线抖动或纹理闪烁，保持原分辨率。模型走 DirectML，改变帧率需另外开启兼容的补帧档。", "https://github.com/pifroggi/vs_temporalfix")
         else -> when (choice.engineId) {
             EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE -> ModelGuidance("两次实时放大 · SDR 720p 及以下",
                 "先用 Anime4K M 放大 2×，再由 S 放大 2×。两段执行后，540p 生成 2160p，720p 生成 2880p 的渲染纹理。播放器再按窗口尺寸显示，GPU 持续过载时恢复到 2×。",
@@ -425,7 +474,7 @@ internal fun ModelChoiceRow(
                 Text(it, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            Text(summary, style = MaterialTheme.typography.labelSmall,
+            if (summary.isNotBlank()) Text(summary, style = MaterialTheme.typography.labelSmall,
                 color = if (failed) colors.error else colors.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             actionLabel?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = colors.primary) }

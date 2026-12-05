@@ -114,6 +114,7 @@ internal fun LiquidGlassSurface(
     val desktopReadingDock = platformKind == PlatformKind.DESKTOP && role == GlassSurfaceRole.READING_DOCK && surfaceColor == null
     val compactHeader = headerInk != null && role == GlassSurfaceRole.NAVIGATION
     val tabLens = role == GlassSurfaceRole.TAB_LENS
+    val desktopVideoDock = role == GlassSurfaceRole.VIDEO_DOCK && platformKind == PlatformKind.DESKTOP
     val tintColor = when {
         surfaceColor != null -> surfaceColor
         compactHeader -> surface
@@ -259,17 +260,18 @@ internal fun LiquidGlassSurface(
                         contentNormalBlend(.025f)
                     }
                     GlassSurfaceRole.VIDEO_DOCK -> {
-                        // The player adds one white reflection and outlines its glyphs. Keep the
-                        // sampled frame at its original colour and concentrate refraction at the rim.
                         backgroundColor(Color.Transparent)
-                        tint(Color.Transparent)
+                        tint(if (desktopVideoDock) tintColor.copy(alpha = .23f) else Color.Transparent)
                         whitePoint(0f)
                         contrast(0f)
-                        optics { copy(refractionStrength = .55f, refractionDisplacement = 6.dp,
-                            refractionProfile = RefractionProfile.Edge(4.dp), refractionHeightFraction = .20f,
-                            depth = OpticalSizeValue.Fixed(.46f), blurRadius = OpticalSizeValue.Fixed(2.5.dp),
+                        optics { copy(refractionStrength = if (desktopVideoDock) .58f else .55f,
+                            refractionDisplacement = if (desktopVideoDock) 9.dp else 6.dp,
+                            refractionProfile = RefractionProfile.Edge(if (desktopVideoDock) 8.dp else 4.dp),
+                            refractionHeightFraction = if (desktopVideoDock) .22f else .20f,
+                            depth = OpticalSizeValue.Fixed(if (desktopVideoDock) .54f else .46f),
+                            blurRadius = OpticalSizeValue.Fixed(if (desktopVideoDock) 6.dp else 2.5.dp),
                             refractionDetailIntensity = 0f) }
-                        specularIntensity(.24f)
+                        specularIntensity(if (desktopVideoDock) .19f else .24f)
                         ambientResponse(.04f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.025f)

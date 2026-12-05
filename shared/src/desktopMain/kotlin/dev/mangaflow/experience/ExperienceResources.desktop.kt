@@ -12,10 +12,36 @@ import dev.mangaflow.net.DownloadRouteSnapshot
 import coil3.network.ktor3.asNetworkClient
 import dev.mangaflow.net.platformHttpClient
 import io.ktor.client.plugins.HttpTimeout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import oshi.SystemInfo
 
 /** OSHI's memoized hardware/native adapters are reused, without an independent monitor. */
 private val desktopSystemInfo by lazy { runCatching { SystemInfo() }.getOrNull() }
+
+internal actual fun playbackGpuReadings(): Flow<PlaybackGpuReading?> = flow {
+    val cards = runCatching { desktopSystemInfo?.hardware?.graphicsCards.orEmpty() }.getOrDefault(emptyList())
+    val sessions = cards.mapNotNull { card ->
+        runCatching { card.name to card.createStatsSession() }.getOrNull()
+    }
+    if (sessions.isEmpty()) return@flow
+    try {
+        while (true) {
+            val busiest = sessions.mapNotNull { (name, stats) ->
+                val load = runCatching { stats.gpuUtilization }.getOrNull()
+                load?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { PlaybackGpuReading(name, it) }
+            }.maxByOrNull { it.percent }
+            emit(busiest)
+            delay(2_500L)
+        }
+    } finally {
+        sessions.forEach { (_, session) -> runCatching { session.close() } }
+    }
+}.flowOn(Dispatchers.IO)
+
 private val desktopDeviceInfo by lazy {
     val hardware = runCatching { desktopSystemInfo?.hardware }.getOrNull()
     val processor = runCatching { hardware?.processor }.getOrNull()

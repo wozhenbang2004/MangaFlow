@@ -1,18 +1,19 @@
 package dev.mangaflow.enhancement.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.SlowMotionVideo
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27,11 +28,15 @@ import dev.mangaflow.anime.ui.desktopMotionStatus
 import dev.mangaflow.enhancement.*
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.enhancement.engine.EngineInventory
+import dev.mangaflow.experience.playbackGpuReadings
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionSwitchThumb
+import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -103,15 +108,24 @@ internal fun AnimeEnhancementDock(
                 animeEnhancementSessionKey(playback) != sessionKey -> ""
                 playback.currentEnhancementProtection()?.picture == true -> "画质增强暂缓"
                 effect.phase == AnimeVideoEnhancementPhase.ACTIVE -> "画质增强已生效"
-                effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "当前画质增强未生效"
-                effect.phase == AnimeVideoEnhancementPhase.FAILED -> "画质增强失败"
+                effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> effect.detail ?: "当前画质增强未生效"
+                effect.phase == AnimeVideoEnhancementPhase.FAILED -> effect.detail ?: "画质增强失败"
                 else -> "等待画质增强输出"
             }
         }
     }
     val frameStatus by remember(observations, sessionKey) {
         derivedStateOf {
-            observations.value.takeIf { animeEnhancementSessionKey(it) == sessionKey }?.desktopMotionStatus().orEmpty()
+            val playback = observations.value
+            if (animeEnhancementSessionKey(playback) != sessionKey) ""
+            else {
+                val result = playback.realtimeMotion
+                when (result?.phase) {
+                    AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED ->
+                        result.detail ?: playback.desktopMotionStatus()
+                    else -> playback.desktopMotionStatus()
+                }
+            }
         }
     }
     val outputRate by remember(observations, sessionKey) {
@@ -126,8 +140,8 @@ internal fun AnimeEnhancementDock(
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         DockEffectControl(
-            icon = Icons.Outlined.AutoAwesome, label = "画质增强", on = pictureOn,
-            live = pictureScale?.let { "$it×" }, status = if (pictureOn) pictureStatus else "已关闭",
+            label = "画质增强", on = pictureOn,
+            status = if (pictureOn) pictureStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.PICTURE,
             backdrop = backdrop, onToggle = {
                 change { saved -> saved.copy(
@@ -141,12 +155,12 @@ internal fun AnimeEnhancementDock(
             }, onDismiss = { if (expanded == DockEffect.PICTURE) expanded = null },
         ) {
             val inventory by center.inventory.collectAsStateWithLifecycle()
-            DockPictureOptions(policy, inventory, pictureOn, pictureStatus, pictureScale, notice, pending, ::change)
+            DockPictureOptions(policy, inventory, center, pictureOn, pictureStatus, pictureScale, notice, pending, ::change)
         }
         Spacer(Modifier.width(3.dp))
         DockEffectControl(
-            icon = Icons.Outlined.SlowMotionVideo, label = "补帧", on = framesOn,
-            live = outputRate?.let { "$it FPS" }, status = if (framesOn) frameStatus else "已关闭",
+            label = "补帧", on = framesOn,
+            status = if (framesOn) frameStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.FRAMES,
             backdrop = backdrop, onToggle = {
                 change { saved -> saved.copy(
@@ -167,26 +181,26 @@ internal fun AnimeEnhancementDock(
 
 @Composable
 private fun DockEffectControl(
-    icon: ImageVector, label: String, on: Boolean, live: String?, status: String, enabled: Boolean,
+    label: String, on: Boolean, status: String, enabled: Boolean,
     settingsEnabled: Boolean, expanded: Boolean, backdrop: HazeState, onToggle: () -> Unit,
     onExpand: () -> Unit, onDismiss: () -> Unit, options: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
     Box {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val toggleLabel = (if (on) "关闭" else "开启") + label
-            MotionIconButton(onClick = onToggle, enabled = enabled, tooltip = "$toggleLabel · $status",
-                modifier = Modifier.size(36.dp).semantics { stateDescription = status }) {
-                AnimeGlassIcon(icon, toggleLabel, Modifier.size(17.dp),
-                    tint = if (on) colors.primary else colors.onSurfaceVariant.copy(alpha = .75f))
+            Row(Modifier.clip(RoundedCornerShape(8.dp))
+                .toggleable(on, enabled = enabled, role = Role.Switch, interactionSource = interaction,
+                    indication = null, onValueChange = { onToggle() })
+                .motionPress(interaction, enabled = enabled, pressedScale = .98f)
+                .heightIn(min = 42.dp).padding(horizontal = 4.dp)
+                .semantics { stateDescription = status },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AnimeGlassLabel(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                MotionSwitchThumb(on, interaction)
             }
-            MotionTextButton(onClick = onExpand, enabled = settingsEnabled,
-                modifier = Modifier.heightIn(min = 38.dp).widthIn(min = 30.dp)
-                    .semantics { contentDescription = "${label}设置 · $status" },
-                contentPadding = PaddingValues(horizontal = 3.dp, vertical = 0.dp)) {
-                if (live != null && on) AnimeGlassLabel(live,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), maxLines = 1)
-                AnimeGlassIcon(Icons.Outlined.ExpandMore, null, Modifier.size(14.dp))
+            MotionIconButton(onClick = onExpand, enabled = settingsEnabled, tooltip = "${label}设置",
+                modifier = Modifier.width(32.dp).height(42.dp)) {
+                AnimeGlassIcon(Icons.Outlined.ExpandMore, "${label}设置", Modifier.size(17.dp))
             }
         }
         CompactGlassPopover(visible = expanded && settingsEnabled, backdrop = backdrop,
@@ -197,35 +211,48 @@ private fun DockEffectControl(
 
 @Composable
 private fun DockPictureOptions(
-    policy: EnhancementPolicy, inventory: EngineInventory, enabled: Boolean, status: String, scale: Int?,
+    policy: EnhancementPolicy, inventory: EngineInventory, center: EnhancementCenter, enabled: Boolean, status: String, scale: Int?,
     notice: String?, pending: Boolean, change: ((EnhancementPolicy) -> EnhancementPolicy) -> Unit,
 ) {
     var choosingModel by remember { mutableStateOf(false) }
     val selected = inventory.models.firstOrNull { it.id == policy.modelId }?.title
         ?: inventory.engines.firstOrNull { it.id == policy.modelId }?.title
         ?: if (policy.modelId == null) policy.tier.label else "所选模型不可用"
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (choosingModel) {
-            CompactMenuAction(Icons.Outlined.ArrowBack, "画质模型") { choosingModel = false }
-            AnimeQuickPictureModelChoices(inventory, policy, !pending) { id ->
-                change { saved -> selectPictureModel(saved, inventory, id) ?: saved }
-                choosingModel = false
+    DockModelPage(choosingModel) { showModels ->
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (showModels) {
+                CompactMenuAction(Icons.Outlined.ArrowBack, "画质模型") { choosingModel = false }
+                AnimeQuickPictureModelChoices(inventory, policy, !pending) { id ->
+                    change { saved -> selectPictureModel(saved, inventory, id) ?: saved }
+                    choosingModel = false
+                }
+            } else {
+                Text("画质增强", style = MaterialTheme.typography.titleSmall)
+                EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
+                AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", selected, enabled = !pending) { choosingModel = true }
+                val scales = enhancementOutputScales(EnhancementContent.ANIME, policy, inventory)
+                if (scales.isNotEmpty()) {
+                    Text("倍率", style = MaterialTheme.typography.labelMedium)
+                    EnhancementChoices(scales, policy.scale, label = { "$it×" }, onSelect = { requested ->
+                        change { it.copy(scale = requested) }
+                    }, description = "画质倍率")
+                }
+                val usage by center.resources.usage.collectAsStateWithLifecycle()
+                val cpu = usage.resources.cpuLoad?.let { "${(100 * it).roundToInt()}%" } ?: "—"
+                EnhancementValue("系统 CPU", cpu)
+                EnhancementValue("GPU", playbackGpuLabel())
             }
-        } else {
-            Text("画质增强", style = MaterialTheme.typography.titleSmall)
-            EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
-            AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", selected, enabled = !pending) { choosingModel = true }
-            val scales = enhancementOutputScales(EnhancementContent.ANIME, policy, inventory)
-            if (scales.isNotEmpty()) {
-                Text("倍率", style = MaterialTheme.typography.labelMedium)
-                EnhancementChoices(scales, policy.scale, label = { "$it×" }, onSelect = { requested ->
-                    change { it.copy(scale = requested) }
-                }, description = "画质倍率")
-            }
+            notice?.let { EnhancementQuiet(it, error = true) }
         }
-        notice?.let { EnhancementQuiet(it, error = true) }
     }
+}
+
+@Composable
+internal fun playbackGpuLabel(): String {
+    val samples = remember { playbackGpuReadings() }
+    val gpu by samples.collectAsStateWithLifecycle(initialValue = null)
+    return gpu?.let { "${it.percent.roundToInt()}% · ${it.name}" } ?: "—"
 }
 
 private fun selectPictureModel(policy: EnhancementPolicy, inventory: EngineInventory, id: String?): EnhancementPolicy? {
@@ -246,36 +273,51 @@ private fun DockFrameOptions(
     var requestedFps by remember(policy.customFps) { mutableStateOf(policy.customFps.toString()) }
     val models = FrameQuality.entries.filter { inventory.realtimePlaybackFrameModel(it) != null }
     val currentModel = inventory.realtimePlaybackFrameModel(policy.frameQuality)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (choosingModel) {
-            CompactMenuAction(Icons.Outlined.ArrowBack, "补帧模型") { choosingModel = false }
-            models.forEach { quality ->
-                val model = checkNotNull(inventory.realtimePlaybackFrameModel(quality))
-                ModelChoiceRow(model.title, quality.label, quality == policy.frameQuality, !pending, onClick = {
-                    change { it.copy(frameQuality = quality) }
-                    choosingModel = false
-                })
+    DockModelPage(choosingModel) { showModels ->
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (showModels) {
+                var explained by remember { mutableStateOf<FrameQuality?>(null) }
+                CompactMenuAction(Icons.Outlined.ArrowBack, "补帧模型") { choosingModel = false }
+                models.forEach { quality ->
+                    key(quality) {
+                        val model = checkNotNull(inventory.realtimePlaybackFrameModel(quality))
+                        val guidance = desktopFrameModelGuidance(quality)
+                        GuidedPlaybackModelRow(model.title, quality.label, guidance.summary, guidance.detail,
+                            expanded = explained == quality, selected = quality == policy.frameQuality, enabled = !pending,
+                            onExplain = { explained = quality.takeUnless { explained == it } },
+                            onSelect = {
+                                change { it.copy(frameQuality = quality) }
+                                choosingModel = false
+                            })
+                    }
+                }
+            } else {
+                Text("补帧", style = MaterialTheme.typography.titleSmall)
+                EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, fps?.let { "$it FPS" }).joinToString(" · "))
+                AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", currentModel?.title ?: "实时补帧模型未就绪",
+                    enabled = models.isNotEmpty() && !pending) { choosingModel = true }
+                Text("目标帧率", style = MaterialTheme.typography.labelMedium)
+                EnhancementChoices(FrameMode.entries, policy.frameMode, label = { it.label }, onSelect = { mode ->
+                    change { saved -> saved.copy(
+                        frameMode = mode, detectScenes = true, realtimeInterpolationEnabled = mode != FrameMode.ORIGINAL,
+                        preparation = if (mode == FrameMode.ORIGINAL) saved.preparation else saved.preparation + PreparationMode.IMMEDIATE,
+                    ) }
+                }, description = "补帧目标")
+                if (policy.frameMode == FrameMode.CUSTOM) Row(verticalAlignment = Alignment.CenterVertically) {
+                    val fps = requestedFps.toIntOrNull()?.takeIf { it in 1..240 }
+                    Box(Modifier.weight(1f)) { AnimeTextField(requestedFps, { requestedFps = it }, "FPS") }
+                    MotionTextButton(onClick = { fps?.let { value -> change { it.copy(customFps = value) } } },
+                        enabled = fps != null && !pending) { Text("确定") }
+                }
             }
-        } else {
-            Text("补帧", style = MaterialTheme.typography.titleSmall)
-            EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, fps?.let { "$it FPS" }).joinToString(" · "))
-            AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", currentModel?.title ?: "实时补帧模型未就绪",
-                enabled = models.isNotEmpty() && !pending) { choosingModel = true }
-            Text("目标帧率", style = MaterialTheme.typography.labelMedium)
-            EnhancementChoices(FrameMode.entries, policy.frameMode, label = { it.label }, onSelect = { mode ->
-                change { saved -> saved.copy(
-                    frameMode = mode, detectScenes = true, realtimeInterpolationEnabled = mode != FrameMode.ORIGINAL,
-                    preparation = if (mode == FrameMode.ORIGINAL) saved.preparation else saved.preparation + PreparationMode.IMMEDIATE,
-                ) }
-            }, description = "补帧目标")
-            if (policy.frameMode == FrameMode.CUSTOM) Row(verticalAlignment = Alignment.CenterVertically) {
-                val fps = requestedFps.toIntOrNull()?.takeIf { it in 1..240 }
-                Box(Modifier.weight(1f)) { AnimeTextField(requestedFps, { requestedFps = it }, "FPS") }
-                MotionTextButton(onClick = { fps?.let { value -> change { it.copy(customFps = value) } } },
-                    enabled = fps != null && !pending) { Text("确定") }
-            }
+            notice?.let { EnhancementQuiet(it, error = true) }
         }
-        notice?.let { EnhancementQuiet(it, error = true) }
     }
+}
+
+@Composable
+private fun DockModelPage(choosingModel: Boolean, content: @Composable (Boolean) -> Unit) {
+    MotionTabContent(choosingModel, Modifier.fillMaxWidth(), contentKey = { it },
+        order = { if (it) 1 else 0 }, fillContent = false, soft = true, content = content)
 }

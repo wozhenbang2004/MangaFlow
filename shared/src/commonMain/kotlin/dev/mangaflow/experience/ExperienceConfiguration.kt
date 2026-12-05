@@ -138,6 +138,11 @@ data class ExperienceResources(
     val supportedRefreshRates: List<Int> = emptyList(),
 )
 
+internal data class PlaybackGpuReading(val name: String, val percent: Double)
+
+/** Collected only by the open playback panel. */
+internal expect fun playbackGpuReadings(): kotlinx.coroutines.flow.Flow<PlaybackGpuReading?>
+
 /**
  * Cache-owned bytes and cumulative removals for this cache instance, not process RSS/native tiles.
  * Timestamps share the platform monotonic clock; they are not wall-clock dates.

@@ -80,7 +80,7 @@ private class DesktopAnimePlayer(
         publish(generation) { it.copy(videoEnhancement = quality ?: it.videoEnhancement, realtimeMotion = motion) }
     }
     private val wantsNativeModel: Boolean
-        get() = options.enhancementModel?.engineId == EnhancementEngineIds.DESKTOP_REALTIME
+        get() = usesDirectMlPicture(options)
     private val enhancement = DesktopAnimeVideoEnhancement(
         context = context,
         scope = playerScope,
@@ -169,16 +169,18 @@ private class DesktopAnimePlayer(
 
     private fun hardwareDecoder(configuration: AnimePlayerOptions): String = when {
         animeJaNai.usesNativeRuntime() && configuration.preparedVideoModel != null && configuration.realtimeFrames == null &&
-            configuration.enhancementModel?.engineId != EnhancementEngineIds.DESKTOP_REALTIME -> "auto-copy"
+            !usesDirectMlPicture(configuration) -> "auto-copy"
         animeJaNai.usesNativeRuntime() -> "d3d11va"
         else -> "auto"
     }
 
-    private fun pictureRequested(configuration: AnimePlayerOptions) =
-        configuration.videoEnhancement != AnimeVideoEnhancementMode.OFF || configuration.enhancementProtection?.picture == true
+    private fun usesDirectMlPicture(configuration: AnimePlayerOptions) =
+        configuration.enhancementModel?.engineId == EnhancementEngineIds.DESKTOP_REALTIME
 
+    // The CUDA filter interpolates at source size. libmpv can apply GLSL after it;
+    // only a picture model in the same native filter requires the DirectML backend.
     private fun wantsCudaRife(configuration: AnimePlayerOptions) =
-        configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID && !pictureRequested(configuration)
+        configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID && !usesDirectMlPicture(configuration)
 
     private suspend fun createMpv(startupByteLimit: Long? = null): MediampPlayer {
         val cudaAvailable = withContext(Dispatchers.IO) {
@@ -193,8 +195,7 @@ private class DesktopAnimePlayer(
             val tracks = rendererTracks?.takeIf { !preroll && it.session == state.value.sessionGeneration }
             val backend = createMpvBackend(startupByteLimit, configuration, cudaRife, tracks)
             // A user can change an effect while the first renderer is being constructed.
-            val explicitChange = configuration.realtimeMotionIntent != options.realtimeMotionIntent ||
-                pictureRequested(configuration) != pictureRequested(options)
+            val explicitChange = configuration.realtimeMotionIntent != options.realtimeMotionIntent
             if (preroll || !explicitChange || cudaRife == (cudaAvailable && wantsCudaRife(options))) return backend
             backend.close()
         }
@@ -463,12 +464,11 @@ private class DesktopAnimePlayer(
             previous.videoEnhancement != next.videoEnhancement || previous.realtimeFrames != next.realtimeFrames)
             onlinePreparation.clear(retainReusable = true)
         val current = state.value
-        val rendererIntentChanged = previous.realtimeMotionIntent != next.realtimeMotionIntent ||
-            pictureRequested(previous) != pictureRequested(next)
+        val rendererIntentChanged = previous.realtimeMotionIntent != next.realtimeMotionIntent
         if (windows && rendererIntentChanged && (next.enhancementSessionGeneration ?: current.sessionGeneration) ==
             current.sessionGeneration && current.phase in setOf(AnimePlayerPhase.OPENING, AnimePlayerPhase.READY)) {
             val handle = engine.value?.impl as? MPVHandle
-            if (handle != null && wantsCudaRife(previous) != wantsCudaRife(next)) {
+            if (handle != null) {
                 val cuda = handle.getPropertyString("hwdec") == "nvdec"
                 if (cuda != (wantsCudaRife(next) && animeJaNai.canUseCudaRife())) {
                     val previousTracks = rendererTracks?.takeIf { it.session == current.sessionGeneration }

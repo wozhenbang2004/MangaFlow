@@ -293,12 +293,25 @@ internal fun EnhancementFrameOptions(policy: EnhancementPolicy, onChange: (Enhan
     Text("插帧质量", style = MaterialTheme.typography.titleSmall)
     EnhancementChoices(FrameQuality.entries, policy.frameQuality, label = { it.label },
         onSelect = { onChange(policy.copy(frameQuality = it)) }, description = "插帧质量", columns = 4)
-    EnhancementQuiet(if (platformKind == PlatformKind.DESKTOP)
-        "轻量档使用 RIFE v4.22 Lite，最高为源帧率的 2×。NVIDIA 硬解路径支持 1080p，DirectML 路径支持 720p。均衡档使用完整模型。"
-        else "只有均衡档可开启实时补帧；其他档位用于兼容的离线处理。")
+    if (platformKind == PlatformKind.DESKTOP) {
+        val guidance = desktopFrameModelGuidance(policy.frameQuality)
+        EnhancementQuiet(guidance.summary)
+        EnhancementQuiet(guidance.detail)
+    } else EnhancementQuiet("只有均衡档可开启实时补帧；其他档位用于兼容的离线处理。")
     Spacer(Modifier.height(12.dp))
     EnhancementValue("切镜保护", "始终启用")
     EnhancementQuiet("识别场景切换，避免在不同镜头之间生成过渡画面。")
+}
+
+internal data class FrameModelGuidance(val summary: String, val detail: String)
+
+internal fun desktopFrameModelGuidance(quality: FrameQuality): FrameModelGuidance = when (quality) {
+    FrameQuality.LIGHT -> FrameModelGuidance("优先流畅 · 最高 2× 帧率",
+        "RIFE v4.22 Lite 计算较轻。1080p 需要 NVIDIA 硬解，可搭配 Anime4K 或 ArtCNN；DirectML 路径限 720p。")
+    FrameQuality.BALANCED -> FrameModelGuidance("完整模型 · 侧重运动细节",
+        "RIFE v4.22 更适合比较快速动作和边缘的稳定性，计算开销也更高。支持 1080p SDR，可搭配 AnimeJaNai；流畅度取决于片源和显卡。")
+    FrameQuality.FINE, FrameQuality.ULTRA -> FrameModelGuidance("用于离线补帧",
+        "先生成处理后的视频再播放，适合能接受等待、希望比较离线效果时使用。实时观看可选轻量或均衡。")
 }
 
 @Composable

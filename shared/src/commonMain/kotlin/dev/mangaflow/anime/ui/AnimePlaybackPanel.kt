@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.enhancement.ui.EnhancementPanelHost
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.softSurfaceShadow
@@ -53,6 +55,9 @@ internal val LocalClearVideoGlass = staticCompositionLocalOf { false }
 private val VideoControlGlass = Color(0xFFF8FBFE)
 private val VideoControlInk = Color(0xFF182027)
 private val VideoControlSecondaryInk = Color(0xFF2B353D)
+private val DesktopVideoSurface = Color(0xFF15181C)
+private val DesktopVideoInk = Color(0xFFF9FAFC)
+private val DesktopVideoSecondaryInk = Color(0xFFD4D8DF)
 private val VideoGlassWash = Brush.verticalGradient(
     0f to Color.White.copy(alpha = .30f),
     .20f to Color.White.copy(alpha = .16f),
@@ -155,13 +160,28 @@ internal fun AnimePlaybackSurface(
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
     val compactVideo = overVideo && !panel
+    val desktopVideo = compactVideo && platformKind == PlatformKind.DESKTOP
     val solid = accessibility.reduceTransparency || accessibility.increaseContrast
-    val clearVideo = compactVideo && !solid
+    val clearVideo = compactVideo && !solid && !desktopVideo
     val source = artwork.takeUnless { solid }
-    val base = if (clearVideo) VideoControlGlass else colors.surface
-    val ink = if (clearVideo) VideoControlInk else colors.onSurface
-    val controls = remember(colors, compactVideo, clearVideo, accessibility.increaseContrast) {
-        if (compactVideo) colors.copy(surface = base, onSurface = ink,
+    val base = when {
+        desktopVideo -> DesktopVideoSurface
+        clearVideo -> VideoControlGlass
+        else -> colors.surface
+    }
+    val ink = when {
+        desktopVideo -> DesktopVideoInk
+        clearVideo -> VideoControlInk
+        else -> colors.onSurface
+    }
+    val controls = remember(colors, compactVideo, desktopVideo, clearVideo, accessibility.increaseContrast) {
+        if (desktopVideo) colors.copy(surface = base, background = base, onSurface = ink, onBackground = ink,
+            surfaceContainerLowest = base, surfaceContainerLow = Color(0xFF1C2025),
+            surfaceContainer = Color(0xFF22262C), surfaceContainerHigh = Color(0xFF292E35),
+            surfaceContainerHighest = Color(0xFF333943),
+            onSurfaceVariant = if (accessibility.increaseContrast) ink else DesktopVideoSecondaryInk,
+            primary = ink, onPrimary = base, inverseSurface = ink, inverseOnSurface = base)
+        else if (compactVideo) colors.copy(surface = base, onSurface = ink,
             surfaceContainerHighest = if (clearVideo) VideoControlGlass else colors.surfaceContainerHighest,
             onSurfaceVariant = when {
                 accessibility.increaseContrast -> ink
@@ -172,24 +192,38 @@ internal fun AnimePlaybackSurface(
         else colors
     }
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
-    val fallback = remember(base, overVideo, solid, clearVideo) {
+    val hasSource = source != null
+    val fallback = remember(base, overVideo, solid, clearVideo, desktopVideo, hasSource) {
         val opacity = when {
             solid -> 1f
+            desktopVideo -> .86f
             overVideo -> .93f
             else -> .96f
         }
-        if (clearVideo) VideoGlassWash
-        else Brush.verticalGradient(listOf(base.copy(alpha = minOf(1f, opacity + .035f)), base.copy(alpha = opacity)))
+        when {
+            clearVideo -> VideoGlassWash
+            desktopVideo && hasSource -> Brush.verticalGradient(
+                0f to base.copy(alpha = .38f),
+                .46f to base.copy(alpha = .44f),
+                1f to base.copy(alpha = .55f),
+            )
+            else -> Brush.verticalGradient(listOf(base.copy(alpha = minOf(1f, opacity + .035f)), base.copy(alpha = opacity)))
+        }
     }
     val edge = when {
         accessibility.showBorders || accessibility.increaseContrast -> Modifier.border(1.dp, ink.copy(alpha = .65f), shape)
+        desktopVideo && !solid && !hasSource -> Modifier.border(Dp.Hairline, Color.White.copy(alpha = .11f), shape)
         clearVideo -> Modifier.border(Dp.Hairline, VideoControlRim, shape)
         else -> Modifier
     }
     MaterialTheme(colorScheme = controls) {
         CompositionLocalProvider(LocalContentColor provides ink, LocalClearVideoGlass provides clearVideo) {
-            val shell = if (compactVideo) modifier else modifier.softSurfaceShadow(shape, base.luminance() > .5f,
-                strength = .65f, radius = if (panel) 12.dp else 7.dp)
+            val shell = when {
+                desktopVideo -> modifier.softSurfaceShadow(shape, light = false, strength = .38f, radius = 9.dp)
+                compactVideo -> modifier
+                else -> modifier.softSurfaceShadow(shape, base.luminance() > .5f,
+                    strength = .65f, radius = if (panel) 12.dp else 7.dp)
+            }
             Box(shell.clip(shape).then(edge), propagateMinConstraints = true) {
                 if (source != null) {
                     LiquidGlassSurface(source, Modifier.matchParentSize(),
@@ -201,9 +235,9 @@ internal fun AnimePlaybackSurface(
                         cornerRadius = cornerRadius, elevation = 0.dp, surfaceColor = base, contentColor = ink,
                         preferSource = true, softCard = false) { }
                 }
-                // Android's native SurfaceView shows through this layer without a video readback.
-                // Keep a white surface reflection when moving between a native frame and a sampleable source.
-                if (clearVideo || source == null) Box(Modifier.matchParentSize().background(fallback))
+                // Only a small contrast gradient sits over the live optics.
+                // Android keeps the existing lightweight reflection over its native surface.
+                if (clearVideo || desktopVideo || source == null) Box(Modifier.matchParentSize().background(fallback))
                 // Controls, focused items and scroll state survive the transition to the first native frame.
                 content()
             }

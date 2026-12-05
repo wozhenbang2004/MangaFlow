@@ -536,7 +536,7 @@ internal fun AnimePlayerSettings(
                         }
                         AnimePlayerPanel.SPEED -> {
                             item {
-                                val presets = listOf(.75f, 1f, 1.25f, 1.5f, 2f)
+                                val presets = animePlaybackSpeedPresets
                                 val speeds = if (playback.speed in presets) presets else presets + playback.speed
                                 AnimeChoiceStrip(speeds.map(::animeSpeedLabel), speeds.indexOf(playback.speed), onSelect = {
                                         val speed = speeds[it]
@@ -830,6 +830,8 @@ internal fun animeScaleLabel(scale: AnimeVideoScale): String = when (scale) {
     AnimeVideoScale.FILL -> "拉伸"
     AnimeVideoScale.ZOOM -> "填满"
 }
+
+internal val animePlaybackSpeedPresets = listOf(.75f, 1f, 1.25f, 1.5f, 2f)
 
 internal fun animeSpeedLabel(speed: Float): String =
     (if (speed % 1f == 0f) speed.toInt().toString() else speed.toString()) + "×"
