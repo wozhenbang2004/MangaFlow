@@ -652,6 +652,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             tier = if (stored.settings.videoEnhancement == dev.mangaflow.anime.player.AnimeVideoEnhancementMode.FAST)
                                 QualityTier.LIGHT else QualityTier.BALANCED,
                             scale = 2, preparation = setOf(PreparationMode.IMMEDIATE, PreparationMode.SMART),
+                            realtimeInterpolationEnabled = false,
                         )).await()
                     }
                     val previousSettings = mutableState.value.settings

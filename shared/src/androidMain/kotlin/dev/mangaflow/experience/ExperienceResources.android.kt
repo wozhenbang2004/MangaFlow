@@ -26,8 +26,8 @@ import java.util.concurrent.TimeUnit
 import java.io.File
 import dev.mangaflow.platform.PlatformContext
 
-internal actual fun playbackGpuReadings(): kotlinx.coroutines.flow.Flow<PlaybackGpuReading?> =
-    kotlinx.coroutines.flow.flowOf(null)
+internal actual fun playbackDeviceReadings(): kotlinx.coroutines.flow.Flow<PlaybackDeviceReading> =
+    kotlinx.coroutines.flow.emptyFlow()
 
 internal actual fun readExperienceResources(context: PlatformContext): ExperienceResources {
     val app = context.applicationContext

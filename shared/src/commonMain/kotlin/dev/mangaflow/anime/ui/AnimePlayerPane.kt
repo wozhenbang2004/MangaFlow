@@ -1546,7 +1546,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
         val effectsKey = state.assetKey?.takeIf {
             desktop && canControl && state.supportsEnhancement && state.hasVideoTracks != false
         }?.let { "anime:$it:${state.sessionGeneration}" }
-        val effectsWidth = (175.dp + 84.dp * fontScale).takeIf { effectsKey != null } ?: 0.dp
+        val effectsWidth = (187.dp + 142.dp * fontScale).takeIf { effectsKey != null } ?: 0.dp
         val effectsInline = effectsKey != null && maxWidth >= desktopActions + effectsWidth + 18.dp
         val effects: @Composable () -> Unit = {
             effectsKey?.let {

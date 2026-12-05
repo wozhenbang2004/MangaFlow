@@ -1,8 +1,10 @@
 package dev.mangaflow.anime.player
 
+import dev.mangaflow.enhancement.engine.DesktopArtCnn
 import dev.mangaflow.enhancement.engine.EngineModel
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.formatDecimal
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +59,9 @@ internal class DesktopAnimeVideoEnhancement(
         val label = listOfNotNull(modelName, "${scale}×").joinToString(" ")
 
         fun lowerCost(allowLightFallback: Boolean): ShaderProfile? = when {
+            model?.id == DesktopArtCnn.detail.id -> copy(model = DesktopArtCnn.light)
+            model?.id == DesktopArtCnn.light.id ->
+                ShaderProfile(AnimeVideoEnhancementMode.FAST, 2, null, enhanceAtNativeSize = true)
             cascade -> ShaderProfile(AnimeVideoEnhancementMode.QUALITY, 2, null, enhanceAtNativeSize = true)
             !enhanceAtNativeSize || scale != 2 || anime4kSize == null -> null
             allowLightFallback && mode == AnimeVideoEnhancementMode.QUALITY && model == null ->
@@ -227,15 +232,17 @@ internal class DesktopAnimeVideoEnhancement(
                         val frameTime = observed.videoPts
                         val sourceFps = observed.sourceFps
                         val shaderNanos = sample?.nanos
+                        val frameBudgetNanos = sourceFps?.let { 1_000_000_000.0 / it * .85 }
                         if (shaderNanos == null) budgetOverruns = 0
                         else if (now >= settledAt && frameTime != null && frameTime != lastSampleTime &&
-                            sourceFps != null) {
+                            frameBudgetNanos != null) {
                             lastSampleTime = frameTime
-                            budgetOverruns = if (shaderNanos > 1_000_000_000.0 / sourceFps * .85) budgetOverruns + 1 else 0
+                            budgetOverruns = if (shaderNanos > frameBudgetNanos) budgetOverruns + 1 else 0
                         }
                         val overBudget = when {
                             outputOverBudget -> "播放持续丢帧"
-                            budgetOverruns >= 3 -> "GPU 处理超过帧预算"
+                            budgetOverruns >= 3 && shaderNanos != null && frameBudgetNanos != null ->
+                                "GPU 单帧 ${formatDecimal(shaderNanos / 1_000_000.0, 1)} ms，预算 ${formatDecimal(frameBudgetNanos / 1_000_000.0, 1)} ms"
                             else -> null
                         }
                         if (overBudget != null) {

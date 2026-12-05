@@ -139,9 +139,10 @@ data class ExperienceResources(
 )
 
 internal data class PlaybackGpuReading(val name: String, val percent: Double)
+internal data class PlaybackDeviceReading(val cpuPercent: Double? = null, val gpu: PlaybackGpuReading? = null)
 
-/** Collected only by the open playback panel. */
-internal expect fun playbackGpuReadings(): kotlinx.coroutines.flow.Flow<PlaybackGpuReading?>
+/** Collected by visible controls and the detailed playback status view. */
+internal expect fun playbackDeviceReadings(): kotlinx.coroutines.flow.Flow<PlaybackDeviceReading>
 
 /**
  * Cache-owned bytes and cumulative removals for this cache instance, not process RSS/native tiles.

@@ -4,6 +4,8 @@ import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.StorageLock
 import dev.mangaflow.platform.storage.preferences
 import kotlinx.atomicfu.locks.synchronized
@@ -210,8 +212,15 @@ class EnhancementSettingsStore(context: PlatformContext) {
     private fun readPolicies(): Map<EnhancementContent, EnhancementPolicy> {
         fun read(content: EnhancementContent) = policyKeys(content).firstNotNullOfOrNull {
             decode(disk.getString(it))
-        } ?: EnhancementPolicy(preparation = if (content == EnhancementContent.ANIME)
-            setOf(PreparationMode.IMMEDIATE, PreparationMode.SMART) else setOf(PreparationMode.SMART))
+        } ?: when {
+            content == EnhancementContent.ANIME && platformKind == PlatformKind.DESKTOP ->
+                EnhancementPolicy(tier = QualityTier.BALANCED, scale = 2,
+                    preparation = setOf(PreparationMode.IMMEDIATE, PreparationMode.SMART),
+                    realtimeInterpolationEnabled = false)
+            content == EnhancementContent.ANIME ->
+                EnhancementPolicy(preparation = setOf(PreparationMode.IMMEDIATE, PreparationMode.SMART))
+            else -> EnhancementPolicy()
+        }
         val manga = read(EnhancementContent.MANGA)
         return mapOf(EnhancementContent.MANGA to manga, EnhancementContent.ADULT_MANGA to manga,
             EnhancementContent.ANIME to read(EnhancementContent.ANIME))

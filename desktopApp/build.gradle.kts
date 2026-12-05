@@ -1,7 +1,9 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJLinkTask
 import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 import org.jetbrains.compose.desktop.application.tasks.AbstractProguardTask
 import java.io.RandomAccessFile
+import java.util.Base64
 
 plugins {
     id("org.jetbrains.kotlin.jvm")
@@ -64,6 +66,46 @@ tasks.withType<AbstractJPackageTask>().configureEach {
     if (targetFormat == TargetFormat.Msi || targetFormat == TargetFormat.Exe) {
         inputs.dir(windowsInstallerResources)
         freeArgs.addAll("--resource-dir", "\"${windowsInstallerResources.asFile.invariantSeparatorsPath}\"")
+    }
+}
+
+if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+    val systemRoot = providers.environmentVariable("SystemRoot")
+    val redistDirectory = providers.gradleProperty("mangaWindowsVcRuntimeDir")
+        .orElse(systemRoot.map { "$it/System32" })
+    val runtimeNames = listOf("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+    tasks.withType<AbstractJLinkTask>().configureEach {
+        inputs.files(redistDirectory.map { root -> runtimeNames.map { file("$root/$it") } })
+        doLast {
+            val redist = file(redistDirectory.get())
+            val bin = destinationDir.get().asFile.resolve("bin")
+            val script = """
+                ${'$'}ErrorActionPreference = 'Stop'
+                ${'$'}files = @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')
+                ${'$'}versions = foreach (${'$'}name in ${'$'}files) {
+                    ${'$'}path = Join-Path ${'$'}env:KAYO_BUILD_VC_REDIST ${'$'}name
+                    ${'$'}info = (Get-Item -LiteralPath ${'$'}path).VersionInfo
+                    if ((Get-AuthenticodeSignature -LiteralPath ${'$'}path).Status -ne 'Valid') {
+                        throw "Unverified Visual C++ runtime: ${'$'}name"
+                    }
+                    [version]::new(${'$'}info.FileMajorPart, ${'$'}info.FileMinorPart, ${'$'}info.FileBuildPart, ${'$'}info.FilePrivatePart)
+                }
+                if (@(${'$'}versions | Select-Object -Unique).Count -ne 1 -or ${'$'}versions[0] -lt [version]'14.40.0.0') {
+                    throw 'The Windows player requires a consistent Visual C++ runtime, version 14.40 or newer.'
+                }
+            """.trimIndent()
+            val powershell = file("${systemRoot.get()}/System32/WindowsPowerShell/v1.0/powershell.exe")
+            val encoded = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
+            val validation = ProcessBuilder(powershell.path, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded).apply {
+                environment()["KAYO_BUILD_VC_REDIST"] = redist.absolutePath
+                redirectErrorStream(true)
+            }.start()
+            val result = validation.inputStream.bufferedReader().use { it.readText().trim() }
+            check(validation.waitFor() == 0) { "Could not validate the Windows redistributable at $redist. $result" }
+            // jlink can copy an older app-local CRT from the JDK. That copy takes
+            // precedence over the installed CRT when MediaMP loads its native filters.
+            runtimeNames.forEach { name -> redist.resolve(name).copyTo(bin.resolve(name), overwrite = true) }
+        }
     }
 }
 

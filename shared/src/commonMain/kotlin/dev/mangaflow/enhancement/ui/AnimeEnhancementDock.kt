@@ -28,7 +28,8 @@ import dev.mangaflow.anime.ui.desktopMotionStatus
 import dev.mangaflow.enhancement.*
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.enhancement.engine.EngineInventory
-import dev.mangaflow.experience.playbackGpuReadings
+import dev.mangaflow.experience.PlaybackDeviceReading
+import dev.mangaflow.experience.playbackDeviceReadings
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
@@ -38,6 +39,7 @@ import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -107,7 +109,7 @@ internal fun AnimeEnhancementDock(
             when {
                 animeEnhancementSessionKey(playback) != sessionKey -> ""
                 playback.currentEnhancementProtection()?.picture == true -> "画质增强暂缓"
-                effect.phase == AnimeVideoEnhancementPhase.ACTIVE -> "画质增强已生效"
+                effect.phase == AnimeVideoEnhancementPhase.ACTIVE -> effect.detail ?: "画质增强已生效"
                 effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> effect.detail ?: "当前画质增强未生效"
                 effect.phase == AnimeVideoEnhancementPhase.FAILED -> effect.detail ?: "画质增强失败"
                 else -> "等待画质增强输出"
@@ -155,7 +157,7 @@ internal fun AnimeEnhancementDock(
             }, onDismiss = { if (expanded == DockEffect.PICTURE) expanded = null },
         ) {
             val inventory by center.inventory.collectAsStateWithLifecycle()
-            DockPictureOptions(policy, inventory, center, pictureOn, pictureStatus, pictureScale, notice, pending, ::change)
+            DockPictureOptions(policy, inventory, pictureOn, pictureStatus, pictureScale, notice, pending, ::change)
         }
         Spacer(Modifier.width(3.dp))
         DockEffectControl(
@@ -176,6 +178,22 @@ internal fun AnimeEnhancementDock(
             val inventory by center.inventory.collectAsStateWithLifecycle()
             DockFrameOptions(policy, inventory, framesOn, frameStatus, outputRate, notice, pending, ::change)
         }
+        PlaybackUsageMeter(interactive, Modifier.padding(start = 8.dp, end = 4.dp))
+    }
+}
+
+@Composable
+private fun PlaybackUsageMeter(active: Boolean, modifier: Modifier = Modifier) {
+    val samples = remember(active) { if (active) playbackDeviceReadings() else emptyFlow() }
+    val reading by samples.collectAsStateWithLifecycle(initialValue = PlaybackDeviceReading())
+    val meterStyle = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+    val cpu = reading.cpuPercent?.let { "${it.roundToInt()}%" } ?: "—"
+    val gpu = reading.gpu?.percent?.let { "${it.roundToInt()}%" } ?: "—"
+    Column(modifier.widthIn(min = 58.dp).semantics {
+        contentDescription = "系统 CPU $cpu，${reading.gpu?.name ?: "GPU"} $gpu"
+    }, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        AnimeGlassLabel("CPU $cpu", style = meterStyle, maxLines = 1)
+        AnimeGlassLabel("GPU $gpu", style = meterStyle, maxLines = 1)
     }
 }
 
@@ -211,7 +229,7 @@ private fun DockEffectControl(
 
 @Composable
 private fun DockPictureOptions(
-    policy: EnhancementPolicy, inventory: EngineInventory, center: EnhancementCenter, enabled: Boolean, status: String, scale: Int?,
+    policy: EnhancementPolicy, inventory: EngineInventory, enabled: Boolean, status: String, scale: Int?,
     notice: String?, pending: Boolean, change: ((EnhancementPolicy) -> EnhancementPolicy) -> Unit,
 ) {
     var choosingModel by remember { mutableStateOf(false) }
@@ -230,7 +248,7 @@ private fun DockPictureOptions(
             } else {
                 Text("画质增强", style = MaterialTheme.typography.titleSmall)
                 EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
-                AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", selected, enabled = !pending) { choosingModel = true }
+                AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", selected, enabled = !pending) { choosingModel = true }
                 val scales = enhancementOutputScales(EnhancementContent.ANIME, policy, inventory)
                 if (scales.isNotEmpty()) {
                     Text("倍率", style = MaterialTheme.typography.labelMedium)
@@ -238,10 +256,7 @@ private fun DockPictureOptions(
                         change { it.copy(scale = requested) }
                     }, description = "画质倍率")
                 }
-                val usage by center.resources.usage.collectAsStateWithLifecycle()
-                val cpu = usage.resources.cpuLoad?.let { "${(100 * it).roundToInt()}%" } ?: "—"
-                EnhancementValue("系统 CPU", cpu)
-                EnhancementValue("GPU", playbackGpuLabel())
+                if (enabled) EnhancementQuiet("帧预算按片源帧率自动计算，持续超预算会降低处理负载。")
             }
             notice?.let { EnhancementQuiet(it, error = true) }
         }
@@ -250,9 +265,9 @@ private fun DockPictureOptions(
 
 @Composable
 internal fun playbackGpuLabel(): String {
-    val samples = remember { playbackGpuReadings() }
-    val gpu by samples.collectAsStateWithLifecycle(initialValue = null)
-    return gpu?.let { "${it.percent.roundToInt()}% · ${it.name}" } ?: "—"
+    val samples = remember { playbackDeviceReadings() }
+    val reading by samples.collectAsStateWithLifecycle(initialValue = PlaybackDeviceReading())
+    return reading.gpu?.let { "${it.percent.roundToInt()}% · ${it.name}" } ?: "—"
 }
 
 private fun selectPictureModel(policy: EnhancementPolicy, inventory: EngineInventory, id: String?): EnhancementPolicy? {

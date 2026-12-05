@@ -7,10 +7,9 @@ internal object DesktopArtCnn {
     const val VERSION = "1.6.2"
     const val SOURCE = "https://github.com/Artoriuz/ArtCNN/releases/tag/v1.6.2"
 
-    val models = listOf(
-        model("C4F16", 212_905, "03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e"),
-        model("C4F32", 761_029, "f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3"),
-    )
+    val light = model("C4F16", 212_905, "03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e")
+    val detail = model("C4F32", 761_029, "f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3")
+    val models = listOf(light, detail)
 
     fun verifiedShader(model: EngineModel): Pair<String, ByteArray> {
         require(model in models) { "只接受已固定摘要的 ArtCNN 模型" }
