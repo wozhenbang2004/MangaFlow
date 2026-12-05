@@ -2,8 +2,13 @@ package dev.mangaflow.experience
 
 import com.sun.jna.Function
 import com.sun.jna.Memory
+import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
+import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.COM.WbemcliUtil.WmiQuery
+import com.sun.jna.platform.win32.Kernel32
+import com.sun.jna.platform.win32.WinNT.HANDLE
+import com.sun.jna.win32.StdCallLibrary
 import dev.mangaflow.platform.PlatformContext
 import java.io.File
 import java.nio.file.Files
@@ -48,13 +53,35 @@ internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow
         }.maxByOrNull { it.percent }
         previous = current
         val cpu = os?.processCpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
-        val workingSet = runCatching {
-            desktopSystemInfo?.operatingSystem?.getProcess(pid.toInt())?.residentSetSize?.takeIf { it > 0L }
-        }.getOrNull()
+        val workingSet = windowsCurrentWorkingSetBytes()
         emit(PlaybackDeviceReading(cpu, gpu, workingSet))
         delay(1_500L)
     }
 }.flowOn(Dispatchers.IO)
+
+internal interface WindowsProcessMemoryApi : StdCallLibrary {
+    fun GetProcessMemoryInfo(process: HANDLE, counters: Pointer, length: Int): Boolean
+}
+
+private val windowsMemoryApi by lazy {
+    if (!System.getProperty("os.name", "").startsWith("Windows")) null
+    else runCatching { Native.load("psapi", WindowsProcessMemoryApi::class.java) }.getOrNull()
+}
+
+private fun windowsCurrentWorkingSetBytes(): Long? = runCatching {
+    val api = windowsMemoryApi ?: return null
+    // PROCESS_MEMORY_COUNTERS starts with two DWORDs followed by eight SIZE_T fields.
+    val counterLength = Integer.BYTES * 2 + Native.SIZE_T_SIZE * 8
+    Memory(counterLength.toLong()).use { counters ->
+        counters.clear()
+        counters.setInt(0, counterLength)
+        if (!api.GetProcessMemoryInfo(Kernel32.INSTANCE.GetCurrentProcess(), counters, counterLength)) return null
+        val offset = (Integer.BYTES * 2 + Native.SIZE_T_SIZE).toLong()
+        val value = if (Native.SIZE_T_SIZE == Long.SIZE_BYTES) counters.getLong(offset)
+            else counters.getInt(offset).toLong() and 0xffffffffL
+        value.takeIf { it > 0L }
+    }
+}.getOrNull()
 
 private enum class WindowsGpuCounter { NAME, RUNNINGTIME, TIMESTAMP_SYS100NS }
 private data class GpuEngineTicks(val running: Long, val timestamp: Long)

@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,7 +16,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.window.WindowDraggableArea
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CropSquare
@@ -41,6 +42,8 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowScope
 import dev.mangaflow.ui.motion.MotionIconButton
+import java.awt.MouseInfo
+import kotlin.math.abs
 
 @Composable
 fun WindowScope.DesktopGlassChrome(
@@ -52,13 +55,32 @@ fun WindowScope.DesktopGlassChrome(
     onClose: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val host = window
     val restore = rememberUpdatedState(onToggleMaximized)
     val dragArea: (@Composable (Modifier, @Composable () -> Unit) -> Unit)? = if (enabled) {
         { modifier, body ->
             if (maximized) Box(modifier.pointerInput(Unit) {
                 detectTapGestures(onDoubleTap = { restore.value() })
             }) { body() }
-            else WindowDraggableArea(modifier.pointerHoverIcon(PointerIcon.Hand)) { body() }
+            else Box(modifier.pointerHoverIcon(PointerIcon.Hand).pointerInput(host) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    if (down.type != PointerType.Mouse) return@awaitEachGesture
+                    val pointerStart = MouseInfo.getPointerInfo()?.location ?: return@awaitEachGesture
+                    val windowStart = host.location
+                    while (true) {
+                        val pointer = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!pointer.pressed) break
+                        val point = MouseInfo.getPointerInfo()?.location ?: break
+                        val dx = point.x - pointerStart.x
+                        val dy = point.y - pointerStart.y
+                        if (abs(dx) + abs(dy) >= 4) {
+                            pointer.consume()
+                            host.setLocation(windowStart.x + dx, windowStart.y + dy)
+                        }
+                    }
+                }
+            }) { body() }
         }
     } else null
     var revealed by remember { mutableStateOf(false) }
