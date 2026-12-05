@@ -3,6 +3,7 @@ package dev.mangaflow.anime.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -20,11 +21,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.anime.AnimeController
@@ -38,6 +46,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.ui.motion.MotionIconButton
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** The root keeps the content in one composition while adding or removing a dock beside it. */
@@ -106,6 +115,7 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
             Box(frame.clip(RoundedCornerShape(if (panel.systemPip) 0.dp else 14.dp)).background(Color.Black)) {
                 AnimePlayerSurface(player, Modifier.fillMaxSize())
                 if (!panel.systemPip) {
+                    val resizeCorners = !bottomDock && !sideDock && width >= 142.dp
                     val drag = if (sideDock || bottomDock) Modifier else Modifier.pointerInput(rangeX, rangeY) {
                         val maxX = rangeX.toPx()
                         val maxY = rangeY.toPx()
@@ -118,7 +128,7 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                     }
                     Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().heightIn(min = 36.dp)
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .78f), Color.Transparent)))
-                        .then(drag).padding(horizontal = 12.dp, vertical = 7.dp)) {
+                        .then(drag).padding(horizontal = if (resizeCorners) 38.dp else 12.dp, vertical = 7.dp)) {
                         Text(controller.state.collectAsStateWithLifecycle().value.detail?.subject?.title ?: "番剧播放",
                             color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelSmall)
@@ -139,20 +149,89 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                             MiniPlaybackAction("系统画中画", Icons.Outlined.PictureInPictureAlt, player::enterPictureInPicture)
                         else null,
                     )
-                    if (!bottomDock && !sideDock && width >= 174.dp) Box(
-                        Modifier.align(Alignment.TopEnd).size(36.dp).pointerInput(availableWidth) {
-                            val maxDp = availableWidth.value.coerceAtLeast(164f).coerceAtMost(550f)
-                            detectDragGestures(onDragEnd = savePlacement, onDragCancel = savePlacement) { change, delta ->
-                                change.consume()
-                                widthDp = (widthDp + (delta.x * .7f + delta.y * .3f).toDp().value).coerceIn(164f, maxDp)
-                            }
-                        },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Outlined.OpenInFull, "拖动调整小窗大小", Modifier.size(15.dp), tint = Color.White)
+                    if (resizeCorners) {
+                        val frameGeometry = MiniResizeGeometry(
+                            width.value, rangeX.value * horizontal, rangeY.value * vertical,
+                            availableWidth.value, availableHeight.value, aspect,
+                        )
+                        val applyResize: (Float, Float, Float) -> Unit = { nextWidth, nextX, nextY ->
+                            widthDp = nextWidth
+                            horizontal = nextX
+                            vertical = nextY
+                        }
+                        MiniResizeCorner(Modifier.align(Alignment.TopStart), true, direction, frameGeometry,
+                            applyResize, savePlacement)
+                        MiniResizeCorner(Modifier.align(Alignment.TopEnd), false, direction, frameGeometry,
+                            applyResize, savePlacement)
                     }
                 }
             }
+        }
+    }
+}
+
+private data class MiniResizeGeometry(
+    val width: Float, val left: Float, val top: Float,
+    val availableWidth: Float, val availableHeight: Float, val aspect: Float,
+)
+
+/** The top grip keeps the opposite bottom corner anchored in the enclosing page. */
+@Composable
+private fun MiniResizeCorner(
+    modifier: Modifier,
+    atStart: Boolean,
+    direction: LayoutDirection,
+    frame: MiniResizeGeometry,
+    onResize: (width: Float, horizontal: Float, vertical: Float) -> Unit,
+    onDone: () -> Unit,
+) {
+    val geometry by rememberUpdatedState(frame)
+    val applyResize by rememberUpdatedState(onResize)
+    val finish by rememberUpdatedState(onDone)
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val sign = if (direction == LayoutDirection.Ltr) 1 else -1
+    Box(
+        modifier.size(36.dp).pointerHoverIcon(PointerIcon.Crosshair)
+            .onGloballyPositioned { coordinates = it }
+            .pointerInput(atStart, sign) {
+                var start: Offset? = null
+                var initial = geometry
+                detectDragGestures(
+                    onDragStart = { point ->
+                        initial = geometry
+                        start = coordinates?.takeIf { it.isAttached }?.localToRoot(point)
+                    },
+                    onDragEnd = { finish(); start = null },
+                    onDragCancel = { finish(); start = null },
+                ) { change, _ ->
+                    val anchor = start ?: return@detectDragGestures
+                    val position = coordinates?.takeIf { it.isAttached }?.localToRoot(change.position)
+                        ?: return@detectDragGestures
+                    change.consume()
+                    val delta = position - anchor
+                    val dx = delta.x.toDp().value * sign * if (atStart) -1 else 1
+                    val dy = -delta.y.toDp().value * initial.aspect
+                    val growth = if (abs(dx) >= abs(dy)) dx else dy
+                    val right = initial.left + initial.width
+                    val bottom = initial.top + initial.width / initial.aspect
+                    val capacity = minOf(if (atStart) right else initial.availableWidth - initial.left,
+                        bottom * initial.aspect, 550f).coerceAtLeast(1f)
+                    val nextWidth = (initial.width + growth).coerceIn(minOf(164f, capacity), capacity)
+                    val nextLeft = if (atStart) right - nextWidth else initial.left
+                    val nextTop = bottom - nextWidth / initial.aspect
+                    val availableX = initial.availableWidth - nextWidth
+                    val availableY = initial.availableHeight - nextWidth / initial.aspect
+                    applyResize(nextWidth, if (availableX > 0f) (nextLeft / availableX).coerceIn(0f, 1f) else 0f,
+                        if (availableY > 0f) (nextTop / availableY).coerceIn(0f, 1f) else 0f)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(24.dp).background(Color.Black.copy(alpha = .48f), CircleShape),
+            contentAlignment = Alignment.Center) {
+            val atLeft = atStart == (direction == LayoutDirection.Ltr)
+            Icon(Icons.Outlined.OpenInFull, if (atLeft) "拖动左上角调整小窗大小" else "拖动右上角调整小窗大小",
+                Modifier.size(14.dp).rotate(if (atLeft) 90f else 0f), tint = Color(0xFFDCE8FF))
         }
     }
 }

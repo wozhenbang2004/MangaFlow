@@ -14,7 +14,11 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -50,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.ContentScale
@@ -59,6 +64,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -294,6 +300,7 @@ internal fun AnimePlayerPane(
     var readingsHeld by remember { mutableStateOf(false) }
     var effectsHeld by remember { mutableStateOf(false) }
     var speedHeld by remember { mutableStateOf(false) }
+    var volumeHeld by remember { mutableStateOf(false) }
     var headerFocused by remember { mutableStateOf(false) }
     var transportFocused by remember { mutableStateOf(false) }
     var centerFocused by remember { mutableStateOf(false) }
@@ -319,7 +326,8 @@ internal fun AnimePlayerPane(
     val chromeHasFocus = headerFocused || transportFocused || centerFocused || readingsFocused
     val latestChromeFocus by rememberUpdatedState(chromeHasFocus)
     val focusKeepsControls = chromeHasFocus && (!desktop || LocalDesktopKeyboardFocus.current?.value == true)
-    val forceControls = requiredControls || chromeContacts > 0 || focusKeepsControls || readingsHeld || effectsHeld || speedHeld
+    val forceControls = requiredControls || chromeContacts > 0 || focusKeepsControls || readingsHeld || effectsHeld ||
+        speedHeld || volumeHeld
     val latestForceControls by rememberUpdatedState(forceControls)
     val showChrome = !playback.inPictureInPicture && !panelPresent && !(obscured && headerOverVideo) && (!locked || touchExploration) &&
         (if (desktopChromeHidden) essentialControls else controlsVisible || forceControls)
@@ -1182,6 +1190,7 @@ internal fun AnimePlayerPane(
                             effectsInteractive = active && showChrome && !locked && !obscured && !panelPresent,
                             onHoldEffects = { effectsHeld = it },
                             onHoldSpeed = { speedHeld = it },
+                            onHoldVolume = { volumeHeld = it },
                             onPopupShortcut = { desktopTransportShortcut(it, fromPopup = true) },
                             modifier = Modifier.fillMaxWidth()
                                 .padding(horizontal = if (desktop) 12.dp else 9.dp, vertical = if (desktop) 3.dp else 0.dp))
@@ -1581,6 +1590,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     settingsFocus: FocusRequester, onSettings: () -> Unit, onVolume: (Float?) -> Unit,
     effectsBackdrop: HazeState, effectsInteractive: Boolean, onHoldEffects: (Boolean) -> Unit,
     onHoldSpeed: (Boolean) -> Unit,
+    onHoldVolume: (Boolean) -> Unit,
     onPopupShortcut: (KeyEvent) -> Boolean,
     modifier: Modifier = Modifier) {
     val canSeek = canControl && state.hasTimeline
@@ -1745,7 +1755,8 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
             }
             val playbackTools: @Composable () -> Unit = {
                 if (showVolume) key(state.sessionGeneration, state.assetKey, state.episodeId) {
-                    DesktopAnimeVolume(observations, showVolumeSlider, onVolume, onInteraction, trackOutline)
+                    DesktopAnimeVolume(observations, showVolumeSlider, effectsBackdrop, effectsInteractive,
+                        onVolume, onHoldVolume, onInteraction, trackOutline)
                 }
                 if (showSpeed) key(state.sessionGeneration, state.assetKey, state.episodeId) {
                     DesktopAnimeSpeed(observations, effectsBackdrop, effectsInteractive, onHoldSpeed, onInteraction, onPopupShortcut) { speed ->
@@ -1867,20 +1878,70 @@ private fun DesktopAnimeSpeed(
 /** Volume is observed independently of transport and media-time updates. */
 @Composable
 private fun DesktopAnimeVolume(observations: State<AnimePlayerState>, wide: Boolean,
-    onVolume: (Float?) -> Unit, onInteraction: () -> Unit, trackOutline: Color) {
+    backdrop: HazeState, interactive: Boolean, onVolume: (Float?) -> Unit,
+    onHold: (Boolean) -> Unit, onInteraction: () -> Unit, trackOutline: Color) {
     val level by remember(observations) { derivedStateOf { observations.value.volume } }
     val percent = (level * 100f).roundToInt()
     val label = if (level == 0f) "取消静音" else "静音"
-    MotionIconButton(onClick = { onVolume(null); onInteraction() }, modifier = Modifier.size(42.dp)
-        .semantics { stateDescription = "音量 $percent%" }, tooltip = "$label · M，↑ ↓ 调音量") {
-        AnimeGlassIcon(if (level == 0f) Icons.Outlined.VolumeOff else if (level < .5f) Icons.Outlined.VolumeDown else Icons.Outlined.VolumeUp,
-            label, Modifier.size(19.dp))
+    val trigger = remember { MutableInteractionSource() }
+    val popup = remember { MutableInteractionSource() }
+    val triggerHovered by trigger.collectIsHoveredAsState()
+    val popupHovered by popup.collectIsHoveredAsState()
+    val focused by trigger.collectIsFocusedAsState()
+    val keyboardFocus = focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    var adjusting by remember { mutableStateOf(false) }
+    val contact = remember { { pressed: Boolean -> adjusting = pressed } }
+    var expanded by remember { mutableStateOf(false) }
+    val wantsPopover = triggerHovered || popupHovered || keyboardFocus || adjusting
+    LaunchedEffect(interactive, wide, wantsPopover, keyboardFocus) {
+        when {
+            wide || !interactive -> expanded = false
+            wantsPopover -> {
+                if (!expanded && !keyboardFocus) delay(135)
+                expanded = true
+            }
+            else -> {
+                delay(240)
+                expanded = false
+            }
+        }
     }
-    if (wide) MaterialTheme(colorScheme = MaterialTheme.colorScheme.copy(surface = MaterialTheme.colorScheme.onSurface)) {
+    val visible = expanded && interactive && !wide
+    val reportHold by rememberUpdatedState(onHold)
+    DisposableEffect(visible) {
+        reportHold(visible)
+        onDispose { reportHold(false) }
+    }
+
+    @Composable
+    fun Slider(modifier: Modifier) = MaterialTheme(
+        colorScheme = MaterialTheme.colorScheme.copy(surface = MaterialTheme.colorScheme.onSurface),
+    ) {
         MotionSlider(level, onValueChange = { onVolume(it) }, onValueChangeFinished = onInteraction, trackOutline = trackOutline,
             formatValue = { "${(it * 100).roundToInt()}%" },
-            modifier = Modifier.width(94.dp).padding(end = 8.dp).semantics { contentDescription = "播放音量" })
+            modifier = modifier.semantics { contentDescription = "播放音量" })
     }
+    Box {
+        MotionIconButton(onClick = { onVolume(null); onInteraction() }, modifier = Modifier.size(42.dp)
+            .semantics { stateDescription = "音量 $percent%" },
+            tooltip = if (wide) "$label · M，↑ ↓ 调音量" else null, interactionSource = trigger) {
+            AnimeGlassIcon(if (level == 0f) Icons.Outlined.VolumeOff else if (level < .5f) Icons.Outlined.VolumeDown else Icons.Outlined.VolumeUp,
+                label, Modifier.size(19.dp))
+        }
+        if (!wide) CompactGlassPopover(visible, backdrop, onDismiss = { expanded = false },
+            aboveAnchor = true, alignToStart = true, maximumWidth = 178.dp,
+            scrollContent = false, focusable = false) {
+            Column(Modifier.fillMaxWidth().hoverable(popup).playerChromeContact(visible, contact)
+                .padding(horizontal = 7.dp, vertical = 3.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    AnimeGlassLabel("音量", style = MaterialTheme.typography.labelMedium)
+                    AnimeGlassLabel("$percent%", style = mangaMetricValueStyle(12.sp, 16.sp))
+                }
+                Slider(Modifier.fillMaxWidth())
+            }
+        }
+    }
+    if (wide) Slider(Modifier.width(94.dp).padding(end = 8.dp))
 }
 
 internal fun animePreparationLabel(preparation: AnimeNextEpisodePreparation): String = when {

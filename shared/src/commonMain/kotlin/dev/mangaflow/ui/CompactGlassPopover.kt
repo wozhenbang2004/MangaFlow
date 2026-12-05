@@ -84,6 +84,7 @@ internal fun CompactGlassPopover(
     pointerAnchor: IntOffset? = null,
     sizeToContent: Boolean = false,
     onPopupShortcut: ((KeyEvent) -> Boolean)? = null,
+    focusable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -155,7 +156,7 @@ internal fun CompactGlassPopover(
         }
     }
     Popup(popupPositionProvider = position, onDismissRequest = { if (visible) onDismiss() },
-        properties = PopupProperties(focusable = visible)) {
+        properties = PopupProperties(focusable = visible && focusable)) {
         val shortcutFocus = remember { FocusRequester() }
         val handlesShortcuts = onPopupShortcut != null
         LaunchedEffect(visible, handlesShortcuts) {
