@@ -52,6 +52,8 @@ import dev.chrisbanes.haze.glass.hazeGlassContainer
 import dev.chrisbanes.haze.glass.material3.material3
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.glass.DesktopGlassMaterial
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.discoveryGlassShadow
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -59,7 +61,7 @@ import dev.mangaflow.ui.motion.MangaMotion
 
 internal enum class GlassSurfaceRole {
     CONTROL, ARTWORK, NAVIGATION, SEARCH, PANEL, THUMB, TAB_LENS, READING_DOCK, POPOVER, DRAWER, GALLERY, DETAIL_HERO,
-    VIDEO_DOCK,
+    VIDEO_DOCK, VIDEO_PANEL,
 }
 
 // A compact rail lets cover details through. Expanded search and reading tools need more diffusion.
@@ -115,6 +117,8 @@ internal fun LiquidGlassSurface(
     val compactHeader = headerInk != null && role == GlassSurfaceRole.NAVIGATION
     val tabLens = role == GlassSurfaceRole.TAB_LENS
     val desktopVideoDock = role == GlassSurfaceRole.VIDEO_DOCK && platformKind == PlatformKind.DESKTOP
+    val desktopVideoPanel = role == GlassSurfaceRole.VIDEO_PANEL
+    val frosted = LocalDesktopGlassAppearance.current?.material == DesktopGlassMaterial.FROSTED
     val tintColor = when {
         surfaceColor != null -> surfaceColor
         compactHeader -> surface
@@ -126,7 +130,7 @@ internal fun LiquidGlassSurface(
     val shape = remember(cornerRadius, surfaceShape) { surfaceShape ?: RoundedCornerShape(cornerRadius) }
     val liquid = role != GlassSurfaceRole.PANEL && role != GlassSurfaceRole.POPOVER && role != GlassSurfaceRole.DRAWER
     val clear = role == GlassSurfaceRole.CONTROL || role == GlassSurfaceRole.ARTWORK ||
-        role == GlassSurfaceRole.THUMB || tabLens || role == GlassSurfaceRole.VIDEO_DOCK
+        role == GlassSurfaceRole.THUMB || tabLens || role == GlassSurfaceRole.VIDEO_DOCK || desktopVideoPanel
     val motion = LocalMotionEnabled.current
     val accessibility = LocalGlassAccessibilitySettings.current
     if (tabLens && (!motion || accessibility.reduceTransparency || accessibility.increaseContrast)) {
@@ -144,7 +148,7 @@ internal fun LiquidGlassSurface(
     // explicitly selected source. A window backdrop cannot cross a window boundary.
     val input = remember(state, role, preferSource) {
         val sources = HazeInput.Sources(state, retention = if (preferSource || role == GlassSurfaceRole.DRAWER ||
-            role == GlassSurfaceRole.VIDEO_DOCK)
+            role == GlassSurfaceRole.VIDEO_DOCK || desktopVideoPanel)
             HazeSourceRetention.ClearWhenUnavailable else HazeSourceRetention.KeepLastFrame)
         if (!preferSource && toolbar)
             HazeInput.Backdrop(sources)
@@ -152,7 +156,7 @@ internal fun LiquidGlassSurface(
     }
     val material = if (liquid) {
         val themedGlass = (if (clear) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
-        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk, compactHeader, pointerLens, desktopReadingDock) {
+        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk, compactHeader, pointerLens, desktopReadingDock, frosted) {
             themedGlass.then {
                 shape(shape)
                 val progress = expansion.value().coerceIn(0f, 1f)
@@ -259,27 +263,39 @@ internal fun LiquidGlassSurface(
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.025f)
                     }
-                    GlassSurfaceRole.VIDEO_DOCK -> {
+                    GlassSurfaceRole.VIDEO_DOCK, GlassSurfaceRole.VIDEO_PANEL -> {
                         backgroundColor(Color.Transparent)
-                        tint(if (desktopVideoDock) tintColor.copy(alpha = .53f) else Color.Transparent)
+                        val desktopVideo = desktopVideoDock || desktopVideoPanel
+                        val tintAlpha = when {
+                            desktopVideoPanel -> if (frosted) .74f else .61f
+                            desktopVideoDock -> if (frosted) .53f else .43f
+                            else -> 0f
+                        }
+                        tint(tintColor.copy(alpha = tintAlpha))
                         whitePoint(0f)
                         contrast(0f)
-                        optics { copy(refractionStrength = if (desktopVideoDock) .51f else .55f,
-                            refractionDisplacement = if (desktopVideoDock) 8.dp else 6.dp,
-                            refractionProfile = RefractionProfile.Edge(if (desktopVideoDock) 7.dp else 4.dp),
-                            refractionHeightFraction = if (desktopVideoDock) .19f else .20f,
-                            depth = OpticalSizeValue.Fixed(if (desktopVideoDock) .61f else .46f),
-                            blurRadius = OpticalSizeValue.Fixed(if (desktopVideoDock) 12.dp else 2.5.dp),
+                        val diffusion = when {
+                            desktopVideoPanel -> if (frosted) 22.dp else 6.dp
+                            desktopVideoDock -> if (frosted) 12.dp else 4.dp
+                            else -> 2.5.dp
+                        }
+                        val refraction = if (!desktopVideo) .55f else if (frosted) .51f else .65f
+                        optics { copy(refractionStrength = refraction,
+                            refractionDisplacement = if (desktopVideo) 8.dp else 6.dp,
+                            refractionProfile = RefractionProfile.Edge(if (desktopVideo) 6.dp else 4.dp),
+                            refractionHeightFraction = .20f,
+                            depth = OpticalSizeValue.Fixed(if (desktopVideo) .61f else .46f),
+                            blurRadius = OpticalSizeValue.Fixed(diffusion),
                             refractionDetailIntensity = 0f) }
-                        if (desktopVideoDock) edgeSoftness(1.7.dp)
-                        specularIntensity(if (desktopVideoDock) .115f else .24f)
-                        ambientResponse(if (desktopVideoDock) .035f else .04f)
+                        if (desktopVideo) edgeSoftness(1.5.dp)
+                        specularIntensity(if (desktopVideo && frosted) .115f else .24f)
+                        ambientResponse(if (desktopVideo) .035f else .04f)
                         chromaticAberrationStrength(0f)
-                        contentNormalBlend(if (desktopVideoDock) .01f else .025f)
+                        contentNormalBlend(if (desktopVideo) .01f else .025f)
                     }
                     else -> Unit
                 }
-                if (role == GlassSurfaceRole.VIDEO_DOCK) chromaMultiplier(1f)
+                if (role == GlassSurfaceRole.VIDEO_DOCK || desktopVideoPanel) chromaMultiplier(1f)
                 else if (compactHeader) chromaMultiplier(1.015f)
                 else if (role != GlassSurfaceRole.GALLERY) chromaMultiplier(1.05f)
                 if (role == GlassSurfaceRole.ARTWORK) {

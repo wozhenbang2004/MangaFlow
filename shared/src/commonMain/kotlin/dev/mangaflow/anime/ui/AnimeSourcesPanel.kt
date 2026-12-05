@@ -212,7 +212,7 @@ internal fun AnimeSourcesPanel(
                 (progress.episodeId == null || progress.episodeId == focusId) &&
                 (progress.phase.checking || progress.phase == AnimeAssociationPhase.PAUSED ||
                     progress.phase == AnimeAssociationPhase.UNAVAILABLE)
-        }.keys
+        }.keys + lookupVisit?.let(controller::remainingLineSources).orEmpty().filterNot(boundIds::contains)
     } else emptySet()
     val matchesBySource = remember(state.episodeOptions, linkedKeys, focusEpisode == null) {
         if (linkedKeys.isEmpty() || focusEpisode != null) emptyMap() else state.episodeOptions.values.flatMap { lines ->
@@ -860,6 +860,12 @@ internal fun AnimeSourcesPanel(
                                         AnimeSourceDisclosure(unfinishedExpanded, "还有 ${unfinishedSources.size} 个来源没查完") {
                                             unfinishedExpanded = !unfinishedExpanded
                                         }
+                                    if (unfinishedExpanded) {
+                                        for (id in unfinishedSources) {
+                                            if (id !in state.sourceAggregation)
+                                                AnimeQuietLabel("${animeSourceName(id, state)} · 待核对")
+                                        }
+                                    }
                                     if (canContinue && lookupVisit != null) MotionTextButton(
                                         onClick = { controller.continueLineLookup(lookupVisit) },
                                         enabled = visible, modifier = Modifier.heightIn(min = 44.dp)) {

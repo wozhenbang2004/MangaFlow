@@ -3,6 +3,7 @@ package dev.mangaflow.ui.glass
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import dev.chrisbanes.haze.HazeState
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -17,6 +18,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.ui.GlassSurfaceRole
+import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.motion.rememberPlatformAccessibilityPreferences
 
 val LocalDesktopLiveGlass = staticCompositionLocalOf { false }
@@ -46,6 +49,14 @@ internal val DesktopGlassColors = darkColorScheme(
     onSecondaryContainer = Color(0xFFE2EAF7),
 )
 
+@Composable
+fun desktopGlassTransparencyEnabled(): Boolean {
+    val access = LocalGlassAccessibilitySettings.current
+    val system = rememberPlatformAccessibilityPreferences()
+    return LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast &&
+        !system.reduceTransparency && !system.increaseContrast
+}
+
 /** The transparent scene is composed over the actual pixels beneath the native window. */
 @Composable
 fun DesktopGlassWorkspace(
@@ -53,10 +64,7 @@ fun DesktopGlassWorkspace(
     floating: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val access = LocalGlassAccessibilitySettings.current
-    val system = rememberPlatformAccessibilityPreferences()
-    val solid = !LocalDesktopLiveGlass.current || access.reduceTransparency || access.increaseContrast ||
-        system.reduceTransparency || system.increaseContrast
+    val solid = !desktopGlassTransparencyEnabled()
     val shape = remember { ContinuousGlassCorners(22.dp) }
     val frame = if (floating) Modifier.clip(shape) else Modifier
     val body = if (solid) Modifier.background(panelSurface) else Modifier.desktopGlassBody()
@@ -70,6 +78,8 @@ internal fun DesktopGradientPanel(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 22.dp,
     inWorkspace: Boolean = false,
+    overVideo: Boolean = false,
+    backdrop: HazeState? = null,
     content: @Composable () -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
@@ -78,9 +88,17 @@ internal fun DesktopGradientPanel(
         system.reduceTransparency || system.increaseContrast
     val sharedGlass = inWorkspace && LocalDesktopLiveGlass.current && !solid
     val shape = remember(cornerRadius) { ContinuousGlassCorners(cornerRadius) }
-    val wash = remember(sharedGlass, solid) {
+    val sampledVideo = backdrop.takeIf { overVideo && !solid }
+    val frosted = LocalDesktopGlassAppearance.current?.material == DesktopGlassMaterial.FROSTED
+    val wash = remember(sharedGlass, solid, overVideo, sampledVideo != null, frosted) {
         when {
             solid -> Brush.verticalGradient(listOf(panelSurface, panelSurface))
+            sampledVideo != null -> Brush.linearGradient(
+                listOf(panelSurface.copy(alpha = .30f), panelSurface.copy(alpha = .17f)),
+            )
+            overVideo -> Brush.linearGradient(
+                listOf(panelSurface.copy(alpha = if (frosted) .91f else .82f), panelSurface.copy(alpha = if (frosted) .84f else .73f)),
+            )
             sharedGlass -> Brush.linearGradient(
                 0f to Color(0x43141820),
                 .65f to Color(0x5E131821),
@@ -93,8 +111,14 @@ internal fun DesktopGradientPanel(
         Modifier.border(Dp.Hairline, Color.White.copy(alpha = .58f), shape) else Modifier
     MaterialTheme(colorScheme = DesktopGlassColors) {
         CompositionLocalProvider(LocalContentColor provides DesktopGlassColors.onSurface) {
-            Box(modifier.clip(shape).background(wash).then(outline),
-                propagateMinConstraints = true) { content() }
+            Box(modifier.clip(shape).then(outline), propagateMinConstraints = true) {
+                if (sampledVideo != null) LiquidGlassSurface(sampledVideo, Modifier.matchParentSize(),
+                    role = GlassSurfaceRole.VIDEO_PANEL, cornerRadius = cornerRadius, elevation = 0.dp,
+                    surfaceColor = panelSurface, contentColor = DesktopGlassColors.onSurface,
+                    preferSource = true, softCard = false) { }
+                Box(Modifier.matchParentSize().background(wash))
+                content()
+            }
         }
     }
 }

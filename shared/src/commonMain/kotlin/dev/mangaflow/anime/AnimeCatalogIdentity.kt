@@ -5,7 +5,8 @@ import dev.mangaflow.platform.normalizeNfkc
 
 /** A catalogue's own names remain intact; stripped series names are only search hints elsewhere. */
 internal fun animeCatalogueNames(subject: AnimeSubject): List<String> =
-    (listOf(subject.title, subject.originalTitle) + subject.aliases)
+    (listOf(subject.title, subject.originalTitle) + subject.aliases +
+        listOfNotNull("Fate/strange Fake".takeIf { verifiedNativeBroadcastYear(subject) != null }))
         .map(String::trim).filter { it.isNotBlank() && it.length <= 1000 }.distinct().take(66)
 
 internal fun animeBangumiReferenceId(value: String?): Int? = value?.removePrefix("bangumi:")
@@ -68,6 +69,9 @@ internal fun verifiedNativeBangumiReference(primary: AnimeSubject): Int? =
     443831.takeIf { primary.id == aniChStrangeFakeWorkId &&
         primary.externalIds["native-source"] == "anime-native-ani" &&
         animeWorkTitleKey(primary.title) == animeWorkTitleKey("命运-奇异赝品") }
+
+internal fun verifiedNativeBroadcastYear(subject: AnimeSubject): Int? =
+    if (verifiedNativeBangumiReference(subject) == 443831) 2026 else null
 
 internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean {
     val verified = verifiedNativeBangumiReference(primary)

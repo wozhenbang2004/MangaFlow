@@ -3,6 +3,7 @@ package dev.mangaflow.enhancement.ui
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -23,7 +24,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -62,6 +70,7 @@ internal fun EnhancementPanelHost(
     playbackOverlay: Boolean = false,
     surface: (@Composable (Modifier, @Composable () -> Unit) -> Unit)? = null,
     onWindowBack: () -> Unit = onDismiss,
+    inlineDesktop: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -77,13 +86,7 @@ internal fun EnhancementPanelHost(
     }
     val reveal = transition.surfaceReveal(motion)
     if (presence.currentState || presence.targetState || !presence.isIdle) {
-        Dialog(
-            onDismissRequest = { if (visible) onWindowBack() },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            MotionDialogWindowPolicy(visible, backgroundDim = 0f)
-            val focus = LocalFocusManager.current
-            SideEffect { if (!visible) focus.clearFocus(force = true) }
+        val panelContent: @Composable () -> Unit = {
             Box(Modifier.fillMaxSize()) {
                 val scrim = if (playbackOverlay) Color.Transparent else mangaOverlayScrim()
                 val backdropInput = if (playbackOverlay) Modifier.clearAndSetSemantics { }
@@ -146,6 +149,27 @@ internal fun EnhancementPanelHost(
                         }
                     }
                 }
+            }
+        }
+        if (desktop && inlineDesktop) {
+            // Keep the overlay in the same render tree as the live native video source.
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(visible) { if (visible) focus.requestFocus() }
+            Box(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
+                if (event.key != Key.Escape) false else {
+                    if (event.type == KeyEventType.KeyUp && visible) onWindowBack()
+                    true
+                }
+            }.focusRequester(focus).focusable(), content = { panelContent() })
+        } else {
+            Dialog(
+                onDismissRequest = { if (visible) onWindowBack() },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                MotionDialogWindowPolicy(visible, backgroundDim = 0f)
+                val focus = LocalFocusManager.current
+                SideEffect { if (!visible) focus.clearFocus(force = true) }
+                panelContent()
             }
         }
     }

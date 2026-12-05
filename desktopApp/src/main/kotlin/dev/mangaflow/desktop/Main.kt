@@ -11,8 +11,12 @@ import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
 import dev.mangaflow.anime.ui.DesktopAnimePictureInPicture
 import dev.mangaflow.ui.DesktopGlassChrome
 import dev.mangaflow.ui.DesktopResourceSatellite
+import dev.mangaflow.ui.glass.DesktopGlassAppearance
+import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.DesktopGlassWorkspace
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
+import dev.mangaflow.ui.glass.desktopGlassTransparencyEnabled
 import dev.mangaflow.galgame.workspaceControllerKeys
 import dev.mangaflow.platform.storage.flushLocalPreferences
 import dev.mangaflow.platform.storage.getSharedPreferences
@@ -182,12 +186,20 @@ fun main(args: Array<String>) {
                             if (event.type == KeyEventType.KeyUp) requestFullscreen(!fullscreen.active)
                             true
                         }
-                        event.key == Key.Escape && fullscreen.active -> {
+                        event.key == Key.Escape && fullscreen.active && !fullscreen.animePlaybackVisible -> {
                             // Consume the complete Escape stroke before the reader's Back.
                             if (event.type == KeyEventType.KeyUp) fullscreen.exit()
                             true
                         }
                         else -> false
+                    }
+                },
+                onKeyEvent = { event ->
+                    // Playback's inline panels can consume Escape before this window fallback.
+                    if (event.key != Key.Escape || !fullscreen.active || !fullscreen.animePlaybackVisible) false
+                    else {
+                        if (event.type == KeyEventType.KeyUp) fullscreen.exit()
+                        true
                     }
                 },
                 icon = appIcon) {
@@ -209,9 +221,13 @@ fun main(args: Array<String>) {
                         context.playbackDisplayRefreshHz = null
                     }
                 }
+                val glassAppearance = remember(context) {
+                    DesktopGlassAppearance(context.getSharedPreferences("desktop-appearance"))
+                }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
                     LocalDesktopStorageLocation provides storageLocation,
+                    LocalDesktopGlassAppearance provides glassAppearance.takeIf { liveGlass },
                     LocalDesktopLiveGlass provides liveGlass,
                     workspaceControllerKeys(window),
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
@@ -240,6 +256,10 @@ fun main(args: Array<String>) {
                         if (liveGlass) {
                             val maximized = windowState.placement == WindowPlacement.Maximized
                             val readingManga = model?.reading?.collectAsState()?.value != null
+                            val glassEnabled = desktopGlassTransparencyEnabled()
+                            if (glassAppearance.material == DesktopGlassMaterial.FROSTED)
+                                DesktopNativeBackdrop(window, visible = glassEnabled && !closing &&
+                                    !windowState.isMinimized && !fullscreen.active)
                             DesktopGlassWorkspace(Modifier.fillMaxSize(), floating = !maximized && !fullscreen.active) {
                                 DesktopGlassChrome(
                                     enabled = !fullscreen.active, maximized = maximized,

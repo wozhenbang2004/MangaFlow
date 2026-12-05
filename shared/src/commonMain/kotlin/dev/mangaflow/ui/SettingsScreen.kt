@@ -129,6 +129,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.platform.LocalMangaContext as LocalContext
+import dev.mangaflow.ui.glass.DesktopGlassMaterialSettings
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
 import androidx.compose.ui.semantics.Role
@@ -244,6 +246,7 @@ fun SettingsScreen(
     val experienceMode by experienceModeFlow.collectAsStateWithLifecycle(initialValue = experienceStore.state.value.mode)
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
+    val hasGlassChoice = LocalDesktopGlassAppearance.current != null
     // The root resolves the profile before supplying a real preview work.
     val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
@@ -558,6 +561,7 @@ fun SettingsScreen(
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
                     if (desktop) DesktopSettingsGroup("界面个性化", startsNewGroup = true)
+                    if (hasGlassChoice) DesktopGlassMaterialSettings(searchTarget("glass-material"))
                     SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
                         FontSettings()
@@ -767,6 +771,7 @@ fun SettingsScreen(
             add(DesktopSettingsLink(0, "阅读时保持亮屏", "屏幕 常亮 熄屏") { openSetting("awake") })
             add(DesktopSettingsLink(0, "图片之间留白", "页面 间距 空隙") { openSetting("page-gap") })
             add(DesktopSettingsLink(1, "封面氛围", "详情 模糊 亮度 背景") { openSetting("cover-tone") })
+            if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
             add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
             add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
             add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })

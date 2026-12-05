@@ -3587,8 +3587,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         associationJobs.keys.filter { it !in eligible }.forEach { id ->
             associationJobs.remove(id)?.cancel(); associationSignatures.remove(id)
         }
+        val explicitLookupSources = episodeLineLookup?.let(::runningLineLookupSources).orEmpty()
         val stopped = if (backgroundSource != null && lookup == null && !force && !retryFailed)
-            associationJobs.keys.filter { it != backgroundSource }.toSet() else emptySet()
+            associationJobs.keys.filter { it != backgroundSource && it !in explicitLookupSources }.toSet() else emptySet()
         if (stopped.isNotEmpty()) {
             stopped.forEach { id ->
                 associationJobs.remove(id)?.cancel()
@@ -3633,8 +3634,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     progress != null && progress.episodeId == signature.episodeId &&
                     progress.phase !in setOf(AnimeAssociationPhase.QUEUED, AnimeAssociationPhase.SEARCHING)) continue
             }
-            if (!force && associationSignatures[sourceId] == signature &&
-                !(retrySource && progress?.phase == AnimeAssociationPhase.UNAVAILABLE)) continue
+            if (!force && progress != null && associationSignatures[sourceId] == signature &&
+                !(retrySource && progress.phase == AnimeAssociationPhase.UNAVAILABLE)) continue
             associationJobs.remove(sourceId)?.cancel()
             associationSignatures[sourceId] = signature
             val attempt = ++associationSequence
@@ -3971,7 +3972,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             library.state.value.let { !it.readUnavailable && it.restoreEpoch == visit.restoreEpoch } &&
             mutableState.value.detail?.episodes?.any { it.id == visit.episodeId && it.subjectId == visit.subjectId } == true
 
-    private fun remainingLineSources(visit: EpisodeLineLookupVisit): Set<String> {
+    internal fun remainingLineSources(visit: EpisodeLineLookupVisit): Set<String> {
         if (!ownsLineLookupVisit(visit)) return emptySet()
         val snapshot = mutableState.value
         val detail = snapshot.detail ?: return emptySet()
@@ -3984,15 +3985,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val confirmedSources = confirmedPlaybackLines(visit.episodeId, snapshot).mapTo(mutableSetOf()) { it.sourceId }
         val excluded = stored.entries[visit.subjectId]?.excludedSourceIds.orEmpty()
         val saved = onlineBindings(stored, visit.subjectId).mapTo(mutableSetOf()) { it.catalog.sourceId }
-        val stoppedForPlayback = active?.let {
-            it.detail.subject.id == visit.subjectId && it.continueEpisodeDiscovery == false && !it.recoveryHandled
-        } == true
         return sources.providers.map { it.id }.filterTo(linkedSetOf()) { id ->
             val phase = snapshot.sourceAggregation[id]?.phase
             id !in confirmedSources && id !in excluded &&
                 (nativeOrigin?.let(::isRetiredAnimeSource) != true || id in saved) &&
-                (phase == AnimeAssociationPhase.PAUSED || phase == AnimeAssociationPhase.UNAVAILABLE ||
-                    (phase == null && stoppedForPlayback))
+                (phase == null || phase == AnimeAssociationPhase.PAUSED || phase == AnimeAssociationPhase.UNAVAILABLE)
         }
     }
 

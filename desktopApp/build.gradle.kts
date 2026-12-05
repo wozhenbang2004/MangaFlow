@@ -70,6 +70,23 @@ tasks.withType<AbstractJPackageTask>().configureEach {
 }
 
 if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+    val onArm = System.getProperty("os.arch").equals("aarch64", ignoreCase = true)
+    val backdropArchitecture = if (onArm) "ARM64" else "x64"
+    val backdropResources = if (onArm) "win32-aarch64" else "win32-x86-64"
+    val backdropSource = rootProject.layout.projectDirectory.dir("native/windows-glass")
+    val backdropBuild = layout.buildDirectory.dir("native/windows-glass")
+    val backdropBinary = backdropBuild.map { it.file("Release/kayo_glass.dll") }
+    val buildWindowsBackdrop by tasks.registering(Exec::class) {
+        inputs.dir(backdropSource)
+        inputs.property("architecture", backdropArchitecture)
+        outputs.file(backdropBinary)
+        commandLine("powershell.exe", "-NoProfile", "-File", backdropSource.file("build.ps1").asFile.path,
+            "-BuildDirectory", backdropBuild.get().asFile.path, "-Architecture", backdropArchitecture)
+    }
+    tasks.processResources {
+        dependsOn(buildWindowsBackdrop)
+        from(backdropBinary) { into(backdropResources) }
+    }
     val systemRoot = providers.environmentVariable("SystemRoot")
     val redistDirectory = providers.gradleProperty("mangaWindowsVcRuntimeDir")
         .orElse(systemRoot.map { "$it/System32" })

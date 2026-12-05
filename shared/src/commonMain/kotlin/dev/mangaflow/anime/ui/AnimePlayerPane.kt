@@ -400,8 +400,9 @@ internal fun AnimePlayerPane(
     val windowsDockRenderer = LocalWindowsVideoDock.current
     // Desktop has no firstFrameRendered acknowledgement. Use its current libmpv decoder
     // observations to admit the live Canvas, not a CPU snapshot or a synthetic frame.
-    val videoDockSource = if (windowsDockRenderer && active && !obscured && !locked && !panelPresent &&
-        chromeMounted && !showStage && showingCurrentPlayback && canControl && playback.canSourceVideoGlass &&
+    val glassOverlay = desktop && panelPresent && headerOverVideo
+    val videoDockSource = if (windowsDockRenderer && active && !obscured && !locked &&
+        (glassOverlay || !panelPresent && chromeMounted) && !showStage && showingCurrentPlayback && canControl && playback.canSourceVideoGlass &&
         playback.assetKey != null && playback.episodeId != null &&
         !glassAccessibility.reduceTransparency && !glassAccessibility.increaseContrast) {
         key(player, playback.sessionGeneration, playback.timelineGeneration, playback.assetKey, playback.episodeId) {
@@ -443,7 +444,7 @@ internal fun AnimePlayerPane(
     fun showSources() { interact(); onSources(episode) }
     fun showSettings() {
         interact()
-        if (headerFocused || transportFocused) focusChromeOnReveal = settingsFocus
+        if (desktop || headerFocused || transportFocused) focusChromeOnReveal = settingsFocus
         settingsPresent = true
         settingsVisible = true
     }
@@ -451,7 +452,7 @@ internal fun AnimePlayerPane(
     fun openWatching() {
         queuedEpisode = null
         queuedLine = null
-        if (transportFocused) focusChromeOnReveal = watchingFocus
+        if (desktop || transportFocused) focusChromeOnReveal = watchingFocus
         watchPanelPresent = true
         watchPanelOpen = true
         interact()
@@ -1255,14 +1256,14 @@ internal fun AnimePlayerPane(
         }
         if (settingsPresent && !playback.inPictureInPicture) AnimePlaybackObservation(observations) { current ->
             AnimePlayerSettings(settingsVisible, AnimePlayerPanel.GENERAL, controller, state, current, backdrop,
-                artwork = artwork.takeIf { fillVideo }, overVideo = headerOverVideo,
+                artwork = controlBackdrop.takeIf { headerOverVideo }, overVideo = headerOverVideo,
                 pictureInPictureFullscreen = fullscreen.takeIf { active && !obscured },
                 onDismiss = { settingsVisible = false; interact() }, onClosed = { settingsPresent = false },
                 onPlayDownload = onPlayDownload, onSources = onSources,
                 onStorage = onStorage, readingsVisible = readingsVisible, onReadingsVisible = { readingsVisible = it })
         }
         if (watchPanelPresent && !playback.inPictureInPicture) AnimePlaybackPanel(watchPanelOpen, headerOverVideo,
-            artwork.takeIf { fillVideo }, onDismiss = { watchPanelOpen = false; interact() }, onClosed = {
+            controlBackdrop.takeIf { headerOverVideo }, onDismiss = { watchPanelOpen = false; interact() }, onClosed = {
                 val wasPresent = watchPanelPresent
                 watchPanelPresent = false
                 val catalogue = detail?.episodes.orEmpty()
@@ -1279,7 +1280,7 @@ internal fun AnimePlayerPane(
                     else if (requestedEpisode != null) onEpisode(requestedEpisode)
                     else if (wasPresent) interact()
                 }
-            }) {
+            }, maximumWidth = 456.dp, onWindowBack = { watchPanelOpen = false; interact() }, inlineDesktop = desktop) {
             AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it }, episodeListState,
                 onEpisode = { queuedEpisode = it; watchPanelOpen = false },
                 onSources = { queuedLine = it; watchPanelOpen = false },

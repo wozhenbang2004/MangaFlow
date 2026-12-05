@@ -43,6 +43,8 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.*
+import dev.mangaflow.ui.glass.DesktopGlassMaterialSettings
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.motion.*
 import kotlin.math.roundToInt
 
@@ -203,8 +205,10 @@ internal fun AnimePlayerSettings(
         }
     }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val hasGlassChoice = LocalDesktopGlassAppearance.current != null
     AnimePlaybackPanel(visible, overVideo, artwork, onDismiss,
         maximumWidth = if (desktop) 684.dp else 456.dp,
+        inlineDesktop = desktop,
         onWindowBack = { if (desktop && section != AnimePlayerPanel.GENERAL) back() else onDismiss() },
         onClosed = {
         val request = pendingDownload
@@ -442,6 +446,7 @@ internal fun AnimePlayerSettings(
                             }
                         }
                         AnimePlayerPanel.VIDEO_SOURCE -> {
+                            if (hasGlassChoice) item { DesktopGlassMaterialSettings() }
                             if (currentMedia != null && state.playbackResolutions.isNotEmpty()) {
                                 item { AnimeSectionTitle("本集片源清晰度") }
                                 items(state.playbackResolutions, key = { "resolution:" + it.id }) { resolution ->

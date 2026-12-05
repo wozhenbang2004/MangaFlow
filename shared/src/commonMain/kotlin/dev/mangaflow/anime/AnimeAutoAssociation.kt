@@ -289,7 +289,9 @@ internal fun animeContinuingSeason(subject: AnimeSubject): Int? {
 
 private fun autoPlaySubjectEvidence(subject: AnimeSubject, title: AnimeSourceTitle, requireEvidence: Boolean): Boolean {
     if (conflictingSourceWorkIds(subject, title)) return false
-    if (subject.year != null && title.year != null && subject.year != title.year) return false
+    val titleYearMatches = title.year != null &&
+        (title.year == subject.year || title.year == verifiedNativeBroadcastYear(subject))
+    if (subject.year != null && title.year != null && !titleYearMatches) return false
     val sharedId = sharesAuthoritativeAnimeId(subject, title)
     val names = animeCatalogueNames(subject)
     val provided = sourceWorkName(title.title)
@@ -305,7 +307,7 @@ private fun autoPlaySubjectEvidence(subject: AnimeSubject, title: AnimeSourceTit
     val explicitSeasonAlias = !exactName && seasonAliasMatches(names, provided)
     // A shared authoritative ID permits aliases. Name-only binding still requires both years.
     return sharedId || ((exactName || explicitSeasonAlias) &&
-        (!requireEvidence || (subject.year != null && title.year == subject.year)))
+        (!requireEvidence || titleYearMatches))
 }
 
 

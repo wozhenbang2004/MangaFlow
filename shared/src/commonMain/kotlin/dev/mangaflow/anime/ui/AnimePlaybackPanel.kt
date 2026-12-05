@@ -42,7 +42,9 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.softSurfaceShadow
+import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.DesktopGradientPanel
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.motion.rememberPlatformAccessibilityPreferences
 
 /** Only the Windows Direct3D player window supplies a sampleable live video layer. */
@@ -128,7 +130,7 @@ internal fun AnimePlaybackPanel(
     onDismiss: () -> Unit,
     onClosed: () -> Unit,
     content: @Composable () -> Unit,
-) = AnimePlaybackPanel(visible, overVideo, artwork, onDismiss, onClosed, 456.dp, onDismiss, content)
+) = AnimePlaybackPanel(visible, overVideo, artwork, onDismiss, onClosed, 456.dp, onDismiss, content = content)
 
 @Composable
 internal fun AnimePlaybackPanel(
@@ -139,13 +141,15 @@ internal fun AnimePlaybackPanel(
     onClosed: () -> Unit,
     maximumWidth: Dp,
     onWindowBack: () -> Unit,
+    inlineDesktop: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     EnhancementPanelHost(visible, artwork, onDismiss, onClosed, maximumWidth = maximumWidth,
-        playbackOverlay = true, onWindowBack = onWindowBack,
+        playbackOverlay = true, onWindowBack = onWindowBack, inlineDesktop = inlineDesktop,
         surface = { modifier, body ->
             if (platformKind == PlatformKind.DESKTOP) {
-                DesktopGradientPanel(modifier, cornerRadius = 23.dp, inWorkspace = !overVideo, content = body)
+                DesktopGradientPanel(modifier, cornerRadius = 23.dp, inWorkspace = !overVideo,
+                    overVideo = overVideo, backdrop = artwork.takeIf { inlineDesktop }, content = body)
             }
             else AnimePlaybackSurface(artwork.takeIf { overVideo }, modifier, overVideo = overVideo,
                 panel = true, cornerRadius = 24.dp, content = body)
@@ -202,7 +206,8 @@ internal fun AnimePlaybackSurface(
     }
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val hasSource = source != null
-    val fallback = remember(base, overVideo, solid, clearVideo, desktopVideo, hasSource, windowTransmission) {
+    val frosted = LocalDesktopGlassAppearance.current?.material == DesktopGlassMaterial.FROSTED
+    val fallback = remember(base, overVideo, solid, clearVideo, desktopVideo, hasSource, windowTransmission, frosted) {
         val opacity = when {
             solid -> 1f
             desktopVideo -> .86f
@@ -217,9 +222,9 @@ internal fun AnimePlaybackSurface(
                 1f to Color(0xA9202938),
             )
             desktopVideo && hasSource -> Brush.linearGradient(
-                0f to base.copy(alpha = .28f),
-                .56f to base.copy(alpha = .19f),
-                1f to base.copy(alpha = .30f),
+                0f to base.copy(alpha = if (frosted) .28f else .21f),
+                .56f to base.copy(alpha = if (frosted) .19f else .14f),
+                1f to base.copy(alpha = if (frosted) .30f else .23f),
             )
             else -> Brush.verticalGradient(listOf(base.copy(alpha = minOf(1f, opacity + .035f)), base.copy(alpha = opacity)))
         }

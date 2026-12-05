@@ -145,25 +145,34 @@ internal suspend fun inspectAnimeMediaBeforePlayback(asset: AnimePlaybackAsset, 
                     goodPart == null -> "清单可读 · 未取得视频片段样本"
                     else -> null
                 }
-                // A readable master is useful even when the selected rendition returned an HTML error.
-                // Only a recognized media segment backs a rendition's advertised height or transfer rate.
+                val missingPlaylist = media?.response?.code in setOf(404, 410)
+                val verified = when {
+                    goodPart != null -> true
+                    missingPlaylist -> false
+                    else -> null
+                }
                 val advertised = if (goodPart != null && height != null) "${height}p" else null
-                return result(code, true, detail, advertised, goodPart?.rate(), headerHeight)
+                return result(code, verified, detail, advertised, goodPart?.rate(), headerHeight)
             }
             if (variants.isEmpty()) return samplePlaylist(root, null)
             // A broken high-resolution rendition does not invalidate the master playlist.
             var firstEvidence: AnimeMediaPreflight? = null
+            var allUnavailable = true
+            var checkedRenditions = 0
             val renditions = variants.mapNotNull { variant ->
                 publicProbeChild(root.url, lines[variant.uriIndex].trim())?.let { it to variant.height }
             }.sortedBy { animeRenditionOrder(it.second, asset.preferredAdaptiveHeight) }.distinctBy { it.first }
-                .take(if (openingHint) 1 else 3)
-            for ((url, height) in renditions) {
+            for ((url, height) in renditions.take(if (openingHint) 1 else 3)) {
                 if (monotonicTimeMillis() >= expiresAt) break
                 val evidence = samplePlaylist(sample(url), height)
-                if (evidence.failure == null) return evidence
+                if (evidence.verified == true) return evidence
+                checkedRenditions++
+                if (evidence.verified != false) allUnavailable = false
                 if (firstEvidence == null) firstEvidence = evidence
             }
-            return firstEvidence ?: result(code, true, "清单可读 · 未取得视频片段样本")
+            if (firstEvidence == null) return result(code, failure = "清单可读 · 未取得视频片段样本")
+            return if (allUnavailable && checkedRenditions == renditions.size) firstEvidence
+                else firstEvidence.copy(verified = null)
         }
         if (dash) {
             if (!animePlaybackFormatSupported(asset.url, "application/dash+xml"))
