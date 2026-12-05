@@ -27,7 +27,8 @@ private val desktopSystemInfo by lazy { runCatching { SystemInfo() }.getOrNull()
 
 internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow {
     val os = ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean
-    val prefix = "pid_${ProcessHandle.current().pid()}_"
+    val pid = ProcessHandle.current().pid()
+    val prefix = "pid_${pid}_"
     var previous = emptyMap<String, GpuEngineTicks>()
     while (true) {
         val current = windowsPlaybackGpuTicks(prefix)
@@ -47,7 +48,10 @@ internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow
         }.maxByOrNull { it.percent }
         previous = current
         val cpu = os?.processCpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
-        emit(PlaybackDeviceReading(cpu, gpu))
+        val workingSet = runCatching {
+            desktopSystemInfo?.operatingSystem?.getProcess(pid.toInt())?.residentSetSize?.takeIf { it > 0L }
+        }.getOrNull()
+        emit(PlaybackDeviceReading(cpu, gpu, workingSet))
         delay(1_500L)
     }
 }.flowOn(Dispatchers.IO)

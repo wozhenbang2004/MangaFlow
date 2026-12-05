@@ -249,6 +249,7 @@ import coil3.request.crossfade
 import coil3.size.Scale
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.ChapterSemantics
@@ -495,6 +496,7 @@ fun ReaderScreen(
     var controlsVisible by rememberSaveable { mutableStateOf(false) }
     val fullscreen = LocalWindowFullscreen.current
     val immersive = fullscreen?.active == true
+    val windowGlass = LocalDesktopLiveGlass.current && !immersive
     val hideAmbientChrome = immersive && !controlsVisible
     var bottomControlsHeightPx by remember { mutableIntStateOf(0) }
     var topControlsHeightPx by remember { mutableIntStateOf(0) }
@@ -1367,7 +1369,8 @@ fun ReaderScreen(
     val cutout = WindowInsets.displayCutout
     Box(Modifier.fillMaxSize().then(keyboardModifier).then(mouseReveal).drawBehind {
         // A full page already paints its paper. Only gutters and the brief handoff expose this backing.
-        if (sourceArrival.value < 1f || cutout.getLeft(this, layoutDirection) > 0 || cutout.getRight(this, layoutDirection) > 0) {
+        if (!windowGlass &&
+            (sourceArrival.value < 1f || cutout.getLeft(this, layoutDirection) > 0 || cutout.getRight(this, layoutDirection) > 0)) {
             drawRect(Color.Black.copy(alpha = dimPreview.value ?: preferences.dimAmount).compositeOver(background))
         }
     }) {
@@ -1377,7 +1380,7 @@ fun ReaderScreen(
             .mangaHazeSource(readerBackdrop).graphicsLayer {
             alpha = .90f + .10f * sourceArrival.value
             translationX = (1f - sourceArrival.value) * 6.dp.toPx()
-        }.background(background).drawWithContent {
+        }.background(if (windowGlass) Color.Transparent else background).drawWithContent {
             drawContent()
             val dim = dimPreview.value ?: preferences.dimAmount
             if (dim > 0f) drawRect(Color.Black.copy(alpha = dim))

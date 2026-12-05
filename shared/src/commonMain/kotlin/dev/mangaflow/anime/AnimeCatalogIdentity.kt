@@ -58,9 +58,16 @@ internal fun animeNativeMetadataSubjectCandidate(primary: AnimeSubject, candidat
 }
 
 internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean =
-    animeNativeMetadataSubjectCandidate(primary, candidate) &&
-        (primary.year == null || primary.year == candidate.year) &&
-        (primary.format == null || primary.format == candidate.format)
+    (primary.format == null || primary.format == candidate.format) &&
+        when {
+            primary.year == null || primary.year == candidate.year ->
+                animeNativeMetadataSubjectCandidate(primary, candidate)
+            primary.episodeCount != null && primary.episodeCount > 1 &&
+                primary.episodeCount == candidate.episodeCount && candidate.year != null &&
+                candidate.year - primary.year in 1..2 ->
+                animeNativeMetadataSubjectCandidate(primary.copy(year = null), candidate)
+            else -> false
+        }
 
 /** Both catalogues must describe one complete work, not merely share an abbreviated series alias. */
 internal fun animeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean {

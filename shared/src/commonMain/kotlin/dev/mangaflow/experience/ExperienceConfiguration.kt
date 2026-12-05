@@ -139,7 +139,11 @@ data class ExperienceResources(
 )
 
 internal data class PlaybackGpuReading(val name: String, val percent: Double)
-internal data class PlaybackDeviceReading(val cpuPercent: Double? = null, val gpu: PlaybackGpuReading? = null)
+internal data class PlaybackDeviceReading(
+    val cpuPercent: Double? = null,
+    val gpu: PlaybackGpuReading? = null,
+    val processWorkingSetBytes: Long? = null,
+)
 
 /** Collected by visible controls and the detailed playback status view. */
 internal expect fun playbackDeviceReadings(): kotlinx.coroutines.flow.Flow<PlaybackDeviceReading>

@@ -96,6 +96,7 @@ import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.glass.DesktopGradientPanel
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.delay
@@ -113,6 +114,7 @@ private data class AnimePlaybackChrome(
     val inPictureInPicture: Boolean, val error: String?, val notice: String?, val recoveryAttempt: Int,
     val hasTimeline: Boolean, val hourTimeline: Boolean,
     val canSourceVideoGlass: Boolean, val supportsVolume: Boolean, val supportsEnhancement: Boolean,
+    val fittedVideoAspect: Float?,
 ) {
     constructor(playback: AnimePlayerState) : this(
         playback.sessionGeneration, playback.timelineGeneration, playback.assetKey, playback.episodeId,
@@ -121,6 +123,9 @@ private data class AnimePlaybackChrome(
         playback.notice, playback.recoveryAttempt, playback.durationMs > 0L, playback.durationMs >= 3_600_000L,
         playback.canSourceVideoGlass, AnimePlayerCapability.VOLUME in playback.capabilities,
         AnimePlayerCapability.VIDEO_ENHANCEMENT in playback.capabilities,
+        if (playback.videoScale == AnimeVideoScale.FIT && (playback.videoWidth ?: 0) > 0 &&
+            (playback.videoHeight ?: 0) > 0) requireNotNull(playback.videoWidth).toFloat() / requireNotNull(playback.videoHeight)
+        else null,
     )
 
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
@@ -639,8 +644,10 @@ internal fun AnimePlayerPane(
         primary = Color(0xFFF5EEFF), onPrimary = Color(0xFF241C31), outline = Color.White.copy(alpha = .30f),
         inverseSurface = Color(0xFFF5EEFF), inverseOnSurface = Color(0xFF241C31),
     )
+    val windowGlass = LocalDesktopLiveGlass.current && !fullscreen && !playback.inPictureInPicture
     CompositionLocalProvider(LocalContentColor provides colors.onSurface, LocalDesktopTooltipOverMedia provides desktop) {
-        BoxWithConstraints(modifier.fillMaxSize().background(if (headerOverVideo) videoColors.background else colors.surface)
+        BoxWithConstraints(modifier.fillMaxSize().background(
+            if (windowGlass) Color.Transparent else if (headerOverVideo) videoColors.background else colors.surface)
             .focusRequester(focus)
             .onFocusChanged {
                 playerContainsFocus = it.hasFocus
@@ -762,6 +769,9 @@ internal fun AnimePlayerPane(
                 sideBySide || !inlineWatching -> room
                 else -> minOf((videoWidth * 9f / 16f).coerceAtLeast(204.dp), room - 156.dp)
             }
+            val sourceAspect = playback.fittedVideoAspect.takeIf { windowGlass }
+            val frameWidth = sourceAspect?.let { minOf(videoWidth, videoHeight * it) } ?: videoWidth
+            val frameHeight = sourceAspect?.let { minOf(videoHeight, videoWidth / it) } ?: videoHeight
             val centralTransport = !desktop && (fillVideo || sideBySide) && canControl && !playback.ended &&
                 !playback.isBuffering && !awaitingVideo && playback.hasVideoTracks != false &&
                 state.notice == null && playback.notice == null &&
@@ -777,7 +787,7 @@ internal fun AnimePlayerPane(
             // One native surface keeps its composition identity through fullscreen and size changes.
             Box(Modifier.padding(top = videoTop).width(videoWidth).height(videoHeight)
                 .onGloballyPositioned { mouseVideoBounds.value = it.boundsInParent() }
-                .background(Color.Black).clipToBounds()
+                .background(if (windowGlass) Color.Transparent else Color.Black).clipToBounds()
                 .pointerInput(pointerMedia.sessionGeneration, pointerMedia.assetKey, active, locked, fullscreen, canControl,
                     state.settings.longPressSpeed, obscured, settingsPresent, watchPanelPresent, playback.inPictureInPicture) {
                     if (!active || locked || obscured || settingsPresent || watchPanelPresent || playback.inPictureInPicture) return@pointerInput
@@ -840,7 +850,7 @@ internal fun AnimePlayerPane(
                     )
                 }, contentAlignment = Alignment.Center) {
                 CompositionLocalProvider(LocalAnimeVideoGlassSource provides videoDockSource) {
-                    AnimePlayerSurface(player, Modifier.fillMaxSize())
+                    AnimePlayerSurface(player, Modifier.size(frameWidth, frameHeight))
                 }
                 AnimePlaybackObservation(observations) { current ->
                     AnimeDanmakuOverlay(controller, current, visible = playback.owns(current) &&
@@ -1181,7 +1191,8 @@ internal fun AnimePlayerPane(
                         slideOutHorizontally(tween(MangaMotion.Quick, easing = MangaMotion.ExitEasing)) { end * it / 11 }
                         else ExitTransition.None) {
                     DesktopGradientPanel(Modifier.fillMaxSize().windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
-                        .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp), cornerRadius = 19.dp) {
+                        .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp), cornerRadius = 19.dp,
+                        inWorkspace = windowGlass) {
                         AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab,
                             { watchingTab = it }, episodeListState, onEpisode, { onSources(it) },
                             active && inlineWatching && !obscured && !settingsPresent, true, Modifier.fillMaxSize())
@@ -1192,7 +1203,8 @@ internal fun AnimePlayerPane(
                     .width(railWidth).height(room).windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
                 else Modifier.offset(y = controlsTop).fillMaxWidth()
                     .height((maxHeight - controlsTop - bottomInset).coerceAtLeast(0.dp))
-                if (desktop) DesktopGradientPanel(episodePanel.padding(horizontal = 9.dp, vertical = 5.dp), cornerRadius = 19.dp) {
+                if (desktop) DesktopGradientPanel(episodePanel.padding(horizontal = 9.dp, vertical = 5.dp), cornerRadius = 19.dp,
+                    inWorkspace = windowGlass) {
                     AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
                         episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
                         sideBySide, Modifier.fillMaxSize())

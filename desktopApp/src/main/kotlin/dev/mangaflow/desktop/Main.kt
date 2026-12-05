@@ -224,9 +224,12 @@ fun main(args: Array<String>) {
                         }
                         if (liveGlass) {
                             val maximized = windowState.placement == WindowPlacement.Maximized
+                            val readingManga = model?.reading?.collectAsState()?.value != null
                             DesktopGlassWorkspace(Modifier.fillMaxSize(), floating = !maximized && !fullscreen.active) {
                                 DesktopGlassChrome(
                                     enabled = !fullscreen.active, maximized = maximized,
+                                    showResourceStatus = !windowState.isMinimized && !fullscreen.active &&
+                                        !fullscreen.animePlaybackVisible && !readingManga,
                                     onMinimize = { windowState.isMinimized = true },
                                     onToggleMaximized = {
                                         windowState.placement = if (maximized) WindowPlacement.Floating

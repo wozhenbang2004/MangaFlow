@@ -72,7 +72,11 @@ fun DesktopGlassWorkspace(
         }
     }
     val shape = RoundedCornerShape(if (floating) 18.dp else 0.dp)
-    val frame = if (floating) Modifier.clip(shape).border(Dp.Hairline, Color.White.copy(alpha = .10f), shape)
+    val rim = remember {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = .19f), Color.White.copy(alpha = .045f),
+            Color(0xFFCCD8F2).copy(alpha = .15f)))
+    }
+    val frame = if (floating) Modifier.clip(shape).border(Dp.Hairline, rim, shape)
         else Modifier
     Box(modifier.then(frame).background(glass), propagateMinConstraints = true) { content() }
 }

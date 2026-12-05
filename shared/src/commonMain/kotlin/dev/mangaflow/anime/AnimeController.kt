@@ -1900,8 +1900,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             it.title.sourceId == sourceId && it.title.id == binding.catalog.id && it.title.url == binding.catalog.url
         } ?: return null
         if (sourceSubject(catalog.title).id != detail.subject.id) return null
-        // Display refreshes and a source's latest episode number are not new work-identity evidence.
-        return nativeDetailSubject(detail.subject, catalog).copy(coverUrl = "", description = "", episodeCount = null,
+        val main = catalog.episodes.filter { it.group == binding.selectedGroup && it.kind == AnimeEpisodeKind.MAIN }
+        val verifiedEpisodeCount = main.size.takeIf { count ->
+            catalog.notice == null && count > 1 && main.mapNotNull { it.number }.sorted() == (1..count).map(Int::toDouble)
+        }
+        // A consecutive catalogue is independent evidence. A headline's latest episode is not.
+        return nativeDetailSubject(detail.subject, catalog).copy(coverUrl = "", description = "",
+            episodeCount = verifiedEpisodeCount,
             tags = emptyList(), airWeekday = null, rating = null, rank = null, ratingCount = null)
     }
 

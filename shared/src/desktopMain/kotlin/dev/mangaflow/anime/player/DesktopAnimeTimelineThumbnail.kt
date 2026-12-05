@@ -8,11 +8,14 @@ import dev.mangaflow.enhancement.engine.runEngineProcess
 import dev.mangaflow.platform.PlatformContext
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Image
+
+private val lastThumbnailFailure = AtomicReference<String?>()
 
 internal suspend fun readDesktopTimelineThumbnail(
     context: PlatformContext,
@@ -30,24 +33,27 @@ internal suspend fun readDesktopTimelineThumbnail(
     var output: File? = null
     try {
         val mediaUrl = localUrl ?: AnimeStreamBridge.create(
-            owner.asset, scope, startupByteLimit = 12L * 1024L * 1024L, cache = cache,
+            owner.asset, scope, startupByteLimit = 32L * 1024L * 1024L, cache = cache,
         ).also { bridge = it }.mediaUrl
         val cacheFolder = Files.createDirectories(File(context.cacheRoot, "anime-timeline").toPath())
         val frame = Files.createTempFile(cacheFolder, "frame-", ".jpg").toFile().also { output = it }
         runEngineProcess(ffmpeg, listOf(
             "-nostdin", "-hide_banner", "-v", "error", "-filter_threads", "1",
             "-ss", (positionMs / 1000.0).toString(),
-            "-threads", "1", "-rw_timeout", "2000000", "-probesize", "2000000", "-analyzeduration", "1000000",
+            "-threads", "1", "-rw_timeout", "4500000", "-probesize", "5000000", "-analyzeduration", "2500000",
             "-protocol_whitelist", "http,tcp,crypto,data", "-i", mediaUrl,
             "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
-            "-vf", "scale=192:108:force_original_aspect_ratio=decrease,setsar=1",
+            "-vf", "scale=224:126:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
             "-threads", "1", "-q:v", "5", "-f", "image2", "-update", "1", "-y", frame.absolutePath,
-        ), timeoutMillis = 4_000L)
+        ), timeoutMillis = 7_000L)
         if (frame.length() !in 1L..(256L * 1024L)) return@withContext null
+        lastThumbnailFailure.set(null)
         Image.makeFromEncoded(frame.readBytes()).toComposeImageBitmap()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
+        val reason = readablePlayerError(failure)
+        if (lastThumbnailFailure.getAndSet(reason) != reason) System.err.println("Kayo timeline preview: $reason")
         null
     } finally {
         bridge?.close()

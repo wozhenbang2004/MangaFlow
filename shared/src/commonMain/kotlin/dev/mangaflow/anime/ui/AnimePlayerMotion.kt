@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -147,10 +148,13 @@ private fun BoxScope.AnimeTimelineReadout(
     } }
     val currentLoader by rememberUpdatedState(loadThumbnail)
     var thumbnail by remember(preview, hoverSample) { mutableStateOf<ImageBitmap?>(null) }
+    var pending by remember(preview, hoverSample) { mutableStateOf(false) }
     LaunchedEffect(preview, hoverSample) {
         val position = hoverSample ?: return@LaunchedEffect
-        delay(200)
-        thumbnail = currentLoader(position)
+        delay(160)
+        pending = true
+        try { thumbnail = currentLoader(position) }
+        finally { pending = false }
     }
     val colors = MaterialTheme.colorScheme
     Canvas(Modifier.matchParentSize().clearAndSetSemantics { }) {
@@ -160,8 +164,8 @@ private fun BoxScope.AnimeTimelineReadout(
         drawLine(colors.onSurfaceVariant.copy(alpha = .76f), Offset(x, center.y - 5.dp.toPx()),
             Offset(x, center.y + 5.dp.toPx()), strokeWidth = 1.5.dp.toPx())
     }
-    thumbnail?.let {
-        AnimeTimelineThumbnail(it, label, physical)
+    if (pending || thumbnail != null) {
+        AnimeTimelineThumbnail(thumbnail, label, physical)
         return
     }
     Layout(modifier = Modifier.matchParentSize().clearAndSetSemantics { }, content = {
@@ -179,7 +183,7 @@ private fun BoxScope.AnimeTimelineReadout(
 }
 
 @Composable
-private fun AnimeTimelineThumbnail(image: ImageBitmap, time: String, position: State<Float>) {
+private fun AnimeTimelineThumbnail(image: ImageBitmap?, time: String, position: State<Float>) {
     val density = LocalDensity.current
     val provider = remember(density, position) {
         val insetPx = with(density) { 14.dp.toPx() }
@@ -198,14 +202,18 @@ private fun AnimeTimelineThumbnail(image: ImageBitmap, time: String, position: S
             }
         }
     }
-    Popup(popupPositionProvider = provider, properties = PopupProperties(focusable = false)) {
+    Popup(popupPositionProvider = provider,
+        properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
         Surface(
             modifier = Modifier.clearAndSetSemantics { },
             color = Color(0xFF10151F), shape = RoundedCornerShape(10.dp), shadowElevation = 8.dp,
         ) {
             Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Image(image, contentDescription = null, contentScale = ContentScale.Fit,
-                    modifier = Modifier.width(176.dp).height(99.dp).background(Color(0xFF07090D)))
+                Box(Modifier.width(176.dp).height(99.dp).background(Color(0xFF07090D)), contentAlignment = Alignment.Center) {
+                    if (image != null) Image(image, contentDescription = null, contentScale = ContentScale.Fit,
+                        modifier = Modifier.matchParentSize())
+                    else CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFFB7C4D8), strokeWidth = 1.5.dp)
+                }
                 Text(time, Modifier.padding(top = 4.dp, bottom = 2.dp), color = Color(0xFFF1F4FA),
                     style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1)
             }

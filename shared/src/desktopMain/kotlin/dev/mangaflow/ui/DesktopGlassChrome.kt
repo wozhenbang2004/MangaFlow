@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,8 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowScope
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -43,12 +46,21 @@ import dev.mangaflow.ui.motion.MotionIconButton
 fun WindowScope.DesktopGlassChrome(
     enabled: Boolean,
     maximized: Boolean,
+    showResourceStatus: Boolean,
     onMinimize: () -> Unit,
     onToggleMaximized: () -> Unit,
     onClose: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val toggle = rememberUpdatedState(onToggleMaximized)
+    val restore = rememberUpdatedState(onToggleMaximized)
+    val dragArea: (@Composable (Modifier, @Composable () -> Unit) -> Unit)? = if (enabled) {
+        { modifier, body ->
+            if (maximized) Box(modifier.pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { restore.value() })
+            }) { body() }
+            else WindowDraggableArea(modifier.pointerHoverIcon(PointerIcon.Hand)) { body() }
+        }
+    } else null
     var revealed by remember { mutableStateOf(false) }
     val mouseReveal = if (!enabled) Modifier else Modifier.pointerInput(Unit) {
         awaitPointerEventScope {
@@ -67,12 +79,11 @@ fun WindowScope.DesktopGlassChrome(
         }
     }
     Box(Modifier.fillMaxSize().then(mouseReveal)) {
-        content()
-        if (enabled) {
-            WindowDraggableArea(Modifier.align(Alignment.TopCenter).fillMaxWidth(.42f).padding(top = 5.dp).height(9.dp)) {
-                Box(Modifier.fillMaxSize().pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { toggle.value() })
-                })
+        CompositionLocalProvider(LocalDesktopWindowDragArea provides dragArea, content = content)
+        if (showResourceStatus) DesktopAppResourcePill(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
+        if (dragArea != null) {
+            dragArea(Modifier.align(Alignment.TopCenter).fillMaxWidth(.56f).height(10.dp)) {
+                Box(Modifier.fillMaxSize())
             }
         }
         AnimatedVisibility(enabled && revealed, Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 6.dp),

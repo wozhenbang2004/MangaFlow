@@ -304,7 +304,8 @@ class AnimeMetadataRepository(context: PlatformContext) {
     private fun nativeReferenceKey(primary: AnimeSubject, sourceRevision: String?, route: DownloadRouteSnapshot): String =
         "native-reference:v1:" + animeHash(JSONObject().put("owner", primary.id)
             .put("names", JSONArray(animeCatalogueNames(primary))).put("year", primary.year)
-            .put("format", primary.format?.name).put("sourceRevision", sourceRevision)
+            .put("format", primary.format?.name).put("confirmedEpisodes", primary.episodeCount)
+            .put("sourceRevision", sourceRevision)
             .put("ids", JSONArray(primary.externalIds.entries.sortedBy { it.key }.map { (key, value) ->
                 JSONObject().put("key", key).put("value", value)
             })).put("route", route.identity()).toString())
@@ -356,6 +357,26 @@ class AnimeMetadataRepository(context: PlatformContext) {
             val full = subjectByBangumiId(requireNotNull(candidate.canonicalBangumiId()), route) ?: continue
             checkRoute()
             if (if (native) animeNativeMetadataSubjectsMatch(primary, full) else animeMetadataSubjectsMatch(primary, full)) verified += full
+        }
+        if (verified.isNotEmpty() || !native || primary.year == null || (primary.episodeCount ?: 0) <= 1)
+            return verified.singleOrNull()
+        // Broadcast catalogues may report the year of an advance screening. Inspect the complete
+        // records, because Bangumi search rows can omit the exact local-language alias.
+        val screeningCandidates = linkedMapOf<String, AnimeSubject>()
+        for (name in names) {
+            val result = browse(query = name, forceRefresh = forceRefresh, route = route)
+            checkRoute()
+            if (result.hasMore) return null
+            result.items.filter { candidate ->
+                candidate.year?.let { it - primary.year in 0..2 } != false &&
+                    (candidate.episodeCount == null || candidate.episodeCount == primary.episodeCount)
+            }.forEach { screeningCandidates[it.id] = it }
+        }
+        if (screeningCandidates.size > 6) return null
+        for (candidate in screeningCandidates.values) {
+            val full = subjectByBangumiId(requireNotNull(candidate.canonicalBangumiId()), route) ?: continue
+            checkRoute()
+            if (animeNativeMetadataSubjectsMatch(primary, full)) verified += full
         }
         return verified.singleOrNull()
     }

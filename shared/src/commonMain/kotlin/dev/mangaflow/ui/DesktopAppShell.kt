@@ -134,6 +134,15 @@ internal class DesktopSearchFocus {
 }
 
 internal val LocalDesktopSearchFocus = staticCompositionLocalOf<DesktopSearchFocus?> { null }
+internal val LocalDesktopWindowDragArea =
+    staticCompositionLocalOf<(@Composable (Modifier, @Composable () -> Unit) -> Unit)?> { null }
+
+@Composable
+private fun DesktopWindowDragArea(modifier: Modifier, content: @Composable () -> Unit = {}) {
+    val dragArea = LocalDesktopWindowDragArea.current
+    if (dragArea == null) Box(modifier) { content() }
+    else dragArea(modifier, content)
+}
 
 internal fun Modifier.desktopSearchPaneKey(target: (() -> Boolean)?): Modifier = if (target == null) this else
     onPreviewKeyEvent { event ->
@@ -409,7 +418,7 @@ internal fun DesktopNavigationPane(
                     if (roomy && (showHistory || toggleLabel != null)) Row(Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically) {
                         if (showHistory) historyButtons()
-                        Spacer(Modifier.weight(1f))
+                        DesktopWindowDragArea(Modifier.weight(1f).height(36.dp))
                         toggle()
                     } else if (!roomy && toggleLabel != null) Box(Modifier.align(Alignment.CenterHorizontally)) { toggle() }
                     ContentProfileSwitch(profile, onSelectProfile, onManage = null, compact = !roomy, enabled = enabled,
@@ -838,7 +847,11 @@ internal fun DesktopDiscoveryHeader(
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
                 } else navigation()
                 if (compactEditor) field(Modifier.weight(1f)) else {
-                    DesktopPageHeading(displayed, Modifier.weight(1f))
+                    DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp)) {
+                        Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
+                            DesktopPageHeading(displayed)
+                        }
+                    }
                     if (inlineTabs && !hideBrowseTools) tabs()
                     if (compact) {
                         val trigger = remember { FocusRequester() }
