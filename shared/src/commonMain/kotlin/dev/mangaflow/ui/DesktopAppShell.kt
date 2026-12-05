@@ -214,11 +214,9 @@ internal fun SidebarGroupLabel(title: String, modifier: Modifier = Modifier, com
     if (compact) Box(modifier.fillMaxWidth().height(13.dp).semantics {
         heading()
         contentDescription = title
-    }, contentAlignment = Alignment.Center) {
-        Spacer(Modifier.size(18.dp, 1.dp).background(MaterialTheme.colorScheme.outlineVariant))
-    } else Text(title, modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 2.dp)
+    }) else Text(title, modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, top = 16.dp)
         .semantics { heading() }, style = MaterialTheme.typography.labelMedium,
-        color = ink, letterSpacing = .45.sp, fontWeight = FontWeight.Medium)
+        color = ink, letterSpacing = .35.sp, fontWeight = FontWeight.Medium)
 }
 
 @Composable
@@ -252,7 +250,7 @@ private fun DesktopNavigationAction(
             contentDescription = hint
             if (current != null) selected = current
         }, contentAlignment = Alignment.CenterStart) {
-        Row(Modifier.fillMaxWidth().heightIn(min = if (identity) 51.dp else 38.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = if (identity) 50.dp else 38.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(44.dp), contentAlignment = Alignment.Center) {
                 if (identity) {
                     val initial = remember(subtitle) { subtitle?.trim()?.firstOrNull()?.takeIf { it.isLetterOrDigit() }?.uppercaseChar() }
@@ -267,7 +265,7 @@ private fun DesktopNavigationAction(
                 Column(Modifier.weight(1f).padding(end = 4.dp, top = 5.dp, bottom = 5.dp)
                     .revealDesktopNavigationLabel(labels).clearAndSetSemantics {}) {
                     Text(subtitle ?: title, color = if (current == true) selectedInk else colors.onSurface,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(letterSpacing = .05.sp),
                         fontWeight = if (current == true || subtitle != null) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                         onTextLayout = { clippedLabel = it.hasVisualOverflow })
@@ -286,7 +284,7 @@ private fun DesktopNavigationAction(
 @Composable
 internal fun DesktopShortcutHint(label: String, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    Text(label, modifier.clearAndSetSemantics { }.background(colors.surface, RoundedCornerShape(5.dp))
+    Text(label, modifier.clearAndSetSemantics { }
         .padding(horizontal = 5.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
         color = colors.onSurfaceVariant, maxLines = 1, softWrap = false)
 }
@@ -348,7 +346,7 @@ internal fun DesktopNavigationPane(
     val rows = remember(destinations, pages) { sidebarNavigationRows(pages.map { destinations[it].groupHeading }) }
     val selectedRow = rows.indexOf(SidebarNavigationRow.Destination(pages.indexOf(selectedIndex)))
     val management: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             val sourceTitle = if (profile == ContentProfile.ANIME) "管理片源" else "管理来源"
             if (roomy) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -373,7 +371,7 @@ internal fun DesktopNavigationPane(
             }
             if (accountIndex >= 0) {
                 val account = destinations[accountIndex]
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(11.dp))
                 DesktopNavigationAction(account.title, account.icon, labels, { onNavigate(accountIndex) },
                     subtitle = account.accountName, current = selectedIndex == accountIndex, identity = true, keyboardFocus = keyboardFocus)
             }
@@ -399,7 +397,7 @@ internal fun DesktopNavigationPane(
         .onFocusChanged { if (it.hasFocus) keyboardPulse.intValue++ else keyboardFocus = true }.focusGroup()
         .semantics { paneTitle = "${profile.title}导航" }.motionInputGate(enabled)) {
         val pinTools = maxHeight >= 570.dp * fontScale.coerceAtMost(1.6f)
-        Column(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 9.dp, vertical = 10.dp)) {
             val scopeHeader: @Composable () -> Unit = {
                 // Change row structure only once the rail can show both labels and controls.
                 Column(Modifier.fillMaxWidth().then(if (motion) Modifier.animateContentSize(
@@ -422,7 +420,7 @@ internal fun DesktopNavigationPane(
                         toggle()
                     } else if (!roomy && toggleLabel != null) Box(Modifier.align(Alignment.CenterHorizontally)) { toggle() }
                     ContentProfileSwitch(profile, onSelectProfile, onManage = null, compact = !roomy, enabled = enabled,
-                        modifier = Modifier.padding(top = 3.dp, bottom = if (roomy) 10.dp else 6.dp))
+                        modifier = Modifier.padding(top = 5.dp, bottom = if (roomy) 9.dp else 5.dp))
                     if (!roomy && showHistory && pinTools) Column(Modifier.align(Alignment.CenterHorizontally)) {
                         historyButtons()
                     } else if (!roomy && showHistory) Box(Modifier.align(Alignment.CenterHorizontally)) {
@@ -448,14 +446,14 @@ internal fun DesktopNavigationPane(
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(end = 3.dp)) {
                     if (!pinTools) scopeHeader()
-                    MotionNavigationColumn(selectedRow, rows.size, selectionVisible = selectedRow >= 0, routeMarker = true) { index, bounds ->
+                    MotionNavigationColumn(selectedRow, rows.size, selectionVisible = selectedRow >= 0) { index, bounds ->
                         when (val row = rows[index]) {
                             is SidebarNavigationRow.Heading -> SidebarGroupLabel(row.title, bounds, compact = !roomy)
                             is SidebarNavigationRow.Destination -> {
                                 val route = pages[row.index]
                                 val page = destinations[route]
                                 DesktopNavigationAction(page.title, page.icon, labels, { onNavigate(route) },
-                                    modifier = bounds.heightIn(min = 41.dp).focusRequester(pageFocus[row.index])
+                                    modifier = bounds.focusRequester(pageFocus[row.index])
                                         .onPreviewKeyEvent { event ->
                                             if (!enabled || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed)
                                                 return@onPreviewKeyEvent false
@@ -613,6 +611,8 @@ internal fun DesktopSearchField(
     val inputInteraction = remember { MutableInteractionSource() }
     val focused by inputInteraction.collectIsFocusedAsState()
     val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val glass = LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val height = maxOf(40.dp, 22.dp * fontScale + 13.dp)
     val searchLabel = if (!showScopeSelector) "搜索漫画标题" else when (target) {
@@ -646,11 +646,12 @@ internal fun DesktopSearchField(
             !focused && query.isBlank() -> "Ctrl+K"
             else -> null
         }
-        val fieldPaper by animateColorAsState(if (focused) lerp(colors.surface, colors.primary, .085f)
-            else colors.surfaceContainerLow, if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
+        val fieldPaper by animateColorAsState(if (glass) colors.onSurface.copy(alpha = if (focused) .15f else .075f)
+            else if (focused) lerp(colors.surface, colors.primary, .085f) else colors.surfaceContainerLow,
+            if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
             label = "desktop-search-paper")
         Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper)
-            .desktopFieldFocusLine(focused && active, colors.primary))
+            .desktopFieldFocusLine(focused && active && !glass, colors.primary))
         Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
@@ -691,7 +692,8 @@ internal fun DesktopSearchField(
                     if (showScopeName) {
                         val interaction = remember { MutableInteractionSource() }
                         Row(Modifier.clip(RoundedCornerShape(9.dp))
-                            .background(if (scopeOpen) colors.primaryContainer else colors.surface)
+                            .background(if (scopeOpen) colors.primaryContainer
+                                else if (glass) colors.onSurface.copy(alpha = .07f) else colors.surface)
                             .clickable(enabled = active, role = Role.Button, interactionSource = interaction,
                                 indication = null, onClick = toggleScope).motionPress(interaction, enabled = active)
                             .semantics { contentDescription = "搜索范围，当前" + target.scopeTitle }
@@ -733,7 +735,7 @@ internal fun DesktopPageHeading(title: String, modifier: Modifier = Modifier) {
     val compact = window.shortHeight || window.width < 560.dp
     Text(title, modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
         fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface,
-        fontSize = if (compact) 23.sp else 28.sp, lineHeight = if (compact) 29.sp else 36.sp, letterSpacing = (-.35f).sp,
+        fontSize = if (compact) 22.sp else 27.sp, lineHeight = if (compact) 29.sp else 35.sp, letterSpacing = (-.45f).sp,
         maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
@@ -753,13 +755,17 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     modifier: Modifier = Modifier, minimumWidth: Dp? = null) {
     if (labels.isEmpty()) return
     val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val access = LocalPlatformAccessibilityPreferences.current
+    val contrast = access.increaseContrast
+    val glass = LocalDesktopLiveGlass.current && !contrast && !access.reduceTransparency
     val minimum = minimumWidth ?: desktopTabContentWidth(labels)
     SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
         MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
             fullWidthIndicator = true, controlHeight = 36.dp, fontSize = 14.sp,
-            track = colors.surfaceContainerLow, foreground = if (contrast) colors.onSurface else colors.primary,
-            indicator = if (contrast) colors.primaryContainer else colors.surfaceContainerHighest,
+            track = if (glass) Color.Transparent else colors.surfaceContainerLow,
+            foreground = if (glass || contrast) colors.onSurface else colors.primary,
+            indicator = if (contrast) colors.primaryContainer else if (glass) colors.onSurface.copy(alpha = .12f)
+                else colors.surfaceContainerHighest,
             selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
     }
 }
@@ -805,7 +811,10 @@ internal fun DesktopDiscoveryHeader(
     val field = remember { movableContentOf<Modifier> { bounds -> inputContent.value(bounds) } }
     val displayed = if (searching) "搜索结果" else title
     val tabContentWidth = desktopTabContentWidth(tabLabels)
-    BoxWithConstraints(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).pointerInput(Unit) {}) {
+    val access = LocalPlatformAccessibilityPreferences.current
+    val glass = LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast
+    val paper = MaterialTheme.colorScheme.surface
+    BoxWithConstraints(modifier.fillMaxWidth().background(if (glass) paper.copy(alpha = .20f) else paper).pointerInput(Unit) {}) {
         val window = LocalMangaWindow.current
         val scale = window.fontScale.coerceAtLeast(1f)
         val inset = MangaLayout.sidePadding(maxWidth)
@@ -838,7 +847,7 @@ internal fun DesktopDiscoveryHeader(
                     leaveSearch()
                 } else return@onKeyEvent false
                 true
-            }.padding(horizontal = inset, vertical = if (window.shortHeight) 5.dp else 9.dp)) {
+            }.padding(horizontal = inset, vertical = if (window.shortHeight) 5.dp else 11.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = if (window.shortHeight) 40.dp else 46.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {

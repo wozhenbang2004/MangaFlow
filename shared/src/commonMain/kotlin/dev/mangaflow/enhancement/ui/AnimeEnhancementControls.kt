@@ -78,7 +78,7 @@ internal class EnhancementNavigation(initial: EnhancementPage = EnhancementPage.
 
 @Composable
 internal fun EnhancementScope(content: EnhancementContent, editSession: Boolean, onSelect: (Boolean) -> Unit) {
-    val sessionLabel = if (content == EnhancementContent.ANIME) "本次播放" else "这部漫画"
+    val sessionLabel = if (content == EnhancementContent.ANIME) "这部番剧" else "这部漫画"
     BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
         val stacked = maxWidth < 280.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         if (stacked) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -122,7 +122,8 @@ internal fun AnimeEnhancementNavigation(icon: ImageVector, title: String, value:
 
 @Composable
 internal fun EnhancementQuality(content: EnhancementContent, policy: EnhancementPolicy, inventory: EngineInventory,
-    onChange: (EnhancementPolicy) -> Unit, onOpenModels: () -> Unit, onOpenOptions: () -> Unit) {
+    onChange: (EnhancementPolicy) -> Unit, onOpenModels: () -> Unit, onOpenOptions: () -> Unit,
+    onEditAnimePreset: (QualityTier) -> Unit) {
     val anime = content == EnhancementContent.ANIME
     val model = inventory.models.firstOrNull { it.id == policy.modelId }
     val builtIn = inventory.engines.firstOrNull { it.id == policy.modelId &&
@@ -167,7 +168,19 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                         policy.preparation + PreparationMode.IMMEDIATE else policy.preparation))
             }, description = "切换预设算法，保持输出倍率")
         val preset = enhancementPresetDescription(content, policy, inventory)
-        EnhancementValue("预设算法", preset.algorithm, preset.detail)
+        val presetId = policy.animePresetModels[policy.tier].takeIf { anime }
+        if (anime && policy.tier != QualityTier.ORIGINAL) {
+            val presetTitle = inventory.models.firstOrNull { it.id == presetId }?.title
+                ?: inventory.engines.firstOrNull { it.id == presetId }?.title
+            val currentModel = when {
+                presetId == null -> preset.algorithm
+                policy.forAnimePlayback(inventory).modelId == presetId -> presetTitle ?: presetId
+                else -> "所选模型暂不可用 · 当前使用 ${preset.algorithm}"
+            }
+            AnimeEnhancementNavigation(Icons.Outlined.Memory, "${policy.tier.label}档模型", currentModel,
+                onClick = { onEditAnimePreset(policy.tier) })
+            if (presetId == null || policy.forAnimePlayback(inventory).modelId == null) EnhancementQuiet(preset.detail)
+        } else EnhancementValue("预设算法", preset.algorithm, preset.detail)
         if (preset.unavailable) {
             if (anime && platformKind == PlatformKind.DESKTOP && policy.scale !in supportedScales && supportedScales.isNotEmpty()) {
                 val scales = supportedScales.joinToString(" / ") { "${it}×" }

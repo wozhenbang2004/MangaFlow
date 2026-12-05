@@ -4,12 +4,14 @@ import dev.mangaflow.anime.AnimePlaybackAsset
 import dev.mangaflow.anime.AnimeSourceCatalog
 import dev.mangaflow.anime.AnimeSourceEpisode
 import dev.mangaflow.anime.AnimeSourceTitle
+import dev.mangaflow.anime.animePlaybackFormatSupported
 import dev.mangaflow.anime.danmaku.AnimeDanmakuComment
 import dev.mangaflow.anime.danmaku.AnimeDanmakuMode
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRoutingStore
+import dev.mangaflow.platform.monotonicTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +22,9 @@ import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+
+// Leave room for the foreground resolver's eight-second address admission and result checks.
+private const val ANICH_AUTOMATIC_ADDRESS_BUDGET_MS = 7_000L
 
 /** Original native implementation of anonymous AniCh wire contracts observed 2026-11-16.
  * No external implementation, embedded credentials, guest registration or remote JS is bundled.
@@ -177,17 +182,20 @@ internal class AniChAnimeProvider(override val revision: String) : AnimeProvider
             else episode.group == slug && episode.id == "$work:$sort:${animeHash(requireNotNull(slug))}")
         val http = AnimeHttp(id)
         return try {
-            val available = lines(http, work, sort, AnimeSourceStage.RESOLVE)
-            // Automatic can try any resource from this exact episode. A saved explicit station
-            // still selects its own slug and cannot silently choose between competing resources.
-            val candidates = if (automatic) available.distinctBy { it.url }
-                else available.filter { it.slug == slug }
-            if (candidates.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.RESOLVE,
-                "所选 AniCh 剧集暂未提供可用线路，请重试或选择其他来源。")
-            if (!automatic && candidates.size > 1) throw AnimeSourceException(id, AnimeSourceStage.RESOLVE,
-                "这条 AniCh 线路对应多个不同资源，请选择自动线路或更换来源。")
-            val stream = if (automatic) resolveAutomatic(http, candidates)
-                else AnimeStreamResolver(http).resolve(candidates.single().url, homeUrl)
+            val stream = if (automatic) {
+                val deadline = monotonicTimeMillis() + ANICH_AUTOMATIC_ADDRESS_BUDGET_MS
+                withTimeoutOrNull(ANICH_AUTOMATIC_ADDRESS_BUDGET_MS) {
+                    resolveAutomatic(http, lines(http, work, sort, selectedSlug = null), deadline)
+                } ?: throw AnimeSourceException(id, AnimeSourceStage.RESOLVE, "AniCh 获取本集线路超时，请重试。")
+            } else {
+                // A saved explicit station stays on its own slug and cannot silently pick a different resource.
+                val candidates = lines(http, work, sort, selectedSlug = requireNotNull(slug))
+                if (candidates.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.RESOLVE,
+                    "所选 AniCh 剧集暂未提供可用线路，请重试或选择其他来源。")
+                if (candidates.size > 1) throw AnimeSourceException(id, AnimeSourceStage.RESOLVE,
+                    "这条 AniCh 线路对应多个不同资源，请选择自动线路或更换来源。")
+                AnimeStreamResolver(http).resolve(candidates.single().url, homeUrl)
+            }
             checkRoute(http, AnimeSourceStage.RESOLVE)
             AnimePlaybackAsset(id = "$id:${animeHash(episode.id + "\n" + animeContentIdentity(stream.url))}",
                 sourceId = id, sourceEpisodeId = episode.id, url = stream.url, route = http.route,
@@ -197,12 +205,23 @@ internal class AniChAnimeProvider(override val revision: String) : AnimeProvider
         } finally { http.close() }
     }
 
-    private suspend fun resolveAutomatic(http: AnimeHttp, available: List<Line>): ResolvedAnimeStream {
+    private suspend fun resolveAutomatic(http: AnimeHttp, available: List<Line>, deadline: Long): ResolvedAnimeStream {
+        // Prefer a declared, supported media resource before spending the shared budget on player pages.
+        // No candidate belongs to a different episode or source.
+        val candidates = available.distinctBy { it.url }
+            .filter { animePlaybackFormatSupported(it.url, animeMediaType(it.url)) }
+            .sortedByDescending { animeMediaType(it.url) != null }
+            .take(3)
+        if (candidates.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.RESOLVE,
+            "AniCh 暂未返回此设备可播放的本集线路。")
         var lastFailure: Exception? = null
-        for (line in available.take(3)) {
+        for ((index, line) in candidates.withIndex()) {
             checkRoute(http, AnimeSourceStage.RESOLVE)
+            val remaining = deadline - monotonicTimeMillis()
+            if (remaining <= 0L) break
             try {
-                withTimeoutOrNull(5_000L) { AnimeStreamResolver(http).resolve(line.url, homeUrl) }
+                val attemptBudget = (remaining / (candidates.size - index)).coerceAtLeast(1L)
+                withTimeoutOrNull(attemptBudget) { AnimeStreamResolver(http).resolve(line.url, homeUrl) }
                     ?.let { return it }
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) { lastFailure = failure }
@@ -217,27 +236,43 @@ internal class AniChAnimeProvider(override val revision: String) : AnimeProvider
     }
 
     @OptIn(ExperimentalEncodingApi::class)
-    private suspend fun lines(http: AnimeHttp, work: String, sort: Long, stage: AnimeSourceStage): List<Line> {
+    private suspend fun lines(http: AnimeHttp, work: String, sort: Long, selectedSlug: String?): List<Line> {
+        val stage = AnimeSourceStage.RESOLVE
         val response = http.request(animePublicUrl(vodUrl(work, sort)), stage, referer = homeUrl)
         return withContext(Dispatchers.Default) {
-            val array = JSONArray(response.text)
-            require(array.length() <= 8 * 1024 * 1024)
-            val bytes = ByteArray(array.length()) { index ->
-                val number = array.getInt(index)
-                require(number in 0..255)
-                number.toByte()
-            }
+            val payloads = runCatching {
+                val array = JSONArray(response.text)
+                require(array.length() <= 8 * 1024 * 1024)
+                val bytes = ByteArray(array.length()) { index ->
+                    val number = array.getInt(index)
+                    require(number in 0..255)
+                    number.toByte()
+                }
+                AniChWire(bytes).messagePayloads(1)
+            }.getOrElse { throw AnimeSourceException(id, stage, "AniCh 返回了无法读取的本集线路数据。", cause = it) }
             // Only coalesce identical station/URL pairs. Paths and query values can identify
             // different resources even when the station slug is the same.
-            AniChWire(bytes).messages(1).map { row ->
-                val slug = row.string(5).also { require(it.isNotBlank() && it.length <= 256) }
-                val encoded = row.string(1).also { require(it.length in 5..32768) }
-                // Public wire encoding, not a secret: URL-safe Base64 with one inserted character.
-                val unpadded = encoded.removeRange(3, 4).replace('-', '+').replace('_', '/')
-                val normalized = unpadded + "=".repeat((4 - unpadded.length % 4) % 4)
-                val url = Base64.decode(normalized).decodeToString(throwOnInvalidSequence = true)
-                Line(slug, animeMediaUrl(url).toString())
+            val lines = payloads.mapNotNull { payload ->
+                val row = payload?.let { runCatching { AniChWire(it) }.getOrNull() } ?: return@mapNotNull null
+                val slug = runCatching { row.string(5) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() && it.length <= 256 } ?: return@mapNotNull null
+                if (selectedSlug != null && selectedSlug != slug) return@mapNotNull null
+                runCatching {
+                    val encoded = row.string(1).also { require(it.length in 5..32768) }
+                    // Public wire encoding: URL-safe Base64 with one inserted character.
+                    val unpadded = encoded.removeRange(3, 4).replace('-', '+').replace('_', '/')
+                    val normalized = unpadded + "=".repeat((4 - unpadded.length % 4) % 4)
+                    val url = Base64.decode(normalized).decodeToString(throwOnInvalidSequence = true)
+                    Line(slug, animeMediaUrl(url).toString())
+                }.getOrElse { failure ->
+                    if (selectedSlug != null)
+                        throw AnimeSourceException(id, stage, "所选 AniCh 线路地址格式无效，请重试。", cause = failure)
+                    null
+                }
             }.distinct()
+            if (selectedSlug == null && lines.isEmpty() && payloads.isNotEmpty())
+                throw AnimeSourceException(id, stage, "AniCh 返回的本集线路地址均无法读取。")
+            lines
         }
     }
 
@@ -286,7 +321,8 @@ private class AniChWire(private val bytes: ByteArray) {
     fun number(number: Int): Long = field(number)?.let { requireNotNull(it.integer) } ?: 0L
     fun decimal(number: Int): Double? = field(number)?.fixed64?.let { Double.fromBits(it) }
     fun string(number: Int): String = field(number)?.let { requireNotNull(it.data).decodeToString(throwOnInvalidSequence = true) }.orEmpty()
-    fun messages(number: Int): List<AniChWire> = fields.filter { it.number == number }.map { AniChWire(requireNotNull(it.data)) }
+    fun messagePayloads(number: Int): List<ByteArray?> = fields.filter { it.number == number }.map { it.data }
+    fun messages(number: Int): List<AniChWire> = messagePayloads(number).map { AniChWire(requireNotNull(it)) }
 }
 
 /** AniCh's public detail airdate is epoch milliseconds; never infer seconds or device timezone. */

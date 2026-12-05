@@ -235,6 +235,7 @@ internal fun EnhancementModelList(
     onOpenEngines: () -> Unit,
     onImport: () -> Unit,
     onRefresh: () -> Unit,
+    presetTier: QualityTier? = null,
 ) {
     val choices = remember(inventory, content) { modelChoices(inventory, content) }
     val selectedModel = policy.modelId
@@ -243,7 +244,8 @@ internal fun EnhancementModelList(
     val visibleChoices = if (!desktop || modelFilter == 0) choices else choices.filter {
         (it.selectionId != null) == (modelFilter == 1)
     }
-    ModelChoiceRow("使用预设", "返回画质页选择预设算法；保留 ${policy.scale}× 输出设置",
+    ModelChoiceRow(if (presetTier == null) "使用预设" else "恢复${presetTier.label}档默认模型",
+        if (presetTier == null) "返回画质页选择预设算法；保留 ${policy.scale}× 输出设置" else "恢复此档位的内置算法",
         selectedModel == null, true, onClick = onUsePresets)
     ModelListTools("可选模型", onImport, onRefresh)
     if (desktop && choices.isNotEmpty()) {
@@ -252,7 +254,8 @@ internal fun EnhancementModelList(
             onSelect = { modelFilter = it }, modifier = Modifier.fillMaxWidth(),
             controlHeight = 40.dp, treatment = MotionTabTreatment.Soft)
     }
-    EnhancementQuiet("选用后按具体模型处理。通过「使用预设」切回档位选择。")
+    EnhancementQuiet(if (presetTier == null) "选用后按具体模型处理。通过「使用预设」切回档位选择。"
+        else "模型将用于${presetTier.label}档；其他档位与自选模型保持独立。")
     if (content != EnhancementContent.ANIME)
         EnhancementQuiet("先按黑白／彩色与原图尺寸选。MB、MiB 是文件体积，不是画质排名；放大更多也不代表细节一定更准。")
     if (content == EnhancementContent.ANIME && choices.any { it.engineId == EnhancementEngineIds.ANIME4K_MEDIUM && it.builtIn })

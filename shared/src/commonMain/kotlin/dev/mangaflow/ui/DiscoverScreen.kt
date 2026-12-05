@@ -1063,7 +1063,7 @@ private fun DiscoveryPane(
     val sidePadding = MangaLayout.sidePadding(maxWidth)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val indexed = fitsDesktopIndex(maxWidth)
-    val gap = if (desktop && indexed) 18.dp else if (desktop) 12.dp else if (columns == 4) 8.dp else 10.dp
+    val gap = if (desktop && indexed) 20.dp else if (desktop) 14.dp else if (columns == 4) 8.dp else 10.dp
     // A saved count is a maximum. Desktop artwork keeps a readable target size,
     // and sparse/list modes get their own line width instead of enlarging posters.
     val visibleColumns = when {
@@ -1116,7 +1116,7 @@ private fun DiscoveryPane(
     // Put the larger gap below each book's caption, keeping the section heading close to its first row.
     val afterCover = when {
         ranking || columns == 1 -> 0.dp
-        desktop -> 16.dp
+        desktop -> 18.dp
         visibleColumns >= 4 -> 8.dp
         else -> 12.dp
     }
@@ -1134,15 +1134,13 @@ private fun DiscoveryPane(
         }
         val provider = state.items.firstOrNull()?.takeIf { aggregateAdult && !mixedSources }
         if (indexed) {
-            Row(Modifier.fillMaxWidth().padding(top = if (showFeatured) 16.dp else 5.dp, bottom = 7.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(13.dp),
+            Row(Modifier.fillMaxWidth().padding(top = if (showFeatured) 23.dp else 7.dp, bottom = 9.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, Modifier.alignByBaseline().semantics { heading() }, style = browseTitleStyle(24.sp, 31.sp),
+                    Text(title, Modifier.alignByBaseline().semantics { heading() }, style = browseTitleStyle(25.sp, 32.sp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
-                    else if (state.items.isNotEmpty()) Text("已载入 ${state.items.size} 部", Modifier.alignByBaseline(),
-                        style = MaterialTheme.typography.labelMedium, color = browseNoteColor(), maxLines = 1)
                 }
                 if (onExplore != null) TextButton(onClick = onExplore, enabled = active,
                     contentPadding = PaddingValues(horizontal = 8.dp)) {
@@ -1179,10 +1177,12 @@ private fun DiscoveryPane(
             // A low strip of ink groups the three utility glyphs. Their touch targets stay full height.
             Row(Modifier.then(if (scrollSectionActions) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                 .drawBehind {
-                    val h = minOf(size.height, 32.dp.toPx())
-                    val insetX = minOf(size.width / 2f, 2.dp.toPx())
-                    drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
-                        Size(size.width - insetX * 2f, h), CornerRadius(h / 2f))
+                    if (!desktop) {
+                        val h = minOf(size.height, 32.dp.toPx())
+                        val insetX = minOf(size.width / 2f, 2.dp.toPx())
+                        drawRoundRect(toolsBackground, Offset(insetX, (size.height - h) / 2f),
+                            Size(size.width - insetX * 2f, h), CornerRadius(h / 2f))
+                    }
                 },
                 verticalAlignment = Alignment.CenterVertically) {
                 BrowseCacheStatus(state, backdrop, active)
@@ -1266,11 +1266,10 @@ private fun DiscoveryPane(
                 }
             }
         if (indexed && ranking) item(span = { GridItemSpan(maxLineSpan) }, key = "section", contentType = "rank-heading") {
-            Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(if (adultProfile) state.period.label else state.audience.label + " · " + state.period.label,
                         Modifier.weight(1f).semantics { heading() }, style = browseTitleStyle(24.sp, 31.sp))
-                    if (state.items.isNotEmpty()) DesktopIndexNote("已载入 ${state.items.size} 部")
                 }
                 DesktopIndexLabels("最新章节", if (adultProfile) null else "热度与评分", rankGutter.coerceAtLeast(44.dp))
             }

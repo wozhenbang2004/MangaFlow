@@ -53,12 +53,17 @@ data class EnhancementPolicy(
     /** Viewing switches apply to both live processing and automatic use of prepared results. */
     val realtimeEnhancementEnabled: Boolean = true,
     val realtimeInterpolationEnabled: Boolean = true,
+    /** Optional model overrides for the named anime tiers. A direct model choice still takes priority. */
+    val animePresetModels: Map<QualityTier, String> = emptyMap(),
 ) {
     fun checked(): EnhancementPolicy = apply {
         require(scale > 0) { "放大倍率须大于零" }
         require(customFps > 0) { "目标帧率须大于零" }
         require(cacheMiB >= 0) { "缓存预算不能为负" }
         require(modelId == null || modelId.length in 1..256) { "模型身份无效" }
+        require(animePresetModels.all { (tier, id) -> tier != QualityTier.ORIGINAL && id.length in 1..256 }) {
+            "预设模型身份无效"
+        }
     }
 
     fun targetFps(sourceFps: Double?, refreshHz: Double?): Double? = when (frameMode) {
@@ -75,7 +80,7 @@ data class EnhancementPolicy(
 
 data class EnhancementSessionPolicy(val content: EnhancementContent, val policy: EnhancementPolicy)
 
-internal data class ReaderEnhancementScope(val content: EnhancementContent, val key: String)
+internal data class WorkEnhancementScope(val content: EnhancementContent, val key: String)
 
 /** Serialized confirmed writes; a failed disk commit cannot masquerade as a saved preference. */
 class EnhancementSettingsStore(context: PlatformContext) {
@@ -84,8 +89,8 @@ class EnhancementSettingsStore(context: PlatformContext) {
     private val sessionLock = StorageLock()
     /** Removing a token retires every accepted write which still carries that session identity. */
     private val sessionTokens = mutableMapOf<String, Any>()
-    private val readerScopes = mutableMapOf<String, ReaderEnhancementScope>()
-    private val confirmedReaderPolicies = mutableMapOf<ReaderEnhancementScope, EnhancementPolicy?>()
+    private val workScopes = mutableMapOf<String, WorkEnhancementScope>()
+    private val confirmedWorkPolicies = mutableMapOf<WorkEnhancementScope, EnhancementPolicy?>()
     private val mutableState = MutableStateFlow(readPolicies())
     val state: StateFlow<Map<EnhancementContent, EnhancementPolicy>> = mutableState.asStateFlow()
     private val mutableSessions = MutableStateFlow<Map<String, EnhancementSessionPolicy>>(emptyMap())
@@ -101,42 +106,51 @@ class EnhancementSettingsStore(context: PlatformContext) {
 
     /** A reader session owns jobs; the work owns the user's selected picture settings. */
     internal fun registerReaderSession(sessionKey: String, content: EnhancementContent, workId: String,
-        sourceId: String) = synchronized(sessionLock) {
+        sourceId: String) {
         require(content != EnhancementContent.ANIME && workId.isNotBlank())
-        val scope = readerWorkScope(content, workId, sourceId)
-        readerScopes[sessionKey] = scope
+        registerWorkSession(sessionKey, workScopeFor(content, workId, sourceId))
+    }
+
+    internal fun registerAnimeSession(sessionKey: String, subjectId: String) {
+        require(subjectId.isNotBlank())
+        registerWorkSession(sessionKey, workScopeFor(EnhancementContent.ANIME, subjectId, ""))
+    }
+
+    private fun registerWorkSession(sessionKey: String, scope: WorkEnhancementScope) = synchronized(sessionLock) {
+        workScopes[sessionKey] = scope
         sessionTokens.getOrPut(sessionKey) { Any() }
-        confirmedReaderPolicyLocked(scope)?.let { saved ->
-            mutableSessions.value = mutableSessions.value + (sessionKey to EnhancementSessionPolicy(content, saved))
+        confirmedWorkPolicyLocked(scope)?.let { saved ->
+            mutableSessions.value = mutableSessions.value + (sessionKey to EnhancementSessionPolicy(scope.content, saved))
         }
     }
 
-    internal fun readerScope(sessionKey: String): ReaderEnhancementScope? =
-        synchronized(sessionLock) { readerScopes[sessionKey] }
+    internal fun workScope(sessionKey: String): WorkEnhancementScope? =
+        synchronized(sessionLock) { workScopes[sessionKey] }
 
     internal fun policyForWork(content: EnhancementContent, workId: String, sourceId: String): EnhancementPolicy =
         synchronized(sessionLock) {
-            confirmedReaderPolicyLocked(readerWorkScope(content, workId, sourceId)) ?: policy(content)
+            confirmedWorkPolicyLocked(workScopeFor(content, workId, sourceId)) ?: policy(content)
         }
 
-    private fun confirmedReaderPolicyLocked(scope: ReaderEnhancementScope): EnhancementPolicy? {
-        if (!confirmedReaderPolicies.containsKey(scope)) confirmedReaderPolicies[scope] = decode(disk.getString(scope.key))
-        return confirmedReaderPolicies[scope]
+    private fun confirmedWorkPolicyLocked(scope: WorkEnhancementScope): EnhancementPolicy? {
+        if (!confirmedWorkPolicies.containsKey(scope)) confirmedWorkPolicies[scope] = decode(disk.getString(scope.key))
+        return confirmedWorkPolicies[scope]
     }
 
-    private fun readerWorkScope(content: EnhancementContent, workId: String, sourceId: String): ReaderEnhancementScope {
+    private fun workScopeFor(content: EnhancementContent, workId: String, sourceId: String): WorkEnhancementScope {
         val identity = EnhancedAssetIdentity.digest(listOf(content.directory, sourceId, workId)
             .joinToString("") { "${it.length}:$it" })
-        return ReaderEnhancementScope(content, "reader-work:$identity")
+        val prefix = if (content == EnhancementContent.ANIME) "anime-work" else "reader-work"
+        return WorkEnhancementScope(content, "$prefix:$identity")
     }
 
-    internal suspend fun updateReaderPolicy(scope: ReaderEnhancementScope, policy: EnhancementPolicy?): Boolean =
+    internal suspend fun updateWorkPolicy(scope: WorkEnhancementScope, policy: EnhancementPolicy?): Boolean =
         withContext(Dispatchers.IO) {
             policy?.checked()
             writer.withLock {
                 // Preferences may expose their new memory value before commit succeeds.
                 // New chapter/download owners must see only the last confirmed policy.
-                synchronized(sessionLock) { confirmedReaderPolicyLocked(scope) }
+                synchronized(sessionLock) { confirmedWorkPolicyLocked(scope) }
                 val before = disk.getString(scope.key)
                 if (!runCatching { disk.edit().apply {
                         if (policy == null) remove(scope.key) else putString(scope.key, encode(policy))
@@ -147,8 +161,8 @@ class EnhancementSettingsStore(context: PlatformContext) {
                     return@withLock false
                 }
                 synchronized(sessionLock) {
-                    confirmedReaderPolicies[scope] = policy
-                    val keys = readerScopes.filterValues { it == scope }.keys
+                    confirmedWorkPolicies[scope] = policy
+                    val keys = workScopes.filterValues { it == scope }.keys
                     val next = mutableSessions.value.toMutableMap()
                     keys.forEach { key ->
                         if (policy == null) next.remove(key)
@@ -276,7 +290,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
 
     fun clearSession(sessionKey: String) = synchronized(sessionLock) {
         sessionTokens.remove(sessionKey)
-        readerScopes.remove(sessionKey)
+        workScopes.remove(sessionKey)
         mutableSessions.value = mutableSessions.value - sessionKey
     }
 
@@ -288,6 +302,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
         .put("customFps", p.customFps).put("detectScenes", p.detectScenes)
         .put("realtimeEnhancementEnabled", p.realtimeEnhancementEnabled)
         .put("realtimeInterpolationEnabled", p.realtimeInterpolationEnabled)
+        .put("animePresetModels", JSONObject().apply { p.animePresetModels.forEach { (tier, id) -> put(tier.name, id) } })
         .put("enhanceAfterDownload", p.enhanceAfterDownload).put("cacheMiB", p.cacheMiB).toString()
 
     private fun decode(raw: String?): EnhancementPolicy? = runCatching {
@@ -310,6 +325,11 @@ class EnhancementSettingsStore(context: PlatformContext) {
             enhanceAfterDownload = j.optBoolean("enhanceAfterDownload"), cacheMiB = j.optInt("cacheMiB", 1024),
             realtimeEnhancementEnabled = j.optBoolean("realtimeEnhancementEnabled", PreparationMode.IMMEDIATE in preparation),
             realtimeInterpolationEnabled = j.optBoolean("realtimeInterpolationEnabled", PreparationMode.IMMEDIATE in preparation),
+            animePresetModels = j.optJSONObject("animePresetModels")?.let { models ->
+                QualityTier.entries.filter { it != QualityTier.ORIGINAL }.mapNotNull { tier ->
+                    models.optString(tier.name).takeIf { it.length in 1..256 }?.let { tier to it }
+                }.toMap()
+            }.orEmpty(),
         ).checked()
     }.getOrNull()
 }

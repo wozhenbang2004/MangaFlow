@@ -101,7 +101,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
-import dev.mangaflow.ui.glass.DesktopGradientPanel
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -507,7 +506,7 @@ fun SettingsScreen(
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
                 SettingsSection("阅读", sourceBackdrop) {
-                    if (desktop) PreferenceSectionLabel("翻页方式")
+                    if (desktop) DesktopSettingsGroup("翻页方式")
                     SettingsDisclosure("阅读顺序", when (preferences.mode) {
                         ReadingMode.VERTICAL -> "纵向滚动"
                         ReadingMode.LEFT_TO_RIGHT -> "从左至右"
@@ -532,7 +531,7 @@ fun SettingsScreen(
                             selected = preferences.pageTurnGesture,
                             onSelected = { libraryStore.updatePageTurnGesture(it) })
                     }
-                    if (desktop) PreferenceSectionLabel("阅读画面", Modifier.padding(top = 12.dp))
+                    if (desktop) DesktopSettingsGroup("阅读画面", startsNewGroup = true)
                     SettingsDisclosure("阅读底色", when (preferences.theme) {
                         ReaderTheme.PAPER -> "纸白"
                         ReaderTheme.SEPIA -> "暖纸"
@@ -555,10 +554,10 @@ fun SettingsScreen(
                 }
                 RetainedSettingsCategory(1, selected) {
                 SettingsSection("外观", sourceBackdrop) {
-                    if (desktop) PreferenceSectionLabel("作品详情")
+                    if (desktop) DesktopSettingsGroup("作品详情")
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
-                    if (desktop) PreferenceSectionLabel("界面个性化", Modifier.padding(top = 12.dp))
+                    if (desktop) DesktopSettingsGroup("界面个性化", startsNewGroup = true)
                     SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
                         FontSettings()
@@ -602,7 +601,7 @@ fun SettingsScreen(
                         }
                     }
                     if (desktop) {
-                        PreferenceSectionLabel("备份、同步与存储")
+                        DesktopSettingsGroup("备份、同步与存储")
                         lanReadingSyncEntry()
                     } else sourceActions()
                     SettingsDisclosure("备份与同步", when {
@@ -648,8 +647,8 @@ fun SettingsScreen(
                     }
                     SettingsLinkRow("存储管理", "阅读缓存、离线下载与模型", Icons.Outlined.Storage,
                         inlineDetail = true) { showStorage = true }
-                    if ((desktop) && (sourceRegistry != null || animeController != null)) {
-                        PreferenceSectionLabel("内容来源", Modifier.padding(top = 12.dp))
+                    if (desktop && (sourceRegistry != null || animeController != null)) {
+                        DesktopSettingsGroup("内容来源", startsNewGroup = true)
                         sourceActions()
                     }
                 }
@@ -657,16 +656,17 @@ fun SettingsScreen(
                 RetainedSettingsCategory(3, selected) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSection("应用", sourceBackdrop) {
-                        if (desktop) PreferenceSectionLabel("播放与连接")
+                        if (desktop) DesktopSettingsGroup("播放与连接")
                         SettingsLinkRow("体验策略", if (desktop) experienceModeLabel(experienceMode)
                             else "画质、补帧、缓冲与预读 · ${experienceModeLabel(experienceMode)}", Icons.Outlined.Tune,
                             inlineDetail = true) { showExperience = true }
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
-                        if (desktop) PreferenceSectionLabel("版本与更新", Modifier.padding(top = 12.dp))
+                        if (desktop) DesktopSettingsGroup("版本与更新", startsNewGroup = true)
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
                             .animateContentSize(if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val updateTextInset = if (desktop) 46.dp else 32.dp
                             val checked = update.lastChecked.takeIf { it > 0 }?.let(::settingsLastCheck)
                             val timestamp = update.lastChecked.takeIf { it > 0 }?.let {
                                 formatInstantMillis(it, "yyyy-MM-dd HH:mm")
@@ -674,7 +674,8 @@ fun SettingsScreen(
                             val phase = update.phase
                             val release = update.release
                             val updateVisible = screenActive && (selected == null || selected == 3)
-                            Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                                 SettingsRowIcon(Icons.Outlined.SystemUpdate)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -695,7 +696,7 @@ fun SettingsScreen(
                             if (update.message.isNotBlank() && (phase != UpdatePhase.IDLE || update.message != UpdateState().message)) {
                                 Text(update.message, style = MaterialTheme.typography.bodySmall,
                                     color = if (phase == UpdatePhase.ERROR) colors.error else secondary,
-                                    modifier = Modifier.padding(start = 32.dp, bottom = 2.dp)
+                                    modifier = Modifier.padding(start = updateTextInset, bottom = 2.dp)
                                         .semantics { if (updateVisible) liveRegion = LiveRegionMode.Polite })
                             }
                             if (release != null) {
@@ -715,12 +716,12 @@ fun SettingsScreen(
                                         else -> null
                                     }
                                     if (sizeLabel != null) Text(sizeLabel, style = MaterialTheme.typography.bodySmall,
-                                        color = secondary, modifier = Modifier.padding(start = 32.dp))
+                                        color = secondary, modifier = Modifier.padding(start = updateTextInset))
                                 }
                             }
                             if (phase == UpdatePhase.DOWNLOADING) {
                                 CompositionLocalProvider(LocalMotionEnabled provides (LocalMotionEnabled.current && updateVisible)) {
-                                    SettingsUpdateTransfer(update, Modifier.fillMaxWidth().padding(start = 32.dp))
+                                    SettingsUpdateTransfer(update, Modifier.fillMaxWidth().padding(start = updateTextInset))
                                 }
                             }
                         }
@@ -782,7 +783,7 @@ fun SettingsScreen(
         }
         Box(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = contentTopPadding + 8.dp, bottom = 12.dp),
             contentAlignment = Alignment.TopCenter) {
-            DesktopGradientPanel(Modifier.widthIn(max = 1_200.dp).fillMaxSize(), inWorkspace = true) {
+            Box(Modifier.widthIn(max = 1_200.dp).fillMaxSize()) {
                 DesktopSettingsLayout(settingsCategory, { index ->
                     foundSetting = null
                     settingsCategory = index
@@ -1245,13 +1246,25 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 }
 
 @Composable
+private fun DesktopSettingsGroup(title: String, startsNewGroup: Boolean = false) {
+    Text(
+        title,
+        Modifier.fillMaxWidth().padding(start = 10.dp, top = if (startsNewGroup) 20.dp else 0.dp, bottom = 3.dp)
+            .semantics { heading() },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.Medium,
+    )
+}
+
+@Composable
 private fun SettingsSection(title: String, backdrop: HazeState?, content: @Composable ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     if (platformKind == PlatformKind.DESKTOP) {
-        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.semantics { heading() })
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp),
+        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+            Text(title, color = colors.onSurface, style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 10.dp).semantics { heading() })
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp),
                 content = content)
         }
         return
@@ -1292,11 +1305,7 @@ internal fun SettingsDisclosure(
     val desktop = platformKind == PlatformKind.DESKTOP
     val reveal = animateFloatAsState(if (expanded) 1f else 0f,
         if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(), label = "setting-disclosure")
-    Column(Modifier.fillMaxWidth().then(if (desktop) Modifier.drawBehind {
-        val amount = reveal.value.coerceIn(0f, 1f)
-        if (amount > 0f) drawRoundRect(colors.surfaceContainerLow.copy(alpha = .78f * amount),
-            cornerRadius = CornerRadius(16.dp.toPx()))
-    } else Modifier)) {
+    Column(Modifier.fillMaxWidth()) {
         val header: @Composable (Boolean) -> Unit = { stacked ->
             Row(headerModifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).preferencePointerSurface(interaction)
                 .semantics(mergeDescendants = compact) {
@@ -1314,13 +1323,15 @@ internal fun SettingsDisclosure(
                 SettingsRowIcon(icon, selected = expanded)
                 if (stacked) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                        Text(title, style = MaterialTheme.typography.titleSmall,
+                            color = if (desktop && expanded) colors.primary else colors.onSurface)
                         if (value.isNotBlank()) Text(value, style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
                 } else {
                     Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                        color = colors.onSurface, maxLines = if (compact) 1 else Int.MAX_VALUE,
+                        color = if (desktop && expanded) colors.primary else colors.onSurface,
+                        maxLines = if (compact) 1 else Int.MAX_VALUE,
                         overflow = if (compact) TextOverflow.Ellipsis else TextOverflow.Clip)
                     if (value.isNotBlank()) Text(value, Modifier.weight(.85f), textAlign = TextAlign.End,
                         style = MaterialTheme.typography.bodySmall, color = if (expanded) colors.primary else colors.onSurfaceVariant,
@@ -1355,8 +1366,8 @@ internal fun SettingsDisclosure(
                     }
                 }
             }
-            .padding(start = if (desktop) 14.dp else 0.dp, end = if (desktop) 14.dp else 0.dp,
-                top = if (desktop) 8.dp else 4.dp, bottom = if (desktop) 16.dp else if (compact) 8.dp else 12.dp),
+            .padding(start = if (desktop) 46.dp else 0.dp, end = if (desktop) 10.dp else 0.dp,
+                top = if (desktop) 2.dp else 4.dp, bottom = if (desktop) 12.dp else if (compact) 8.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 10.dp), content = content)
     }
 }
@@ -1368,11 +1379,7 @@ internal fun SettingsRowIcon(icon: ImageVector, selected: Boolean = false) {
     val ink by animateColorAsState(if (selected) colors.primary else colors.onSurfaceVariant,
         if (motion) tween(MangaMotion.Quick) else snap(), label = "settings-control-ink")
     if (platformKind == PlatformKind.DESKTOP) {
-        val surface = animateColorAsState(if (selected) colors.primary.copy(alpha = .12f) else colors.onSurface.copy(alpha = .045f),
-            if (motion) tween(MangaMotion.Quick) else snap(), label = "settings-control-surface")
-        Box(Modifier.size(32.dp).drawBehind {
-            drawRoundRect(surface.value, cornerRadius = CornerRadius(10.dp.toPx()))
-        }, contentAlignment = Alignment.Center) {
+        Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(18.dp), tint = ink)
         }
     } else Box(Modifier.width(24.dp), contentAlignment = Alignment.Center) {

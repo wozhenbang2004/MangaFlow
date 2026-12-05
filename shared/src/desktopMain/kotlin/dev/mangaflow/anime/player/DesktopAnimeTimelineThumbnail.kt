@@ -35,15 +35,21 @@ internal suspend fun readDesktopTimelineThumbnail(
         val mediaUrl = localUrl ?: AnimeStreamBridge.create(
             owner.asset, scope, startupByteLimit = 32L * 1024L * 1024L, cache = cache,
         ).also { bridge = it }.mediaUrl
+        // Known HLS input is already rewritten to registered loopback resources. The
+        // upstream CDN need not give those resources a demuxer-friendly extension.
+        val hlsInput = mediaUrl.endsWith(".m3u8", true) || mediaUrl.endsWith(".m3u", true)
+        val inputOptions = if (hlsInput)
+            listOf("-f", "hls", "-allowed_extensions", "ALL", "-extension_picky", "0") else emptyList()
         val cacheFolder = Files.createDirectories(File(context.cacheRoot, "anime-timeline").toPath())
         val frame = Files.createTempFile(cacheFolder, "frame-", ".jpg").toFile().also { output = it }
         runEngineProcess(ffmpeg, listOf(
             "-nostdin", "-hide_banner", "-v", "error", "-filter_threads", "1",
             "-ss", (positionMs / 1000.0).toString(),
             "-threads", "1", "-rw_timeout", "4500000", "-probesize", "5000000", "-analyzeduration", "2500000",
-            "-protocol_whitelist", "http,tcp,crypto,data", "-i", mediaUrl,
-            "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
-            "-vf", "scale=224:126:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+            "-protocol_whitelist", "http,tcp,crypto,data",
+        ) + inputOptions + listOf(
+            "-i", mediaUrl, "-map", "0:V:0", "-an", "-sn", "-dn", "-frames:v", "1",
+            "-vf", "scale=224:126:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1",
             "-threads", "1", "-q:v", "5", "-f", "image2", "-update", "1", "-y", frame.absolutePath,
         ), timeoutMillis = 7_000L)
         if (frame.length() !in 1L..(256L * 1024L)) return@withContext null

@@ -52,6 +52,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.BodySourceRegistryEntry
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
@@ -81,9 +82,11 @@ internal fun ContentProfileSwitch(
     val scopeName = profile.title
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalPlatformAccessibilityPreferences.current
-    val activeInk = if (accessibility.increaseContrast) colors.onSurface else colors.primary
-    val track = lerp(colors.surface, colors.primary, if (accessibility.increaseContrast) .22f else .11f)
-    val selectedPaper = colors.surface
+    val glass = LocalDesktopLiveGlass.current && !accessibility.reduceTransparency && !accessibility.increaseContrast
+    val activeInk = if (glass || accessibility.increaseContrast) colors.onSurface else colors.primary
+    val track = if (glass) Color.Transparent else lerp(colors.surface, colors.primary,
+        if (accessibility.increaseContrast) .22f else .11f)
+    val selectedPaper = if (glass) colors.onSurface.copy(alpha = .12f) else colors.surface
     val sourceAction = if (profile == ContentProfile.ANIME) "管理片源" else "当前分区来源"
     val manage: @Composable () -> Unit = {
         if (onManage != null) MotionIconButton(onClick = onManage, enabled = enabled,

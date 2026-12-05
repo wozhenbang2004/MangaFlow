@@ -238,9 +238,10 @@ private fun DockPictureOptions(
     notice: String?, pending: Boolean, change: ((EnhancementPolicy) -> EnhancementPolicy) -> Unit,
 ) {
     var choosingModel by remember { mutableStateOf(false) }
-    val selected = inventory.models.firstOrNull { it.id == policy.modelId }?.title
-        ?: inventory.engines.firstOrNull { it.id == policy.modelId }?.title
-        ?: if (policy.modelId == null) policy.tier.label else "所选模型不可用"
+    val selectedModel = policy.forAnimePlayback(inventory).modelId
+    val selected = inventory.models.firstOrNull { it.id == selectedModel }?.title
+        ?: inventory.engines.firstOrNull { it.id == selectedModel }?.title
+        ?: if (selectedModel == null) policy.tier.label else "所选模型不可用"
     DockModelPage(choosingModel) { showModels ->
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -252,6 +253,7 @@ private fun DockPictureOptions(
                 }
             } else {
                 Text("画质增强", style = MaterialTheme.typography.titleSmall)
+                EnhancementQuiet("所选模型按这部番剧保存")
                 EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
                 AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", selected, enabled = !pending) { choosingModel = true }
                 val scales = enhancementOutputScales(EnhancementContent.ANIME, policy, inventory)

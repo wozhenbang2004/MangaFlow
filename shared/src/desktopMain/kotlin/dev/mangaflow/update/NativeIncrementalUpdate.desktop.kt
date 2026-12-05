@@ -182,7 +182,7 @@ internal actual suspend fun downloadNativeIncrementalUpdate(
         .put("TargetVersion", state.version).put("Protocol", state.protocol).put("PayloadRoot", payload.canonicalPath)
         .put("Files", JSONArray(state.files.map { JSONObject().put("Path", it.path).put("Size", it.bytes).put("Sha256", it.sha256) }))
         .put("ChangedPaths", JSONArray(state.changed.map { it.path }))
-        .put("LocalAppData", File(context.dataRoot).parent)
+        .put("LocalAppData", desktopLauncherLocalAppData())
         .put("ResultPath", File(cacheDirectory(context).path, "updates/last-result.json").canonicalPath)
     File(state.work, "install.json").writeText(install.toString(), Charsets.UTF_8)
     archive.delete()
@@ -204,10 +204,14 @@ internal fun launchNativeInstaller(context: PlatformContext, path: String): Bool
     val plan = JSONObject().put("Mode", "installer").put("Installer", installer.path)
         .put("InstallerSize", installer.length()).put("InstallerSha256", hash(installer))
         .put("InstallRoot", executable?.canonicalFile?.parentFile?.path.orEmpty())
-        .put("LocalAppData", File(context.dataRoot).parent)
+        .put("LocalAppData", desktopLauncherLocalAppData())
         .put("ResultPath", File(cacheDirectory(context).path, "updates/last-result.json").canonicalPath)
     return launchDesktopHandoff(work, plan.toString())
 }
+
+private fun desktopLauncherLocalAppData(): String =
+    System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
+        ?: File(System.getProperty("user.home"), "AppData/Local").absolutePath
 
 private fun launchDesktopHandoff(work: File, plan: String): Boolean {
     val close = DesktopUpdateExit.requestExit ?: return false

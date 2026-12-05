@@ -4,6 +4,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
@@ -96,6 +97,7 @@ private class DesktopAnimePlayer(
     private val videoRenderingActive = MutableStateFlow(false)
     private var windowOwnsVideo = false
     private var viewportSize: IntSize? = null
+    private var viewportOwner: Any? = null
     private val animeJaNai = DesktopAnimeJaNai(File(context.dataRoot, "enhancement/engines"))
     private val nativeEnhancement = DesktopAnimeJaNaiEnhancement(
         runtime = animeJaNai,
@@ -299,8 +301,11 @@ private class DesktopAnimePlayer(
         setForegroundNative(foreground || state.value.inPictureInPicture, options.backgroundAudio)
     }
 
-    fun updateViewport(size: IntSize?) = command(fatal = false) {
-        viewportSize = size?.takeIf { it.width > 0 && it.height > 0 }
+    fun updateViewport(owner: Any, size: IntSize?) = command(fatal = false) {
+        val visibleSize = size?.takeIf { it.width > 0 && it.height > 0 }
+        if (visibleSize == null && viewportOwner !== owner) return@command
+        viewportOwner = owner.takeIf { visibleSize != null }
+        viewportSize = visibleSize
         if (viewportSize == null) invalidateSpatialReadout()
         publish(nativeGeneration) { it.copy(playbackViewportSize = viewportSize) }
     }
@@ -643,6 +648,7 @@ private class DesktopAnimePlayer(
 @Composable
 actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val desktop = player as? DesktopAnimePlayer ?: return
-    DisposableEffect(desktop) { onDispose { desktop.updateViewport(null) } }
-    NativeAnimeSurface(desktop, modifier.onSizeChanged { desktop.updateViewport(it) })
+    val owner = remember(desktop) { Any() }
+    DisposableEffect(desktop, owner) { onDispose { desktop.updateViewport(owner, null) } }
+    NativeAnimeSurface(desktop, modifier.onSizeChanged { desktop.updateViewport(owner, it) })
 }

@@ -82,10 +82,13 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
         }
     }
     val animeEnhancements get() = animeEnhancementsOwner.value
+    private val visibleAnimeController = kotlinx.coroutines.flow.MutableStateFlow<AnimeController?>(null)
+    internal val initializedAnimeController: kotlinx.coroutines.flow.StateFlow<AnimeController?> = visibleAnimeController
     private val animeOwner = lazy {
         AnimeController(application, scope, downloadStore = { animeDownloads },
             videoPreparationStore = { animeEnhancements }).also { controller ->
             controller.setForeground(animeForeground)
+            visibleAnimeController.value = controller
             relayLink.updateSources(bodySources.entries.value.filter { it.enabled && !it.removed && it.isInstalled }
                 .associate { it.source.id to it.source.homeUrl } + controller.sourceHomes)
             scope.launch {

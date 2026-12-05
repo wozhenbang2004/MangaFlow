@@ -195,6 +195,7 @@ internal fun EnhancementSettingsContent(
     var editSession by rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) }
     var animeStatusScope by rememberSaveable(content, sessionKey) { mutableIntStateOf(0) }
     var modelKey by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
+    var editingAnimePreset by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     var engineId by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     val activeKey = sessionKey.takeIf { editSession }
     var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
@@ -246,12 +247,19 @@ internal fun EnhancementSettingsContent(
     fun openModel(key: String) { modelKey = key; onPageChange(EnhancementPage.MODEL_DETAIL) }
     fun openEngine(id: String) { engineId = id; onPageChange(EnhancementPage.ENGINE_DETAIL) }
     val anime = content == EnhancementContent.ANIME
+    val presetTier = QualityTier.entries.firstOrNull { it.name == editingAnimePreset }
+    val modelDraft = if (presetTier == null) draft else draft.copy(
+        tier = presetTier, modelId = draft.animePresetModels[presetTier])
     fun selectModel(selection: EnhancementPolicy) {
         if (selection.scale !in enhancementOutputScales(content, selection, center.inventory.value)) {
             notice = "模型能力已更新，请重新选择模型与倍率。"
             return
         }
-        change(selection)
+        val selectedModel = selection.modelId
+        change(if (presetTier != null && selectedModel != null) draft.copy(
+            scale = selection.scale, animePresetModels = draft.animePresetModels + (presetTier to selectedModel))
+            else selection)
+        editingAnimePreset = null
         onPageChange(EnhancementPage.QUALITY)
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -259,7 +267,7 @@ internal fun EnhancementSettingsContent(
             EnhancementScope(content, editSession) { editSession = it; notice = null }
         else if (page in setOf(EnhancementPage.QUALITY_OPTIONS, EnhancementPage.FRAME_OPTIONS,
                 EnhancementPage.MODELS, EnhancementPage.MODEL_DETAIL))
-            EnhancementQuiet(if (activeKey != null) if (anime) "应用于本次播放" else "应用于这部漫画，切章和重开后保留"
+            EnhancementQuiet(if (activeKey != null) if (anime) "应用于这部番剧，换集和重开后保留" else "应用于这部漫画，切章和重开后保留"
                 else "应用于${content.settingsLabel}默认设置")
         if (draft.tier == QualityTier.ORIGINAL &&
             page in setOf(EnhancementPage.MODELS, EnhancementPage.MODEL_DETAIL))
@@ -268,8 +276,9 @@ internal fun EnhancementSettingsContent(
         when (page) {
             EnhancementPage.QUALITY -> {
                 EnhancementQuality(content, draft, inventory, ::change,
-                    onOpenModels = { onPageChange(EnhancementPage.MODELS) },
-                    onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) })
+                    onOpenModels = { editingAnimePreset = null; onPageChange(EnhancementPage.MODELS) },
+                    onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
+                    onEditAnimePreset = { editingAnimePreset = it.name; onPageChange(EnhancementPage.MODELS) })
                 if (anime && animePlayback != null && sessionKey != null && sessionKey == animeEnhancementSessionKey(animePlayback)) {
                     val currentPolicy = sessions[sessionKey]?.takeIf { it.content == content }?.policy
                         ?: saved.getValue(content)
@@ -481,13 +490,19 @@ internal fun EnhancementSettingsContent(
                 }
             }
             EnhancementPage.DISPLAY -> EnhancementDisplayControls(content)
-            EnhancementPage.MODELS -> EnhancementModelList(inventory, progress, content, draft,
+            EnhancementPage.MODELS -> EnhancementModelList(inventory, progress, content, modelDraft,
                 onSelectModel = ::selectModel, onOpenModel = ::openModel,
-                onUsePresets = { change(draft.copy(modelId = null)); onPageChange(EnhancementPage.QUALITY) },
+                onUsePresets = {
+                    change(if (presetTier == null) draft.copy(modelId = null)
+                        else draft.copy(animePresetModels = draft.animePresetModels - presetTier))
+                    editingAnimePreset = null
+                    onPageChange(EnhancementPage.QUALITY)
+                },
                 onOpenEngines = { onPageChange(EnhancementPage.ENGINES) },
-                onImport = { onPageChange(EnhancementPage.IMPORT) }, onRefresh = { center.refreshInventory() })
+                onImport = { onPageChange(EnhancementPage.IMPORT) }, onRefresh = { center.refreshInventory() },
+                presetTier = presetTier)
             EnhancementPage.MODEL_DETAIL -> EnhancementModelDetail(inventory, progress, content, modelKey,
-                draft, onSelectModel = ::selectModel,
+                modelDraft, onSelectModel = ::selectModel,
                 center = center, onOpenEngine = ::openEngine)
             EnhancementPage.ENGINES, EnhancementPage.FRAME_ENGINES -> EnhancementEngineList(inventory, progress, content,
                 frames = page == EnhancementPage.FRAME_ENGINES, onOpenEngine = ::openEngine,

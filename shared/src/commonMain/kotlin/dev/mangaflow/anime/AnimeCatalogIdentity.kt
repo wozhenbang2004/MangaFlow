@@ -59,6 +59,9 @@ internal fun animeNativeMetadataSubjectCandidate(primary: AnimeSubject, candidat
 
 internal fun animeNativeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeSubject): Boolean =
     (primary.format == null || primary.format == candidate.format) &&
+        // A known consecutive catalogue can be a partial season, but it cannot
+        // belong to a same-name special with fewer episodes than already exist.
+        (primary.episodeCount == null || candidate.episodeCount == null || primary.episodeCount <= candidate.episodeCount) &&
         when {
             primary.year == null || primary.year == candidate.year ->
                 animeNativeMetadataSubjectCandidate(primary, candidate)

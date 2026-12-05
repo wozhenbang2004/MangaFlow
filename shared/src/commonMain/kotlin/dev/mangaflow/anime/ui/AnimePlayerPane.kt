@@ -30,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -181,6 +180,7 @@ internal fun AnimePlayerPane(
     onSources: (AnimeEpisode?) -> Unit,
     onEpisode: (AnimeEpisode) -> Unit,
     modifier: Modifier = Modifier,
+    videoAttached: Boolean = true,
     onStorage: () -> Unit = {},
     browseVisit: AnimePlayerBrowseVisit? = null,
     browseRequest: Int = 0,
@@ -849,8 +849,8 @@ internal fun AnimePlayerPane(
                         },
                     )
                 }, contentAlignment = Alignment.Center) {
-                CompositionLocalProvider(LocalAnimeVideoGlassSource provides videoDockSource) {
-                    AnimePlayerSurface(player, Modifier.size(frameWidth, frameHeight))
+                if (videoAttached) CompositionLocalProvider(LocalAnimeVideoGlassSource provides videoDockSource) {
+                    AnimePlayerSurface(player, Modifier.size(frameWidth, frameHeight).background(Color.Black))
                 }
                 AnimePlaybackObservation(observations) { current ->
                     AnimeDanmakuOverlay(controller, current, visible = playback.owns(current) &&
@@ -1044,7 +1044,7 @@ internal fun AnimePlayerPane(
                                 fullscreen -> "退出全屏"
                                 browsing && browseVisit?.previewId != null -> "返回搜索结果"
                                 browsing -> "收起边看边逛"
-                                else -> "退出播放并保存位置"
+                                else -> "缩小播放器"
                             }
                             MotionIconButton(onClick = {
                                 if (fullscreen) onFullscreenChange(false)
@@ -1174,10 +1174,16 @@ internal fun AnimePlayerPane(
                 }
             }
             if (browsing && browseVisit != null) key(browseVisit) {
-                AnimePlayerBrowseRail(controller, browseVisit,
+                val rail = Modifier.align(Alignment.TopEnd).width(railWidth).height(room)
+                    .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
+                if (desktop) DesktopGradientPanel(rail.padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp),
+                    cornerRadius = 19.dp, inWorkspace = windowGlass) {
+                    AnimePlayerBrowseRail(controller, browseVisit,
+                        active = browseInteractive, onClose = { onBrowseClose(browseVisit) },
+                        modifier = Modifier.fillMaxSize())
+                } else AnimePlayerBrowseRail(controller, browseVisit,
                     active = browseInteractive, onClose = { onBrowseClose(browseVisit) },
-                    modifier = Modifier.align(Alignment.TopEnd).width(railWidth).height(room)
-                        .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top)).background(colors.surface))
+                    modifier = rail.background(colors.surface))
             } else if (desktop && widePlayer && !fillVideo && !watchPanelPresent) {
                 val end = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
                 // The native surface gets its final bounds once. Only the episode rail
@@ -1334,7 +1340,7 @@ private fun AnimeWatchingPane(
                 Box(Modifier.weight(1f)) {
                     MotionTabs(tab, tabs, onSelect = onTabChange,
                         modifier = Modifier.widthIn(max = 208.dp).fillMaxWidth(),
-                        controlHeight = 46.dp, treatment = MotionTabTreatment.Underline,
+                            controlHeight = 46.dp, treatment = MotionTabTreatment.Soft,
                         fontSize = 15.sp, selectedFontWeight = FontWeight.SemiBold,
                         unselectedFontWeight = FontWeight.Normal, indicator = colors.primary,
                         tooltips = listOf("选集", "本集评论"))
@@ -1360,7 +1366,7 @@ private fun AnimeWatchingPane(
                 }
             }
         }
-        if (rail) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = colors.outlineVariant.copy(alpha = .38f))
+        if (rail) Spacer(Modifier.height(8.dp))
         MotionTabContent(tab, Modifier.weight(1f).fillMaxWidth(), soft = true) { item ->
             episodeListState.SaveableStateProvider(item) {
                 val paneActive = active && item == tab

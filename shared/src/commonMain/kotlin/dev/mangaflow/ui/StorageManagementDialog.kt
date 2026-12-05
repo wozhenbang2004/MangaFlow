@@ -41,10 +41,13 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.platform.storage.LocalDesktopStorageLocation
+import dev.mangaflow.platform.storage.StorageLocationController
 import dev.mangaflow.reader.ReaderDialogSurface
 import dev.mangaflow.reader.panels.*
 import dev.mangaflow.storage.*
 import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.platform.rememberFolderPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -67,6 +70,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
     onAnimeDownloads: (() -> Unit)? = null,
 ) {
     val context = LocalMangaContext.current
+    val location = LocalDesktopStorageLocation.current
     val store = remember(context) { StorageCacheStore.get(context) }
     val experience = remember(context) { ExperiencePolicyStore.get(context) }
     val scope = rememberCoroutineScope()
@@ -409,6 +413,9 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                 }
                             }
                         } else if (paneArea == null) {
+                            if (location != null) item("data-location") {
+                                StorageLocationSection(location, enabled = active && visible && !busy)
+                            }
                             if (!split) items(CacheArea.entries, key = { it.name }) { kind ->
                                 StorageNavigationRow(kind.label, when (kind) {
                                     CacheArea.ANIME -> "按作品与剧集管理 · 使用中的片段保留"
@@ -589,6 +596,45 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                 }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun StorageLocationSection(location: StorageLocationController, enabled: Boolean) {
+    val status by location.status.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val colors = MaterialTheme.colorScheme
+    var saving by remember(location) { mutableStateOf(false) }
+    var error by remember(location) { mutableStateOf<String?>(null) }
+    fun submit(change: suspend () -> Unit) {
+        if (!enabled || saving) return
+        saving = true
+        error = null
+        scope.launch {
+            try { change() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) { error = failure.message ?: "无法保存存储位置，请重试。" }
+            finally { saving = false }
+        }
+    }
+    val folderPicker = rememberFolderPicker { selected ->
+        if (selected != null) submit { location.schedule(selected) }
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SettingsLinkRow("数据存储位置", status.currentPath, Icons.Outlined.FolderOpen,
+            enabled = enabled && !saving) { folderPicker.launch(null) }
+        val pending = status.pendingPath
+        if (pending != null) {
+            Text("迁移至 $pending", style = MaterialTheme.typography.bodySmall)
+            Text("退出所有 Kayo 窗口后再次启动，校验副本后切换。漫画和番剧下载随数据迁移，原目录保留。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            MotionTextButton(onClick = { submit { location.cancel() } }, enabled = enabled && !saving) {
+                Text("取消迁移计划")
+            }
+        }
+        (error ?: status.issue)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error)
         }
     }
 }

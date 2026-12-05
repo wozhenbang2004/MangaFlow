@@ -48,11 +48,17 @@ internal fun enhancementOutputScales(content: EnhancementContent, policy: Enhanc
             engine.supportedScales.intersect(setOf(1, 2))
         else setOf(model.nativeScale).intersect(engine.supportedScales).filter { it > 0 }.toSet()
     }
-    policy.modelId?.let { id ->
-        return if (content == EnhancementContent.ANIME && id in setOf(
+    fun chosenModelScales(id: String): List<Int> =
+        if (content == EnhancementContent.ANIME && id in setOf(
                 EnhancementEngineIds.ANIME4K_SMALL, EnhancementEngineIds.ANIME4K_MEDIUM))
             profileScales(id).sorted()
         else modelScales(id).sorted()
+    policy.modelId?.let { return chosenModelScales(it) }
+    if (content == EnhancementContent.ANIME && policy.tier != QualityTier.ORIGINAL) {
+        policy.animePresetModels[policy.tier]?.let { id ->
+            val scales = chosenModelScales(id)
+            if (scales.isNotEmpty()) return scales
+        }
     }
 
     // Original stores a future enhancement choice without enabling or rewriting the saved tier.
@@ -140,6 +146,14 @@ internal fun enhancementOutputScales(content: EnhancementContent, policy: Enhanc
             scales += modelScales(model.id)
     }
     return scales.sorted()
+}
+
+/** A preset override is an executable model only when its current output scale is supported. */
+internal fun EnhancementPolicy.forAnimePlayback(inventory: EngineInventory): EnhancementPolicy {
+    if (modelId != null || tier == QualityTier.ORIGINAL) return this
+    val id = animePresetModels[tier] ?: return this
+    val candidate = copy(modelId = id)
+    return if (scale in enhancementOutputScales(EnhancementContent.ANIME, candidate, inventory)) candidate else this
 }
 
 /** A preview for an explicit model-selection action; callers alone decide whether to save it. */

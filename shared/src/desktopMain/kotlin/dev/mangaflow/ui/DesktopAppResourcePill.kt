@@ -3,7 +3,9 @@ package dev.mangaflow.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,11 +16,16 @@ import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.ComposeDialog
+import androidx.compose.ui.awt.SwingDialog
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -27,9 +34,73 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.experience.PlaybackDeviceReading
 import dev.mangaflow.experience.playbackDeviceReadings
+import java.awt.Dialog
+import java.awt.Rectangle
+import java.awt.Toolkit
+import java.awt.Window
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
+import java.beans.PropertyChangeListener
 import kotlin.math.roundToInt
+
+/** An owned, modeless desktop window positioned in the gap below the workspace. */
+@Composable
+fun DesktopResourceSatellite(owner: Window) {
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val width = (264 * fontScale).roundToInt()
+    val height = (28 * fontScale).roundToInt()
+    var bounds by remember(owner, width, height) { mutableStateOf<Rectangle?>(null) }
+    DisposableEffect(owner, width, height) {
+        fun position() {
+            val screen = owner.graphicsConfiguration ?: run { bounds = null; return }
+            val area = screen.bounds
+            val insets = Toolkit.getDefaultToolkit().getScreenInsets(screen)
+            val x = owner.x + (owner.width - width) / 2
+            val y = owner.y + owner.height + 7
+            bounds = Rectangle(x, y, width, height).takeIf {
+                owner.isShowing && x >= area.x + insets.left && x + width <= area.x + area.width - insets.right &&
+                    y >= area.y + insets.top && y + height <= area.y + area.height - insets.bottom
+            }
+        }
+        val layout = object : ComponentAdapter() {
+            override fun componentMoved(e: ComponentEvent) = position()
+            override fun componentResized(e: ComponentEvent) = position()
+            override fun componentShown(e: ComponentEvent) = position()
+            override fun componentHidden(e: ComponentEvent) = position()
+        }
+        val screenChanged = PropertyChangeListener { position() }
+        owner.addComponentListener(layout)
+        owner.addPropertyChangeListener("graphicsConfiguration", screenChanged)
+        position()
+        onDispose {
+            owner.removePropertyChangeListener("graphicsConfiguration", screenChanged)
+            owner.removeComponentListener(layout)
+        }
+    }
+    val position = bounds ?: return
+    SwingDialog(
+        create = {
+            ComposeDialog(owner, Dialog.ModalityType.MODELESS).apply {
+                isUndecorated = true
+                isTransparent = true
+                isResizable = false
+                focusableWindowState = false
+                setAutoRequestFocus(false)
+                title = "Kayo · 资源占用"
+                setBounds(position)
+            }
+        },
+        dispose = ComposeDialog::dispose,
+        update = { dialog -> if (dialog.bounds != position) dialog.setBounds(position) },
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            DesktopAppResourcePill()
+        }
+    }
+}
 
 @Composable
 internal fun DesktopAppResourcePill(modifier: Modifier = Modifier) {
@@ -45,9 +116,9 @@ internal fun DesktopAppResourcePill(modifier: Modifier = Modifier) {
     val glass = remember { Brush.verticalGradient(listOf(Color(0xE5282C35), Color(0xEB101117))) }
     Row(
         modifier.background(glass, shape).border(Dp.Hairline, edge, shape)
-            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .padding(horizontal = 11.dp, vertical = 5.dp)
             .clearAndSetSemantics { contentDescription = "Kayo 占用，CPU $cpu，GPU $gpu，内存 $ram" },
-        horizontalArrangement = Arrangement.spacedBy(13.dp),
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ResourcePillValue(Icons.Outlined.DeveloperBoard, "CPU", cpu)

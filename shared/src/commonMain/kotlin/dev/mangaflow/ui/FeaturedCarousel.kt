@@ -845,9 +845,10 @@ internal fun DiscoverArtworkStage(
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val access = LocalPlatformAccessibilityPreferences.current
+    val desktop = platformKind == PlatformKind.DESKTOP
     val landscape = window.width > window.height * 1.12f
     val shape = when {
-        platformKind == PlatformKind.DESKTOP && window.width >= 1000.dp && window.height >= 480.dp -> DiscoverStageShape.Desktop
+        desktop && window.width >= 1000.dp && window.height >= 480.dp -> DiscoverStageShape.Desktop
         landscape && window.width >= 650.dp && window.height >= 520.dp -> DiscoverStageShape.TabletLandscape
         landscape && window.width >= 470.dp -> DiscoverStageShape.PhoneLandscape
         window.width >= 600.dp -> DiscoverStageShape.TabletPortrait
@@ -865,13 +866,13 @@ internal fun DiscoverArtworkStage(
         DiscoverStageShape.PhoneLandscape -> (window.height * .88f).coerceIn(244.dp, 408.dp)
         DiscoverStageShape.TabletPortrait -> (window.height * .67f).coerceIn(510.dp, 780.dp)
         DiscoverStageShape.TabletLandscape -> (window.height * .77f).coerceIn(410.dp, 650.dp)
-        DiscoverStageShape.Desktop -> (window.height * .74f).coerceIn(422.dp, 660.dp)
+        DiscoverStageShape.Desktop -> (window.height * .67f).coerceIn(400.dp, 610.dp)
     }
     val posterStripHeight = (when (shape) {
         DiscoverStageShape.PhoneLandscape -> 62.dp
         DiscoverStageShape.PhonePortrait -> 86.dp
         DiscoverStageShape.TabletPortrait, DiscoverStageShape.TabletLandscape -> 104.dp
-        DiscoverStageShape.Desktop -> 112.dp
+        DiscoverStageShape.Desktop -> 97.dp
     }).let { if (embedded) it.coerceAtMost(80.dp) else it }
     // Height inside a lazy grid must be finite; reserve actual chrome and enough caption room
     // for enlarged type. A short viewport may scroll rather than clip the title and action.
@@ -921,10 +922,10 @@ internal fun DiscoverArtworkStage(
     val paper = colors.surface
     val sharedGlass = dev.mangaflow.ui.glass.LocalDesktopLiveGlass.current &&
         !access.increaseContrast && !access.reduceTransparency
-    val field = lerp(paper, pigment, if (sharedGlass) .18f else if (paper.luminance() > .5f) .32f else .43f)
+    val field = lerp(paper, pigment, if (sharedGlass) .15f else if (paper.luminance() > .5f) .32f else .43f)
     val stageGround = if (sharedGlass) Brush.verticalGradient(
-        0f to Color.Transparent, .22f to field.copy(alpha = .14f),
-        .72f to field.copy(alpha = .08f), 1f to Color.Transparent,
+        0f to Color.Transparent, .34f to field.copy(alpha = .075f),
+        .70f to field.copy(alpha = .045f), 1f to Color.Transparent,
     ) else Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
     val intrinsic = decoded.painter.intrinsicSize
     val ratio = if (decoded.ready && intrinsic.isSpecified &&
@@ -944,17 +945,21 @@ internal fun DiscoverArtworkStage(
         DiscoverStageShape.PhoneLandscape -> 24.sp
         DiscoverStageShape.PhonePortrait -> 30.sp
         DiscoverStageShape.TabletPortrait, DiscoverStageShape.TabletLandscape -> 38.sp
-        DiscoverStageShape.Desktop -> 46.sp
+        DiscoverStageShape.Desktop -> 43.sp
     }
     val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.15f).sp)
     val chapter = selected.latestChapter.trim()
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
     val titleBlock: @Composable (Modifier) -> Unit = { modifier ->
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(if (short) 5.dp else 8.dp)) {
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(when {
+            short -> 5.dp
+            desktop -> 13.dp
+            else -> 8.dp
+        })) {
             Column(if (fullScene) Modifier
                 .background(sceneShade, RoundedCornerShape(8.dp))
                 .padding(horizontal = 10.dp, vertical = 6.dp) else Modifier,
-                verticalArrangement = Arrangement.spacedBy(if (short) 5.dp else 8.dp)) {
+                verticalArrangement = Arrangement.spacedBy(if (short || desktop) 5.dp else 8.dp)) {
                 Text(selected.title, Modifier.semantics { heading() },
                     color = if (fullScene) sceneInk else colors.onSurface,
                     style = titleStyle, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1049,6 +1054,8 @@ private fun DiscoverArtworkStrip(
 ) {
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val state = rememberLazyListState()
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
@@ -1086,7 +1093,7 @@ private fun DiscoverArtworkStrip(
             }.focusGroup(),
         state = state,
         userScrollEnabled = active,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (desktop) 11.dp else 9.dp),
         contentPadding = PaddingValues(bottom = 5.dp),
     ) {
         items(works, key = Manga::id) { work ->
@@ -1133,9 +1140,11 @@ private fun DiscoverArtworkStrip(
                             role = Role.Button, onClick = { selectWork(work.id) })
                         .motionPress(interaction, enabled = active)
                         .semantics { contentDescription = work.title }) {
-                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp).clip(RoundedCornerShape(5.dp))
+                        val artwork = Modifier.fillMaxSize().padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(if (desktop) 7.dp else 5.dp))
+                            .graphicsLayer { alpha = if (desktop && !contrast && !chosen) .68f else 1f }
                         MangaCover(work, repository, artwork, scale = ContentScale.Fit)
-                        if (chosen) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
+                        if (chosen && (!desktop || contrast)) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
                             .height(if (onArtwork) 4.dp else 2.dp)
                             .background(if (onArtwork) Color(0xFF161923) else colors.onSurface, RoundedCornerShape(2.dp)),
                             contentAlignment = Alignment.Center) {

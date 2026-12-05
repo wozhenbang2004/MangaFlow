@@ -205,7 +205,7 @@ class EnhancementCenter private constructor(context: PlatformContext) {
     fun savePolicy(content: EnhancementContent, policy: EnhancementPolicy, sessionKey: String? = null): Deferred<Boolean> {
         policy.checked()
         val receipt = CompletableDeferred<Boolean>()
-        val readerScope = sessionKey?.let(settings::readerScope)
+        val workScope = sessionKey?.let(settings::workScope)
         val sessionToken = sessionKey?.let(settings::sessionToken)
         writes.trySend {
             try {
@@ -218,7 +218,7 @@ class EnhancementCenter private constructor(context: PlatformContext) {
                 } == true
                 if (changesTrial && activeTrial != null) telemetry.finishTrial(activeTrial.id, "试用设置已改变")
                 val saved = when {
-                    readerScope != null -> settings.updateReaderPolicy(readerScope, policy)
+                    workScope != null -> settings.updateWorkPolicy(workScope, policy)
                     sessionKey == null -> settings.update(content, policy)
                     else -> settings.setSessionOverrideIfCurrent(sessionKey, content, policy, checkNotNull(sessionToken))
                 }
@@ -248,16 +248,16 @@ class EnhancementCenter private constructor(context: PlatformContext) {
 
     fun resetSessionPolicy(sessionKey: String): Deferred<Boolean> {
         telemetry.state.value.activeTrial?.takeIf { it.sessionKey == sessionKey }?.let {
-            telemetry.finishTrial(it.id, "本次设置已恢复为默认值")
+            telemetry.finishTrial(it.id, "画质设置已恢复为默认值")
         }
-        val readerScope = settings.readerScope(sessionKey)
-        if (readerScope == null) {
+        val workScope = settings.workScope(sessionKey)
+        if (workScope == null) {
             settings.clearSession(sessionKey)
             return CompletableDeferred(true)
         }
         val receipt = CompletableDeferred<Boolean>()
         writes.trySend {
-            try { receipt.complete(settings.updateReaderPolicy(readerScope, null)) }
+            try { receipt.complete(settings.updateWorkPolicy(workScope, null)) }
             catch (error: Exception) { receipt.completeExceptionally(error) }
         }.getOrThrow()
         return receipt

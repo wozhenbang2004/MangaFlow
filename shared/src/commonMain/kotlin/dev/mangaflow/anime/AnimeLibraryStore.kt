@@ -424,6 +424,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         .put("resume", entry.resume?.let(::encodeProgress)).put("updated", entry.updatedAt)
         .put("revision", entry.revision).put("folder", entry.folder).put("pinned", entry.pinned)
         .put("excludedSourceIds", JSONArray(entry.excludedSourceIds.sorted()))
+        .put("preferredPlaybackSourceId", entry.preferredPlaybackSourceId.orEmpty())
         .put("nativeMetadata", entry.nativeMetadata?.let(::encodeSubject))
         .put("metadataAutoMatchDisabled", entry.metadataAutoMatchDisabled)
         .put("catalogDetail", entry.catalogDetail?.let(AnimeDocumentCodec::detail))
@@ -438,6 +439,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         updatedAt = json.getLong("updated"), revision = json.getLong("revision"),
         folder = json.optString("folder"), pinned = json.optBoolean("pinned"),
         excludedSourceIds = json.optJSONArray("excludedSourceIds")?.let { strings(it).toSet() } ?: emptySet(),
+        preferredPlaybackSourceId = json.optString("preferredPlaybackSourceId").takeIf { it.length in 1..256 },
         nativeMetadata = json.optJSONObject("nativeMetadata")?.let(::decodeSubject)
             ?.takeIf { it.canonicalBangumiId() != null },
         metadataAutoMatchDisabled = json.optBoolean("metadataAutoMatchDisabled"),

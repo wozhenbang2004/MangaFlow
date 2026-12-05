@@ -2,6 +2,8 @@ package dev.mangaflow.ui
 
 import androidx.compose.material.icons.outlined.ViewList
 import dev.mangaflow.APP_DISPLAY_NAME
+import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.ui.AnimeMiniPlaybackHost
 import dev.mangaflow.anime.ui.AnimeWorkspace
 import androidx.compose.material.icons.outlined.AutoStories
 import dev.mangaflow.galgame.GalGameLibrary
@@ -842,15 +844,21 @@ private fun <T> StateFlow<T>.collectVisibleAsState(visible: Boolean): State<T> {
 fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit, model: MangaViewModel = rememberMangaViewModel()) {
     // The window publishes every resize step. Keep the app's subscriptions and route owners
     // in a separate restart scope, with exact sizes read only where a surface needs them.
-    val window = rememberUpdatedState(LocalMangaWindow.current)
-    MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window)
+    val anime by model.services.initializedAnimeController.collectAsStateWithLifecycle()
+    val reading by model.reading.collectAsStateWithLifecycle()
+    AnimeMiniPlaybackHost(anime, reading != null) {
+        MangaAdaptiveLayout {
+            val window = rememberUpdatedState(LocalMangaWindow.current)
+            MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window, anime)
+        }
+    }
 }
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
-    model: MangaViewModel, window: State<MangaWindowSize>,
+    model: MangaViewModel, window: State<MangaWindowSize>, compactController: AnimeController?,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
     val appVersion = remember(wallpaperContext) { platformVersion(wallpaperContext) }
@@ -1063,7 +1071,7 @@ private fun MangaFlowContent(
             target.availableIn(contentProfile) -> contentProfile
             else -> ContentProfile.ORDINARY
         }
-        if (section == Section.ANIME && target != Section.ANIME) model.services.anime.closePlayback()
+        if (section == Section.ANIME && target != Section.ANIME) model.services.anime.minimizePlayback()
         model.cancelLibraryReading()
         // Root pages share one shell, so every entry must use its interruptible handoff.
         drawerAction = DrawerAction(DrawerValue.Closed, target, targetProfile, animeTarget)
@@ -1075,6 +1083,19 @@ private fun MangaFlowContent(
         model.closeReader()
         model.closeDetail()
         drawerAction = DrawerAction(DrawerValue.Closed, Section.ANIME, ContentProfile.ANIME, destination)
+    }
+    val restoringAnimeVideo = compactController?.restorePlaybackView?.collectAsStateWithLifecycle()?.value == true
+    LaunchedEffect(compactController, restoringAnimeVideo, reading, detail, section) {
+        if (!restoringAnimeVideo || section == Section.ANIME && reading == null && detail == null) return@LaunchedEffect
+        copyExploreOpen = false
+        copyExploreReturnManga = null
+        model.cancelLibraryReading()
+        if (reading != null || detail != null) {
+            model.closeReader()
+            model.closeDetail()
+        } else {
+            drawerAction = DrawerAction(DrawerValue.Closed, Section.ANIME, ContentProfile.ANIME)
+        }
     }
     val openProfileAccount: (String?) -> Unit = { id ->
         profileAccountTarget = id
@@ -1474,8 +1495,8 @@ private fun MangaFlowContent(
             copyExploreOpen = false
             copyExploreReturnManga = null
             if (animeMode) {
-                model.services.anime.closePlayback()
-                model.services.anime.closeDetail()
+                val anime = model.services.anime
+                if (!anime.minimizePlayback()) anime.closeDetail()
             }
             model.cancelLibraryReading()
             model.closeReader()
@@ -1609,7 +1630,7 @@ private fun MangaFlowContent(
             // The regular reader/detail close paths retain their own positions and cancellation.
             copyExploreOpen = false
             copyExploreReturnManga = null
-            if (section == Section.ANIME) model.services.anime.closePlayback()
+            if (section == Section.ANIME) model.services.anime.minimizePlayback()
             model.closeReader()
             model.closeDetail()
             tagSearchVisible = false
@@ -1729,8 +1750,8 @@ private fun MangaFlowContent(
                 return@selectDrawer
             }
             if (animeMode && module != ContentModule.ANIME) {
-                model.services.anime.closePlayback()
-                model.services.anime.closeDetail()
+                val anime = model.services.anime
+                if (!anime.minimizePlayback()) anime.closeDetail()
             }
             feedback.perform(FeelEvent.Selection)
             openContentModule(module)
@@ -1783,8 +1804,8 @@ private fun MangaFlowContent(
         copyExploreOpen = false
         copyExploreReturnManga = null
         if (animeMode && page.section != Section.ANIME) {
-            model.services.anime.closePlayback()
-            model.services.anime.closeDetail()
+            val anime = model.services.anime
+            if (!anime.minimizePlayback()) anime.closeDetail()
         }
         model.cancelLibraryReading()
         drawerAction = DrawerAction(DrawerValue.Closed, page.section, page.profile, page.anime)
@@ -2700,7 +2721,7 @@ private fun MangaFlowContent(
                                         onPlaybackVisibility = { animeImmersive = it },
                                         onFullscreenOrientationChange = { animeFullscreen = it },
                                         onOpenMangaDownloads = {
-                                            model.services.anime.closePlayback()
+                                            model.services.anime.minimizePlayback()
                                             drawerAction = DrawerAction(DrawerValue.Closed, Section.DOWNLOADS, ContentProfile.ORDINARY)
                                         },
                                     )
@@ -2868,8 +2889,8 @@ private fun MangaFlowContent(
                                         }) else null,
                                         animeController = model.services.anime,
                                         onBrowseAnime = { provider ->
-                                            model.services.anime.closePlayback()
-                                            model.services.anime.closeDetail()
+                                            val anime = model.services.anime
+                                            if (!anime.minimizePlayback()) anime.closeDetail()
                                             model.services.anime.configureDiscovery(dev.mangaflow.anime.AnimeDiscoveryTab.RANKING,
                                                 dev.mangaflow.anime.AnimeDiscoveryQuery(provider = provider,
                                                     order = when (provider) {

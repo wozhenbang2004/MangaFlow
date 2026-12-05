@@ -12,7 +12,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -85,13 +84,9 @@ internal fun DesktopIndexColumns(
 @Composable
 internal fun DesktopIndexLabels(detail: String, figure: String?, ordinalWidth: Dp = 0.dp,
     modifier: Modifier = Modifier) {
-    val ink = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(modifier.fillMaxWidth()) {
-        DesktopIndexColumns(Modifier.heightIn(min = 32.dp), ordinalWidth,
-            ordinal = { DesktopIndexNote("位次") }, work = { DesktopIndexNote("作品") },
-            detail = { DesktopIndexNote(detail) }, figure = if (figure != null) ({ DesktopIndexNote(figure) }) else null)
-        HorizontalDivider(color = ink.copy(alpha = .17f))
-    }
+    DesktopIndexColumns(modifier.heightIn(min = 32.dp).padding(bottom = 4.dp), ordinalWidth,
+        ordinal = { DesktopIndexNote("位次") }, work = { DesktopIndexNote("作品") },
+        detail = { DesktopIndexNote(detail) }, figure = if (figure != null) ({ DesktopIndexNote(figure) }) else null)
 }
 
 @Composable
@@ -128,20 +123,17 @@ internal fun DesktopBrowseIndexRow(
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
-    Column(Modifier.fillMaxWidth()) {
-        DesktopIndexColumns(modifier.browseIntentWarmup(manga, repository, interaction)
-            .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
-                onClickLabel = "查看${manga.title}", onLongClickLabel = if (onLongClick != null) "漫画操作" else null,
-                onLongClick = onLongClick, onClick = {
-                    transition?.select?.invoke(MangaCoverKey(manga.id, placement))
-                    onOpen()
-                })
-            .motionPress(interaction, pressedScale = .997f).padding(vertical = 7.dp), ordinalWidth, ordinal,
-            work = { DesktopIndexWork(manga, cover = { frame ->
-                MangaCover(manga, repository, frame.mangaSharedCover(manga.id, placement).mangaCoverCard(5.dp))
-            }, subtitle = subtitle) }, detail = detail, figure = figure)
-        HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .065f))
-    }
+    DesktopIndexColumns(modifier.browseIntentWarmup(manga, repository, interaction)
+        .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "查看${manga.title}", onLongClickLabel = if (onLongClick != null) "漫画操作" else null,
+            onLongClick = onLongClick, onClick = {
+                transition?.select?.invoke(MangaCoverKey(manga.id, placement))
+                onOpen()
+            })
+        .motionPress(interaction, pressedScale = .997f).padding(vertical = 9.dp), ordinalWidth, ordinal,
+        work = { DesktopIndexWork(manga, cover = { frame ->
+            MangaCover(manga, repository, frame.mangaSharedCover(manga.id, placement).mangaCoverCard(5.dp))
+        }, subtitle = subtitle) }, detail = detail, figure = figure)
 }
 
 /** Native filter options remain available while the independent catalogue is scrolled. */

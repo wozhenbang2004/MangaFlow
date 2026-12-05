@@ -158,11 +158,22 @@ private fun AnimeWorkspaceContent(
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val playbackPhase by controller.playbackPhase.collectAsStateWithLifecycle()
+    val playbackPresentation by controller.playbackPresentation.collectAsStateWithLifecycle()
+    val restoringPlayback by controller.restorePlaybackView.collectAsStateWithLifecycle()
+    val compactPlayback = playbackPresentation != AnimePlaybackPresentation.FULL
+    var browseWithMini by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(compactPlayback) { if (!compactPlayback) browseWithMini = false }
     val sourceBrowseState by controller.sourceBrowse.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var directoryOpen by rememberSaveable { mutableStateOf(false) }
     var lastBroadcastTab by rememberSaveable { mutableStateOf(AnimeDiscoveryTab.CALENDAR.name) }
     var consumedNavigationRequest by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(active, restoringPlayback, navigationRequest) {
+        if (active && restoringPlayback) {
+            consumedNavigationRequest = navigationRequest
+            controller.restoreFullPlayback()
+        }
+    }
     var handledHomeResumeRequest by rememberSaveable { mutableIntStateOf(0) }
     val page = if (tab == 1) AnimeWorkspacePage.LIBRARY else
         AnimeWorkspacePage.entries.firstOrNull { it.discovery == state.discoveryTab } ?: AnimeWorkspacePage.HOME
@@ -241,8 +252,8 @@ private fun AnimeWorkspaceContent(
         else layoutFullscreen = enabled
     }
     var recheckRequest by remember { mutableStateOf<AnimeTrackingReview?>(null) }
-    val playing = state.playbackTarget != null || state.resolving ||
-        playbackPhase != AnimePlayerPhase.IDLE && playbackPhase != AnimePlayerPhase.RELEASED
+    val playing = !compactPlayback && (state.playbackTarget != null || state.resolving ||
+        playbackPhase != AnimePlayerPhase.IDLE && playbackPhase != AnimePlayerPhase.RELEASED)
     val browseVisitState = remember(controller) { mutableStateOf<AnimePlayerBrowseVisit?>(null) }
     val browseRequestState = remember(controller) { mutableIntStateOf(0) }
     var playbackBrowseVisit by browseVisitState
@@ -258,7 +269,7 @@ private fun AnimeWorkspaceContent(
     PlaybackBrowseVisitEffect(active, playing, playbackSubjectId, browseVisit, browseVisitState, browseRequestState)
     val route = when {
         playing -> AnimeRoute("player", 2, relatedDepth = detailHistory.size)
-        state.detail != null || state.detailLoading || state.detailError != null ->
+        !(compactPlayback && browseWithMini) && (state.detail != null || state.detailLoading || state.detailError != null) ->
             AnimeRoute("detail:" + (state.detail?.subject?.id ?: openingSubject?.id.orEmpty()), 1, state, detailHistory.size)
         else -> AnimeRoute("home", 0)
     }
@@ -352,15 +363,15 @@ private fun AnimeWorkspaceContent(
             consumedSearchRequest = searchRequest
             val live = controller.state.value
             val livePhase = controller.playbackPhase.value
-            if (platformKind == PlatformKind.DESKTOP && (playing || live.resolving || live.playbackTarget != null ||
+            if (!compactPlayback && platformKind == PlatformKind.DESKTOP && (playing || live.resolving || live.playbackTarget != null ||
                     livePhase != AnimePlayerPhase.IDLE && livePhase != AnimePlayerPhase.RELEASED)) {
                 // Desktop search can browse beside the same video; it must not close it.
                 playbackBrowseRequest = searchRequest
                 return@LaunchedEffect
             }
             layoutFullscreen = false
-            controller.closePlayback()
-            controller.closeDetail()
+            if (controller.minimizePlayback()) browseWithMini = true
+            else controller.closeDetail()
             sourcesVisible = false
             sourceManagerVisible = false
             downloadsVisible = false
@@ -384,10 +395,10 @@ private fun AnimeWorkspaceContent(
     }
 
     fun closePlayback() {
-        layoutFullscreen = false
+        setPlayerFullscreen(false)
         playbackBrowseVisit = null
         playbackBrowseRequest = 0
-        controller.closePlayback()
+        if (!controller.minimizePlayback()) controller.closePlayback()
     }
     fun submitSearch(term: String) {
         val next = term.trim()
@@ -502,7 +513,8 @@ private fun AnimeWorkspaceContent(
         } else {
             openingSubject = null
             openingSearch = null
-            controller.closeDetail()
+            if (controller.minimizePlayback()) browseWithMini = true
+            else controller.closeDetail()
             if (returnToSearch) {
                 focusSearchInput = false
                 searchExpanded = true
@@ -552,6 +564,7 @@ private fun AnimeWorkspaceContent(
         }
     }
     fun playDownload(selection: AnimeDownloadSelection) {
+        controller.restoreFullPlayback()
         downloadsVisible = false
         beginDetailNavigation()
         pendingAssociation = null
@@ -659,6 +672,7 @@ private fun AnimeWorkspaceContent(
             return
         }
         controller.dismissNotice()
+        controller.restoreFullPlayback()
         controller.play(episode.id, option)
     }
     fun openDirectory(sourceId: String? = null) {
@@ -721,8 +735,9 @@ private fun AnimeWorkspaceContent(
     }
 
     fun leaveWorkForDestination() {
-        layoutFullscreen = false
-        controller.closeDetail()
+        setPlayerFullscreen(false)
+        if (controller.minimizePlayback()) browseWithMini = true
+        else controller.closeDetail()
         pendingAssociation = null
         browseCandidate = null
         searchVersionChoice = null
@@ -848,6 +863,7 @@ private fun AnimeWorkspaceContent(
                 if (shown.depth == 2) {
                     AnimePlayerPane(controller, state, backdrop,
                         active = active && shown.key == route.key, fullscreen = playerFullscreen,
+                        videoAttached = shown.key == route.key && !compactPlayback,
                         onFullscreenChange = ::setPlayerFullscreen,
                         onFullscreenOrientationChange = onFullscreenOrientationChange,
                         obscured = overlayVisible || state.pendingPlayback != null,

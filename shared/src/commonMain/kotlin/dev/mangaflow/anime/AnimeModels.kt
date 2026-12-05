@@ -188,6 +188,8 @@ data class AnimeLibraryEntry(
     val catalogDetail: AnimeDetail? = null,
     /** Observed wall time from visible Android playback; never derived from resume position. */
     val visibleWatchMillis: Long = 0L,
+    /** The user's source choice belongs to the work even when its current catalogue disappears. */
+    val preferredPlaybackSourceId: String? = null,
 )
 
 data class AnimeSourceBinding(

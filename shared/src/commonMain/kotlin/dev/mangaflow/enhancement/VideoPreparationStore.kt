@@ -160,9 +160,12 @@ class VideoPreparationStore(
             val inventory = center.engine.inspect()
             val engines = inventory.engines.filter { it.videoOutput != null }
             val models = inventory.models.filter { model -> EngineContent.VIDEO in model.contents && engines.any { it.id == model.engineId } }
+            val preset = policy.animePresetModels[policy.tier]
+            val presetModel = models.firstOrNull { it.id == preset && it.nativeScale == policy.scale }
             val model = when {
                 policy.tier == QualityTier.ORIGINAL -> null
                 policy.modelId != null -> models.firstOrNull { it.id == policy.modelId }
+                presetModel != null -> presetModel
                 policy.tier in setOf(QualityTier.AUTO, QualityTier.BALANCED) -> models.firstOrNull { candidate ->
                     candidate.nativeScale == policy.scale && engines.any { engine -> engine.id == candidate.engineId &&
                         engine.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
@@ -302,8 +305,8 @@ class VideoPreparationStore(
     suspend fun playback(original: AnimeDownloadedPlayback, versionId: String? = null,
         viewingPolicy: EnhancementPolicy? = null): AnimeDownloadedPlayback = withContext(Dispatchers.IO) {
         ready.await()
-        val desired = viewingPolicy ?: center.settings.policy(EnhancementContent.ANIME)
         val inventory = center.inventory.value
+        val desired = (viewingPolicy ?: center.settings.policy(EnhancementContent.ANIME)).forAnimePlayback(inventory)
         val row = synchronized(lock) { records.values.filter { it.downloadId == original.localMedia.downloadId &&
             it.phase == EnhancementTaskPhase.COMPLETED && if (versionId != null) it.id == versionId else {
                 val picture = if (desired.realtimeEnhancementEnabled) desired.tier else QualityTier.ORIGINAL

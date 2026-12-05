@@ -29,6 +29,7 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -352,33 +353,39 @@ class AnimeMetadataRepository(context: PlatformContext) {
             }
         }
         if (candidates.size > 6) error("同名资料候选不唯一，暂不自动关联其他季度。")
-        val verified = mutableListOf<AnimeSubject>()
-        for (candidate in candidates.values) {
-            val full = subjectByBangumiId(requireNotNull(candidate.canonicalBangumiId()), route) ?: continue
-            checkRoute()
-            if (if (native) animeNativeMetadataSubjectsMatch(primary, full) else animeMetadataSubjectsMatch(primary, full)) verified += full
+        suspend fun inspect(rows: Collection<AnimeSubject>): List<AnimeSubject> = rows.chunked(3).flatMap { batch ->
+            coroutineScope {
+                batch.map { row -> async {
+                    val full = subjectByBangumiId(requireNotNull(row.canonicalBangumiId()), route)
+                    checkRoute()
+                    full?.takeIf {
+                        if (native) animeNativeMetadataSubjectsMatch(primary, it) else animeMetadataSubjectsMatch(primary, it)
+                    }
+                } }.awaitAll().filterNotNull()
+            }
         }
+        val verified = inspect(candidates.values)
         if (verified.isNotEmpty() || !native || primary.year == null || (primary.episodeCount ?: 0) <= 1)
             return verified.singleOrNull()
         // Broadcast catalogues may report the year of an advance screening. Inspect the complete
         // records, because Bangumi search rows can omit the exact local-language alias.
         val screeningCandidates = linkedMapOf<String, AnimeSubject>()
-        for (name in names) {
-            val result = browse(query = name, forceRefresh = forceRefresh, route = route)
-            checkRoute()
-            if (result.hasMore) return null
-            result.items.filter { candidate ->
-                candidate.year?.let { it - primary.year in 0..2 } != false &&
-                    (candidate.episodeCount == null || candidate.episodeCount == primary.episodeCount)
-            }.forEach { screeningCandidates[it.id] = it }
+        val searchResults = coroutineScope {
+            names.map { name -> async {
+                val first = browse(query = name, forceRefresh = forceRefresh, route = route)
+                checkRoute()
+                val second = if (first.hasMore) browse(query = name, page = 2, forceRefresh = forceRefresh, route = route) else null
+                checkRoute()
+                if (second?.hasMore == true) null else first.items + second?.items.orEmpty()
+            } }.awaitAll()
         }
+        if (searchResults.any { it == null }) return null
+        searchResults.filterNotNull().flatten().filter { candidate ->
+            candidate.year?.let { it - primary.year in 0..2 } != false &&
+                (candidate.episodeCount == null || candidate.episodeCount >= requireNotNull(primary.episodeCount))
+        }.forEach { screeningCandidates[it.id] = it }
         if (screeningCandidates.size > 6) return null
-        for (candidate in screeningCandidates.values) {
-            val full = subjectByBangumiId(requireNotNull(candidate.canonicalBangumiId()), route) ?: continue
-            checkRoute()
-            if (animeNativeMetadataSubjectsMatch(primary, full)) verified += full
-        }
-        return verified.singleOrNull()
+        return inspect(screeningCandidates.values).singleOrNull()
     }
 
     /** A supplementary service's identity/read failure never discards the primary catalogue. */

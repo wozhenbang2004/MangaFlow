@@ -3,7 +3,6 @@ package dev.mangaflow.ui.glass
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -64,17 +63,17 @@ fun DesktopGlassWorkspace(
             val ink = Color(0xFF08090C)
             Brush.verticalGradient(
                 0f to ink,
-                .34f to ink.copy(alpha = .98f),
-                .56f to ink.copy(alpha = .82f),
-                .78f to ink.copy(alpha = .58f),
-                1f to ink.copy(alpha = .42f),
+                .36f to ink.copy(alpha = .99f),
+                .57f to ink.copy(alpha = .87f),
+                .77f to Color(0xFF11141E).copy(alpha = .66f),
+                1f to Color(0xFF151A27).copy(alpha = .47f),
             )
         }
     }
-    val shape = RoundedCornerShape(if (floating) 18.dp else 0.dp)
+    val shape = remember { ContinuousGlassCorners(22.dp) }
     val rim = remember {
-        Brush.verticalGradient(listOf(Color.White.copy(alpha = .19f), Color.White.copy(alpha = .045f),
-            Color(0xFFCCD8F2).copy(alpha = .15f)))
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = .13f), Color.White.copy(alpha = .035f),
+            Color(0xFFCCD8F2).copy(alpha = .11f)))
     }
     val frame = if (floating) Modifier.clip(shape).border(Dp.Hairline, rim, shape)
         else Modifier
@@ -92,7 +91,7 @@ internal fun DesktopGradientPanel(
     val access = LocalGlassAccessibilitySettings.current
     val solid = access.reduceTransparency || access.increaseContrast
     val sharedGlass = inWorkspace && LocalDesktopLiveGlass.current && !solid
-    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val shape = remember(cornerRadius) { ContinuousGlassCorners(cornerRadius) }
     val wash = remember(sharedGlass, solid) {
         when {
             solid -> Brush.verticalGradient(listOf(panelSurface, panelSurface))
@@ -103,11 +102,11 @@ internal fun DesktopGradientPanel(
             else -> Brush.verticalGradient(listOf(Color(0xFF10131A), Color(0xFF1D2533)))
         }
     }
-    val edge = if (access.showBorders || access.increaseContrast) Color.White.copy(alpha = .58f)
-        else Color(0xFFDCE7FD).copy(alpha = .15f)
+    val outline = if (access.showBorders || access.increaseContrast)
+        Modifier.border(Dp.Hairline, Color.White.copy(alpha = .58f), shape) else Modifier
     MaterialTheme(colorScheme = DesktopGlassColors) {
         CompositionLocalProvider(LocalContentColor provides DesktopGlassColors.onSurface) {
-            Box(modifier.clip(shape).border(Dp.Hairline, edge, shape), propagateMinConstraints = true) {
+            Box(modifier.clip(shape).then(outline), propagateMinConstraints = true) {
                 Box(Modifier.matchParentSize().background(wash))
                 content()
             }

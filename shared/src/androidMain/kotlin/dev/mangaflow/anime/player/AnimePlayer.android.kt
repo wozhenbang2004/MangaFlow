@@ -252,6 +252,7 @@ internal class AndroidAnimePlayer(
     private var trackGroups = emptyList<TrackGroup>()
     private var trackRevision = 0L
     private var activity: Activity? = null
+    private var activityHost: Any? = null
     private var localLease: AnimeLocalMediaLease? = null
     override val reportsFirstFrame = true
 
@@ -2095,7 +2096,8 @@ internal class AndroidAnimePlayer(
         }
     }
 
-    internal fun attachActivity(value: Activity?) {
+    internal fun attachActivity(host: Any?, value: Activity?) {
+        activityHost = host
         activity = value
         val available = Build.VERSION.SDK_INT >= 26 && value != null &&
             value.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
@@ -2104,9 +2106,9 @@ internal class AndroidAnimePlayer(
             else state.value.capabilities - AnimePlayerCapability.PICTURE_IN_PICTURE)
     }
 
-    internal fun detachActivity(value: Activity) {
-        if (activity === value) {
-            attachActivity(null)
+    internal fun detachActivity(host: Any, value: Activity) {
+        if (activity === value && activityHost === host) {
+            attachActivity(null, null)
             if (value.isDestroyed || Build.VERSION.SDK_INT < 26 || !value.isInPictureInPictureMode)
                 pictureInPictureChanged(false)
         }
@@ -2423,8 +2425,9 @@ actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val state by android.state.collectAsState()
     val localContext = LocalContext.current
     val activity = remember(localContext) { localContext.findActivity() }
-    DisposableEffect(android, activity) {
-        android.attachActivity(activity)
+    val hostToken = remember(android) { Any() }
+    DisposableEffect(android, activity, hostToken) {
+        android.attachActivity(hostToken, activity)
         val component = activity as? ComponentActivity
         val pipObserver = Consumer<PictureInPictureModeChangedInfo> { android.onPictureInPictureChanged(it.isInPictureInPictureMode) }
         component?.addOnPictureInPictureModeChangedListener(pipObserver)
@@ -2432,10 +2435,9 @@ actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
             android.onPictureInPictureChanged(activity.isInPictureInPictureMode)
         onDispose {
             component?.removeOnPictureInPictureModeChangedListener(pipObserver)
-            if (activity != null) android.detachActivity(activity)
+            if (activity != null) android.detachActivity(hostToken, activity)
         }
     }
-    val hostToken = remember(android) { Any() }
     var hostHasSize by remember(android) { mutableStateOf(false) }
     DisposableEffect(android, hostToken, hostHasSize) {
         android.updateVideoHost(hostToken, hostHasSize)

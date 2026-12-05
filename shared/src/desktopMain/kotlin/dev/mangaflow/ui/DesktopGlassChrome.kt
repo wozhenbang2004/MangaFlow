@@ -37,6 +37,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.unit.dp
@@ -49,7 +50,6 @@ import kotlin.math.abs
 fun WindowScope.DesktopGlassChrome(
     enabled: Boolean,
     maximized: Boolean,
-    showResourceStatus: Boolean,
     onMinimize: () -> Unit,
     onToggleMaximized: () -> Unit,
     onClose: () -> Unit,
@@ -65,16 +65,18 @@ fun WindowScope.DesktopGlassChrome(
             else Box(modifier.pointerHoverIcon(PointerIcon.Hand).pointerInput(host) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    if (down.type != PointerType.Mouse) return@awaitEachGesture
+                    if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
                     val pointerStart = MouseInfo.getPointerInfo()?.location ?: return@awaitEachGesture
                     val windowStart = host.location
+                    var moving = false
                     while (true) {
                         val pointer = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                         if (!pointer.pressed) break
                         val point = MouseInfo.getPointerInfo()?.location ?: break
                         val dx = point.x - pointerStart.x
                         val dy = point.y - pointerStart.y
-                        if (abs(dx) + abs(dy) >= 4) {
+                        moving = moving || abs(dx) + abs(dy) >= 4
+                        if (moving) {
                             pointer.consume()
                             host.setLocation(windowStart.x + dx, windowStart.y + dy)
                         }
@@ -102,7 +104,6 @@ fun WindowScope.DesktopGlassChrome(
     }
     Box(Modifier.fillMaxSize().then(mouseReveal)) {
         CompositionLocalProvider(LocalDesktopWindowDragArea provides dragArea, content = content)
-        if (showResourceStatus) DesktopAppResourcePill(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp))
         if (dragArea != null) {
             dragArea(Modifier.align(Alignment.TopCenter).fillMaxWidth(.56f).height(10.dp)) {
                 Box(Modifier.fillMaxSize())

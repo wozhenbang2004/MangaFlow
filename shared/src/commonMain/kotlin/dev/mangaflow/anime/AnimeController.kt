@@ -195,6 +195,39 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         DOUBAN_PROVIDER to "https://movie.douban.com/",
         "anime-danmaku-dandanplay" to "https://api.dandanplay.net/")
     private var playerInstance: AnimePlayer? = null
+    private val mutablePlaybackPresentation = MutableStateFlow(AnimePlaybackPresentation.FULL)
+    internal val playbackPresentation = mutablePlaybackPresentation.asStateFlow()
+    private val mutableRestorePlaybackView = MutableStateFlow(false)
+    internal val restorePlaybackView = mutableRestorePlaybackView.asStateFlow()
+
+    internal fun requestFullPlaybackView() {
+        if (minimizePlayback()) mutableRestorePlaybackView.value = true
+    }
+
+    /** Window changes move the view, not the media session or its watched position. */
+    internal fun minimizePlayback(): Boolean {
+        val native = playerInstance ?: return false
+        if (active == null || native.state.value.phase in setOf(AnimePlayerPhase.IDLE, AnimePlayerPhase.RELEASED))
+            return false
+        if (playbackPresentation.value == AnimePlaybackPresentation.FULL) {
+            mutablePlaybackPresentation.value = AnimePlaybackPresentation.FLOATING
+        }
+        return true
+    }
+
+    internal fun setCompactPlaybackPresentation(presentation: AnimePlaybackPresentation) {
+        if (!minimizePlayback() || presentation == AnimePlaybackPresentation.FULL) return
+        if (presentation == AnimePlaybackPresentation.DETACHED && platformKind != PlatformKind.DESKTOP) return
+        mutablePlaybackPresentation.value = presentation
+        updatePlaybackForeground()
+    }
+
+    internal fun restoreFullPlayback() {
+        mutableRestorePlaybackView.value = false
+        if (playbackPresentation.value == AnimePlaybackPresentation.FULL) return
+        mutablePlaybackPresentation.value = AnimePlaybackPresentation.FULL
+        updatePlaybackForeground()
+    }
     /** Diagnostic reads must never create a native player or start an anime session. */
     fun peekNativeVideoStatistics(): AnimeNativeVideoStatistics? = playerInstance?.state?.value?.nativeVideoStatistics
 
@@ -337,6 +370,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private var sourceSearchSequence = 0L
     private var sourceQuery = ""
     private var foreground = true
+    private var applicationForeground = true
     private var resolvingSourceId: String? = null
     private var preparationTarget: PreparationTarget? = null
     private var prepared: PreparedPlayback? = null
@@ -2341,7 +2375,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         stored.bindings.filter { it.subjectId == subjectId && !isRetiredAnimeSource(it.catalog.sourceId) }
 
     private suspend fun loadBoundCatalogs(detail: AnimeDetail, generation: Long) = coroutineScope {
-        onlineBindings(library.state.value, detail.subject.id).forEach { binding ->
+        val fixedSource = explicitPlaybackSource(detail.subject.id)
+        onlineBindings(library.state.value, detail.subject.id).filter {
+            fixedSource == null || it.catalog.sourceId == fixedSource
+        }.forEach { binding ->
             val request = ++catalogGeneration
             catalogRequests[binding.catalog.sourceId] = request
             launch { loadBoundCatalog(binding, generation, request) }
@@ -2607,7 +2644,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun changePlaybackSourcePreference(subject: AnimeSubject, sourceId: String?) {
         val currentSource = explicitPlaybackSource(subject.id)
-        if (currentSource == sourceId && subject.id !in pendingPlaybackSourcePreferences) return
+        val savedSource = library.state.value.entries[subject.id]?.preferredPlaybackSourceId
+        if (currentSource == sourceId && savedSource == sourceId && subject.id !in pendingPlaybackSourcePreferences) return
         // Episode selection and end-of-stream can arrive while the library writes.
         val preference = PlaybackSourcePreference(sourceId, library.state.value.restoreEpoch)
         pendingPlaybackSourcePreferences[subject.id] = preference
@@ -2619,6 +2657,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 it.standbyAddressScheduled = false
             }
             mutableState.update { it.copy(preferredSourceId = sourceId, playbackRecoveryStopReason = null) }
+            if (sourceId != null) {
+                val stopped = associationJobs.keys.filter { it != sourceId }
+                stopped.forEach { id -> associationJobs.remove(id)?.cancel(); associationSignatures.remove(id) }
+                if (stopped.isNotEmpty()) mutableState.update { state ->
+                    state.withAssociationRows(state.sourceAggregation.filterKeys { it !in stopped })
+                }
+            }
         }
         fun ownsPreference() = pendingPlaybackSourcePreferences[subject.id] === preference &&
             preference.restoreEpoch == library.state.value.restoreEpoch
@@ -2629,13 +2674,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val savedSubject = library.state.value.entries[subject.id]?.subject ?: subject
                 library.edit(savedSubject, rememberUndo = false, editBindings = { bindings ->
                     if (!ownsPreference()) throw CancellationException()
-                    check(sourceId == null || bindings.any { it.catalog.sourceId == sourceId }) { "所选来源关联已变化。" }
                     bindings.map { binding ->
                         val pinned = sourceId == binding.catalog.sourceId
                         binding.copy(preferred = pinned || (sourceId == null && binding.preferred && !binding.preferredExplicitly),
                             preferredExplicitly = pinned)
                     }
-                })
+                }) { it.copy(preferredPlaybackSourceId = sourceId) }
                 if (ownsPreference()) pendingPlaybackSourcePreferences.remove(subject.id)
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -3097,6 +3141,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     fun play(episodeId: String, option: AnimeEpisodeOption? = null) {
         if (option == null) {
+            restoreFullPlayback()
             playEpisode(episodeId)
             return
         }
@@ -3106,7 +3151,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             notice("所选线路已变化，请从来源面板重新选择。")
             return
         }
+        restoreFullPlayback()
         changePlaybackSourcePreference(detail.subject, line.sourceId)
+        val previous = rollback?.takeIf {
+            it.playback.localMedia == null && it.playback.episode.id == episodeId && samePlaybackLine(it.playback.option, line)
+        }
+        if (previous != null && tryRestorePreviousPlayback(previous, onStale = { playEpisode(episodeId, line) })) return
         playEpisode(episodeId, line)
     }
 
@@ -3124,11 +3174,18 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             notice("这个来源暂时没有可播放的本集内容。")
             return false
         }
+        restoreFullPlayback()
         changePlaybackSourcePreference(detail.subject, sourceId)
         val owner = active?.takeIf { it.localMedia == null && it.detail.subject.id == subjectId &&
             it.episode.id == episodeId && it.option.sourceId == sourceId }
         val native = owner?.let { current -> playerInstance?.state?.value?.takeIf { belongsTo(current, it) } }
-        if (owner != null && isPlayingVideoFromSource(subjectId, episodeId, sourceId) &&
+        // Keep a visibly started current stream through a failed switch, even if it
+        // is paused or briefly rebuffering. A first startup with no video is a retry.
+        val keepDuringSwitch = screen.playbackTarget != null && owner?.playbackStarted == true
+        if (owner != null && native != null && native.phase == AnimePlayerPhase.READY &&
+            !native.ended && native.error == null && native.hasVideoTracks != false &&
+            (owner.playbackStarted || hasPlaybackOutput(native)) &&
+            (!native.isBuffering || !native.playWhenReady || keepDuringSwitch) &&
             candidates.any { samePlaybackLine(it, owner.option) }) {
             if (screen.playbackTarget != null || pending != null) {
                 cancelPlaybackResolution()
@@ -3137,17 +3194,29 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
             return true
         }
+        val previous = rollback?.takeIf {
+            it.playback.localMedia == null && it.playback.episode.id == episodeId &&
+                it.playback.option.sourceId == sourceId && candidates.any { line -> samePlaybackLine(line, it.playback.option) }
+        }
+        if (previous != null && tryRestorePreviousPlayback(previous, onStale = {
+                retrySelectedSource(episodeId, sourceId, detail, candidates, skipLine = null)
+            })) return true
         val skip = owner?.takeIf { current -> native?.phase == AnimePlayerPhase.READY &&
             (native.hasVideoTracks == false || native.isBuffering) &&
             candidates.any { !samePlaybackLine(it, current.option) } }?.let { optionKey(it.option) }
-        val eligible = candidates.filterNot { optionKey(it) == skip }
-        if (eligible.none { recentPlaybackLineFailure(episodeId, it, screen) == null }) {
+        retrySelectedSource(episodeId, sourceId, detail, candidates, skip)
+        return true
+    }
+
+    private fun retrySelectedSource(episodeId: String, sourceId: String, detail: AnimeDetail,
+        candidates: List<AnimeEpisodeOption>, skipLine: String?) {
+        val eligible = candidates.filterNot { optionKey(it) == skipLine }
+        if (eligible.none { recentPlaybackLineFailure(episodeId, it) == null }) {
             // A deliberate retry renews temporary failures only for this episode and provider.
             eligible.forEach { line -> playbackHistoryKey(detail.subject.id, episodeId, line)?.let(playbackFailures::remove) }
         }
         dismissNotice()
-        playEpisode(episodeId, requestedSourceId = sourceId, skipLine = skip)
-        return true
+        playEpisode(episodeId, requestedSourceId = sourceId, skipLine = skipLine)
     }
 
     /** A deliberate Play tap can precede the first catalogue reply. The detail UI owns this wait. */
@@ -3485,9 +3554,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // A retired native catalogue is not rematched by title. Reopen only other exact
         // associations already saved for its retained episode list.
         val availableProviders = sources.providers.filter { !retiredOrigin || it.id in savedBindings }
+        val fixedSource = explicitPlaybackSource(detail.subject.id)
+        val backgroundSource = onlySourceId ?: fixedSource.takeIf { !force && !retryFailed && lookup == null }
         // Native origin and saved explicit pins keep their unchanged scheduling, not just their final rank.
         val startupLead = if (!force && !retryFailed && onlySourceId == null && lookup == null && active == null &&
-            foreground && nativeOrigin == null && savedBindings.values.none { it.preferredExplicitly }) {
+            foreground && nativeOrigin == null && fixedSource == null) {
             val readySources = focus?.let { episode -> automaticPlaybackLines(episode.id).mapTo(hashSetOf()) { it.sourceId } }
                 .orEmpty()
             startupDiscoveryLead(detail.subject.id, availableProviders.map { it.id }.filter { id ->
@@ -3503,7 +3574,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 when {
                     // The first catalogue stored an implicit preference for display. It
                     // does not earn recurring request priority like a real user pin.
-                    provider.id == nativeOrigin || savedBindings[provider.id]?.preferredExplicitly == true -> 0
+                    provider.id == nativeOrigin || provider.id == fixedSource -> 0
                     provider.id == startupLead?.sourceId -> 1
                     provider.id in savedBindings -> 2
                     knownTitles(provider.id).any { autoPlaySubjectHasSharedId(detail.subject, it) } -> 3
@@ -3516,12 +3587,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         associationJobs.keys.filter { it !in eligible }.forEach { id ->
             associationJobs.remove(id)?.cancel(); associationSignatures.remove(id)
         }
+        val stopped = if (backgroundSource != null && lookup == null && !force && !retryFailed)
+            associationJobs.keys.filter { it != backgroundSource }.toSet() else emptySet()
+        if (stopped.isNotEmpty()) {
+            stopped.forEach { id ->
+                associationJobs.remove(id)?.cancel()
+                associationSignatures.remove(id)
+            }
+        }
         mutableState.update { state ->
-            state.withAssociationRows(state.sourceAggregation.filterKeys { it in eligible })
+            state.withAssociationRows(state.sourceAggregation.filterKeys { it in eligible && it !in stopped })
         }
         for (provider in providers) {
             val sourceId = provider.id
-            if (onlySourceId != null && sourceId != onlySourceId) continue
+            if (backgroundSource != null && sourceId != backgroundSource) continue
             if (lookup != null && sourceId !in lookup.sourceIds) continue
             val revision = discoverySourceRevision(sourceId)
             val route = playbackHistoryRoute(sourceId)
@@ -5121,7 +5200,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         val resolved = if (!bounded) resolveOnCurrentRoute()
                             else withTimeoutOrNull(minOf(8_000L, (autoPlaybackDeadline - monotonicTimeMillis()).coerceAtLeast(1L))) {
                                 resolveOnCurrentRoute()
-                            } ?: error("本集线路解析超时。")
+                            } ?: throw AnimeSourceException(candidate.sourceId, AnimeSourceStage.RESOLVE, "本集线路解析超时。")
                         Result.success(resolved)
                     } catch (cancel: CancellationException) {
                         // A provider can cancel its own child session on revision changes. A
@@ -5769,7 +5848,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 // The foreground attempt owns its recovery deadline. A detail-owned
                 // address may start before that playback window even exists.
                 addresses.permits.withPermit {
-                    withTimeoutOrNull(8_000L) { fetch() } ?: error("本集线路解析超时。")
+                    withTimeoutOrNull(8_000L) { fetch() }
+                        ?: throw AnimeSourceException(sourceId, AnimeSourceStage.RESOLVE, "本集线路解析超时。")
                 }
             }
             return OpeningRequest(sourceId, result).also { addresses.requests[key] = it }
@@ -5916,9 +5996,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             val sessionEnhancementOverride = inheritEnhancementSession?.let {
                 enhancementCenter.settings.sessions.value[it]?.policy
             } ?: explicitEnhancementPolicy
+            enhancementCenter.settings.registerAnimeSession(session, owner.detail.subject.id)
             if (sessionEnhancementOverride != null)
                 enhancementCenter.settings.setSessionOverride(session, EnhancementContent.ANIME, sessionEnhancementOverride)
             owner.viewingPolicy = enhancementCenter.settings.policy(EnhancementContent.ANIME, session)
+                .forAnimePlayback(enhancementCenter.inventory.value)
         }
         danmaku.setContext(active?.let(::playbackKey))
         lastCheckpointAt = 0L
@@ -5954,31 +6036,49 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun restorePreviousPlayback() {
         val receipt = rollback ?: return
         val previous = receipt.playback
-        if (previous.detail.subject.id != mutableState.value.detail?.subject?.id) return
-        cancelPlaybackResolution()
-        clearPreparation()
-        resetPlaybackRecoveryWindow()
+        if (tryRestorePreviousPlayback(receipt, onStale = { reopenPreviousSource(receipt) })) return
+        if (previous.detail.subject.id == mutableState.value.detail?.subject?.id) reopenPreviousSource(receipt)
+    }
+
+    private fun reopenPreviousSource(receipt: PlaybackReceipt) {
+        val previous = receipt.playback
+        if (previous.localMedia == null &&
+            playFromSource(previous.episode.id, previous.option.sourceId, previous.detail.subject.id)) return
+        notice("原播放地址已失效，请重新选择来源。")
+    }
+
+    private fun tryRestorePreviousPlayback(receipt: PlaybackReceipt, onStale: () -> Unit): Boolean {
+        val previous = receipt.playback
         val choice = PendingPlayback(previous.detail, previous.episode, previous.option, previous.asset,
             receipt.positionMs, resolveGeneration, previous.sourceRevision, receipt.playWhenReady,
             resolutionId = previous.explicitResolutionId, localMedia = previous.localMedia, useSourceStart = false,
             automaticIntent = previous.automaticIntent, preservedTimeline = previous.preservedTimeline)
+        if (previous.detail.subject.id != mutableState.value.detail?.subject?.id ||
+            previous.libraryEpoch != library.state.value.restoreEpoch ||
+            !validCandidate(choice, respectFixedSource = false)) return false
+        val fixedSource = explicitPlaybackSource(choice.detail.subject.id)
+        if (choice.localMedia == null && fixedSource != null && fixedSource != choice.option.sourceId)
+            changePlaybackSourcePreference(choice.detail.subject, choice.option.sourceId)
+        restoreFullPlayback()
+        cancelPlaybackResolution()
+        clearPreparation()
+        resetPlaybackRecoveryWindow()
+        val restored = choice.copy(generation = resolveGeneration)
         scope.launch {
             try {
-                if (choice.generation != resolveGeneration) return@launch
-                val fixedSource = explicitPlaybackSource(choice.detail.subject.id)
-                val usePreviousSource = choice.localMedia == null && fixedSource != null &&
-                    fixedSource != choice.option.sourceId
-                val restored = if (usePreviousSource) {
-                    check(validCandidate(choice, respectFixedSource = false)) { "原播放地址已失效，请重新选择来源。" }
-                    changePlaybackSourcePreference(choice.detail.subject, choice.option.sourceId)
-                    choice.copy(generation = resolveGeneration)
-                } else choice
+                if (restored.generation != resolveGeneration) return@launch
                 startPlayback(restored, rememberPrevious = false)
                 rollback = null
                 notice("已恢复上次播放。")
             } catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { notice(failure.message ?: "原播放地址已失效，请重新选择来源。") }
+            catch (_: Exception) {
+                if (restored.generation == resolveGeneration) {
+                    if (rollback === receipt) rollback = null
+                    onStale()
+                }
+            }
         }
+        return true
     }
 
     fun selectResolution(id: String) {
@@ -6070,6 +6170,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun closePlayback() = stopPlayback(discardCheckpoint = false)
 
     private fun stopPlayback(discardCheckpoint: Boolean) {
+        val updateForeground = foreground != applicationForeground
+        mutablePlaybackPresentation.value = AnimePlaybackPresentation.FULL
+        mutableRestorePlaybackView.value = false
         cancelEpisodeSourceMeasurements()
         if (!discardCheckpoint) flushPlayback()
         else active?.let { playbackEpochs[it.detail.subject.id] = it.epoch + 1 }
@@ -6085,9 +6188,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             selectedResolutionId = null, canRestorePlayback = false, sourceDanmakuAvailable = false,
             selectedPlaybackOption = null, playbackFirstFrameMs = null, playbackIntentFirstFrameMs = null,
             playbackRouteMode = null) }
+        if (updateForeground) updatePlaybackForeground()
     }
 
     fun setForeground(value: Boolean) {
+        applicationForeground = value
+        updatePlaybackForeground()
+    }
+
+    private fun updatePlaybackForeground() {
+        val value = applicationForeground || playbackPresentation.value == AnimePlaybackPresentation.DETACHED
         foreground = value
         if (!value) {
             active?.timeNativeStartup = false
@@ -6419,7 +6529,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     else if (mutableState.value.settings.autoPlayNext && mutableState.value.playbackTarget == null &&
                         !mutableState.value.resolving && pending == null && maySavePlaybackPosition(owner, snapshot) &&
                         (foreground || mutableState.value.settings.backgroundAudio || snapshot.inPictureInPicture)) {
-                        nextEpisode(owner)?.let { next -> play(next.id) }
+                        nextEpisode(owner)?.let { next -> playEpisode(next.id) }
                     }
                 }
             }
@@ -6711,7 +6821,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         pendingPlaybackSourcePreferences[subjectId]?.takeIf { it.restoreEpoch == stored.restoreEpoch }?.let {
             return it.sourceId
         }
-        return stored.bindings.firstOrNull { it.subjectId == subjectId && it.preferred && it.preferredExplicitly }
+        return stored.entries[subjectId]?.preferredPlaybackSourceId
+            ?: stored.bindings.firstOrNull { it.subjectId == subjectId && it.preferred && it.preferredExplicitly }
             ?.catalog?.sourceId
     }
 
@@ -7061,6 +7172,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (owner != null && belongsTo(owner, snapshot)) {
             val key = animeEnhancementSessionKey(snapshot)
             val policy = enhancementCenter.settings.policy(EnhancementContent.ANIME, key)
+                .forAnimePlayback(enhancementCenter.inventory.value)
             val previous = owner.viewingPolicy
             val effectsChanged = previous != null && !sameViewingEffects(previous, policy)
             if (effectsChanged) owner.timeNativeStartup = false
@@ -7092,8 +7204,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val pictureB = b.realtimeEnhancementEnabled && b.tier != QualityTier.ORIGINAL
         val framesA = a.realtimeInterpolationEnabled && a.frameMode != FrameMode.ORIGINAL
         val framesB = b.realtimeInterpolationEnabled && b.frameMode != FrameMode.ORIGINAL
+        val inventory = enhancementCenter.inventory.value
         return pictureA == pictureB && framesA == framesB &&
-            (!pictureA || a.tier == b.tier && a.scale == b.scale && a.modelId == b.modelId) &&
+            (!pictureA || a.tier == b.tier && a.scale == b.scale &&
+                a.forAnimePlayback(inventory).modelId == b.forAnimePlayback(inventory).modelId) &&
             (!framesA || a.frameMode == b.frameMode && a.frameQuality == b.frameQuality &&
                 a.customFps == b.customFps && a.detectScenes == b.detectScenes)
     }
@@ -7102,6 +7216,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val snapshot = playerInstance?.state?.value?.takeIf { value -> active?.let { belongsTo(it, value) } != false }
         val key = active?.let { "anime:${it.asset.id}:${it.playerGeneration}" } ?: snapshot?.let(::animeEnhancementSessionKey)
         val policy = enhancementCenter.settings.policy(EnhancementContent.ANIME, key)
+            .forAnimePlayback(enhancementCenter.inventory.value)
         // A resource projection may temporarily remove the live request. Only a real
         // viewing choice or session change permits a failed interpolation attempt again.
         val previousIntent = motionIntentPolicy
@@ -7318,6 +7433,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val session = animeEnhancementSessionKey(snapshot)
         val policy = enhancementCenter.settings.policy(EnhancementContent.ANIME, session)
+            .forAnimePlayback(enhancementCenter.inventory.value)
         if (model == null) {
             engine.noteVideoPreparationIssue(when {
                 policy.tier == QualityTier.ORIGINAL || !policy.realtimeEnhancementEnabled -> null
@@ -7517,9 +7633,18 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun resumeDownload(id: String) = mutate { downloads.resume(id) }
     fun removeDownload(id: String) = mutate { downloads.remove(id) }
 
-    fun playDownload(id: String) = openDownload(id, fallback = null)
-    fun playOriginalDownload(id: String) = openDownload(id, fallback = null, useOriginal = true)
-    fun playEnhancedDownload(id: String, versionId: String) = openDownload(id, fallback = null, versionId = versionId)
+    fun playDownload(id: String) {
+        restoreFullPlayback()
+        openDownload(id, fallback = null)
+    }
+    fun playOriginalDownload(id: String) {
+        restoreFullPlayback()
+        openDownload(id, fallback = null, useOriginal = true)
+    }
+    fun playEnhancedDownload(id: String, versionId: String) {
+        restoreFullPlayback()
+        openDownload(id, fallback = null, versionId = versionId)
+    }
     fun enhanceDownload(id: String) { enhancements.enqueue(id) }
 
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
@@ -7533,7 +7658,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 library.awaitLoaded()
                 val original = downloads.playback(id)
                 val continuationSession = continuation?.playback?.let { "anime:${it.asset.id}:${it.playerGeneration}" }
-                val viewingPolicy = enhancementCenter.settings.policy(EnhancementContent.ANIME, continuationSession)
+                val viewingPolicy = if (continuationSession == null)
+                    enhancementCenter.settings.policyForWork(EnhancementContent.ANIME, original.subject.id, "")
+                else enhancementCenter.settings.policy(EnhancementContent.ANIME, continuationSession)
                 val offline = if (useOriginal) original else try { enhancements.playback(original, versionId, viewingPolicy) }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) { original }

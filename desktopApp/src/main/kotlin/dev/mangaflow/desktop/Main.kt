@@ -8,13 +8,17 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.desktop.relay.registerWindowsRelayCompanion
 import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
+import dev.mangaflow.anime.ui.DesktopAnimePictureInPicture
 import dev.mangaflow.ui.DesktopGlassChrome
+import dev.mangaflow.ui.DesktopResourceSatellite
 import dev.mangaflow.ui.glass.DesktopGlassWorkspace
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.galgame.workspaceControllerKeys
 import dev.mangaflow.platform.storage.flushLocalPreferences
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.storage.Preferences
+import dev.mangaflow.platform.storage.DesktopStorageLocation
+import dev.mangaflow.platform.storage.LocalDesktopStorageLocation
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -51,6 +55,7 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import org.jetbrains.skiko.GraphicsApi
 import java.io.File
+import java.lang.ref.Reference
 import java.awt.GraphicsDevice
 import java.awt.GraphicsEnvironment
 import java.awt.Image
@@ -62,6 +67,7 @@ import java.awt.image.MultiResolutionImage
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
+import javax.swing.JOptionPane
 import kotlin.math.roundToInt
 
 @OptIn(FlowPreview::class)
@@ -79,7 +85,15 @@ fun main(args: Array<String>) {
     val startup = DesktopStartup(args)
     val localData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
         ?: File(userDirectory, "AppData/Local").absolutePath
-    val data = File(localData, "MangaFlow")
+    val storageLocation = try {
+        DesktopStorageLocation.open(File(localData))
+    } catch (failure: Exception) {
+        val message = failure.message ?: "无法打开 Kayo 的存储位置。"
+        System.err.println(message)
+        JOptionPane.showMessageDialog(null, message, "Kayo · 存储位置", JOptionPane.ERROR_MESSAGE)
+        return
+    }
+    val data = storageLocation.directory
     val cache = File(data, "cache")
     check(data.isDirectory || data.mkdirs()) { "无法创建 ${APP_DISPLAY_NAME} 数据目录：$data" }
     check(cache.isDirectory || cache.mkdirs()) { "无法创建 ${APP_DISPLAY_NAME} 缓存目录：$cache" }
@@ -197,6 +211,7 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
+                    LocalDesktopStorageLocation provides storageLocation,
                     LocalDesktopLiveGlass provides liveGlass,
                     workspaceControllerKeys(window),
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
@@ -228,8 +243,6 @@ fun main(args: Array<String>) {
                             DesktopGlassWorkspace(Modifier.fillMaxSize(), floating = !maximized && !fullscreen.active) {
                                 DesktopGlassChrome(
                                     enabled = !fullscreen.active, maximized = maximized,
-                                    showResourceStatus = !windowState.isMinimized && !fullscreen.active &&
-                                        !fullscreen.animePlaybackVisible && !readingManga,
                                     onMinimize = { windowState.isMinimized = true },
                                     onToggleMaximized = {
                                         windowState.placement = if (maximized) WindowPlacement.Floating
@@ -238,11 +251,16 @@ fun main(args: Array<String>) {
                                     onClose = requestClose, content = workspace,
                                 )
                             }
+                            if (!closing && !windowState.isMinimized && !maximized && !fullscreen.active &&
+                                !fullscreen.animePlaybackVisible && !readingManga) {
+                                DesktopResourceSatellite(window)
+                            }
                         } else workspace()
                         DesktopPerformanceSurface(performance)
                     }
                 }
             }
+            DesktopAnimePictureInPicture(context, onRestoreWindow = { windowState.isMinimized = false })
         }
     } finally {
         startup.close()
@@ -252,6 +270,7 @@ fun main(args: Array<String>) {
         // Embedded website/video windows belong to this application process.
         runCatching { Class.forName("javafx.application.Platform").getMethod("exit").invoke(null) }
         if (!saved) System.err.println("${APP_DISPLAY_NAME} 未能保存关闭时的最终记录，请检查存储空间。")
+        Reference.reachabilityFence(storageLocation)
         kotlin.system.exitProcess(if (saved) 0 else 1)
     }
 }

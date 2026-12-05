@@ -59,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.layout
@@ -67,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
@@ -169,8 +171,8 @@ internal fun DesktopSettingsLayout(
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 42.dp)
-            .background(if (focused) colors.primary.copy(alpha = .09f) else colors.onSurface.copy(alpha = .05f), RoundedCornerShape(12.dp))
-            .desktopFieldFocusLine(focused, colors.primary)
+            .background(if (focused) colors.primary.copy(alpha = .13f) else colors.onSurface.copy(alpha = .06f),
+                RoundedCornerShape(12.dp))
             .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             BasicTextField(query, { query = it }, Modifier.weight(1f).focusRequester(searchFocus)
@@ -209,7 +211,7 @@ internal fun DesktopSettingsLayout(
             MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().semantics { this.selected = chosen },
                 shape = RoundedCornerShape(8.dp),
                 colors = ButtonDefaults.textButtonColors(containerColor = if (chosen) colors.secondaryContainer
-                    else androidx.compose.ui.graphics.Color.Transparent),
+                    else Color.Transparent),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text(link.title, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface)
@@ -228,10 +230,10 @@ internal fun DesktopSettingsLayout(
     val retainedFinder = remember { movableContentOf { latestFinder() } }
     BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding), contentAlignment = Alignment.TopCenter) {
         if (maxWidth >= 700.dp * fontScale) {
-            val rail = (maxWidth * .22f).coerceIn(170.dp * fontScale, 220.dp * fontScale)
-            Row(Modifier.widthIn(max = 1250.dp * fontScale).fillMaxSize().padding(start = 18.dp, end = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Column(Modifier.width(rail).fillMaxHeight().padding(top = 18.dp)) {
+            val rail = (maxWidth * .21f).coerceIn(168.dp * fontScale, 216.dp * fontScale)
+            Row(Modifier.widthIn(max = 1250.dp * fontScale).fillMaxSize().padding(start = 20.dp, end = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+                Column(Modifier.width(rail).fillMaxHeight().padding(top = 22.dp)) {
                     retainedFinder()
                     if (query.isNotBlank()) results(Modifier.fillMaxWidth().weight(1f))
                     else Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
@@ -250,7 +252,8 @@ internal fun DesktopSettingsLayout(
                                     fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
                             }
                         }
-                        PreferenceSectionLabel("常用", Modifier.padding(start = 10.dp, end = 8.dp, top = 22.dp, bottom = 6.dp))
+                        Text("常用", Modifier.padding(start = 14.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+                            style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                         links.forEach { link ->
                             link.shortcutIcon?.let { icon ->
                                 MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
@@ -263,9 +266,8 @@ internal fun DesktopSettingsLayout(
                         }
                     }
                 }
-                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .45f)))
-                Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    Box(Modifier.widthIn(max = 980.dp * fontScale).fillMaxSize()) { retainedPane(16.dp) }
+                Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.TopStart) {
+                    Box(Modifier.widthIn(max = 820.dp * fontScale).fillMaxSize()) { retainedPane(16.dp) }
                 }
             }
         } else {
@@ -273,7 +275,7 @@ internal fun DesktopSettingsLayout(
                 Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 5.dp)) {
                     retainedFinder()
                     if (query.isBlank()) MotionTabs(selected, labels, onSelected, modifier = Modifier.fillMaxWidth(),
-                        treatment = MotionTabTreatment.Underline, controlHeight = 40.dp)
+                        treatment = MotionTabTreatment.Soft, controlHeight = 40.dp)
                     else results(Modifier.fillMaxWidth().heightIn(max = 154.dp))
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) { retainedPane(4.dp) }
