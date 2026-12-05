@@ -18,8 +18,8 @@ internal fun Modifier.desktopGlassBody(): Modifier = drawWithCache {
         0f to Color(0xFA08090B),
         .27f to Color(0xF3090B10),
         .55f to Color(0xCA10141D),
-        .79f to Color(0x87151B29),
-        1f to Color(0x541C2537),
+        .79f to Color(0xA5151B26),
+        1f to Color(0x851A2230),
         start = Offset(0f, height * .14f),
         end = Offset(.195f * height * height / width, height * .95f),
     )

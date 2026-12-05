@@ -82,9 +82,9 @@ internal fun DesktopGradientPanel(
         when {
             solid -> Brush.verticalGradient(listOf(panelSurface, panelSurface))
             sharedGlass -> Brush.linearGradient(
-                0f to Color(0x27141820),
-                .65f to Color(0x33131821),
-                1f to Color(0x4A151B28),
+                0f to Color(0x43141820),
+                .65f to Color(0x5E131821),
+                1f to Color(0x78151B28),
             )
             else -> Brush.linearGradient(listOf(Color(0xFF11141A), Color(0xFF202735)))
         }
