@@ -98,6 +98,7 @@ if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
             val encoded = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
             val validation = ProcessBuilder(powershell.path, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded).apply {
                 environment()["KAYO_BUILD_VC_REDIST"] = redist.absolutePath
+                environment()["PSModulePath"] = powershell.parentFile.resolve("Modules").path
                 redirectErrorStream(true)
             }.start()
             val result = validation.inputStream.bufferedReader().use { it.readText().trim() }

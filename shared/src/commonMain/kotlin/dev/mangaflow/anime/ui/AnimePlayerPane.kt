@@ -61,10 +61,13 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -512,9 +515,9 @@ internal fun AnimePlayerPane(
         jump(current, delta, null, keyRepeat)
     }
     var audibleVolume by remember(player) { mutableFloatStateOf(1f) }
-    fun changeVolume(requested: Float?, showReceipt: Boolean): Boolean {
+    fun changeVolume(requested: Float?, showReceipt: Boolean, fromPopup: Boolean = false): Boolean {
         val live = player.state.value
-        if (!desktop || !active || locked || obscured || panelPresent || !windowInfo.isWindowFocused ||
+        if (!desktop || !active || locked || obscured || panelPresent || (!fromPopup && !windowInfo.isWindowFocused) ||
             live.inPictureInPicture || !canControl || !ownsPlaybackInput(playback, live) ||
             live.phase != AnimePlayerPhase.READY && !live.ended ||
             AnimePlayerCapability.VOLUME !in live.capabilities) return false
@@ -543,7 +546,7 @@ internal fun AnimePlayerPane(
         } else if (!showCue) feedbackNotice.value = null
         return true
     }
-    fun stepDesktopArrow(event: KeyEvent, seekArrow: Boolean): Boolean {
+    fun stepDesktopArrow(event: KeyEvent, seekArrow: Boolean, fromPopup: Boolean = false): Boolean {
         if (event.type == KeyEventType.KeyDown) {
             val now = monotonicTimeMillis()
             val repeated = heldArrow == event.key
@@ -553,11 +556,25 @@ internal fun AnimePlayerPane(
                 if (seekArrow) seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L, keyRepeat = repeated)
                 else {
                     val level = player.state.value.volume + if (event.key == Key.DirectionUp) .05f else -.05f
-                    if (changeVolume(level, showReceipt = true)) interact()
+                    if (changeVolume(level, showReceipt = true, fromPopup = fromPopup)) interact()
                 }
             }
         } else if (event.type == KeyEventType.KeyUp && heldArrow == event.key) heldArrow = null
         return true
+    }
+    fun desktopTransportShortcut(event: KeyEvent, fromPopup: Boolean = false): Boolean {
+        if (!desktop || !hoverEnabled || !canControl || event.isCtrlPressed || event.isAltPressed ||
+            event.isMetaPressed || event.isShiftPressed) return false
+        return when (event.key) {
+            Key.Spacebar -> {
+                if (event.type == KeyEventType.KeyUp) toggle(showCue = true)
+                true
+            }
+            Key.DirectionLeft, Key.DirectionRight -> playback.hasTimeline && stepDesktopArrow(event, seekArrow = true)
+            Key.DirectionUp, Key.DirectionDown ->
+                playback.supportsVolume && stepDesktopArrow(event, seekArrow = false, fromPopup = fromPopup)
+            else -> false
+        }
     }
     LaunchedEffect(active, windowInfo.isWindowFocused, panelPresent, obscured, browseVisit, touchExploration) {
         if (assignedInitialFocus || !active || !windowInfo.isWindowFocused || panelPresent || obscured ||
@@ -626,11 +643,13 @@ internal fun AnimePlayerPane(
             .onFocusChanged {
                 playerContainsFocus = it.hasFocus
                 videoWorkspaceFocused = it.isFocused
-                if (!it.isFocused) heldArrow = null
+                if (!it.hasFocus) heldArrow = null
             }
             .onPreviewKeyEvent { event ->
                 val ownsDesktopKeys = desktopMouseActivity && (browseVisit == null || videoWorkspaceFocused || chromeHasFocus)
-                val transportKey = videoWorkspaceFocused && (if (desktop) ownsDesktopKeys else hoverEnabled) &&
+                if (ownsDesktopKeys && (videoWorkspaceFocused || chromeHasFocus) && desktopTransportShortcut(event))
+                    return@onPreviewKeyEvent true
+                val transportKey = !desktop && videoWorkspaceFocused && hoverEnabled &&
                     canControl && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isShiftPressed
                 if (transportKey) when (event.key) {
                     Key.Spacebar -> {
@@ -639,7 +658,6 @@ internal fun AnimePlayerPane(
                     }
                     Key.DirectionLeft, Key.DirectionRight -> {
                         if (playback.hasTimeline) {
-                            if (desktop) return@onPreviewKeyEvent stepDesktopArrow(event, seekArrow = true)
                             if (event.type == KeyEventType.KeyUp)
                                 seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L)
                             return@onPreviewKeyEvent true
@@ -664,12 +682,9 @@ internal fun AnimePlayerPane(
             .onKeyEvent { event ->
                 // Desktop editors and controls own both halves of a keystroke, even if
                 // they only consume KeyDown and leave KeyUp unhandled.
-                val volumeArrow = event.key == Key.DirectionUp || event.key == Key.DirectionDown
-                if (!active || desktop && (!videoWorkspaceFocused || !windowInfo.isWindowFocused) ||
+                if (!active || desktop && (!(videoWorkspaceFocused || chromeHasFocus) || !windowInfo.isWindowFocused) ||
                     event.isCtrlPressed || event.isAltPressed || event.isMetaPressed ||
                     obscured || settingsPresent || watchPanelPresent || playback.inPictureInPicture) false
-                else if (desktop && !locked && canControl && volumeArrow && playback.supportsVolume)
-                    stepDesktopArrow(event, seekArrow = false)
                 else if (event.type != KeyEventType.KeyUp) false
                 else if (locked) { if (event.key == Key.Escape) { locked = false; true } else false }
                 else when (event.key) {
@@ -1140,6 +1155,7 @@ internal fun AnimePlayerPane(
                             effectsInteractive = active && showChrome && !locked && !obscured && !panelPresent,
                             onHoldEffects = { effectsHeld = it },
                             onHoldSpeed = { speedHeld = it },
+                            onPopupShortcut = { desktopTransportShortcut(it, fromPopup = true) },
                             modifier = Modifier.fillMaxWidth()
                                 .padding(horizontal = if (desktop) 12.dp else 9.dp, vertical = if (desktop) 3.dp else 0.dp))
                     }
@@ -1523,6 +1539,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
     settingsFocus: FocusRequester, onSettings: () -> Unit, onVolume: (Float?) -> Unit,
     effectsBackdrop: HazeState, effectsInteractive: Boolean, onHoldEffects: (Boolean) -> Unit,
     onHoldSpeed: (Boolean) -> Unit,
+    onPopupShortcut: (KeyEvent) -> Boolean,
     modifier: Modifier = Modifier) {
     val canSeek = canControl && state.hasTimeline
     val window = LocalWindowInfo.current
@@ -1550,15 +1567,13 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
         val effectsInline = effectsKey != null && maxWidth >= desktopActions + effectsWidth + 18.dp
         val effects: @Composable () -> Unit = {
             effectsKey?.let {
-                AnimeEnhancementDock(observations, it, effectsBackdrop, effectsInteractive, onInteraction, onHoldEffects)
+                AnimeEnhancementDock(observations, it, effectsBackdrop, effectsInteractive, onInteraction, onHoldEffects, onPopupShortcut)
             }
         }
         val inlineTimeline = !desktop && canSeek && maxWidth >= actionWidth + timelineWidth + 6.dp
         val scrollTools = desktop && maxWidth < desktopActions
         val volumeSliderMinimumWidth = desktopActions + (if (effectsInline) effectsWidth else 0.dp) + 112.dp * fontScale
         val showVolumeSlider = showVolume && maxWidth >= volumeSliderMinimumWidth
-        // Null means Material is adjusting through keyboard/accessibility, not a pointer tap.
-        val pointerDrag = remember(seekPreview, inlineTimeline) { mutableStateOf<Boolean?>(null) }
         var editOpen by remember(seekPreview, inlineTimeline, canSeek) { mutableStateOf(timelineInteractive && canSeek) }
         DisposableEffect(seekPreview, inlineTimeline, canSeek) {
             // A moved slider can leave before Material calls onValueChangeFinished.
@@ -1597,12 +1612,12 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                     if (editOpen && window.isWindowFocused) timelineFocus.requestFocus()
                                 }
                             }
-                            AnimeTimelineSlot(desktop && timelineInteractive, duration, seekPreview, pointerDrag,
+                            AnimeTimelineSlot(desktop && timelineInteractive, duration, seekPreview,
                                 Modifier.weight(1f).then(if (desktop) Modifier.height(34.dp) else Modifier)) { track ->
                                 MotionSlider(value = position.toFloat(), enabled = timelineInteractive,
                                     onValueChange = { requested ->
                                         val live = player.state.value
-                                        if (editOpen && pointerDrag.value != false &&
+                                        if (editOpen && timelineInteractive &&
                                             window.isWindowFocused && state.owns(live) &&
                                             !live.inPictureInPicture && live.durationMs > 0L) {
                                             val origin = seekPreview.value?.originMs ?: live.positionMs
@@ -1616,7 +1631,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                         if (editOpen) {
                                             val requested = seekPreview.value
                                             val live = player.state.value
-                                            if (requested != null && pointerDrag.value != false &&
+                                            if (requested != null && timelineInteractive &&
                                                 window.isWindowFocused && state.owns(live) &&
                                                 !live.inPictureInPicture && live.durationMs > 0L &&
                                                 (live.phase == AnimePlayerPhase.READY || live.ended)) {
@@ -1690,7 +1705,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                     DesktopAnimeVolume(observations, showVolumeSlider, onVolume, onInteraction, trackOutline)
                 }
                 if (showSpeed) key(state.sessionGeneration, state.assetKey, state.episodeId) {
-                    DesktopAnimeSpeed(observations, effectsBackdrop, effectsInteractive, onHoldSpeed, onInteraction) { speed ->
+                    DesktopAnimeSpeed(observations, effectsBackdrop, effectsInteractive, onHoldSpeed, onInteraction, onPopupShortcut) { speed ->
                         if (state.sameMedia(player.state.value)) player.setSpeed(speed)
                     }
                 }
@@ -1757,7 +1772,8 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
 @Composable
 private fun DesktopAnimeSpeed(
     observations: State<AnimePlayerState>, backdrop: HazeState, interactive: Boolean,
-    onHold: (Boolean) -> Unit, onInteraction: () -> Unit, onSpeed: (Float) -> Unit,
+    onHold: (Boolean) -> Unit, onInteraction: () -> Unit, onPopupShortcut: (KeyEvent) -> Boolean,
+    onSpeed: (Float) -> Unit,
 ) {
     val speed by remember(observations) { derivedStateOf { observations.value.speed } }
     val label = animeSpeedLabel(speed)
@@ -1778,18 +1794,29 @@ private fun DesktopAnimeSpeed(
             AnimeGlassIcon(Icons.Outlined.ExpandMore, null, Modifier.size(15.dp))
         }
         CompactGlassPopover(expanded && interactive, backdrop, onDismiss = { expanded = false },
-            aboveAnchor = true, maximumWidth = 342.dp, maximumHeight = 260.dp) {
+            aboveAnchor = true, maximumWidth = 188.dp, maximumHeight = 320.dp, onPopupShortcut = onPopupShortcut) {
             Text("播放速度", Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.labelLarge)
             val speeds = if (speed in animePlaybackSpeedPresets) animePlaybackSpeedPresets
                 else (animePlaybackSpeedPresets + speed).sorted()
-            AnimeChoiceStrip(speeds.map(::animeSpeedLabel), speeds.indexOf(speed), onSelect = {
-                if (interactive && expanded) {
-                    onSpeed(speeds[it])
-                    onInteraction()
-                    expanded = false
+            speeds.forEach { requested ->
+                val current = requested == speed
+                MotionTextButton(onClick = {
+                    if (interactive && expanded) {
+                        onSpeed(requested)
+                        onInteraction()
+                        expanded = false
+                    }
+                }, enabled = interactive, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                    .semantics { role = Role.RadioButton; selected = current },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp)) {
+                    AnimeGlassLabel(animeSpeedLabel(requested), Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                            fontFeatureSettings = "tnum"))
+                    if (current) AnimeGlassIcon(Icons.Outlined.Check, null, Modifier.size(16.dp))
                 }
-            }, modifier = Modifier.fillMaxWidth(), active = interactive)
+            }
         }
     }
 }

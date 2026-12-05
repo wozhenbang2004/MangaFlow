@@ -4,6 +4,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,11 +37,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -76,6 +83,7 @@ internal fun CompactGlassPopover(
     scrollContent: Boolean = true,
     pointerAnchor: IntOffset? = null,
     sizeToContent: Boolean = false,
+    onPopupShortcut: ((KeyEvent) -> Boolean)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -148,6 +156,18 @@ internal fun CompactGlassPopover(
     }
     Popup(popupPositionProvider = position, onDismissRequest = { if (visible) onDismiss() },
         properties = PopupProperties(focusable = visible)) {
+        val shortcutFocus = remember { FocusRequester() }
+        val handlesShortcuts = onPopupShortcut != null
+        LaunchedEffect(visible, handlesShortcuts) {
+            if (visible && handlesShortcuts) {
+                withFrameNanos { }
+                shortcutFocus.requestFocus()
+            }
+        }
+        val shortcutInput = if (handlesShortcuts) {
+            Modifier.onPreviewKeyEvent { visible && onPopupShortcut?.invoke(it) == true }
+                .focusRequester(shortcutFocus).focusable(enabled = visible)
+        } else Modifier
         val sideRoom = if (sizeToContent) 24.dp else 48.dp
         val limit = (LocalMangaWindow.current.width - sideRoom).coerceAtLeast(1.dp).coerceAtMost(maximumWidth)
         val width = if (sizeToContent) Modifier.widthIn(min = minOf(164.dp, limit), max = limit).width(IntrinsicSize.Max)
@@ -158,7 +178,7 @@ internal fun CompactGlassPopover(
             val height = if (scrollContent) minOf(windowHeight, maximumHeight, with(density) { anchorRoom.toDp() })
                 else minOf(windowHeight, maximumHeight)
             val scroll = if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier
-            Column(Modifier.heightIn(max = height.coerceAtLeast(1.dp)).then(scroll).padding(7.dp),
+            Column(shortcutInput.heightIn(max = height.coerceAtLeast(1.dp)).then(scroll).padding(7.dp),
                 content = content)
         }
         if (backdrop != null) {

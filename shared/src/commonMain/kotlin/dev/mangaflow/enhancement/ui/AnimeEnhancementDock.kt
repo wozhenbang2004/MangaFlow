@@ -14,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,7 +50,7 @@ private enum class DockEffect { PICTURE, FRAMES }
 @Composable
 internal fun AnimeEnhancementDock(
     observations: State<AnimePlayerState>, sessionKey: String, backdrop: HazeState, interactive: Boolean,
-    onInteraction: () -> Unit, onHoldControls: (Boolean) -> Unit,
+    onInteraction: () -> Unit, onHoldControls: (Boolean) -> Unit, onPopupShortcut: (KeyEvent) -> Boolean,
 ) {
     val context = LocalMangaContext.current
     val center = remember(context) { EnhancementCenter.get(context) }
@@ -59,6 +61,7 @@ internal fun AnimeEnhancementDock(
     var pending by remember(sessionKey) { mutableStateOf(false) }
     var notice by remember(sessionKey) { mutableStateOf<String?>(null) }
     var expanded by remember(sessionKey) { mutableStateOf<DockEffect?>(null) }
+    var editingFps by remember(sessionKey) { mutableStateOf(false) }
     val reportHold by rememberUpdatedState(onHoldControls)
     LaunchedEffect(interactive) { if (!interactive) expanded = null }
     DisposableEffect(expanded != null && interactive) {
@@ -145,7 +148,7 @@ internal fun AnimeEnhancementDock(
             label = "画质增强", on = pictureOn,
             status = if (pictureOn) pictureStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.PICTURE,
-            backdrop = backdrop, onToggle = {
+            backdrop = backdrop, onPopupShortcut = onPopupShortcut, onToggle = {
                 change { saved -> saved.copy(
                     tier = if (!pictureOn && saved.tier == QualityTier.ORIGINAL) QualityTier.BALANCED else saved.tier,
                     realtimeEnhancementEnabled = !pictureOn,
@@ -164,7 +167,7 @@ internal fun AnimeEnhancementDock(
             label = "补帧", on = framesOn,
             status = if (framesOn) frameStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.FRAMES,
-            backdrop = backdrop, onToggle = {
+            backdrop = backdrop, onPopupShortcut = { !editingFps && onPopupShortcut(it) }, onToggle = {
                 change { saved -> saved.copy(
                     frameMode = if (!framesOn && saved.frameMode == FrameMode.ORIGINAL) FrameMode.DOUBLE else saved.frameMode,
                     realtimeInterpolationEnabled = !framesOn,
@@ -176,7 +179,8 @@ internal fun AnimeEnhancementDock(
             }, onDismiss = { if (expanded == DockEffect.FRAMES) expanded = null },
         ) {
             val inventory by center.inventory.collectAsStateWithLifecycle()
-            DockFrameOptions(policy, inventory, framesOn, frameStatus, outputRate, notice, pending, ::change)
+            DockFrameOptions(policy, inventory, framesOn, frameStatus, outputRate, notice, pending, ::change,
+                onFpsFocus = { editingFps = it })
         }
         PlaybackUsageMeter(interactive, Modifier.padding(start = 8.dp, end = 4.dp))
     }
@@ -201,7 +205,8 @@ private fun PlaybackUsageMeter(active: Boolean, modifier: Modifier = Modifier) {
 private fun DockEffectControl(
     label: String, on: Boolean, status: String, enabled: Boolean,
     settingsEnabled: Boolean, expanded: Boolean, backdrop: HazeState, onToggle: () -> Unit,
-    onExpand: () -> Unit, onDismiss: () -> Unit, options: @Composable ColumnScope.() -> Unit,
+    onExpand: () -> Unit, onDismiss: () -> Unit, onPopupShortcut: (KeyEvent) -> Boolean,
+    options: @Composable ColumnScope.() -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box {
@@ -223,7 +228,7 @@ private fun DockEffectControl(
         }
         CompactGlassPopover(visible = expanded && settingsEnabled, backdrop = backdrop,
             onDismiss = onDismiss, aboveAnchor = true, maximumWidth = 310.dp, maximumHeight = 446.dp,
-            content = options)
+            onPopupShortcut = onPopupShortcut, content = options)
     }
 }
 
@@ -283,6 +288,7 @@ private fun selectPictureModel(policy: EnhancementPolicy, inventory: EngineInven
 private fun DockFrameOptions(
     policy: EnhancementPolicy, inventory: EngineInventory, enabled: Boolean, status: String, fps: Int?,
     notice: String?, pending: Boolean, change: ((EnhancementPolicy) -> EnhancementPolicy) -> Unit,
+    onFpsFocus: (Boolean) -> Unit,
 ) {
     var choosingModel by remember { mutableStateOf(false) }
     var requestedFps by remember(policy.customFps) { mutableStateOf(policy.customFps.toString()) }
@@ -320,8 +326,12 @@ private fun DockFrameOptions(
                     ) }
                 }, description = "补帧目标")
                 if (policy.frameMode == FrameMode.CUSTOM) Row(verticalAlignment = Alignment.CenterVertically) {
+                    DisposableEffect(Unit) { onDispose { onFpsFocus(false) } }
                     val fps = requestedFps.toIntOrNull()?.takeIf { it in 1..240 }
-                    Box(Modifier.weight(1f)) { AnimeTextField(requestedFps, { requestedFps = it }, "FPS") }
+                    Box(Modifier.weight(1f)) {
+                        AnimeTextField(requestedFps, { requestedFps = it }, "FPS",
+                            inputModifier = Modifier.onFocusChanged { onFpsFocus(it.isFocused) })
+                    }
                     MotionTextButton(onClick = { fps?.let { value -> change { it.copy(customFps = value) } } },
                         enabled = fps != null && !pending) { Text("确定") }
                 }
