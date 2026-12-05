@@ -780,6 +780,9 @@ internal fun AnimePlayerPane(
             val sourceAspect = playback.fittedVideoAspect.takeIf { windowGlass }
             val frameWidth = sourceAspect?.let { minOf(videoWidth, videoHeight * it) } ?: videoWidth
             val frameHeight = sourceAspect?.let { minOf(videoHeight, videoWidth / it) } ?: videoHeight
+            val frameMargin = (videoHeight - frameHeight) / 2
+            val headerOverWindow = windowGlass && headerHeight > 0.dp && frameMargin >= headerHeight
+            val footerOverWindow = windowGlass && footerHeight > 0.dp && frameMargin >= footerHeight
             val centralTransport = !desktop && (fillVideo || sideBySide) && canControl && !playback.ended &&
                 !playback.isBuffering && !awaitingVideo && playback.hasVideoTracks != false &&
                 state.notice == null && playback.notice == null &&
@@ -1045,7 +1048,8 @@ internal fun AnimePlayerPane(
                 Row(headerShell, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     AnimePlaybackSurface(headerBackdrop, Modifier.weight(1f, fill = false).widthIn(max = 440.dp)
                         .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
-                        overVideo = headerOverVideo, cornerRadius = if (desktop) 18.dp else 26.dp) {
+                        overVideo = headerOverVideo, cornerRadius = if (desktop) 18.dp else 26.dp,
+                        throughWindow = headerOverWindow) {
                         Row(Modifier.heightIn(min = 46.dp).padding(start = 2.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             val backLabel = when {
@@ -1079,7 +1083,7 @@ internal fun AnimePlayerPane(
                     if (hasHeaderActions) {
                         AnimePlaybackSurface(headerBackdrop,
                             Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
-                            overVideo = headerOverVideo) {
+                            overVideo = headerOverVideo, throughWindow = headerOverWindow) {
                             Row(Modifier.padding(horizontal = 2.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (showMiniAction) {
                                     val label = "小窗继续播放"
@@ -1166,7 +1170,7 @@ internal fun AnimePlayerPane(
                     }
                     AnimePlaybackSurface(controlBackdrop,
                         Modifier.widthIn(max = dockWidth).fillMaxWidth().playerChromeContact(chromeInputActive && showChrome, onChromeContact),
-                        cornerRadius = if (desktop) 19.dp else 23.dp) {
+                        cornerRadius = if (desktop) 19.dp else 23.dp, throughWindow = footerOverWindow) {
                         AnimePlayerControls(player, playback, observations,
                             previous, next, { chooseAdjacent(it) }, onToggle = { toggle() },
                             onSeekTo = { current, position ->

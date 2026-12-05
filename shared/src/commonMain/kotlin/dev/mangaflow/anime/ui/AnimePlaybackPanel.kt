@@ -43,6 +43,7 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.DesktopGradientPanel
+import dev.mangaflow.ui.glass.desktopGlassFinish
 
 /** Only the Windows Direct3D player window supplies a sampleable live video layer. */
 internal val LocalWindowsVideoDock = compositionLocalOf { false }
@@ -157,6 +158,7 @@ internal fun AnimePlaybackSurface(
     overVideo: Boolean = true,
     panel: Boolean = false,
     cornerRadius: Dp = 26.dp,
+    throughWindow: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -165,7 +167,8 @@ internal fun AnimePlaybackSurface(
     val desktopVideo = compactVideo && platformKind == PlatformKind.DESKTOP
     val solid = accessibility.reduceTransparency || accessibility.increaseContrast
     val clearVideo = compactVideo && !solid && !desktopVideo
-    val source = artwork.takeUnless { solid }
+    val windowTransmission = desktopVideo && throughWindow && !solid
+    val source = artwork.takeUnless { solid || windowTransmission }
     val base = when {
         desktopVideo -> DesktopVideoSurface
         clearVideo -> VideoControlGlass
@@ -195,7 +198,7 @@ internal fun AnimePlaybackSurface(
     }
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val hasSource = source != null
-    val fallback = remember(base, overVideo, solid, clearVideo, desktopVideo, hasSource) {
+    val fallback = remember(base, overVideo, solid, clearVideo, desktopVideo, hasSource, windowTransmission) {
         val opacity = when {
             solid -> 1f
             desktopVideo -> .86f
@@ -204,6 +207,11 @@ internal fun AnimePlaybackSurface(
         }
         when {
             clearVideo -> VideoGlassWash
+            windowTransmission -> Brush.verticalGradient(
+                0f to Color(0xFF28354B).copy(alpha = .57f),
+                .48f to base.copy(alpha = .49f),
+                1f to Color(0xFF20304A).copy(alpha = .55f),
+            )
             desktopVideo && hasSource -> Brush.verticalGradient(
                 0f to base.copy(alpha = .38f),
                 .46f to base.copy(alpha = .44f),
@@ -214,7 +222,7 @@ internal fun AnimePlaybackSurface(
     }
     val edge = when {
         accessibility.showBorders || accessibility.increaseContrast -> Modifier.border(1.dp, ink.copy(alpha = .65f), shape)
-        desktopVideo && !solid && !hasSource -> Modifier.border(Dp.Hairline, Color.White.copy(alpha = .11f), shape)
+        desktopVideo && !solid -> Modifier.desktopGlassFinish(shape, compact = true)
         clearVideo -> Modifier.border(Dp.Hairline, VideoControlRim, shape)
         else -> Modifier
     }

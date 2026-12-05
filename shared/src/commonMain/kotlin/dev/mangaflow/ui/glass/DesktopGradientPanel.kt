@@ -63,21 +63,18 @@ fun DesktopGlassWorkspace(
             val ink = Color(0xFF08090C)
             Brush.verticalGradient(
                 0f to ink,
-                .36f to ink.copy(alpha = .99f),
-                .57f to ink.copy(alpha = .87f),
-                .77f to Color(0xFF11141E).copy(alpha = .66f),
-                1f to Color(0xFF151A27).copy(alpha = .47f),
+                .30f to ink.copy(alpha = .98f),
+                .51f to Color(0xFF0E1119).copy(alpha = .82f),
+                .72f to Color(0xFF101523).copy(alpha = .59f),
+                .91f to Color(0xFF161E30).copy(alpha = .39f),
+                1f to Color(0xFF192339).copy(alpha = .34f),
             )
         }
     }
     val shape = remember { ContinuousGlassCorners(22.dp) }
-    val rim = remember {
-        Brush.verticalGradient(listOf(Color.White.copy(alpha = .13f), Color.White.copy(alpha = .035f),
-            Color(0xFFCCD8F2).copy(alpha = .11f)))
-    }
-    val frame = if (floating) Modifier.clip(shape).border(Dp.Hairline, rim, shape)
-        else Modifier
-    Box(modifier.then(frame).background(glass), propagateMinConstraints = true) { content() }
+    val frame = if (floating) Modifier.clip(shape) else Modifier
+    val finish = if (solid) Modifier else Modifier.desktopGlassFinish(shape, rim = floating)
+    Box(modifier.then(frame).background(glass).then(finish), propagateMinConstraints = true) { content() }
 }
 
 /** Controls sit on the existing workspace glass or a readable sheet over video. */
@@ -96,20 +93,20 @@ internal fun DesktopGradientPanel(
         when {
             solid -> Brush.verticalGradient(listOf(panelSurface, panelSurface))
             sharedGlass -> Brush.verticalGradient(
-                0f to Color(0xFF0F131B).copy(alpha = .36f),
-                1f to Color(0xFF172031).copy(alpha = .10f),
+                0f to Color(0xFF151C2B).copy(alpha = .31f),
+                .58f to Color(0xFF101828).copy(alpha = .15f),
+                1f to Color(0xFF1B2A41).copy(alpha = .10f),
             )
             else -> Brush.verticalGradient(listOf(Color(0xFF10131A), Color(0xFF1D2533)))
         }
     }
     val outline = if (access.showBorders || access.increaseContrast)
         Modifier.border(Dp.Hairline, Color.White.copy(alpha = .58f), shape) else Modifier
+    val finish = if (sharedGlass) Modifier.desktopGlassFinish(shape, rim = false) else Modifier
     MaterialTheme(colorScheme = DesktopGlassColors) {
         CompositionLocalProvider(LocalContentColor provides DesktopGlassColors.onSurface) {
-            Box(modifier.clip(shape).then(outline), propagateMinConstraints = true) {
-                Box(Modifier.matchParentSize().background(wash))
-                content()
-            }
+            Box(modifier.clip(shape).background(wash).then(finish).then(outline),
+                propagateMinConstraints = true) { content() }
         }
     }
 }
