@@ -217,6 +217,7 @@ import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -881,9 +882,11 @@ private fun MangaFlowContent(
     }
     val wallpaperStore = remember(wallpaperContext) { WallpaperStore.get(wallpaperContext) }
     val wallpaperState = wallpaperStore.state.collectAsStateWithLifecycle()
-    val hasWallpaper by remember(wallpaperState) {
+    val configuredWallpaper by remember(wallpaperState) {
         derivedStateOf { wallpaperState.value.let { it.mediaPath != null && it.strength > 0f } }
     }
+    val desktopGlass = LocalDesktopLiveGlass.current
+    val hasWallpaper = configuredWallpaper && !desktopGlass
     val metricState = remember(model) { MangaMetricState(model.metrics, model::retainMetrics, model::releaseMetrics) }
     val detail by model.detail.collectAsStateWithLifecycle()
     val authorWorks by model.authorWorks.collectAsStateWithLifecycle()
@@ -1661,7 +1664,7 @@ private fun MangaFlowContent(
         }
         }
     }
-    val darkSystem = isSystemInDarkTheme()
+    val darkSystem = desktopGlass || isSystemInDarkTheme()
     val lightRootBars = !darkSystem && section != Section.GALGAME
     SystemBarAppearance(lightStatus = lightRootBars, lightNavigation = lightRootBars,
         active = frame is Frame.Root && !(section == Section.ANIME && animeImmersive))
@@ -1755,7 +1758,7 @@ private fun MangaFlowContent(
     val forwardSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     CompositionLocalProvider(
         LocalMangaMetrics provides displayedMetrics,
-        LocalWallpaperActive provides (frame is Frame.Root && hasWallpaper &&
+        LocalWallpaperActive provides (frame is Frame.Root && (hasWallpaper || desktopGlass) &&
             !(section == Section.ANIME && animeImmersive)),
         LocalMotionKeyboardFocus provides (platformKind == PlatformKind.ANDROID && frame !is Frame.Reader && !animeImmersive),
     ) {

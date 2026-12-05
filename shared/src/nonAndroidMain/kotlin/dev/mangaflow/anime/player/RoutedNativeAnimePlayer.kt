@@ -64,6 +64,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
     private var bridge: AnimeStreamBridge? = null
     private var cachedStartup: Pair<AnimePlaybackAsset, AnimeBufferedStartup>? = null
     private var localBridge: AnimeLocalStreamBridge? = null
+    protected val localPlaybackUrl: String? get() = localBridge?.mediaUrl
     private var localLease: AnimeLocalMediaLease? = null
     private var observers: CoroutineScope? = null
     private var bufferSeekCompletion: Job? = null
@@ -329,6 +330,25 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         val child = CoroutineScope(playerScope.coroutineContext + SupervisorJob(playerScope.coroutineContext[Job]))
         observers = child
         val metadata = native.features[MediaMetadata]
+        var longestDurationMs = -1L
+        var clockTimeline = state.value.timelineGeneration
+        var clockObservedAt = monotonicTimeMillis()
+        fun playbackPosition(): Long? {
+            val position = loadedPosition(native) ?: return null
+            val previous = state.value
+            val now = monotonicTimeMillis()
+            if (clockTimeline != previous.timelineGeneration) {
+                clockTimeline = previous.timelineGeneration
+                clockObservedAt = now
+            }
+            val plausibleAdvance = (now - clockObservedAt).coerceAtLeast(0L) *
+                previous.speed.toDouble().coerceAtLeast(1.0) + 3_000L
+            // Opening/explicit seeks own the timeline separately. A network discontinuity
+            // cannot turn an unsolicited jump to media duration into watched progress.
+            if (position - previous.positionMs > plausibleAdvance) return null
+            if (position != previous.positionMs) clockObservedAt = now
+            return position
+        }
         publish(generation) { it.copy(capabilities = buildSet {
             add(AnimePlayerCapability.BACKGROUND_AUDIO)
             if (supportsBufferControl) add(AnimePlayerCapability.BUFFER_CONTROL)
@@ -363,6 +383,24 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                     }
                     return@collect
                 }
+                val observedPosition = when (fact.mediaStatus) {
+                    MediaStatus.Ready -> playbackPosition()
+                    MediaStatus.Ended -> {
+                        val previous = state.value
+                        val position = playbackPosition()
+                            ?.takeIf { it in previous.positionMs..(previous.positionMs + 3_000L) }
+                            ?: previous.positionMs
+                        val duration = maxOf(longestDurationMs, previous.durationMs)
+                        if (!isNearAnimeEpisodeEnd(position, duration, request.catalogueDurationMs)) {
+                            startup?.let(::retireDecoderStartup)
+                            fail(generation, IllegalStateException("当前线路在本集结束前停止了。可从原进度重试或切换线路。"))
+                            onPlaybackStateNative()
+                            return@collect
+                        }
+                        position
+                    }
+                    else -> null
+                }
                 publish(generation) { previous ->
                     val phase = when (fact.mediaStatus) {
                         MediaStatus.Opening -> AnimePlayerPhase.OPENING
@@ -374,7 +412,9 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                     }
                     previous.copy(
                         phase = phase,
-                        positionMs = loadedPosition(native) ?: previous.positionMs,
+                        positionMs = observedPosition ?: previous.positionMs,
+                        durationMs = if (phase == AnimePlayerPhase.ENDED) maxOf(longestDurationMs, previous.durationMs)
+                            else previous.durationMs,
                         playWhenReady = fact.playWhenReady,
                         isBuffering = phase == AnimePlayerPhase.OPENING || fact.isBuffering,
                         error = null,
@@ -391,17 +431,22 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         }
         child.launch(Dispatchers.Main.immediate) {
             native.currentPositionMillis.collect {
-                val position = loadedPosition(native) ?: return@collect
+                if (native.state.value.mediaStatus != MediaStatus.Ready || state.value.ended) return@collect
+                val position = playbackPosition() ?: return@collect
                 publish(generation) { it.copy(positionMs = position) }
             }
         }
         if (transport != null) watchOnlineRebuffer(child, native, request, generation)
         child.launch(Dispatchers.Main.immediate) {
             native.mediaProperties.collect { properties ->
-                if (properties != null) publish(generation) { it.copy(
-                    durationMs = properties.durationMillis ?: -1L,
-                    videoWidth = properties.videoWidth, videoHeight = properties.videoHeight,
-                ) }
+                if (properties != null && state.value.phase != AnimePlayerPhase.ENDED &&
+                    state.value.phase != AnimePlayerPhase.ERROR) {
+                    longestDurationMs = maxOf(longestDurationMs, properties.durationMillis ?: -1L)
+                    publish(generation) { it.copy(
+                        durationMs = properties.durationMillis ?: it.durationMs,
+                        videoWidth = properties.videoWidth, videoHeight = properties.videoHeight,
+                    ) }
+                }
             }
         }
         native.features[Buffering]?.let { buffering ->

@@ -1,18 +1,23 @@
 package dev.mangaflow.desktop
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.desktop.relay.registerWindowsRelayCompanion
 import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
-import dev.mangaflow.ui.glass.LocalDesktopPanelWallpaper
-import dev.mangaflow.ui.glass.readWindowsPanelWallpaper
+import dev.mangaflow.ui.DesktopGlassCaption
+import dev.mangaflow.ui.glass.DesktopGlassWorkspace
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.galgame.workspaceControllerKeys
 import dev.mangaflow.platform.storage.flushLocalPreferences
 import dev.mangaflow.platform.storage.getSharedPreferences
 import dev.mangaflow.platform.storage.Preferences
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.window.Window
@@ -47,6 +52,7 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import org.jetbrains.skiko.GraphicsApi
 import java.io.File
+import java.awt.GraphicsDevice
 import java.awt.GraphicsEnvironment
 import java.awt.Image
 import java.awt.Rectangle
@@ -67,6 +73,10 @@ fun main(args: Array<String>) {
     check(System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
         "此桌面发行版支持 Windows。"
     }
+    val liveGlass = runCatching {
+        GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice
+            .isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT)
+    }.getOrDefault(false)
     val startup = DesktopStartup(args)
     val localData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
         ?: File(userDirectory, "AppData/Local").absolutePath
@@ -147,6 +157,7 @@ fun main(args: Array<String>) {
             val appIcon = painterResource("mangaflow.png")
             Window(onCloseRequest = requestClose, title = title,
                 state = windowState,
+                undecorated = liveGlass, transparent = liveGlass,
                 onPreviewKeyEvent = { event ->
                     when {
                         event.key == Key.F12 && event.isCtrlPressed && event.isShiftPressed -> {
@@ -187,27 +198,43 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
-                    LocalDesktopPanelWallpaper provides ::readWindowsPanelWallpaper,
+                    LocalDesktopLiveGlass provides liveGlass,
                     workspaceControllerKeys(window),
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
                         reportPlaybackVisibility, reportPlaybackTitle),
                 ) {
                     MangaFlowTheme {
                         DesktopWindowChrome(window, MaterialTheme.colorScheme.background,
-                            MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible)
-                        ProvideDesktopReaderKeyboard(context) {
-                            ProvideWindowsVideoDock(supportsLiveVideo) {
-                                val initialWindow = remember(window) { startup.claimWindow() }
-                                MangaFlowHost(context,
-                                    openUpdatesRequest = if (initialWindow && startup.target == DesktopStartTarget.Updates) 1 else 0,
-                                    openDownloadsRequest = if (initialWindow && startup.target == DesktopStartTarget.Downloads) 1 else 0,
-                                    animateLaunch = remember(window) {
-                                        initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
+                            MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible, liveGlass)
+                        val workspace: @Composable () -> Unit = {
+                            Column(Modifier.fillMaxSize()) {
+                                if (liveGlass && !fullscreen.active) DesktopGlassCaption(
+                                    title, appIcon, windowState.placement == WindowPlacement.Maximized,
+                                    onMinimize = { windowState.isMinimized = true },
+                                    onToggleMaximized = {
+                                        windowState.placement = if (windowState.placement == WindowPlacement.Maximized)
+                                            WindowPlacement.Floating else WindowPlacement.Maximized
                                     },
-                                    launchIcon = appIcon,
-                                    onModelReady = { model = it; lastModel = it })
+                                    onClose = requestClose,
+                                )
+                                Box(Modifier.weight(1f).fillMaxSize()) {
+                                    ProvideDesktopReaderKeyboard(context) {
+                                        ProvideWindowsVideoDock(supportsLiveVideo) {
+                                            val initialWindow = remember(window) { startup.claimWindow() }
+                                            MangaFlowHost(context,
+                                                openUpdatesRequest = if (initialWindow && startup.target == DesktopStartTarget.Updates) 1 else 0,
+                                                openDownloadsRequest = if (initialWindow && startup.target == DesktopStartTarget.Downloads) 1 else 0,
+                                                animateLaunch = remember(window) {
+                                                    initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
+                                                },
+                                                launchIcon = appIcon,
+                                                onModelReady = { model = it; lastModel = it })
+                                        }
+                                    }
+                                }
                             }
                         }
+                        if (liveGlass) DesktopGlassWorkspace(Modifier.fillMaxSize(), workspace) else workspace()
                         DesktopPerformanceSurface(performance)
                     }
                 }

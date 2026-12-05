@@ -6,14 +6,18 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FastForward
@@ -25,6 +29,7 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,6 +40,8 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -42,6 +49,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -50,6 +58,8 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -58,8 +68,14 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.ui.mangaMetricValueStyle
@@ -75,7 +91,8 @@ internal data class AnimeSeekPreview(val originMs: Long, val positionMs: Long)
  * takes precedence on hybrid devices, while Material still owns all input and semantics. */
 @Composable
 internal fun AnimeTimelineSlot(desktop: Boolean, duration: Long, preview: State<AnimeSeekPreview?>,
-    modifier: Modifier, content: @Composable (Modifier) -> Unit) {
+    modifier: Modifier, loadThumbnail: suspend (Long) -> ImageBitmap?,
+    content: @Composable (Modifier) -> Unit) {
     val pointer = remember(preview, desktop) { mutableStateOf<Float?>(null) }
     val hover = if (!desktop) Modifier else Modifier.pointerInput(pointer) {
         try {
@@ -96,12 +113,15 @@ internal fun AnimeTimelineSlot(desktop: Boolean, duration: Long, preview: State<
     }
     Box(modifier.then(hover)) {
         content(Modifier.fillMaxWidth())
-        AnimeTimelineReadout(preview, pointer, duration)
+        AnimeTimelineReadout(preview, pointer, duration, loadThumbnail)
     }
 }
 
 @Composable
-private fun BoxScope.AnimeTimelineReadout(preview: State<AnimeSeekPreview?>, pointer: State<Float?>, duration: Long) {
+private fun BoxScope.AnimeTimelineReadout(
+    preview: State<AnimeSeekPreview?>, pointer: State<Float?>, duration: Long,
+    loadThumbnail: suspend (Long) -> ImageBitmap?,
+) {
     val visible by remember(preview, pointer) { derivedStateOf { preview.value != null || pointer.value != null } }
     if (!visible || duration <= 0L) return
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -119,6 +139,19 @@ private fun BoxScope.AnimeTimelineReadout(preview: State<AnimeSeekPreview?>, poi
         if (delta == 0L) animeTime(position)
         else animeTime(position) + "  " + (if (delta > 0L) "+" else "−") + animeTime(abs(delta) * 1_000L)
     } }
+    val hoverSample by remember(preview, pointer, rtl, duration) { derivedStateOf {
+        pointer.value?.takeIf { preview.value == null }?.let { hover ->
+            val position = ((if (rtl) 1f - hover else hover).toDouble() * duration).toLong()
+            position.coerceIn(0L, duration - 1L) / 1_000L * 1_000L
+        }
+    } }
+    val currentLoader by rememberUpdatedState(loadThumbnail)
+    var thumbnail by remember(preview, hoverSample) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(preview, hoverSample) {
+        val position = hoverSample ?: return@LaunchedEffect
+        delay(200)
+        thumbnail = currentLoader(position)
+    }
     val colors = MaterialTheme.colorScheme
     Canvas(Modifier.matchParentSize().clearAndSetSemantics { }) {
         if (preview.value != null) return@Canvas
@@ -126,6 +159,10 @@ private fun BoxScope.AnimeTimelineReadout(preview: State<AnimeSeekPreview?>, poi
         val x = inset + (size.width - 2f * inset) * physical.value
         drawLine(colors.onSurfaceVariant.copy(alpha = .76f), Offset(x, center.y - 5.dp.toPx()),
             Offset(x, center.y + 5.dp.toPx()), strokeWidth = 1.5.dp.toPx())
+    }
+    thumbnail?.let {
+        AnimeTimelineThumbnail(it, label, physical)
+        return
     }
     Layout(modifier = Modifier.matchParentSize().clearAndSetSemantics { }, content = {
         Text(label, Modifier.background(colors.inverseSurface, RoundedCornerShape(6.dp)).padding(horizontal = 5.dp),
@@ -137,6 +174,41 @@ private fun BoxScope.AnimeTimelineReadout(preview: State<AnimeSeekPreview?>, poi
             val inset = minOf(14.dp.toPx(), bounds.maxWidth / 2f)
             val x = inset + (bounds.maxWidth - 2f * inset) * physical.value
             chip.place((x - chip.width / 2f).roundToInt().coerceIn(0, bounds.maxWidth - chip.width), 0)
+        }
+    }
+}
+
+@Composable
+private fun AnimeTimelineThumbnail(image: ImageBitmap, time: String, position: State<Float>) {
+    val density = LocalDensity.current
+    val provider = remember(density, position) {
+        val insetPx = with(density) { 14.dp.toPx() }
+        val gapPx = with(density) { 8.dp.roundToPx() }
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize,
+            ): IntOffset {
+                val inset = minOf(insetPx, anchorBounds.width / 2f)
+                val x = anchorBounds.left + inset + (anchorBounds.width - inset * 2) * position.value
+                return IntOffset(
+                    (x - popupContentSize.width / 2f).roundToInt()
+                        .coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+                    (anchorBounds.top - popupContentSize.height - gapPx).coerceAtLeast(0),
+                )
+            }
+        }
+    }
+    Popup(popupPositionProvider = provider, properties = PopupProperties(focusable = false)) {
+        Surface(
+            modifier = Modifier.clearAndSetSemantics { },
+            color = Color(0xFF10151F), shape = RoundedCornerShape(10.dp), shadowElevation = 8.dp,
+        ) {
+            Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Image(image, contentDescription = null, contentScale = ContentScale.Fit,
+                    modifier = Modifier.width(176.dp).height(99.dp).background(Color(0xFF07090D)))
+                Text(time, Modifier.padding(top = 4.dp, bottom = 2.dp), color = Color(0xFFF1F4FA),
+                    style = mangaMetricValueStyle(12.sp, 16.sp), maxLines = 1)
+            }
         }
     }
 }

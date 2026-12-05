@@ -1,6 +1,5 @@
 package dev.mangaflow.ui.glass
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -10,27 +9,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
-import dev.chrisbanes.haze.rememberHazeState
-import dev.mangaflow.ui.GlassSurfaceRole
-import dev.mangaflow.ui.LiquidGlassSurface
+import dev.mangaflow.ui.motion.rememberPlatformAccessibilityPreferences
 
-val LocalDesktopPanelWallpaper = staticCompositionLocalOf<suspend () -> ImageBitmap?> { { null } }
+val LocalDesktopLiveGlass = staticCompositionLocalOf { false }
 
 private val panelSurface = Color(0xFF11141B)
-private val panelColors = darkColorScheme(
+internal val DesktopGlassColors = darkColorScheme(
     background = panelSurface,
     surface = panelSurface,
     surfaceDim = Color(0xFF0D1016),
@@ -54,46 +47,52 @@ private val panelColors = darkColorScheme(
     onSecondaryContainer = Color(0xFFE2EAF7),
 )
 
-/** One continuous surface, with the current Windows wallpaper behind the Haze material. */
+/** The transparent scene is composed over the actual pixels beneath the native window. */
+@Composable
+fun DesktopGlassWorkspace(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val access = LocalGlassAccessibilitySettings.current
+    val system = rememberPlatformAccessibilityPreferences()
+    val solid = !LocalDesktopLiveGlass.current || access.reduceTransparency || access.increaseContrast ||
+        system.reduceTransparency || system.increaseContrast
+    val glass = remember(solid) {
+        if (solid) Brush.verticalGradient(listOf(Color(0xFF0D1015), Color(0xFF202735)))
+        else Brush.verticalGradient(
+            0f to Color(0xFF0B0D12).copy(alpha = .985f),
+            .34f to Color(0xFF0F131B).copy(alpha = .94f),
+            .70f to Color(0xFF172031).copy(alpha = .84f),
+            1f to Color(0xFF1B2638).copy(alpha = .70f),
+        )
+    }
+    Box(modifier.background(glass), propagateMinConstraints = true) { content() }
+}
+
+/** Controls sit on the existing workspace glass or a readable sheet over video. */
 @Composable
 internal fun DesktopGradientPanel(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 22.dp,
+    inWorkspace: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
     val solid = access.reduceTransparency || access.increaseContrast
-    val loadWallpaper = LocalDesktopPanelWallpaper.current
-    val wallpaper by produceState<ImageBitmap?>(null, loadWallpaper, solid) {
-        value = if (solid) null else loadWallpaper()
-    }
-    val image = wallpaper.takeUnless { solid }
-    val source = rememberHazeState()
+    val sharedGlass = inWorkspace && LocalDesktopLiveGlass.current && !solid
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
-    val wash = remember(image != null, solid) {
+    val wash = remember(sharedGlass, solid) {
         when {
             solid -> Brush.verticalGradient(listOf(panelSurface, panelSurface))
-            image == null -> Brush.verticalGradient(listOf(Color(0xFF0E1117), Color(0xFF222B39)))
-            else -> Brush.verticalGradient(
-                0f to Color(0xFF0D1016).copy(alpha = .97f),
-                .32f to panelSurface.copy(alpha = .93f),
-                .68f to panelSurface.copy(alpha = .82f),
-                1f to Color(0xFF172031).copy(alpha = .64f),
+            sharedGlass -> Brush.verticalGradient(
+                0f to Color(0xFF0F131B).copy(alpha = .36f),
+                1f to Color(0xFF172031).copy(alpha = .10f),
             )
+            else -> Brush.verticalGradient(listOf(Color(0xFF10131A), Color(0xFF1D2533)))
         }
     }
     val edge = if (access.showBorders || access.increaseContrast) Color.White.copy(alpha = .58f)
         else Color(0xFFDCE7FD).copy(alpha = .15f)
-    MaterialTheme(colorScheme = panelColors) {
-        CompositionLocalProvider(LocalContentColor provides panelColors.onSurface) {
+    MaterialTheme(colorScheme = DesktopGlassColors) {
+        CompositionLocalProvider(LocalContentColor provides DesktopGlassColors.onSurface) {
             Box(modifier.clip(shape).border(Dp.Hairline, edge, shape), propagateMinConstraints = true) {
-                if (image != null) {
-                    Image(image, contentDescription = null, modifier = Modifier.matchParentSize().mangaHazeSource(source),
-                        contentScale = ContentScale.Crop)
-                    LiquidGlassSurface(source, Modifier.matchParentSize(), cornerRadius = cornerRadius,
-                        role = GlassSurfaceRole.DESKTOP_PANEL, surfaceColor = panelSurface, elevation = 0.dp,
-                        preferSource = true) {}
-                }
                 Box(Modifier.matchParentSize().background(wash))
                 content()
             }

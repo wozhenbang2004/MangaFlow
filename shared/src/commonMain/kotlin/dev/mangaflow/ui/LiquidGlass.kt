@@ -59,7 +59,7 @@ import dev.mangaflow.ui.motion.MangaMotion
 
 internal enum class GlassSurfaceRole {
     CONTROL, ARTWORK, NAVIGATION, SEARCH, PANEL, THUMB, TAB_LENS, READING_DOCK, POPOVER, DRAWER, GALLERY, DETAIL_HERO,
-    VIDEO_DOCK, DESKTOP_PANEL,
+    VIDEO_DOCK,
 }
 
 // A compact rail lets cover details through. Expanded search and reading tools need more diffusion.
@@ -275,18 +275,6 @@ internal fun LiquidGlassSurface(
                         ambientResponse(.04f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.025f)
-                    }
-                    GlassSurfaceRole.DESKTOP_PANEL -> {
-                        backgroundColor(Color.Transparent)
-                        tint(Color.Transparent)
-                        chromaticAberrationStrength(0f)
-                        specularIntensity(.13f)
-                        ambientResponse(.045f)
-                        optics { copy(refractionStrength = .31f, refractionDisplacement = 7.dp,
-                            refractionProfile = RefractionProfile.Edge(10.dp),
-                            blurRadius = OpticalSizeValue.Fixed(8.dp),
-                            depth = OpticalSizeValue.Fixed(.42f),
-                            progressive = HazeProgressive.verticalGradient(startIntensity = .18f, endIntensity = .85f)) }
                     }
                     else -> Unit
                 }

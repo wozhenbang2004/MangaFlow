@@ -2,6 +2,7 @@ package dev.mangaflow.anime.player
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.anime.AnimePlaybackAsset
 import dev.mangaflow.enhancement.engine.EngineModel
@@ -31,7 +32,16 @@ data class AnimePlayerRequest(
     val hasStartupAlternative: (() -> Boolean)? = null,
     /** An opt-in native backend reports an unbroken opening wait, not a transport or decoder error. */
     val onStartupWaitExpired: (suspend (Long, Boolean) -> Unit)? = null,
+    val catalogueDurationMs: Long? = null,
 )
+
+/** EOF can also come from a truncated stream or a server closing the connection early. */
+internal fun isNearAnimeEpisodeEnd(positionMs: Long, durationMs: Long, catalogueDurationMs: Long?): Boolean {
+    if (positionMs <= 0L || durationMs <= 0L) return false
+    if (positionMs < durationMs - (durationMs / 30L).coerceIn(250L, 3_000L)) return false
+    val expected = catalogueDurationMs?.takeIf { it > 0L } ?: return true
+    return positionMs >= expected - maxOf(60_000L, expected / 5L)
+}
 
 /** Native engine construction failed before the source could be evaluated. */
 internal class AnimePlayerInitializationException(message: String, cause: Throwable) :
@@ -296,6 +306,7 @@ data class AnimePlayerState(
 
 interface AnimePlayer {
     val state: StateFlow<AnimePlayerState>
+    suspend fun timelineThumbnail(positionMs: Long): ImageBitmap? = null
     /** Optional original-media bytes confirmed in the backend's playback cache. */
     suspend fun cacheStartup(asset: AnimePlaybackAsset, byteLimit: Long, validUntil: Long): Long = 0L
     suspend fun prepareStartupCache(request: AnimeStartupCacheRequest): AnimeStartupCacheResult =

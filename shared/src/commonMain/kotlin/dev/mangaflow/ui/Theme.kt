@@ -19,6 +19,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.TextUnit
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.glass.DesktopGlassColors
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 
 /** Native score, scale and heat digits share the selected numeric scene and a readable minimum. */
@@ -142,10 +144,12 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
     MangaFontProvider {
         val family = mangaFontFamily(MangaFontScene.INTERFACE)
         val typography = remember(family) { readerTypography(family) }
-        val dark = isSystemInDarkTheme()
+        val desktopGlass = platformKind == PlatformKind.DESKTOP && LocalDesktopLiveGlass.current
+        val dark = desktopGlass || isSystemInDarkTheme()
         val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-        val colors = remember(dark, highContrast) {
+        val colors = remember(dark, highContrast, desktopGlass) {
             val base = when {
+                desktopGlass -> DesktopGlassColors.copy(background = Color.Transparent)
                 dark -> MangaDarkColorScheme
                 platformKind == PlatformKind.DESKTOP -> desktopLightColors
                 else -> MangaLightColorScheme

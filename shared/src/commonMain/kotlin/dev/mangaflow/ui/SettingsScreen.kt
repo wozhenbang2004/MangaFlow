@@ -782,7 +782,7 @@ fun SettingsScreen(
         }
         Box(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = contentTopPadding + 8.dp, bottom = 12.dp),
             contentAlignment = Alignment.TopCenter) {
-            DesktopGradientPanel(Modifier.widthIn(max = 1_200.dp).fillMaxSize()) {
+            DesktopGradientPanel(Modifier.widthIn(max = 1_200.dp).fillMaxSize(), inWorkspace = true) {
                 DesktopSettingsLayout(settingsCategory, { index ->
                     foundSetting = null
                     settingsCategory = index

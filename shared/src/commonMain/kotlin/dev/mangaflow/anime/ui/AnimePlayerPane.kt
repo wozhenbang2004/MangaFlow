@@ -1622,7 +1622,8 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                 }
                             }
                             AnimeTimelineSlot(desktop && timelineInteractive, duration, seekPreview,
-                                Modifier.weight(1f).then(if (desktop) Modifier.height(34.dp) else Modifier)) { track ->
+                                Modifier.weight(1f).then(if (desktop) Modifier.height(34.dp) else Modifier),
+                                loadThumbnail = player::timelineThumbnail) { track ->
                                 MotionSlider(value = position.toFloat(), enabled = timelineInteractive,
                                     onValueChange = { requested ->
                                         val live = player.state.value

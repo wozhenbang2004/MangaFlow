@@ -5,6 +5,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.enhancement.engine.DesktopAnimeJaNai
@@ -21,6 +22,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.openani.mediamp.InternalMediampApi
 import org.openani.mediamp.MediampPlayer
@@ -51,6 +54,30 @@ private class DesktopAnimePlayer(
     override val onlineStartupWaitMillis = 12_000L.takeIf { windows }
     override val onlineRebufferWaitMillis = 12_000L.takeIf { windows }
     override val streamCache by lazy { DesktopAnimeStreamCache.get(context) }
+    private val thumbnailLock = Mutex()
+    private val thumbnails = LinkedHashMap<Long, ImageBitmap>()
+    private var thumbnailGeneration = -1L
+
+    override suspend fun timelineThumbnail(positionMs: Long): ImageBitmap? = thumbnailLock.withLock {
+        if (!windows) return@withLock null
+        val owner = request ?: return@withLock null
+        val generation = nativeGeneration
+        if (thumbnailGeneration != generation) {
+            thumbnails.clear()
+            thumbnailGeneration = generation
+        }
+        thumbnails[positionMs]?.let { return@withLock it }
+        val localUrl = localPlaybackUrl
+        if (owner.localMedia != null && localUrl == null) return@withLock null
+        val frame = readDesktopTimelineThumbnail(
+            context, owner, localUrl, playerScope, if (owner.bypassMediaCache) null else streamCache, positionMs,
+        ) ?: return@withLock null
+        if (!isCurrent(generation) || request !== owner) return@withLock null
+        if (thumbnails.size >= 32) thumbnails.remove(thumbnails.keys.first())
+        thumbnails[positionMs] = frame
+        frame
+    }
+
     private var warming = true
     private var videoBeforeBackground: String? = null
     private var enhancementMediaReady = false

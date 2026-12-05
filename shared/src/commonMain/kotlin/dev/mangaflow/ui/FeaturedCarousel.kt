@@ -919,7 +919,13 @@ internal fun DiscoverArtworkStage(
         label = "discover-scene-pigment",
     )
     val paper = colors.surface
-    val field = lerp(paper, pigment, if (paper.luminance() > .5f) .32f else .43f)
+    val sharedGlass = dev.mangaflow.ui.glass.LocalDesktopLiveGlass.current &&
+        !access.increaseContrast && !access.reduceTransparency
+    val field = lerp(paper, pigment, if (sharedGlass) .18f else if (paper.luminance() > .5f) .32f else .43f)
+    val stageGround = if (sharedGlass) Brush.verticalGradient(
+        0f to Color.Transparent, .22f to field.copy(alpha = .48f),
+        .72f to field.copy(alpha = .34f), 1f to Color.Transparent,
+    ) else Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
     val intrinsic = decoded.painter.intrinsicSize
     val ratio = if (decoded.ready && intrinsic.isSpecified &&
         intrinsic.width.isFinite() && intrinsic.height.isFinite() && intrinsic.height > 0f)
@@ -1001,9 +1007,7 @@ internal fun DiscoverArtworkStage(
             val bleed = gridInset.roundToPx()
             val child = measurable.measure(Constraints.fixed(bounds.maxWidth + bleed * 2, bounds.maxHeight))
             layout(bounds.maxWidth, bounds.maxHeight) { child.place(-bleed, 0) }
-        }.clipToBounds().background(Brush.verticalGradient(
-            0f to paper, .22f to field, .78f to field, 1f to paper,
-        ))) {
+        }.clipToBounds().background(stageGround)) {
             if (fullScene) {
                 Image(decoded.painter, null, Modifier.fillMaxSize().mangaSharedCover(selected.id, placement)
                     .graphicsLayer { alpha = if (motion) artworkArrival.value else 1f },

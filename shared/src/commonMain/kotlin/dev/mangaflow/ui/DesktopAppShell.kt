@@ -107,6 +107,7 @@ import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
@@ -329,7 +330,8 @@ internal fun DesktopNavigationPane(
     val scroll = rememberScrollState()
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val motion = LocalMotionEnabled.current
-    val paper = colors.surfaceContainerLow
+    val paper = if (LocalDesktopLiveGlass.current && !floating) colors.surfaceContainerLow.copy(alpha = .43f)
+        else colors.surfaceContainerLow
     val pages = remember(destinations) { destinations.indices.filter { !destinations[it].utility } }
     val pageFocus = remember(profile, pages) { List(pages.size) { FocusRequester() } }
     val utilities = remember(destinations) { destinations.indices.filter { destinations[it].utility && !destinations[it].account } }

@@ -17,6 +17,7 @@ import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
 import dev.mangaflow.anime.player.AnimeLocalMedia
 import dev.mangaflow.anime.player.createAnimePlayer
+import dev.mangaflow.anime.player.isNearAnimeEpisodeEnd
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
 import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
 import dev.mangaflow.anime.sources.ANILIST_PROVIDER
@@ -5929,6 +5930,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         engine.configure(playerOptions(mutableState.value.settings))
         val owner = active
         engine.open(AnimePlayerRequest(labelledAsset, position, playWhenReady, choice.localMedia,
+            catalogueDurationMs = choice.episode.durationMs,
             bypassMediaCache = choice.bypassMediaCache, hasStartupAlternative = owner?.takeIf { it.localMedia == null }?.let { playback ->
                 { hasRecoveryAlternative(playback) }
             }, onStartupWaitExpired = owner?.takeIf { it.automaticIntent && it.localMedia == null }?.let { playback ->
@@ -6152,9 +6154,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun progress(owner: ActivePlayback, snapshot: AnimePlayerState) = AnimeWatchProgress(
         owner.episode.id, owner.asset.id, owner.asset.sourceId, snapshot.positionMs.coerceAtLeast(0L),
-        snapshot.durationMs.coerceAtLeast(0L), wallTimeMillis(), snapshot.ended, owner.detail.subject.id, owner.localMedia?.downloadId,
+        snapshot.durationMs.coerceAtLeast(0L), wallTimeMillis(), confirmedEpisodeEnd(owner, snapshot),
+        owner.detail.subject.id, owner.localMedia?.downloadId,
         episodeTitle = owner.episode.title, episodeNumber = owner.episode.number.takeIf { it.isFinite() },
         episodeKind = owner.episode.kind, resumeLineKey = owner.resumeLineKey.takeIf { owner.playbackStarted })
+
+    private fun confirmedEpisodeEnd(owner: ActivePlayback, snapshot: AnimePlayerState) =
+        snapshot.ended && isNearAnimeEpisodeEnd(snapshot.positionMs, snapshot.durationMs, owner.episode.durationMs)
 
     private fun maySavePlaybackPosition(owner: ActivePlayback, snapshot: AnimePlayerState): Boolean {
         val previous = owner.preservedTimeline ?: return true
@@ -6400,7 +6406,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         else if (preparationTarget == null) prepareNext(owner, snapshot.timelineGeneration)
                     }
                 }
-                if (snapshot.ended && hasPlaybackOutput(snapshot) && !owner.endActionHandled) {
+                if (confirmedEpisodeEnd(owner, snapshot) && hasPlaybackOutput(snapshot) && !owner.endActionHandled) {
                     owner.endActionHandled = true
                     if (mutableState.value.sleepAtEpisodeEnd) {
                         setSleepTimer(null); cancelPlaybackResolution(); clearPreparation(); engine.pause()
@@ -6432,11 +6438,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun checkpoint(owner: ActivePlayback, snapshot: AnimePlayerState, force: Boolean) {
         if (library.state.value.readUnavailable) return
+        val interrupted = snapshot.phase == AnimePlayerPhase.ERROR && owner.playbackStarted &&
+            owner.lastReadyTimeline == snapshot.timelineGeneration && snapshot.positionMs > 0L
         if (!belongsTo(owner, snapshot) || !hasPlaybackOutput(snapshot) || !maySavePlaybackPosition(owner, snapshot) ||
-            snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED) return
+            snapshot.phase != AnimePlayerPhase.READY && snapshot.phase != AnimePlayerPhase.ENDED && !interrupted) return
         val now = wallTimeMillis()
         if (!force && now - lastCheckpointAt < 5_000L) return
-        val ended = snapshot.ended && !owner.endedSaved
+        val ended = confirmedEpisodeEnd(owner, snapshot) && !owner.endedSaved
         if (!ended && snapshot.positionMs == lastSavedPosition && snapshot.phase == lastSavedPhase) return
         lastCheckpointAt = now
         lastSavedPosition = snapshot.positionMs
