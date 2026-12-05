@@ -1,7 +1,6 @@
 package dev.mangaflow.desktop
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
@@ -9,7 +8,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.MangaViewModel
 import dev.mangaflow.desktop.relay.registerWindowsRelayCompanion
 import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
-import dev.mangaflow.ui.DesktopGlassCaption
+import dev.mangaflow.ui.DesktopGlassChrome
 import dev.mangaflow.ui.glass.DesktopGlassWorkspace
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.galgame.workspaceControllerKeys
@@ -204,37 +203,39 @@ fun main(args: Array<String>) {
                         reportPlaybackVisibility, reportPlaybackTitle),
                 ) {
                     MangaFlowTheme {
-                        DesktopWindowChrome(window, MaterialTheme.colorScheme.background,
-                            MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible, liveGlass)
+                        if (!liveGlass) DesktopWindowChrome(window, MaterialTheme.colorScheme.background,
+                            MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible)
                         val workspace: @Composable () -> Unit = {
-                            Column(Modifier.fillMaxSize()) {
-                                if (liveGlass && !fullscreen.active) DesktopGlassCaption(
-                                    title, appIcon, windowState.placement == WindowPlacement.Maximized,
-                                    onMinimize = { windowState.isMinimized = true },
-                                    onToggleMaximized = {
-                                        windowState.placement = if (windowState.placement == WindowPlacement.Maximized)
-                                            WindowPlacement.Floating else WindowPlacement.Maximized
-                                    },
-                                    onClose = requestClose,
-                                )
-                                Box(Modifier.weight(1f).fillMaxSize()) {
-                                    ProvideDesktopReaderKeyboard(context) {
-                                        ProvideWindowsVideoDock(supportsLiveVideo) {
-                                            val initialWindow = remember(window) { startup.claimWindow() }
-                                            MangaFlowHost(context,
-                                                openUpdatesRequest = if (initialWindow && startup.target == DesktopStartTarget.Updates) 1 else 0,
-                                                openDownloadsRequest = if (initialWindow && startup.target == DesktopStartTarget.Downloads) 1 else 0,
-                                                animateLaunch = remember(window) {
-                                                    initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
-                                                },
-                                                launchIcon = appIcon,
-                                                onModelReady = { model = it; lastModel = it })
-                                        }
+                            Box(Modifier.fillMaxSize()) {
+                                ProvideDesktopReaderKeyboard(context) {
+                                    ProvideWindowsVideoDock(supportsLiveVideo) {
+                                        val initialWindow = remember(window) { startup.claimWindow() }
+                                        MangaFlowHost(context,
+                                            openUpdatesRequest = if (initialWindow && startup.target == DesktopStartTarget.Updates) 1 else 0,
+                                            openDownloadsRequest = if (initialWindow && startup.target == DesktopStartTarget.Downloads) 1 else 0,
+                                            animateLaunch = remember(window) {
+                                                initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
+                                            },
+                                            launchIcon = appIcon,
+                                            onModelReady = { model = it; lastModel = it })
                                     }
                                 }
                             }
                         }
-                        if (liveGlass) DesktopGlassWorkspace(Modifier.fillMaxSize(), workspace) else workspace()
+                        if (liveGlass) {
+                            val maximized = windowState.placement == WindowPlacement.Maximized
+                            DesktopGlassWorkspace(Modifier.fillMaxSize(), floating = !maximized && !fullscreen.active) {
+                                DesktopGlassChrome(
+                                    enabled = !fullscreen.active, maximized = maximized,
+                                    onMinimize = { windowState.isMinimized = true },
+                                    onToggleMaximized = {
+                                        windowState.placement = if (maximized) WindowPlacement.Floating
+                                            else WindowPlacement.Maximized
+                                    },
+                                    onClose = requestClose, content = workspace,
+                                )
+                            }
+                        } else workspace()
                         DesktopPerformanceSurface(performance)
                     }
                 }

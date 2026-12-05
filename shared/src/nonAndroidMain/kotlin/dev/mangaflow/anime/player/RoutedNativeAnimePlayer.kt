@@ -393,7 +393,9 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                         val duration = maxOf(longestDurationMs, previous.durationMs)
                         if (!isNearAnimeEpisodeEnd(position, duration, request.catalogueDurationMs)) {
                             startup?.let(::retireDecoderStartup)
-                            fail(generation, IllegalStateException("当前线路在本集结束前停止了。可从原进度重试或切换线路。"))
+                            if (retryPrematureEnd(generation)) return@collect
+                            fail(generation, IllegalStateException("当前线路在本集结束前停止了。可从原进度重试或切换线路。"),
+                                prematureEnd = true)
                             onPlaybackStateNative()
                             return@collect
                         }

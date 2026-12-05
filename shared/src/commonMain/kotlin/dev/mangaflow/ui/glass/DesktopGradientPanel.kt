@@ -49,21 +49,32 @@ internal val DesktopGlassColors = darkColorScheme(
 
 /** The transparent scene is composed over the actual pixels beneath the native window. */
 @Composable
-fun DesktopGlassWorkspace(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+fun DesktopGlassWorkspace(
+    modifier: Modifier = Modifier,
+    floating: Boolean = true,
+    content: @Composable () -> Unit,
+) {
     val access = LocalGlassAccessibilitySettings.current
     val system = rememberPlatformAccessibilityPreferences()
     val solid = !LocalDesktopLiveGlass.current || access.reduceTransparency || access.increaseContrast ||
         system.reduceTransparency || system.increaseContrast
     val glass = remember(solid) {
         if (solid) Brush.verticalGradient(listOf(Color(0xFF0D1015), Color(0xFF202735)))
-        else Brush.verticalGradient(
-            0f to Color(0xFF0B0D12).copy(alpha = .985f),
-            .34f to Color(0xFF0F131B).copy(alpha = .94f),
-            .70f to Color(0xFF172031).copy(alpha = .84f),
-            1f to Color(0xFF1B2638).copy(alpha = .70f),
-        )
+        else {
+            val ink = Color(0xFF08090C)
+            Brush.verticalGradient(
+                0f to ink,
+                .34f to ink.copy(alpha = .98f),
+                .56f to ink.copy(alpha = .82f),
+                .78f to ink.copy(alpha = .58f),
+                1f to ink.copy(alpha = .42f),
+            )
+        }
     }
-    Box(modifier.background(glass), propagateMinConstraints = true) { content() }
+    val shape = RoundedCornerShape(if (floating) 18.dp else 0.dp)
+    val frame = if (floating) Modifier.clip(shape).border(Dp.Hairline, Color.White.copy(alpha = .10f), shape)
+        else Modifier
+    Box(modifier.then(frame).background(glass), propagateMinConstraints = true) { content() }
 }
 
 /** Controls sit on the existing workspace glass or a readable sheet over video. */

@@ -607,7 +607,10 @@ private fun AnimeFeaturedCard(
         .semantics(mergeDescendants = true) {
             contentDescription = listOf(entry.title, entry.caption).filter(String::isNotBlank).joinToString("，")
         }.motionPress(interaction, enabled = enabled, pressedScale = .985f)
-    BoxWithConstraints(modifier.drawBehind { drawRect(paper.value) }.then(cardAction)) {
+    val sharedGlass = dev.mangaflow.ui.glass.LocalDesktopLiveGlass.current
+    BoxWithConstraints(modifier.drawBehind {
+        drawRect(paper.value, alpha = if (sharedGlass) .10f else 1f)
+    }.then(cardAction)) {
         val textScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         if (stage) {
             val sideBySide = shortWideStage || wide && maxWidth >= maxHeight * .95f

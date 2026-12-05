@@ -269,6 +269,8 @@ data class AnimePlayerState(
     val sourceRecoveryAllowed: Boolean = true,
     /** The platform observed a first-start failure that can benefit from resolving the same line again. */
     val refreshSourceOnStartupFailure: Boolean = false,
+    /** The stream ended before the observed playhead reached the episode end. */
+    val prematureEnd: Boolean = false,
     /** null until track discovery; false requires observed audio tracks and no video group. */
     val hasVideoTracks: Boolean? = null,
     /** Native playback is temporarily suppressed, for example by audio focus loss. */
@@ -452,6 +454,21 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         val media = request ?: return
         openNow(media.copy(positionMs = current.positionMs, playWhenReady = current.playWhenReady,
             onStartupWaitExpired = null), sameSession = true)
+    }
+
+    /** A truncated online stream gets one uncached reopen at its last observed position. */
+    protected fun retryPrematureEnd(generation: Long): Boolean {
+        val media = request ?: return false
+        val current = state.value
+        if (media.localMedia != null || media.bypassMediaCache ||
+            options.automaticRecoveryAttempts == 0 || !current.playWhenReady) return false
+        playerScope.launch(Dispatchers.Main) {
+            if (!isCurrent(generation) || request !== media ||
+                state.value.timelineGeneration != current.timelineGeneration) return@launch
+            openNow(media.copy(positionMs = current.positionMs, playWhenReady = state.value.playWhenReady,
+                bypassMediaCache = true, onStartupWaitExpired = null), sameSession = true)
+        }
+        return true
     }
 
     final override fun play() = command {
@@ -653,11 +670,12 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     }
 
     protected fun fail(generation: Long, failure: Throwable, sourceRecoveryAllowed: Boolean = true,
-        refreshSourceOnStartupFailure: Boolean = false) {
+        refreshSourceOnStartupFailure: Boolean = false, prematureEnd: Boolean = false) {
         publish(generation) {
             it.copy(phase = AnimePlayerPhase.ERROR, isBuffering = false, error = readablePlayerError(failure),
                 enhancementProtection = null,
-                sourceRecoveryAllowed = sourceRecoveryAllowed, refreshSourceOnStartupFailure = refreshSourceOnStartupFailure)
+                sourceRecoveryAllowed = sourceRecoveryAllowed, refreshSourceOnStartupFailure = refreshSourceOnStartupFailure,
+                prematureEnd = prematureEnd)
         }
     }
 

@@ -23,7 +23,6 @@ import java.beans.PropertyChangeListener
 
 internal interface DwmCaption : StdCallLibrary {
     fun DwmSetWindowAttribute(window: Pointer, attribute: Int, value: Pointer, size: Int): Int
-    fun DwmExtendFrameIntoClientArea(window: Pointer, margins: Pointer): Int
 }
 
 private val captionApi by lazy {
@@ -35,7 +34,7 @@ private const val DEFAULT_COLOR = -1 // DWMWA_COLOR_DEFAULT
 private const val HIDDEN_BORDER = -2 // DWMWA_COLOR_NONE
 
 private data class CaptionColors(val dark: Boolean, val background: Int, val foreground: Int,
-    val border: Int, val fullscreen: Boolean, val acrylic: Boolean)
+    val border: Int, val fullscreen: Boolean)
 
 private fun Color.colorRef(): Int {
     val argb = toArgb()
@@ -45,17 +44,16 @@ private fun Color.colorRef(): Int {
 /** Uses the native frame so Windows drag, Snap, resize and caption buttons remain native. */
 @Composable
 internal fun DesktopWindowChrome(window: Window, background: Color, foreground: Color,
-    fullscreen: Boolean, animePlaybackVisible: Boolean, liveGlass: Boolean = false) {
+    fullscreen: Boolean, animePlaybackVisible: Boolean) {
     val toolkit = remember { Toolkit.getDefaultToolkit() }
     var systemPalette by remember(toolkit) { mutableStateOf(toolkit.getDesktopProperty(HIGH_CONTRAST) != false) }
     val caption = if (animePlaybackVisible) Color(0xFF101014) else background
     val text = if (animePlaybackVisible) Color(0xFFFAF8FF) else foreground
     // Rejoin the OS palette when high contrast is on (or unknown), even when it
     // changes after the app has already assigned its own colours to this HWND.
-    val acrylic = liveGlass && !fullscreen && !systemPalette
-    val colors = if (systemPalette) CaptionColors(true, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_COLOR, fullscreen, false)
+    val colors = if (systemPalette) CaptionColors(true, DEFAULT_COLOR, DEFAULT_COLOR, DEFAULT_COLOR, fullscreen)
     else CaptionColors(caption.luminance() < .5f, caption.colorRef(), text.colorRef(),
-        if (fullscreen || animePlaybackVisible || liveGlass) HIDDEN_BORDER else background.colorRef(), fullscreen, acrylic)
+        if (fullscreen || animePlaybackVisible) HIDDEN_BORDER else background.colorRef(), fullscreen)
     val latestColors = rememberUpdatedState(colors)
     val controller = remember(window) { NativeCaptionController(window) }
     SideEffect { controller.apply(colors) }
@@ -98,15 +96,6 @@ private class NativeCaptionController(private val window: Window) {
                 set(36, colors.foreground) // DWMWA_TEXT_COLOR
                 set(33, if (colors.fullscreen) 1 else 0) // DWMWA_WINDOW_CORNER_PREFERENCE
                 set(34, colors.border) // DWMWA_BORDER_COLOR
-                if (colors.acrylic || lastColors?.acrylic == true) {
-                    Memory(16).use { margins ->
-                        repeat(4) { margins.setInt(it * 4L, if (colors.acrylic) -1 else 0) }
-                        api.DwmExtendFrameIntoClientArea(handle, margins)
-                    }
-                    // Desktop Acrylic draws the live backdrop. The window's own alpha still
-                    // composites live on systems that do not provide the system material.
-                    set(38, if (colors.acrylic) 3 else 1) // DWMWA_SYSTEMBACKDROP_TYPE
-                }
             }
             lastHandle = address
             lastColors = colors

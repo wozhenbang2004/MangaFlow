@@ -330,7 +330,7 @@ internal fun DesktopNavigationPane(
     val scroll = rememberScrollState()
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val motion = LocalMotionEnabled.current
-    val paper = if (LocalDesktopLiveGlass.current && !floating) colors.surfaceContainerLow.copy(alpha = .43f)
+    val paper = if (LocalDesktopLiveGlass.current && !floating) colors.surfaceContainerLow.copy(alpha = .12f)
         else colors.surfaceContainerLow
     val pages = remember(destinations) { destinations.indices.filter { !destinations[it].utility } }
     val pageFocus = remember(profile, pages) { List(pages.size) { FocusRequester() } }

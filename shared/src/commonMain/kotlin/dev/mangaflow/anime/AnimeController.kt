@@ -6966,7 +6966,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val canRetryQuality = owner.explicitResolutionId == null && owner.asset.resolutions.isNotEmpty()
         val lineKey = optionKey(owner.option)
         val canRefreshLine = stalled == null && (fixedSource == null || fixedSource == owner.option.sourceId) &&
-            lineKey !in playbackStartupRefreshes && !owner.playbackStarted && (refreshFormat || canRetryQuality) &&
+            lineKey !in playbackStartupRefreshes &&
+            (playback.prematureEnd || !owner.playbackStarted && (refreshFormat || canRetryQuality)) &&
             owner.asset.route == playbackHistoryRoute(owner.option.sourceId) &&
             owner.asset.sourceRevision == discoverySourceRevision(owner.option.sourceId) &&
             owner.sourceRevision == sourceRevision(owner.option.sourceId) &&

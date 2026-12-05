@@ -923,8 +923,8 @@ internal fun DiscoverArtworkStage(
         !access.increaseContrast && !access.reduceTransparency
     val field = lerp(paper, pigment, if (sharedGlass) .18f else if (paper.luminance() > .5f) .32f else .43f)
     val stageGround = if (sharedGlass) Brush.verticalGradient(
-        0f to Color.Transparent, .22f to field.copy(alpha = .48f),
-        .72f to field.copy(alpha = .34f), 1f to Color.Transparent,
+        0f to Color.Transparent, .22f to field.copy(alpha = .14f),
+        .72f to field.copy(alpha = .08f), 1f to Color.Transparent,
     ) else Brush.verticalGradient(0f to paper, .22f to field, .78f to field, 1f to paper)
     val intrinsic = decoded.painter.intrinsicSize
     val ratio = if (decoded.ready && intrinsic.isSpecified &&
