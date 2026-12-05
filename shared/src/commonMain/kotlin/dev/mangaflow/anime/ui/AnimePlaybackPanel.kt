@@ -43,7 +43,7 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.DesktopGradientPanel
-import dev.mangaflow.ui.glass.desktopGlassFinish
+import dev.mangaflow.ui.motion.rememberPlatformAccessibilityPreferences
 
 /** Only the Windows Direct3D player window supplies a sampleable live video layer. */
 internal val LocalWindowsVideoDock = compositionLocalOf { false }
@@ -144,7 +144,9 @@ internal fun AnimePlaybackPanel(
     EnhancementPanelHost(visible, artwork, onDismiss, onClosed, maximumWidth = maximumWidth,
         playbackOverlay = true, onWindowBack = onWindowBack,
         surface = { modifier, body ->
-            if (platformKind == PlatformKind.DESKTOP) DesktopGradientPanel(modifier, cornerRadius = 23.dp, content = body)
+            if (platformKind == PlatformKind.DESKTOP) {
+                DesktopGradientPanel(modifier, cornerRadius = 23.dp, inWorkspace = !overVideo, content = body)
+            }
             else AnimePlaybackSurface(artwork.takeIf { overVideo }, modifier, overVideo = overVideo,
                 panel = true, cornerRadius = 24.dp, content = body)
         }, content = content)
@@ -165,7 +167,9 @@ internal fun AnimePlaybackSurface(
     val accessibility = LocalGlassAccessibilitySettings.current
     val compactVideo = overVideo && !panel
     val desktopVideo = compactVideo && platformKind == PlatformKind.DESKTOP
-    val solid = accessibility.reduceTransparency || accessibility.increaseContrast
+    val system = rememberPlatformAccessibilityPreferences()
+    val solid = accessibility.reduceTransparency || accessibility.increaseContrast ||
+        (desktopVideo && (system.reduceTransparency || system.increaseContrast))
     val clearVideo = compactVideo && !solid && !desktopVideo
     val windowTransmission = desktopVideo && throughWindow && !solid
     val source = artwork.takeUnless { solid || windowTransmission }
@@ -207,22 +211,21 @@ internal fun AnimePlaybackSurface(
         }
         when {
             clearVideo -> VideoGlassWash
-            windowTransmission -> Brush.verticalGradient(
-                0f to Color(0xFF28354B).copy(alpha = .57f),
-                .48f to base.copy(alpha = .49f),
-                1f to Color(0xFF20304A).copy(alpha = .55f),
+            windowTransmission -> Brush.linearGradient(
+                0f to Color(0xC71F2631),
+                .45f to Color(0xB3131820),
+                1f to Color(0xA9202938),
             )
-            desktopVideo && hasSource -> Brush.verticalGradient(
-                0f to base.copy(alpha = .38f),
-                .46f to base.copy(alpha = .44f),
-                1f to base.copy(alpha = .55f),
+            desktopVideo && hasSource -> Brush.linearGradient(
+                0f to base.copy(alpha = .28f),
+                .56f to base.copy(alpha = .19f),
+                1f to base.copy(alpha = .30f),
             )
             else -> Brush.verticalGradient(listOf(base.copy(alpha = minOf(1f, opacity + .035f)), base.copy(alpha = opacity)))
         }
     }
     val edge = when {
         accessibility.showBorders || accessibility.increaseContrast -> Modifier.border(1.dp, ink.copy(alpha = .65f), shape)
-        desktopVideo && !solid -> Modifier.desktopGlassFinish(shape, compact = true)
         clearVideo -> Modifier.border(Dp.Hairline, VideoControlRim, shape)
         else -> Modifier
     }
@@ -245,8 +248,8 @@ internal fun AnimePlaybackSurface(
                         cornerRadius = cornerRadius, elevation = 0.dp, surfaceColor = base, contentColor = ink,
                         preferSource = true, softCard = false) { }
                 }
-                // Only a small contrast gradient sits over the live optics.
-                // Android keeps the existing lightweight reflection over its native surface.
+                // Support the control ink without doubling the optical edge.
+                // The same footprint has a dark body when a sample is unavailable.
                 if (clearVideo || desktopVideo || source == null) Box(Modifier.matchParentSize().background(fallback))
                 // Controls, focused items and scroll state survive the transition to the first native frame.
                 content()

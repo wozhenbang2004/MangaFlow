@@ -261,20 +261,21 @@ internal fun LiquidGlassSurface(
                     }
                     GlassSurfaceRole.VIDEO_DOCK -> {
                         backgroundColor(Color.Transparent)
-                        tint(if (desktopVideoDock) tintColor.copy(alpha = .23f) else Color.Transparent)
+                        tint(if (desktopVideoDock) tintColor.copy(alpha = .53f) else Color.Transparent)
                         whitePoint(0f)
                         contrast(0f)
-                        optics { copy(refractionStrength = if (desktopVideoDock) .58f else .55f,
-                            refractionDisplacement = if (desktopVideoDock) 9.dp else 6.dp,
-                            refractionProfile = RefractionProfile.Edge(if (desktopVideoDock) 8.dp else 4.dp),
-                            refractionHeightFraction = if (desktopVideoDock) .22f else .20f,
-                            depth = OpticalSizeValue.Fixed(if (desktopVideoDock) .54f else .46f),
-                            blurRadius = OpticalSizeValue.Fixed(if (desktopVideoDock) 6.dp else 2.5.dp),
+                        optics { copy(refractionStrength = if (desktopVideoDock) .51f else .55f,
+                            refractionDisplacement = if (desktopVideoDock) 8.dp else 6.dp,
+                            refractionProfile = RefractionProfile.Edge(if (desktopVideoDock) 7.dp else 4.dp),
+                            refractionHeightFraction = if (desktopVideoDock) .19f else .20f,
+                            depth = OpticalSizeValue.Fixed(if (desktopVideoDock) .61f else .46f),
+                            blurRadius = OpticalSizeValue.Fixed(if (desktopVideoDock) 12.dp else 2.5.dp),
                             refractionDetailIntensity = 0f) }
-                        specularIntensity(if (desktopVideoDock) .19f else .24f)
-                        ambientResponse(.04f)
+                        if (desktopVideoDock) edgeSoftness(1.7.dp)
+                        specularIntensity(if (desktopVideoDock) .115f else .24f)
+                        ambientResponse(if (desktopVideoDock) .035f else .04f)
                         chromaticAberrationStrength(0f)
-                        contentNormalBlend(.025f)
+                        contentNormalBlend(if (desktopVideoDock) .01f else .025f)
                     }
                     else -> Unit
                 }

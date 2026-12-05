@@ -127,11 +127,10 @@ internal fun DesktopAppResourcePill(modifier: Modifier = Modifier) {
     val solid = access.reduceTransparency || access.increaseContrast
     val glass = remember(solid) {
         if (solid) Brush.verticalGradient(listOf(Color(0xFF293244), Color(0xFF131923)))
-        else Brush.verticalGradient(
-            0f to Color(0xFF28364D).copy(alpha = .55f),
-            .46f to Color(0xFF121B2B).copy(alpha = .43f),
-            .83f to Color(0xFF1E2B43).copy(alpha = .44f),
-            1f to Color(0xFF293B53).copy(alpha = .51f),
+        else Brush.linearGradient(
+            0f to Color(0xA026303F),
+            .42f to Color(0xBE111720),
+            1f to Color(0x9619212D),
         )
     }
     val shadow = if (solid) Modifier else Modifier.softSurfaceShadow(shape, light = false, strength = .53f, radius = 7.dp)
