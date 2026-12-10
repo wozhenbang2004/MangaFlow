@@ -60,10 +60,11 @@ internal expect suspend fun prepareGalDownloadedArchive(
     context: PlatformContext,
     file: GalDownloadedFile,
     password: String?,
+    destinationUri: String?,
     onProgress: (Long) -> Unit,
 ): GalPreparedPackage
 
-internal expect suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String)
+internal expect suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String, destinationUri: String?)
 
 internal enum class GalDownloadPhase { WAITING, TRANSFERRING, PREPARING, READY, FAILED }
 internal data class GalDownloadState(
@@ -212,14 +213,14 @@ internal class GalDownloadCenter(context: PlatformContext) {
         job.start()
     }
 
-    fun prepare(key: String, password: String?, register: suspend (GalPreparedPackage) -> String) {
+    fun prepare(key: String, password: String?, destinationUri: String?, register: suspend (GalPreparedPackage) -> String) {
         val state = gameState(key) ?: return
         val file = state.file?.takeIf(GalDownloadedFile::isArchive) ?: return
         if (state.phase != GalDownloadPhase.READY || jobs[key]?.isActive == true) return
         set(key, state.copy(phase = GalDownloadPhase.PREPARING, message = null))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                unpack(key, file, password, register)
+                unpack(key, file, password, register, destinationUri)
             } finally {
                 jobs.remove(key)
             }
@@ -233,6 +234,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
         file: GalDownloadedFile,
         password: String?,
         register: suspend (GalPreparedPackage) -> String,
+        destinationUri: String? = null,
     ) {
         var retainedId: String? = states[key]?.installedGameId
         var registered = false
@@ -240,7 +242,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
         set(key, GalDownloadState(GalDownloadPhase.PREPARING, file = file))
         try {
             preparation.withPermit {
-                prepared = prepareGalDownloadedArchive(application, file, password?.takeIf(String::isNotEmpty)) { count ->
+                prepared = prepareGalDownloadedArchive(application, file, password?.takeIf(String::isNotEmpty), destinationUri) { count ->
                     scope.launch { if (states[key]?.phase == GalDownloadPhase.PREPARING) {
                         set(key, GalDownloadState(GalDownloadPhase.PREPARING, received = count, file = file))
                     } }
@@ -261,7 +263,7 @@ internal class GalDownloadCenter(context: PlatformContext) {
         } finally {
             if (!registered) prepared?.let { value ->
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    runCatching { discardGalPreparedArchive(application, value.installedRoot) }
+                    runCatching { discardGalPreparedArchive(application, value.installedRoot, destinationUri) }
                 }
             }
         }

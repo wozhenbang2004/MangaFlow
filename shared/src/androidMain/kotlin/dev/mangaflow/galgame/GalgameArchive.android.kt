@@ -17,8 +17,10 @@ internal actual suspend fun prepareGalDownloadedArchive(
     context: PlatformContext,
     file: GalDownloadedFile,
     password: String?,
+    destinationUri: String?,
     onProgress: (Long) -> Unit,
 ): GalPreparedPackage {
+    require(destinationUri == null) { "此平台由 Kayo 管理游戏安装目录。" }
     var installedRoot: String? = null
     try {
         return withContext(Dispatchers.IO) {
@@ -59,12 +61,13 @@ internal actual suspend fun prepareGalDownloadedArchive(
             }
         }
     } catch (failure: Exception) {
-        installedRoot?.let { root -> withContext(NonCancellable) { discardGalPreparedArchive(context, root) } }
+        installedRoot?.let { root -> withContext(NonCancellable) { discardGalPreparedArchive(context, root, null) } }
         throw failure
     }
 }
 
-internal actual suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String) {
+internal actual suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String, destinationUri: String?) {
+    if (destinationUri != null) return
     withContext(Dispatchers.IO) {
         runCatching {
             val destination = galAndroidInstalls(context)

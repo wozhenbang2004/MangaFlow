@@ -16,7 +16,8 @@ internal actual suspend fun prepareGalDownloadedArchive(
     context: PlatformContext,
     file: GalDownloadedFile,
     password: String?,
+    destinationUri: String?,
     onProgress: (Long) -> Unit,
 ): GalPreparedPackage = error("当前平台不支持解压 Galgame 游戏包。")
 
-internal actual suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String) = Unit
+internal actual suspend fun discardGalPreparedArchive(context: PlatformContext, installedRoot: String, destinationUri: String?) = Unit

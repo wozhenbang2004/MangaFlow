@@ -99,7 +99,7 @@ internal fun GalOnlinePanel(
     onOpen: (GalOnlineGame) -> Unit,
     onRelatedWork: (GalOnlineGame) -> Unit,
     onDownload: (GalOnlineGame, GalDirectDownload) -> Unit,
-    onPrepare: (GalOnlineGame, String, String?) -> Unit,
+    onPrepare: (GalOnlineGame, String, String?, String?) -> Unit,
     onApk: suspend (GalOnlineGame, String, GalDownloadedFile) -> Unit,
     onPlayInstalled: (GalGame) -> Unit,
     onBind: (GalOnlineGame) -> Unit,
@@ -274,7 +274,7 @@ internal fun GalOnlinePanel(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                         key(game.stageId) {
                             GalVersionList(game, library, canSave, onDownload = { onDownload(game, it) },
-                                onPrepare = { downloadKey, password -> onPrepare(game, downloadKey, password) },
+                                onPrepare = { downloadKey, password, destination -> onPrepare(game, downloadKey, password, destination) },
                                 onApk = { downloadKey, file -> onApk(game, downloadKey, file) },
                                 onPlay = onPlayInstalled, onEdit = onEdit, onBind = { onBind(game) })
                         }
@@ -461,7 +461,7 @@ private fun GalVersionList(
     library: GalGameLibrary,
     canBind: Boolean,
     onDownload: (GalDirectDownload) -> Unit,
-    onPrepare: (String, String?) -> Unit,
+    onPrepare: (String, String?, String?) -> Unit,
     onApk: suspend (String, GalDownloadedFile) -> Unit,
     onPlay: (GalGame) -> Unit,
     onEdit: (GalGame) -> Unit,
@@ -527,7 +527,7 @@ private fun GalVersionList(
         val configure = saved?.takeIf { device != null && it.folderUri != null && playable == null }
         GalFileActions(label, state, playable, onStart = start, onCancel = { downloads.cancel(downloadKey) },
             onOpen = { openDownloaded(downloadKey, it) }, onBind = onBind, canBind = canBind,
-            onPrepare = { onPrepare(downloadKey, it ?: password) }, onPlay = onPlay,
+            onPrepare = { entered, destination -> onPrepare(downloadKey, entered ?: password, destination) }, onPlay = onPlay,
             onConfigure = configure?.let { entry -> { onEdit(entry) } },
             resolving = resolving == downloadKey, canStart = resolving == null)
     }
@@ -668,7 +668,7 @@ private fun GalFileActions(
     onCancel: () -> Unit,
     onOpen: (GalDownloadedFile) -> Unit,
     onBind: () -> Unit,
-    onPrepare: (String?) -> Unit,
+    onPrepare: (String?, String?) -> Unit,
     onPlay: (GalGame) -> Unit,
     onConfigure: (() -> Unit)?,
     canBind: Boolean,
@@ -708,10 +708,15 @@ private fun GalFileActions(
                     modifier = Modifier.fillMaxWidth())
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MotionButton(onClick = {
-                        onPrepare(password.takeIf(String::isNotEmpty))
+                        onPrepare(password.takeIf(String::isNotEmpty), null)
                         password = ""
                         enterPassword = false
                     }, enabled = canBind) { Text("解压并入库") }
+                    GalArchiveLocationButton(enabled = canBind) { destination ->
+                        onPrepare(password.takeIf(String::isNotEmpty), destination)
+                        password = ""
+                        enterPassword = false
+                    }
                     if (!enterPassword) MotionTextButton(onClick = { enterPassword = true }, enabled = canBind) { Text("输入解压密码") }
                 }
             }

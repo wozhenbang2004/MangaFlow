@@ -23,6 +23,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
+import dev.mangaflow.ui.platform.rememberFolderPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -34,7 +35,7 @@ internal fun GalDownloadQueue(
     onViewWork: (GalOnlineGame) -> Unit,
     onPlay: (GalGame) -> Unit,
     onEdit: (GalGame) -> Unit,
-    onPrepare: (GalOnlineGame?, String, String?) -> Unit,
+    onPrepare: (GalOnlineGame?, String, String?, String?) -> Unit,
     onInstallApk: suspend (GalOnlineGame?, String, GalDownloadedFile) -> Unit,
 ) {
     val context = LocalMangaContext.current
@@ -85,10 +86,15 @@ internal fun GalDownloadQueue(
                 }
                 if (prepare) {
                     MotionButton(onClick = {
-                        onPrepare(owner, id, password.takeIf(String::isNotEmpty))
+                        onPrepare(owner, id, password.takeIf(String::isNotEmpty), null)
                         password = ""
                         enterPassword = false
                     }, enabled = library.loaded && !library.unreadable) { Text("解压并入库") }
+                    GalArchiveLocationButton(enabled = library.loaded && !library.unreadable) { destination ->
+                        onPrepare(owner, id, password.takeIf(String::isNotEmpty), destination)
+                        password = ""
+                        enterPassword = false
+                    }
                     if (!enterPassword) MotionTextButton(onClick = { enterPassword = true }) { Text("输入解压密码") }
                 }
                 if (owner != null) MotionTextButton(onClick = { onViewWork(owner) }) {
@@ -121,4 +127,11 @@ internal fun GalDownloadQueue(
             HorizontalDivider()
         }
     }
+}
+
+@Composable
+internal fun GalArchiveLocationButton(enabled: Boolean, onSelect: (String) -> Unit) {
+    if (currentGalDownloadPlatform != GalDownloadPlatform.WINDOWS) return
+    val picker = rememberFolderPicker { uri -> uri?.let(onSelect) }
+    MotionTextButton(onClick = { picker.launch(null) }, enabled = enabled) { Text("选位置并解压") }
 }

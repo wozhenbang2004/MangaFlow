@@ -30,7 +30,7 @@ private val reservedArchiveName = Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT
 
 internal class GalExtractionTarget(
     private val root: Path,
-    private val limit: Long,
+    private val diskBudget: Long,
     private val ensureActive: () -> Unit,
     private val onProgress: (Long) -> Unit,
 ) {
@@ -41,6 +41,14 @@ internal class GalExtractionTarget(
 
     fun checkActive() = ensureActive()
 
+    fun checkCapacity(additionalBytes: Long) {
+        check(additionalBytes >= 0) { "压缩包声明了无效的文件大小。" }
+        check(additionalBytes <= MaxExtractedBytes - total) { "游戏包解压后超过 96 GiB 上限。" }
+        check(additionalBytes <= diskBudget - total) {
+            "解压需要 ${galArchiveGiB(total + additionalBytes)}，${root.root} 可用于解压的空间为 ${galArchiveGiB(diskBudget)}。"
+        }
+    }
+
     fun directory(path: String) {
         Files.createDirectories(resolve(path.trimEnd('/', '\\')))
     }
@@ -49,7 +57,7 @@ internal class GalExtractionTarget(
         val dest = resolve(path)
         val key = root.relativize(dest).toString().lowercase(Locale.ROOT)
         check(filePaths.add(key)) { "压缩包中存在重名文件。" }
-        check(expectedBytes == null || expectedBytes in 0L..(limit - total)) { "解压所需空间不足或超过容量上限。" }
+        expectedBytes?.let(::checkCapacity)
         Files.createDirectories(dest.parent)
         var count = 0L
         Files.newOutputStream(dest, WRITE, CREATE_NEW).buffered(128 * 1024).use { output ->
@@ -66,7 +74,7 @@ internal class GalExtractionTarget(
 
                 private fun record(length: Int) {
                     checkActive()
-                    check(length >= 0 && length.toLong() <= limit - total) { "解压所需空间不足或超过容量上限。" }
+                    checkCapacity(length.toLong())
                     count += length
                     check(expectedBytes == null || count <= expectedBytes) { "解压文件超过声明的大小。" }
                     total += length
@@ -101,6 +109,9 @@ internal class GalExtractionTarget(
     }
 }
 
+private fun galArchiveGiB(bytes: Long): String =
+    String.format(Locale.ROOT, "%.2f GiB", bytes / 1_073_741_824.0)
+
 internal suspend fun unpackGalPackage(
     input: Path,
     extension: String,
@@ -119,7 +130,7 @@ internal suspend fun unpackGalPackage(
     val temp = Files.createTempDirectory(root, ".extract-")
     var published = false
     try {
-        val target = GalExtractionTarget(temp, minOf(space, MaxExtractedBytes), job::ensureActive, onProgress)
+        val target = GalExtractionTarget(temp, space, job::ensureActive, onProgress)
         when (extension) {
             "zip" -> readGalZip(input, password, target)
             "7z" -> readGalSevenZip(input, password, target)
@@ -152,7 +163,18 @@ private fun readGalZip(input: Path, password: String?, target: GalExtractionTarg
     val secret = password?.toCharArray()
     try {
         ZipFile(input.toFile(), secret).use { archive ->
-            for (entry in archive.fileHeaders) {
+            val entries = archive.fileHeaders
+            check(entries.size <= MaxArchiveEntries) { "压缩包内的文件数量超过上限。" }
+            var declared = 0L
+            for (entry in entries) {
+                target.checkActive()
+                if (entry.isDirectory) continue
+                check(entry.uncompressedSize >= 0) { "压缩包声明了无效的文件大小。" }
+                check(entry.uncompressedSize <= MaxExtractedBytes - declared) { "游戏包解压后超过 96 GiB 上限。" }
+                declared += entry.uncompressedSize
+            }
+            target.checkCapacity(declared)
+            for (entry in entries) {
                 val attributes = entry.externalFileAttributes
                 val posixType = (attributes.getOrNull(3)?.toInt() ?: 0) and 0xf0
                 check(posixType == 0 || posixType == 0x40 || posixType == 0x80) { "压缩包中含有链接或特殊文件。" }

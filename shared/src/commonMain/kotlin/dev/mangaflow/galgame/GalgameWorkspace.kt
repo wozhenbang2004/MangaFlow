@@ -737,8 +737,8 @@ internal fun GalgameWorkspace(
                         onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
                         onRelatedWork = ::openRelatedDetail,
                         onDownload = { owner, item -> library.downloads.startGame(item, owner) { registerArchive(owner, it) } },
-                        onPrepare = { owner, downloadKey, password ->
-                            library.downloads.prepare(downloadKey, password) { registerArchive(owner, it) }
+                        onPrepare = { owner, downloadKey, password, destination ->
+                            library.downloads.prepare(downloadKey, password, destination) { registerArchive(owner, it) }
                         },
                         onApk = ::addDownloadedApk,
                         onPlayInstalled = { play(it) },
@@ -1007,7 +1007,9 @@ internal fun GalgameWorkspace(
         detailHistory = detailHistory + GalDetailVisit(edition, GalDetailTab.EDITIONS, nextDetailSerial++, returnToDownloads = true)
     }, onPlay = { game -> downloadQueueOpen = false; openLocalOrDetail(game, launch = true) },
         onEdit = { game -> editor = GalEditor(game) },
-        onPrepare = { owner, key, password -> library.downloads.prepare(key, password) { registerArchive(owner, it) } },
+        onPrepare = { owner, key, password, destination ->
+            library.downloads.prepare(key, password, destination) { registerArchive(owner, it) }
+        },
         onInstallApk = ::addDownloadedApk)
     website?.let { page ->
         key(page) {
