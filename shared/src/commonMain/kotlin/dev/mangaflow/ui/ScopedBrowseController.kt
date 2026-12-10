@@ -536,8 +536,8 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
             prepareControls()
             return
         }
-        if (!force && cached != null && cached.error == null && cached.searchSources.values.none { it.error != null } &&
-            wallTimeMillis() - cached.updatedAt in 0L until 60_000L) return
+        if (configured.isSearch && !force && cached != null && cached.error == null &&
+            cached.searchSources.values.none { it.error != null } && wallTimeMillis() - cached.updatedAt in 0L until 60_000L) return
         startLoad(state.value, selectedSources().associate { it.id to 0 }, reset = true, debounce = debounce, force = force)
     }
 

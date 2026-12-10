@@ -12,6 +12,9 @@ internal fun animeEpisodeCaption(title: String): String? {
     return key.takeIf { it.length in 2..240 && it.any(Char::isLetter) && !genericEpisodeCaption.matches(it) }
 }
 
+internal fun observedSourceEpisodeNumber(episode: AnimeSourceEpisode): Double? =
+    episode.number ?: sourceEpisodeMarker(episode.title)?.number
+
 private fun positiveEpisodeNumber(value: Double?): Double? =
     value?.takeIf { it.isFinite() && it > 0.0 && it % 1.0 == 0.0 }
 
@@ -44,11 +47,8 @@ internal class AnimeEpisodeCoordinates(
     private val captions by lazy { uniqueAnimeEpisodeCaptions(main, AnimeEpisode::title) }
     private val byGroup = mutableMapOf<String, Group>()
     private val metadataPairs by lazy {
-        val reference = detail.metadataSubject?.id?.takeIf { animeBangumiReferenceId(it) != null }
         val pairs = main.filter { row ->
-            positiveEpisodeNumber(row.number) != null && positiveEpisodeNumber(row.numberInSubject) != null &&
-                (detail.subject.canonicalBangumiId() != null && animeBangumiReferenceId(row.id) != null ||
-                    reference != null && row.metadataSubjectId == reference && animeBangumiReferenceId(row.metadataEpisodeId) != null)
+            positiveEpisodeNumber(row.number) != null && positiveEpisodeNumber(row.numberInSubject) != null
         }
         // A reused episode number or conflicting offset does not define a numbering system.
         if (pairs.map { it.numberInSubject }.distinct().size != pairs.size ||
@@ -69,7 +69,7 @@ internal class AnimeEpisodeCoordinates(
 
     private inner class Group(rows: List<AnimeSourceEpisode>) {
         val regular = rows.filter { it.kind == AnimeEpisodeKind.MAIN }
-        val numbers = regular.mapNotNullTo(mutableSetOf()) { positiveEpisodeNumber(it.number) }
+        val numbers = regular.mapNotNullTo(mutableSetOf()) { positiveEpisodeNumber(observedSourceEpisodeNumber(it)) }
         val sourceCaptions by lazy { uniqueAnimeEpisodeCaptions(regular, AnimeSourceEpisode::title) }
         val metadataShift: Double? by lazy {
             val displacement = offset ?: return@lazy null
@@ -90,7 +90,7 @@ internal class AnimeEpisodeCoordinates(
             val anchors = sourceCaptions.mapNotNull { (caption, row) ->
                 val target = captions[caption] ?: return@mapNotNull null
                 val absolute = positiveEpisodeNumber(target.number) ?: return@mapNotNull null
-                val local = positiveEpisodeNumber(row.number) ?: return@mapNotNull null
+                val local = positiveEpisodeNumber(observedSourceEpisodeNumber(row)) ?: return@mapNotNull null
                 absolute to (absolute - local)
             }
             if (anchors.size < 2 || anchors.map { it.first }.distinct().size != anchors.size) return@lazy null
@@ -105,8 +105,13 @@ internal class AnimeEpisodeCoordinates(
         if (requested.kind != AnimeEpisodeKind.MAIN || !verifiedWork || requested !in details)
             return requested.number - (if (requested.kind == AnimeEpisodeKind.MAIN) completeSeasonOffset ?: 0.0 else 0.0)
         val group = group(name)
-        if (offset != null && requested in metadataPairs)
-            return group.metadataShift?.let { requested.number - it }
+        if (offset != null && requested in metadataPairs) {
+            group.metadataShift?.let { return requested.number - it }
+            val local = requested.numberInSubject
+            val absoluteExists = requested.number in group.numbers
+            val localExists = local != null && local in group.numbers
+            if (absoluteExists != localExists) return if (absoluteExists) requested.number else local
+        }
         if (completeSeasonOffset != null) return requested.number - completeSeasonOffset
         val range = group.captionRange
         return if (range != null && requested.number in range.first) requested.number - range.second else requested.number
@@ -120,7 +125,7 @@ internal class AnimeEpisodeCoordinates(
         val group = group(name)
         val row = group.sourceCaptions[caption] ?: return null
         if (row.id.isBlank() || row.url.isBlank()) return null
-        val sourceNumber = row.number ?: return row.takeIf { caption.length >= 3 }
+        val sourceNumber = observedSourceEpisodeNumber(row) ?: return row
         if (requested in metadataPairs && offset != null) {
             val shift = group.metadataShift
             return row.takeIf { if (shift != null) sourceNumber == requested.number - shift

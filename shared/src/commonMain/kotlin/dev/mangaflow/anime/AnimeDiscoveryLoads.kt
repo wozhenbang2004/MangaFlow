@@ -31,6 +31,7 @@ internal class AnimeDiscoveryLoads(
         var retryRequest: RetryRequest? = null
         var retryAfterVisit: Long? = null
         var revalidatePages = 1
+        var refreshVisit: Long? = null
         var job: Job? = null
         var recovery: Job? = null
         var nextCachedPage: Deferred<AnimeCachedDiscoveryPage?>? = null
@@ -100,13 +101,16 @@ internal class AnimeDiscoveryLoads(
         slot.sources.forEach { source ->
             val feed = source.feed
             val routeChanged = source.requested && source.route != routeFor(source.query)
+            val visit = visibleFeeds[key]?.visit
+            val revalidate = visit != null && visit != source.refreshVisit
+            source.refreshVisit = visit
             val needsFetch = when {
                 routeChanged -> true
                 source.job?.isActive == true -> false
                 feed.error != null || feed.moreError != null -> false
-                else -> feed.fetchedAt?.let { !repository.isFresh(source.query, it) } ?: true
+                else -> revalidate || feed.fetchedAt?.let { !repository.isFresh(source.query, it) } != false
             }
-            if (needsFetch) load(key, slot, source, append = false, force = false,
+            if (needsFetch) load(key, slot, source, append = false, force = revalidate,
                 preserveRange = !routeChanged && feed.items.isNotEmpty() && feed.page > 1)
             else scheduleRecovery(key, slot, source)
         }
@@ -114,7 +118,9 @@ internal class AnimeDiscoveryLoads(
 
     fun refresh(key: String) {
         val slot = slot(key) ?: return
-        slot.sources.forEach { load(key, slot, it, append = false, force = true) }
+        slot.sources.forEach { source ->
+            load(key, slot, source, append = false, force = true, preserveRange = source.feed.items.isNotEmpty())
+        }
     }
 
     fun retry(key: String) {

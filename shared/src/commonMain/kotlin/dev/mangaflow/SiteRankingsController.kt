@@ -1,7 +1,6 @@
 package dev.mangaflow
 
 import dev.mangaflow.data.*
-import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -61,7 +60,7 @@ class SiteRankingsController(
             }
             restored = true
             mutable.update { it.copy(restoringSelection = false) }
-            if (visible && (mutable.value.entries.isEmpty() || stale(mutable.value))) load()
+            if (visible) load()
         }
     }
 
@@ -87,7 +86,7 @@ class SiteRankingsController(
             request++
             job?.cancel()
             mutable.update { it.copy(refreshing = false, loadingMore = false) }
-        } else if (restored && (mutable.value.entries.isEmpty() || stale(mutable.value))) load()
+        } else if (restored) load()
     }
 
     fun selectSite(site: RankingSite) {
@@ -115,20 +114,15 @@ class SiteRankingsController(
             policy.enabled && wallTimeMillis() - it.fetchedAt in 0L..policy.retentionMillis
         } ?: SiteRankingsState(selection)
         persistSelection(selection)
-        if (visible && (mutable.value.entries.isEmpty() || stale(mutable.value))) load()
+        if (visible) load()
     }
 
-    fun refresh() = load(force = true)
+    fun refresh() = load()
     fun retry() {
-        if ((mutable.value.failedPage ?: 0) > 0) more() else load(force = true)
+        if ((mutable.value.failedPage ?: 0) > 0) more() else load()
     }
 
-    private fun stale(state: SiteRankingsState): Boolean {
-        val ttl = repository.contentCachePolicy().freshMillis(ContentCacheKind.RANKING)
-        return wallTimeMillis() - state.fetchedAt !in 0 until ttl
-    }
-
-    private fun load(force: Boolean = false) {
+    private fun load() {
         if (!visible || !restored) return
         val token = ++request
         job?.cancel()
@@ -137,16 +131,14 @@ class SiteRankingsController(
         job = scope.launch {
             try {
                 val epoch = repository.cacheGeneration()
-                if (mutable.value.entries.isEmpty() && !force) {
+                if (mutable.value.entries.isEmpty()) {
                     val cached = repository.readCache(selected)
                     if (token != request) return@launch
                     if (cached != null) {
-                        mutable.value = SiteRankingsState(selected, cached.entries, loading = false,
+                        mutable.value = SiteRankingsState(selected, cached.entries, loading = false, refreshing = true,
                             hasMore = cached.hasMore, page = cached.page, fetchedAt = cached.fetchedAt,
                             preferenceError = mutable.value.preferenceError)
                         publishLinks(token, cached.entries)
-                        if (!stale(mutable.value)) return@launch
-                        mutable.update { it.copy(refreshing = true) }
                     }
                 }
                 // Replace a refresh only after its entire retained page range has arrived.
@@ -167,8 +159,8 @@ class SiteRankingsController(
                 mutable.value = SiteRankingsState(selected, snapshot.entries, loading = false,
                     hasMore = hasMore, page = receivedPage, fetchedAt = snapshot.fetchedAt,
                     preferenceError = mutable.value.preferenceError)
-                publishLinks(token, snapshot.entries)
                 save(snapshot, epoch)
+                publishLinks(token, snapshot.entries)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (token == request) mutable.update {
@@ -194,8 +186,8 @@ class SiteRankingsController(
                     current.page + 1, result.hasMore, current.fetchedAt)
                 mutable.update { it.copy(entries = snapshot.entries, page = snapshot.page,
                     hasMore = result.hasMore, loadingMore = false, error = null, failedPage = null) }
-                publishLinks(token, snapshot.entries, previous = current.entries)
                 save(snapshot, epoch)
+                publishLinks(token, snapshot.entries, previous = current.entries)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (token == request) mutable.update { it.copy(loadingMore = false,
@@ -261,6 +253,6 @@ class SiteRankingsController(
         repository.clearCache()
         snapshots.clear()
         mutable.value = SiteRankingsState(mutable.value.selection)
-        if (visible) load(force = true)
+        if (visible) load()
     }
 }

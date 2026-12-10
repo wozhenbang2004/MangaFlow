@@ -951,9 +951,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
                 }
                 if (confirmCopyGroupTerm) rememberConfirmedCopyGroupResult(configured, snapshot.items.any { it.sourceId == "copy" })
-                // Fresh selections need no request. Stale rankings refresh their complete
-                // loaded range atomically, so a saved deep position never sees page zero alone.
-                if (isFresh(snapshot.updatedAt, configured) && snapshot.searchSources.values.none { it.error != null }) return@launch
+                if (configured.isSearch && isFreshSearch(snapshot.updatedAt) &&
+                    snapshot.searchSources.values.none { it.error != null }) return@launch
             }
             if (debounce) delay(450)
             if (requestId != browseRequestId) return@launch
@@ -1008,6 +1007,14 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     fun refresh() {
         reloadRetainedMetrics(forceRefresh = true)
+        refreshBrowse()
+    }
+
+    internal fun revalidateDiscoveryOnEntry() {
+        if (!_browse.value.isSearch && browseJob?.isActive != true) refreshBrowse()
+    }
+
+    private fun refreshBrowse() {
         if (browseJob?.isActive == true && (_browse.value.loading || _browse.value.refreshing)) return
         browseJob?.cancel()
         val requestId = ++browseRequestId
@@ -1321,12 +1328,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    private fun isFresh(updatedAt: Long, state: BrowseState): Boolean {
-        val ttl = contentCachePreferences(application).freshMillis(when {
-            state.isSearch -> ContentCacheKind.SEARCH
-            state.mode == DiscoveryMode.RANKING -> ContentCacheKind.RANKING
-            else -> ContentCacheKind.DISCOVERY
-        })
+    private fun isFreshSearch(updatedAt: Long): Boolean {
+        val ttl = contentCachePreferences(application).freshMillis(ContentCacheKind.SEARCH)
         return wallTimeMillis() - updatedAt in 0 until ttl
     }
 

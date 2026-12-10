@@ -16,6 +16,7 @@ import dev.mangaflow.anime.sources.lanerc.LanercSourceStore
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteException
+import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.platform.PlatformContext
@@ -58,6 +59,12 @@ class AnimeSourceRepository(context: PlatformContext) {
 
     internal suspend fun catalog(provider: AnimeProvider, title: AnimeSourceTitle,
         forceRefresh: Boolean = false): AnimeSourceCatalog = reads.catalog(provider, title, forceRefresh)
+
+    internal suspend fun cachedCatalog(provider: AnimeProvider, title: AnimeSourceTitle): AnimeSourceCatalog? =
+        reads.cachedCatalog(provider, title)
+
+    internal suspend fun persistCatalog(provider: AnimeProvider, catalog: AnimeSourceCatalog,
+        route: DownloadRouteSnapshot?, generation: Long) = reads.persistCatalog(provider, catalog, route, generation)
 
     private fun extensionProvider(listing: LanercSourceListing): AnimeProvider? {
         if (isRetiredAnimeSource(listing.id) || !listing.installed || !listing.enabled || listing.kind != LanercSourceKind.VIDEO) return null
@@ -528,19 +535,19 @@ private class GiriGiriProvider : RoutedAnimeProvider() {
             check(returnedId.isBlank() || returnedId == key) { "GiriGiriLove 返回的作品身份不一致。" }
             val roads = row.text("vod_play_from").split("$$$")
             val groups = row.text("vod_play_url").split("$$$")
-            if (roads.size != groups.size) throw AnimeSourceException(id, AnimeSourceStage.CATALOG, "GiriGiriLove 线路数据不完整，请刷新后重试。")
             val episodes = groups.flatMapIndexed { roadIndex, group ->
-                group.split('#').mapIndexedNotNull { epIndex, item ->
+                val road = roads.getOrNull(roadIndex)?.takeIf { it.isNotBlank() } ?: "线路 ${roadIndex + 1}"
+                group.split('#').mapNotNull { item ->
                     val separator = item.indexOf('$')
-                    if (separator <= 0 || separator == item.lastIndex) return@mapIndexedNotNull null
+                    if (separator <= 0 || separator == item.lastIndex) return@mapNotNull null
                     val label = item.substring(0, separator).trim()
                     val value = item.substring(separator + 1).trim()
                     val direct = runCatching { animeMediaUrl(value) }.getOrNull()
                     val url = if (direct != null && animeMediaType(direct.toString()) != null) direct.toString()
                         else animePublicUrl("https://pl.girigirilove.com/addons/aplyer/atom.php").newBuilder()
                             .addQueryParameter("key", "0").addQueryParameter("url", value).build().toString()
-                    AnimeSourceEpisode("$key:" + animeHash(roads[roadIndex] + "\n" + label + "\n" + animeContentIdentity(value)), label, url, sourceEpisodeNumber(label),
-                        sourceEpisodeKind(label), "${roads[roadIndex].ifBlank { "线路 ${roadIndex + 1}" }} [${roadIndex + 1}]")
+                    AnimeSourceEpisode("$key:" + animeHash(roads.getOrNull(roadIndex).orEmpty() + "\n" + label + "\n" + animeContentIdentity(value)),
+                        label, url, sourceEpisodeNumber(label), sourceEpisodeKind(label), "$road [${roadIndex + 1}]")
                 }
             }
             requireEpisodes(title.copy(title = row.text("vod_name").ifBlank { title.title },

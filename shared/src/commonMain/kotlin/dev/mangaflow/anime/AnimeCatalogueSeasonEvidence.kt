@@ -28,26 +28,6 @@ private fun captionOffsets(
     }.groupBy({ it.first }, { it.second })
 }
 
-/** A partial season with a missing publication year can still prove the named work from two independent captions. */
-internal fun animeNamedCatalogueEpisodeEvidence(detail: AnimeDetail, catalog: AnimeSourceCatalog): Boolean {
-    if (catalog.notice != null || detail.subject.year != null && catalog.title.year != null ||
-        detail.episodes.size < 2 || !autoPlayNamedSubjectCandidate(detail.subject, catalog.title)) return false
-    val episodes = regularWorkEpisodes(detail)
-    if (episodes.size < 2 || episodes.map { it.number }.distinct().size != episodes.size) return false
-    val captions = uniqueAnimeEpisodeCaptions(episodes, AnimeEpisode::title)
-    if (captions.size < 2) return false
-    val season = animeCatalogueNames(detail.subject).mapNotNull(::animeWrittenSeasonNumber).distinct().singleOrNull()
-    return catalog.episodes.groupBy { it.group }.values.any { group ->
-        val rows = regularCatalogueRows(group)
-        val matching = if (season == null) rows else rows.filterValues { row ->
-            (row.catalogueSeason == null || row.catalogueSeason == season) &&
-                sourceEpisodeMarker(row.title)?.season?.let { it == season } != false
-        }
-        val agreement = captionOffsets(captions, matching).entries.singleOrNull()
-        agreement != null && agreement.key >= 0.0 && agreement.value.size >= 2
-    }
-}
-
 /** An unscoped search hit alone cannot identify a later season. Admit only rows owned by the
  * confirmed season metadata and an explicit provider season, or a continuous directory that
  * actually crosses its boundary and agrees on distinctive episode captions at their absolute numbers. */

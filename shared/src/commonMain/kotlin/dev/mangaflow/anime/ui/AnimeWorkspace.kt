@@ -1276,9 +1276,9 @@ private fun AnimeWorkspaceContent(
         })
     val pickerSubjectId = state.detail?.subject?.id
     val pickerEpisode = sourceEpisode
-    val pickerVisit = controller.lineLookupDetailVisit
+    val pickerVisit = controller.relatedSourceVisit
     fun currentPickerEpisode(id: String): AnimeEpisode? {
-        if (!active || !sourcesVisible || controller.lineLookupDetailVisit != pickerVisit ||
+        if (!active || !sourcesVisible || controller.relatedSourceVisit != pickerVisit ||
             pickerEpisode?.id != sourceEpisode?.id ||
             pickerEpisode != null && (pickerEpisode.id != id || pickerEpisode.subjectId != pickerSubjectId)) return null
         val live = controller.state.value.detail?.takeIf { it.subject.id == pickerSubjectId } ?: return null

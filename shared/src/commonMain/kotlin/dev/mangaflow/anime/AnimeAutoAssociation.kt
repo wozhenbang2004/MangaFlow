@@ -225,7 +225,7 @@ internal fun autoPlaySearchKeywords(subject: AnimeSubject): List<String> {
 internal fun autoPlaySubjectMatches(subject: AnimeSubject, title: AnimeSourceTitle): Boolean =
     autoPlaySubjectEvidence(subject, title, requireEvidence = true)
 
-/** Candidate recall may lack a year; only detailed evidence can promote it into a binding. */
+/** A full work title or an explicitly scoped series catalogue can identify a candidate. */
 internal fun autoPlaySubjectCandidate(subject: AnimeSubject, title: AnimeSourceTitle): Boolean =
     autoPlayNamedSubjectCandidate(subject, title) || animeAnnualCatalogueCandidate(subject, title) ||
         animeContinuingCatalogueCandidate(subject, title)
@@ -291,8 +291,8 @@ private fun autoPlaySubjectEvidence(subject: AnimeSubject, title: AnimeSourceTit
     if (conflictingSourceWorkIds(subject, title)) return false
     val titleYearMatches = title.year != null &&
         (title.year == subject.year || title.year == verifiedNativeBroadcastYear(subject))
-    if (subject.year != null && title.year != null && !titleYearMatches) return false
     val sharedId = sharesAuthoritativeAnimeId(subject, title)
+    if (!sharedId && subject.year != null && title.year != null && !titleYearMatches) return false
     val names = animeCatalogueNames(subject)
     val provided = sourceWorkName(title.title)
     if (animeWorkTitlesConflict(names, listOf(provided), requireMatchingEdition = !sharedId)) return false
@@ -311,12 +311,7 @@ private fun autoPlaySubjectEvidence(subject: AnimeSubject, title: AnimeSourceTit
 }
 
 
-/**
- * Only an explicitly named season with a complete, unambiguous regular-episode
- * sequence can bridge global series numbers (25..47) and season-local numbers
- * (1..23). This is not a list-position guess and never applies to an unnamed
- * base title, a partial catalog, mixed editions, specials or a conflicting year.
- */
+/** A named season can use season-local numbers even when a mirror has fewer releases. */
 private fun autoSeasonCatalogOffset(detail: AnimeDetail, catalog: AnimeSourceCatalog): Double? {
     if (catalog.notice != null || catalog.episodes.isEmpty() ||
         !autoPlaySubjectCandidate(detail.subject, catalog.title)) return null
@@ -327,9 +322,7 @@ private fun autoSeasonCatalogOffset(detail: AnimeDetail, catalog: AnimeSourceCat
     val canonical = detail.episodes.filter {
         it.kind == AnimeEpisodeKind.MAIN && it.number.isFinite() && it.number > 0.0
     }.sortedBy { it.number }
-    if (canonical.size !in 3..100 ||
-        detail.subject.episodeCount?.let { it != canonical.size } == true ||
-        catalog.title.episodeCount?.let { it != canonical.size } == true) return null
+    if (canonical.isEmpty()) return null
     val start = canonical.first().number
     if (canonical.map { it.number } != canonical.indices.map { start + it }) return null
     val groups = catalog.episodes.groupBy { it.group }.values
@@ -337,16 +330,13 @@ private fun autoSeasonCatalogOffset(detail: AnimeDetail, catalog: AnimeSourceCat
     val starts = mutableSetOf<Double>()
     val editions = mutableSetOf<String>()
     for (rows in groups) {
-        if (rows.size != canonical.size || rows.any {
-                it.kind != AnimeEpisodeKind.MAIN || it.number == null ||
-                    !it.number.isFinite() || it.number <= 0.0
-            }) return null
-        val ordered = rows.map { requireNotNull(it.number) }.sorted()
-        val first = ordered.first()
-        if (first != 1.0 && first != start ||
-            ordered != ordered.indices.map { first + it }) return null
+        val regular = rows.filter { it.kind == AnimeEpisodeKind.MAIN }
+        val ordered = regular.mapNotNull { it.number }.sorted()
+        val first = ordered.firstOrNull() ?: return null
+        if (first != 1.0 && first != start || ordered.size != regular.size ||
+            ordered.distinct().size != ordered.size) return null
         starts += first
-        editions += rows.map { it.edition }
+        editions += regular.map { it.edition }
     }
     if (starts.size != 1 || editions.size != 1) return null
     return start - starts.single()
@@ -354,9 +344,8 @@ private fun autoSeasonCatalogOffset(detail: AnimeDetail, catalog: AnimeSourceCat
 
 /** Fetched catalogue structure can establish an independently verified season scope. */
 internal fun autoPlayCatalogSubjectMatches(detail: AnimeDetail, catalog: AnimeSourceCatalog): Boolean =
-    autoPlaySubjectMatches(detail.subject, catalog.title) || autoSeasonCatalogOffset(detail, catalog) != null ||
-        animeAnnualCatalogueGroups(detail.subject, catalog).isNotEmpty() || animeNamedCatalogueEpisodeEvidence(detail, catalog) ||
-        animeContinuingCatalogueRows(detail, catalog).isNotEmpty()
+    autoPlayNamedSubjectCandidate(detail.subject, catalog.title) ||
+        animeAnnualCatalogueGroups(detail.subject, catalog).isNotEmpty() || animeContinuingCatalogueRows(detail, catalog).isNotEmpty()
 
 /** Explain work identity separately from episode/route coverage, using the fetched catalogue. */
 internal fun animeCatalogIdentityIssue(detail: AnimeDetail, catalog: AnimeSourceCatalog): String? {
@@ -375,8 +364,6 @@ internal fun animeCatalogIdentityIssue(detail: AnimeDetail, catalog: AnimeSource
             requireMatchingEdition = !sharesAuthoritativeAnimeId(subject, title)))
         return "来源的季度或版本与当前作品尚未对应。"
     if (!autoPlaySubjectCandidate(subject, title)) return "来源标题或作品身份与当前资料尚未对应。"
-    if (title.year == null) return "未取得来源的明确年份，作品身份尚未确认。"
-    if (subject.year == null) return "当前作品缺少年份资料，暂不能确认来源版本。"
     return "来源的作品资料尚未确认，可核对后手动关联。"
 }
 
@@ -399,7 +386,7 @@ internal fun autoPlayMovieEpisodes(subject: AnimeSubject, catalog: AnimeSourceCa
     selectedGroup: String? = null): Map<String, AnimeSourceEpisode> {
     if (subject.format != AnimeDiscoveryFormat.MOVIE || subject.episodeCount?.let { it != 1 } == true ||
         catalog.title.episodeCount?.let { it != 1 } == true || catalog.notice != null ||
-        !autoPlaySubjectMatches(subject, catalog.title)) return emptyMap()
+        !autoPlayNamedSubjectCandidate(subject, catalog.title)) return emptyMap()
     val groups = catalog.episodes.groupBy { it.group }
     if (selectedGroup != null && selectedGroup !in groups) return emptyMap()
     val sameWork = catalog.sameWorkRoutes || hasLmmCatalogWorkId(catalog.title) || when (catalog.title.sourceId) {
@@ -444,7 +431,6 @@ private val appV7PlaybackRoute = Regex("独家[A-Z0-9]+|(?:备用|专线|追剧|
 private val ageRoutes = setOf("xigua", "ffm3u8", "bfzym3u8", "wjm3u8", "lzm3u8")
 private val giriRoute = Regex("""^(chs|cht) \[\d+\]$""")
 private val bundledWorkRoute = Regex("""线路 [0-9]+""")
-private val qualityOnlyCaption = Regex("""(?:高清|超清|蓝光|hd|bd|4k|[0-9]{3,4}p)+""")
 
 /** These route namespaces come from the provider's own audited, same-work catalogue contract. */
 internal fun animeAuditedRouteNames(catalog: AnimeSourceCatalog, names: Set<String>): List<String> {
@@ -456,8 +442,8 @@ internal fun animeAuditedRouteNames(catalog: AnimeSourceCatalog, names: Set<Stri
             catalog.title.id.toLongOrNull()?.let { it > 0L } == true ->
             uniqueRoutes { it.substringAfterLast(" [", "").removeSuffix("]").takeIf(ageRoutes::contains) }
                 .sortedBy { if (it.endsWith("[xigua]")) 1 else 0 }
-        catalog.title.sourceId == "anime-girigiri" && catalog.title.externalIds["girigiri"] == catalog.title.id ->
-            uniqueRoutes { giriRoute.matchEntire(it)?.groupValues?.get(1) }.sortedBy { if (it.startsWith("chs [")) 0 else 1 }
+        catalog.title.sourceId == "anime-girigiri" ->
+            names.filter(giriRoute::matches).sortedBy { if (it.startsWith("chs [")) 0 else 1 }
         hasLmmCatalogWorkId(catalog.title) -> names.toList()
         catalog.sameWorkRoutes && catalog.title.sourceId == "anime-native-akianime" -> names.filter(bundledWorkRoute::matches)
         catalog.sameWorkRoutes -> names.filter { appV7PlaybackRoute.matches(normalizeNfkc(it).trim()) }
@@ -469,8 +455,7 @@ internal fun animeAuditedRouteNames(catalog: AnimeSourceCatalog, names: Set<Stri
  * a catalogue, identity, manual binding or source-revision change. */
 internal class AnimeEpisodeMatcher(private val detail: AnimeDetail, private val catalog: AnimeSourceCatalog) {
     val groupedEpisodes: Map<String, List<AnimeSourceEpisode>> by lazy { catalog.episodes.groupBy { it.group } }
-    private val subjectMatches by lazy { autoPlaySubjectMatches(detail.subject, catalog.title) ||
-        animeNamedCatalogueEpisodeEvidence(detail, catalog) }
+    private val subjectMatches by lazy { autoPlayNamedSubjectCandidate(detail.subject, catalog.title) }
     private val seasonOffset by lazy { autoSeasonCatalogOffset(detail, catalog) }
     private val annualCatalogue by lazy { animeAnnualCatalogueCandidate(detail.subject, catalog.title) }
     private val continuingCatalogue by lazy { !annualCatalogue && !subjectMatches &&
@@ -506,11 +491,13 @@ internal class AnimeEpisodeMatcher(private val detail: AnimeDetail, private val 
     // Double map equality distinguishes signed zero, but two episode coordinates compare it equal.
     private fun numberKey(number: Double): Double = if (number == 0.0) 0.0 else number
     private val numberedEpisodes by lazy { groupedEpisodes.mapValues { (_, rows) ->
-        rows.filter { it.number?.isFinite() == true }.groupBy { it.kind to numberKey(requireNotNull(it.number)) }
+        rows.mapNotNull { row ->
+            val number = observedSourceEpisodeNumber(row)?.takeIf { it.isFinite() } ?: return@mapNotNull null
+            (row.kind to numberKey(number)) to row
+        }.groupBy({ it.first }, { it.second })
     } }
     private val uniqueWorkGroups by lazy {
-        if (catalog.sameWorkRoutes && !subjectMatches && seasonOffset == null) emptyList()
-        else animeAuditedRouteNames(catalog, groupedEpisodes.keys)
+        if (subjectMatches) animeAuditedRouteNames(catalog, groupedEpisodes.keys) else emptyList()
     }
 
     fun canExpandEquivalentRoutes(): Boolean = annualCatalogue || continuingCatalogue ||
@@ -547,7 +534,7 @@ internal class AnimeEpisodeMatcher(private val detail: AnimeDetail, private val 
         if (season != null && subjectSeason != null && season != subjectSeason) return false
         if (season != null && subjectSeason == null && issuedSeasons.size > 1 && catalog.title.sourceId != "anime-tvtfun") return false
         return marker == null || row.number == null || marker.number == row.number ||
-            marker.number == requested.number && row.number == requested.numberInSubject
+            setOf(marker.number, row.number) == setOf(requested.number, requested.numberInSubject)
     }
 
     private val issuedSeasons by lazy { catalog.episodes.mapNotNullTo(mutableSetOf()) {
@@ -601,27 +588,14 @@ internal class AnimeEpisodeMatcher(private val detail: AnimeDetail, private val 
         val candidates = uniqueWorkGroups.mapNotNull { name ->
             matchingEpisodes(requested, name).singleOrNull()?.let { name to it }
         }
-        val anchor = if (selectedGroup == null) null else
-            candidates.firstOrNull { it.first == selectedGroup }?.second ?: return emptyList()
-        val edition = anchor?.edition ?: candidates.map { it.second.edition }.distinct().singleOrNull() ?: return emptyList()
-        val rows = candidates.filter { it.second.edition == edition }
-        fun caption(row: AnimeSourceEpisode) = animeEpisodeCaption(row.title)
-        fun bareNumber(row: AnimeSourceEpisode): Boolean {
-            val marker = sourceEpisodeMarker(row.title) ?: return false
-            return row.number == marker.number && (marker.exact || qualityOnlyCaption.matches(animeWorkTitleKey(marker.caption)))
-        }
-        val expected = animeEpisodeCaption(requested.title)
-        val observed = rows.mapNotNull { caption(it.second) }.distinct()
-        val acceptedCaption = anchor?.let(::caption) ?: expected?.takeIf { it in observed } ?: observed.singleOrNull()
-        return rows.filter { (_, row) ->
-            bareNumber(row) || (acceptedCaption != null && caption(row) == acceptedCaption) ||
-                anchor == row
-        }.map { it.first }
+        val anchor = if (selectedGroup == null) candidates.firstOrNull()
+            else candidates.firstOrNull { it.first == selectedGroup }
+        return candidates.filter { it.second.edition == anchor?.second?.edition }.map { it.first }
     }
 
     private fun buildGroups(requested: AnimeEpisode, selectedGroup: String?): List<String> {
         val groups = groupedEpisodes
-        if (catalog.notice != null || groups.isEmpty()) return emptyList()
+        if (groups.isEmpty()) return emptyList()
         if (annualCatalogue || continuingCatalogue) {
             val matches = scopedGroups.keys.mapNotNull { group -> scopeEpisode(requested, group) }
             val edition = if (selectedGroup == null) matches.map { it.edition }.distinct().singleOrNull()
@@ -635,9 +609,17 @@ internal class AnimeEpisodeMatcher(private val detail: AnimeDetail, private val 
             val name = groups.keys.single()
             return if (matchingEpisodes(requested, name).size == 1) listOf(name) else emptyList()
         }
-        if (uniqueWorkGroups.isNotEmpty()) return equivalentGroups(requested, selectedGroup)
+        if (uniqueWorkGroups.isNotEmpty()) {
+            val equivalent = equivalentGroups(requested, selectedGroup)
+            if (equivalent.isNotEmpty()) return equivalent
+        }
         if (catalog.title.sourceId == "anime-native-ani" && matchingEpisodes(requested, "自动线路").size == 1)
             return listOf("自动线路")
-        return emptyList()
+        if (selectedGroup != null) return listOf(selectedGroup).filter { matchingEpisodes(requested, it).size == 1 }
+        if (!subjectMatches) return emptyList()
+        val matching = groups.keys.mapNotNull { name -> matchingEpisodes(requested, name).singleOrNull() }
+        val first = matching.firstOrNull() ?: return emptyList()
+        // Multiple ordinary mirrors can use different translated captions for the same episode.
+        return matching.filter { it.edition == first.edition }.map { it.group }
     }
 }

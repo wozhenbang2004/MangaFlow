@@ -1000,6 +1000,9 @@ private fun MangaFlowContent(
     LaunchedEffect(contentProfile, section) {
         if (section != Section.ANIME) rootTrail.arrive(rootPage)
     }
+    LaunchedEffect(contentProfile, section == Section.DISCOVER) {
+        if (contentProfile == ContentProfile.ORDINARY && section == Section.DISCOVER) model.revalidateDiscoveryOnEntry()
+    }
     LaunchedEffect(restrictedMode, section) {
         if (restrictedMode && section == Section.LIBRARY && shelfSyncSource == null)
             model.services.adultShelfSync["jmcomic"]?.check()

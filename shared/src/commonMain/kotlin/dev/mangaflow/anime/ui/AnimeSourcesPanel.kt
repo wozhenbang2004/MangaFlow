@@ -159,28 +159,12 @@ internal fun AnimeSourcesPanel(
         episodeLines.singleOrNull { controller.samePlaybackLine(it, current) }
     }
     val focusId = focusEpisode?.id
-    val detailVisit = controller.lineLookupDetailVisit
+    val detailVisit = controller.relatedSourceVisit
     val fixedSourceId = subjectId?.let(controller::explicitPlaybackSource)
     val fixedSourceLabel = fixedSourceId?.let { "本剧固定 · " + animeSourceName(it, state) }
     fun useAutomaticSource(): Boolean =
         visible && subjectId != null && controller.useAutomaticPlaybackSource(subjectId, detailVisit)
-    val lookupVisit = remember(controller, visible, subjectId, focusId, detailVisit) {
-        if (visible && subjectId != null && focusId != null && focusEpisode?.subjectId == subjectId)
-            controller.lineLookupVisit(subjectId, focusId) else null
-    }
-    var lookupAttached by remember(lookupVisit) { mutableStateOf(false) }
-    var unfinishedExpanded by remember(subjectId, focusId, detailVisit) { mutableStateOf(false) }
-    DisposableEffect(controller, lookupVisit) {
-        lookupAttached = lookupVisit?.let(controller::attachLineLookup) == true
-        onDispose { lookupVisit?.let(controller::releaseLineLookup) }
-    }
-    LaunchedEffect(lookupVisit, lookupAttached) {
-        if (lookupAttached && lookupVisit != null) controller.continueLineLookup(lookupVisit)
-    }
-    fun closeChooser() {
-        lookupVisit?.let(controller::releaseLineLookup)
-        onDismiss()
-    }
+    var coverageExpanded by remember(subjectId, detailVisit) { mutableStateOf(false) }
     val playbackTarget = state.playbackTarget?.takeIf { it.episode.subjectId == subjectId && it.episode.id == focusId }
     val manualLine = playbackTarget?.manualOption?.let { requested ->
         episodeLines.singleOrNull { controller.samePlaybackLine(it, requested) }
@@ -208,16 +192,6 @@ internal fun AnimeSourcesPanel(
             }
         }
     }
-    val eligibleEpisodeSources = lookupVisit?.let(controller::eligibleLineSources).orEmpty()
-    val unfinishedSources = if (presenting && focusId != null && focusEpisode?.subjectId == subjectId) {
-        val disabled = state.sourceExtensions.filterNot { it.installed && it.enabled }.mapTo(mutableSetOf()) { it.id }
-        state.sourceAggregation.filter { (id, progress) ->
-            id !in boundIds && id !in excludedSourceIds && id !in disabled &&
-                (progress.episodeId == null || progress.episodeId == focusId) &&
-                (progress.phase.checking || progress.phase == AnimeAssociationPhase.PAUSED ||
-                    progress.phase == AnimeAssociationPhase.UNAVAILABLE)
-        }.keys + lookupVisit?.let(controller::remainingLineSources).orEmpty().filterNot(boundIds::contains)
-    } else emptySet()
     val matchesBySource = remember(state.episodeOptions, linkedKeys, focusEpisode == null) {
         if (linkedKeys.isEmpty() || focusEpisode != null) emptyMap() else state.episodeOptions.values.flatMap { lines ->
             lines.filter { it.confirmed && it.catalog.referenceKey() in linkedKeys }.map { it.sourceId }.distinct()
@@ -279,7 +253,7 @@ internal fun AnimeSourcesPanel(
             expandedSource = null
             sourceDetails = null
             tools = null
-            unfinishedExpanded = false
+            coverageExpanded = false
             searchDiagnosticsExpanded = false
             websiteError = null
             if (owner != null && owner == controller.state.value.detail?.subject?.id) {
@@ -312,16 +286,16 @@ internal fun AnimeSourcesPanel(
                         if (!context.isNullOrBlank()) Text(context, style = MaterialTheme.typography.bodySmall,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (!previewing && subjectId != null) MotionIconButton(
+                        onClick = controller::retrySourceAggregation, enabled = visible,
+                        modifier = Modifier.size(44.dp), tooltip = "刷新来源",
+                    ) { Icon(Icons.Outlined.Refresh, "刷新来源", Modifier.size(20.dp)) }
                     if (!previewing && subjectId != null && (focusEpisode == null || episodeLines.isNotEmpty() || aggregationExpanded)) {
                         val probeLabel = if (focusEpisode != null) "探测本集各来源的画质和速度" else "探测各来源的一集，不开始播放"
                         if (measuring && measurementBatch?.manual == true) Box(Modifier.size(44.dp).semantics { contentDescription = "正在探测来源画质与媒体网络" },
                             contentAlignment = Alignment.Center) { MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp) }
                         else MotionIconButton(onClick = {
                             controller.verifyEpisodeSources(focusEpisode?.id, retryFailed = true)
-                            bindings.filter { binding ->
-                                state.sourceAggregation[binding.catalog.sourceId]?.phase == AnimeAssociationPhase.LINKED &&
-                                    (binding.catalog.referenceKey() !in catalogs || binding.catalog.sourceId in state.sourceCatalogErrors)
-                            }.forEach { controller.refreshSource(it.catalog.sourceId) }
                             if (focusEpisode != null) controller.measureEpisodeSources(focusEpisode.id, force = true)
                             else controller.measureWorkSources(force = true)
                         },
@@ -331,7 +305,7 @@ internal fun AnimeSourcesPanel(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    MotionIconButton(onClick = ::closeChooser, modifier = Modifier.size(44.dp), tooltip = "关闭来源面板") {
+                    MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "关闭来源面板") {
                         Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                     }
                 }
@@ -587,9 +561,7 @@ internal fun AnimeSourcesPanel(
                             val manual = manualLine?.takeIf { it in lines }
                             val recommendation = recommendedLine?.takeIf { it in attemptable }
                             val error = state.sourceCatalogErrors[sourceId]
-                            val association = state.sourceAggregation[sourceId]?.takeIf {
-                                focusEpisode == null || it.episodeId == null || it.episodeId == focusEpisode.id
-                            }
+                            val association = state.sourceAggregation[sourceId]
                             val extension = state.sourceExtensions.firstOrNull { it.id == sourceId }
                             val sourceDisabled = extension != null && (!extension.installed || !extension.enabled)
                             val opening = openingSourceId == sourceId && !sourceDisabled
@@ -611,13 +583,13 @@ internal fun AnimeSourcesPanel(
                                 error != null -> if (catalog == null) "目录读取失败" else "目录更新失败"
                                 association?.phase == AnimeAssociationPhase.QUEUED && catalog == null -> "等待目录"
                                 reading && catalog == null -> "正在读取目录"
-                                association?.phase == AnimeAssociationPhase.PAUSED && catalog == null -> "目录核对已暂停"
+                                association?.phase == AnimeAssociationPhase.UNAVAILABLE && catalog == null -> "来源暂未响应 · 可刷新"
                                 catalog == null -> "目录尚未读取"
                                 focusEpisode != null && (reading || state.episodeOptionsLoading) -> "正在核对本集"
                                 focusEpisode != null && !catalog.notice.isNullOrBlank() -> "目录未读全 · 本集待对应"
                                 focusEpisode != null && catalog.episodes.isEmpty() -> "来源目录暂无集数"
-                                focusEpisode != null && catalogScope.isNotEmpty() -> "$catalogScope · 本集待对应"
-                                focusEpisode != null -> "本集尚未对应"
+                                focusEpisode != null && catalogScope.isNotEmpty() -> "$catalogScope · 可直接选集"
+                                focusEpisode != null -> "可从来源目录选集"
                                 (matchesBySource[sourceId] ?: 0) > 0 ->
                                     "已对应 ${matchesBySource.getValue(sourceId)} 集 · ${workLineCounts[sourceId] ?: 0} 条线路"
                                 else -> "作品已关联 · 选集待对应"
@@ -776,7 +748,7 @@ internal fun AnimeSourcesPanel(
                                                     }, showMark = false)
                                             }
                                         }
-                                        if (focusEpisode != null && selectedGroup != null && !sourceDisabled) {
+                                        if (focusEpisode != null && sourceGroups.isNotEmpty() && !sourceDisabled) {
                                             MotionTextButton(onClick = {
                                                 expandedSource = if (expandedSource == sourceId) null else sourceId
                                                 mapping = null
@@ -784,7 +756,7 @@ internal fun AnimeSourcesPanel(
                                                 episodeQuery = ""
                                             }, modifier = Modifier.heightIn(min = 44.dp)) {
                                                 Text(if (expandedSource == sourceId) "收起集数映射" else
-                                                    if (lines.isEmpty()) "为本集手动对应" else "调整本集对应")
+                                                    if (lines.isEmpty()) "从来源选集" else "调整本集对应")
                                             }
                                             if (expandedSource == sourceId) {
                                                 val offeredRange = if (visible && !overVideo && lines.isEmpty() && catalog != null) {
@@ -808,7 +780,7 @@ internal fun AnimeSourcesPanel(
                                                     MotionTextButton(onClick = { rangeReview = null }) { Text("返回核对") }
                                                 } else if (selectedRange != null) {
                                                     val count = selectedRange.mappings.size
-                                                    AnimeSectionTitle("核对当前可见区间", "$name · ${animeSourceGroupLabel(selectedGroup)}")
+                                                    AnimeSectionTitle("核对当前可见区间", "$name · ${animeSourceGroupLabel(selectedRange.binding.selectedGroup.orEmpty())}")
                                                     AnimeQuietLabel("来源作品：${selectedRange.catalog.title.title}")
                                                     AnimeQuietLabel(episodeRangeLabel(1, selectedRange.first))
                                                     AnimeQuietLabel(episodeRangeLabel(count, selectedRange.last))
@@ -823,7 +795,8 @@ internal fun AnimeSourcesPanel(
                                                     }
                                                 }
                                                 AnimeTextField(episodeQuery, { episodeQuery = it }, "筛选来源集名或编号")
-                                                val matchingEpisodes = sourceGroups[selectedGroup].orEmpty().filter { episode ->
+                                                val sourceEpisodes = selectedGroup?.let(sourceGroups::get) ?: sourceGroups.values.flatten()
+                                                val matchingEpisodes = sourceEpisodes.filter { episode ->
                                                     episodeQuery.isBlank() || episode.title.contains(episodeQuery, ignoreCase = true) ||
                                                         episode.number?.let(::animeEpisodeNumber)?.contains(episodeQuery) == true
                                                 }
@@ -845,9 +818,11 @@ internal fun AnimeSourcesPanel(
                                                 mapping?.takeIf { it.catalogKey == title.referenceKey() && it.episode in matchingEpisodes }?.let { draft ->
                                                     AnimeSectionTitle("确认本集映射", animeEpisodeLabel(focusEpisode) + " · " + draft.episode.title)
                                                     MotionButton(onClick = {
-                                                        controller.mapEpisode(focusEpisode.id, draft.sourceId, draft.episode)
+                                                        controller.mapEpisode(focusEpisode.id, draft.sourceId, draft.episode,
+                                                            onReady = if (overVideo) ({ option -> onPlay(focusEpisode.id, option) }) else null)
+                                                        mapping = null
                                                     }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                                                        Text("应用本集映射")
+                                                        Text(if (overVideo) "使用这集播放" else "保存本集对应")
                                                     }
                                                 }
                                             }
@@ -856,36 +831,12 @@ internal fun AnimeSourcesPanel(
                                 }
                             }
                         }
-                        if (overview && focusEpisode != null) {
-                            val canContinue = lookupAttached && lookupVisit?.let(controller::canContinueLineLookup) == true
-                            if (eligibleEpisodeSources.isNotEmpty() || unfinishedSources.isNotEmpty() || canContinue)
-                                item(key = "episode-source-coverage") {
-                                val cataloguesChecked = eligibleEpisodeSources.count { id ->
-                                    if (id in matchedSources) true else state.sourceAggregation[id]?.let {
-                                        (it.episodeId == null || it.episodeId == focusId) &&
-                                            !it.phase.checking && it.phase != AnimeAssociationPhase.PAUSED &&
-                                            it.phase != AnimeAssociationPhase.UNAVAILABLE
-                                    } == true
-                                }
-                                Column(Modifier.padding(horizontal = 8.dp)) {
-                                    if (eligibleEpisodeSources.isNotEmpty() || unfinishedSources.isNotEmpty())
-                                        AnimeSourceDisclosure(unfinishedExpanded, if (eligibleEpisodeSources.isEmpty())
-                                            "还有 ${unfinishedSources.size} 个来源没查完"
-                                        else "本集来源已核对 $cataloguesChecked/${eligibleEpisodeSources.size}") {
-                                            unfinishedExpanded = !unfinishedExpanded
-                                        }
-                                    if (unfinishedExpanded) {
-                                        for (id in unfinishedSources) {
-                                            if (id !in state.sourceAggregation)
-                                                AnimeQuietLabel("${animeSourceName(id, state)} · 待核对")
-                                        }
-                                    }
-                                    if (canContinue && lookupVisit != null) MotionTextButton(
-                                        onClick = { controller.continueLineLookup(lookupVisit) },
-                                        enabled = visible, modifier = Modifier.heightIn(min = 44.dp)) {
-                                        Text("继续查找本集来源")
-                                    }
-                                }
+                        if (overview && state.sourceAggregationTotal > 0) item(key = "source-coverage") {
+                            val failed = state.sourceAggregation.values.count { it.phase == AnimeAssociationPhase.UNAVAILABLE }
+                            val counts = "${state.sourceAggregationCompleted}/${state.sourceAggregationTotal}"
+                            val label = if (state.sourceAggregationRunning) "正在查找来源 · $counts" else "来源已核对 · $counts"
+                            AnimeSourceDisclosure(coverageExpanded, if (failed > 0) "$label · $failed 个暂未响应" else label) {
+                                coverageExpanded = !coverageExpanded
                             }
                         }
                         val candidatesExpanded = tools == AnimeSourceTools.CANDIDATES ||
@@ -917,9 +868,7 @@ internal fun AnimeSourcesPanel(
                         }
                         val visibleCandidates = when {
                             candidatesExpanded -> pending
-                            overview && unfinishedExpanded -> pending.filter {
-                                it.sourceId in unfinishedSources || it.sourceId in eligibleEpisodeSources
-                            }
+                            overview && coverageExpanded -> pending
                             else -> emptyList()
                         }
                         if (wide && tools == AnimeSourceTools.CANDIDATES && visibleCandidates.isEmpty()) {
@@ -935,21 +884,16 @@ internal fun AnimeSourcesPanel(
                                 val name = animeSourceName(title.sourceId, state)
                                 val progress = state.sourceAggregation[title.sourceId]
                                 val check = progress?.candidateChecks?.firstOrNull { it.title.referenceKey() == title.referenceKey() }
-                                val checkedEpisode = state.detail?.episodes?.firstOrNull { it.id == progress?.episodeId }
                                 val retryable = check?.phase == AnimeAssociationPhase.UNAVAILABLE
                                 AnimeSourceProviderRow(title.sourceId, name,
                                     listOfNotNull(title.title, title.year?.toString()).joinToString(" · "),
                                     onClickLabel = "核对${name}的目录", onClick = { openPreview(title) },
                                     supporting = {
-                                        if (check != null) {
-                                            val scope = checkedEpisode?.let(::animeEpisodeLabel)
-                                            AnimeQuietLabel(listOfNotNull(scope, check.message).joinToString(" · "))
-                                        }
+                                        if (check != null) AnimeQuietLabel(check.message)
                                     },
                                     trailing = {
                                         if (retryable) MotionIconButton(onClick = {
-                                            controller.verifyEpisodeSources(focusEpisode?.id ?: checkedEpisode?.id,
-                                                retry = true, sourceId = title.sourceId)
+                                            controller.refreshSource(title.sourceId)
                                         }, modifier = Modifier.size(44.dp), tooltip = "重试${name}的核对") {
                                             Icon(Icons.Outlined.Refresh, "重试来源核对", Modifier.size(18.dp))
                                         } else Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp),
@@ -967,20 +911,11 @@ internal fun AnimeSourcesPanel(
                                     AnimeQuietLabel("打开详情 → 首条已确认线路 · $elapsed ms", Modifier.padding(start = 8.dp))
                                 }
                             }
-                            if (state.sourceAggregationTotal > 0 && !state.sourceAggregationRunning) item(key = "aggregation-summary") {
-                                val unfinished = state.sourceAggregation.values.count { it.phase in setOf(
-                                    AnimeAssociationPhase.UNAVAILABLE,
-                                    AnimeAssociationPhase.PAUSED) || it.phase.checking }
-                                AnimeQuietLabel(if (unfinished > 0) "本轮已结束 · $unfinished 个未完成" else "本轮核对已结束",
-                                    Modifier.padding(start = 8.dp))
-                            }
                             state.sourceError?.let { error -> item(key = "source-error") { AnimeQuietLabel(error) } }
                         }
                         val visibleIssues = when {
                             showDiagnostics -> associationIssues
-                            overview && unfinishedExpanded -> associationIssues.filterKeys {
-                                it in unfinishedSources || it in eligibleEpisodeSources
-                            }
+                            overview && coverageExpanded -> associationIssues
                             else -> emptyMap()
                         }
                         if (visibleIssues.isNotEmpty()) {
@@ -995,20 +930,10 @@ internal fun AnimeSourcesPanel(
                                     }
                                     if (progress.phase == AnimeAssociationPhase.UNAVAILABLE)
                                         MotionIconButton(onClick = {
-                                            controller.verifyEpisodeSources(focusEpisode?.id, retry = true, sourceId = sourceId)
+                                            controller.refreshSource(sourceId)
                                         }, modifier = Modifier.size(44.dp), tooltip = "重试${name}的核对") {
                                             Icon(Icons.Outlined.Refresh, "重试来源核对", Modifier.size(18.dp))
                                         }
-                                }
-                            }
-                        }
-                        if (showDiagnostics) {
-                            item(key = "retry-source-aggregation") {
-                                MotionTextButton(onClick = controller::retrySourceAggregation,
-                                    enabled = !state.sourceAggregationRunning, modifier = Modifier.heightIn(min = 44.dp)) {
-                                    Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("重新核对")
                                 }
                             }
                         }
@@ -1304,12 +1229,10 @@ private fun AnimeSourceDisclosure(expanded: Boolean, label: String, onClick: () 
 private fun animeAssociationPhaseLabel(phase: AnimeAssociationPhase): String = when (phase) {
     AnimeAssociationPhase.QUEUED -> "等待核对"
     AnimeAssociationPhase.SEARCHING -> "正在搜索并核对"
-    AnimeAssociationPhase.PAUSED -> "核对已暂停"
     AnimeAssociationPhase.LINKED -> "作品已关联"
-    AnimeAssociationPhase.NO_MATCH -> "未找到可靠候选"
+    AnimeAssociationPhase.NO_MATCH -> "来源没有搜到这个作品"
     AnimeAssociationPhase.NEEDS_SELECTION -> "待确认作品或版本"
-    AnimeAssociationPhase.EPISODE_UNMATCHED -> "本集尚未对应"
-    AnimeAssociationPhase.UNAVAILABLE -> "搜索或目录读取未完成"
+    AnimeAssociationPhase.UNAVAILABLE -> "来源暂未响应，可重试"
     AnimeAssociationPhase.EXCLUDED -> "已排除自动关联"
 }
 

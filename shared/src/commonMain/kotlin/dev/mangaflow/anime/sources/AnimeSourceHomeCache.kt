@@ -1,6 +1,5 @@
 package dev.mangaflow.anime.sources
 
-import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.anime.sources.lanerc.LanercBrowseSection
 import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.json.JSONArray
@@ -29,7 +28,7 @@ internal class AnimeSourceHomeCache(private val context: PlatformContext) {
                     val section = rows.getJSONObject(index)
                     val items = section.getJSONArray("items")
                     LanercBrowseSection(section.getString("key"), section.getString("title"),
-                        (0 until items.length()).map { decodeTitle(source, items.getJSONObject(it)) })
+                        (0 until items.length()).map { decodeCachedAnimeSourceTitle(source.id, source.revision, items.getJSONObject(it)) })
                 }
                 require("latest" !in source.capabilities || sections.single().key == "latest")
                 AnimeSourceHomeFeed(source, sections, fetchedAt = fetchedAt)
@@ -48,7 +47,7 @@ internal class AnimeSourceHomeCache(private val context: PlatformContext) {
                 JSONObject().put("fetchedAt", requireNotNull(feed.fetchedAt)).put("sections",
                     JSONArray(feed.sections.map { section ->
                         JSONObject().put("key", section.key).put("title", section.title)
-                            .put("items", JSONArray(section.items.map(::encodeTitle)))
+                            .put("items", JSONArray(section.items.map(::encodeCachedAnimeSourceTitle)))
                     })).toString()
             }
             cache.write(key(feed.source, route), text, requestedGeneration)
@@ -64,23 +63,4 @@ internal class AnimeSourceHomeCache(private val context: PlatformContext) {
         return "source-home:v1:${animeHash(document.toString())}"
     }
 
-    private fun encodeTitle(item: AnimeSourceTitle): JSONObject = JSONObject()
-        .put("id", item.id).put("title", item.title).put("url", item.url).put("cover", item.coverUrl)
-        .put("year", item.year).put("count", item.episodeCount).put("externalIds", JSONObject(item.externalIds))
-        .put("update", item.updateText).put("rating", item.ratingText)
-
-    private fun decodeTitle(source: AnimeBrowseSource, row: JSONObject): AnimeSourceTitle {
-        val id = row.getString("id")
-        val title = row.getString("title")
-        val url = row.getString("url")
-        require(id.isNotBlank() && title.isNotBlank() && url.isNotBlank())
-        val ids = row.getJSONObject("externalIds")
-        return AnimeSourceTitle(
-            sourceId = source.id, id = id, title = title, url = url, coverUrl = row.getString("cover"),
-            year = if (row.isNull("year")) null else row.getInt("year"),
-            episodeCount = if (row.isNull("count")) null else row.getInt("count"),
-            externalIds = ids.keys().asSequence().associateWith(ids::getString),
-            updateText = row.getString("update"), ratingText = row.getString("rating"), sourceRevision = source.revision,
-        )
-    }
 }

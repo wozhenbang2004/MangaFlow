@@ -19,11 +19,9 @@ internal fun projectAnimeSourceCatalogue(
     if (subject.canonicalDoubanId() == null || catalog.notice != null || catalog.episodes.isEmpty()) return null
     val explicit = binding?.automatic == false
     val annualGroups = if (explicit) emptyMap() else animeAnnualCatalogueGroups(subject, catalog)
-    if (!explicit && annualGroups.isEmpty() && !autoPlaySubjectMatches(subject, catalog.title) &&
-        !animeNamedCatalogueEpisodeEvidence(detail, catalog)) return null
+    if (!explicit && annualGroups.isEmpty() && !autoPlayNamedSubjectCandidate(subject, catalog.title)) return null
     val groups = annualGroups.ifEmpty { catalog.episodes.groupBy { it.group } }
     val expectedSeason = animeCatalogueNames(subject).mapNotNull(::animeWrittenSeasonNumber).distinct().singleOrNull()
-    val scopedTitle = expectedSeason != null && animeWrittenSeasonNumber(catalog.title.title) == expectedSeason
     val movieLines = if (explicit || annualGroups.isNotEmpty()) emptyMap()
         else autoPlayMovieEpisodes(subject, catalog, binding?.selectedGroup)
     fun valid(rows: List<AnimeSourceEpisode>): Boolean {
@@ -32,7 +30,7 @@ internal fun projectAnimeSourceCatalogue(
         if (annualGroups.isNotEmpty()) return true
         if (rows.size == 1 && movieLines[rows.single().group] == rows.single()) return true
         if (rows.any { row ->
-                val number = row.number
+                val number = observedSourceEpisodeNumber(row)
                 val marker = sourceEpisodeMarker(row.title)
                 val season = row.catalogueSeason ?: marker?.season
                 row.kind != AnimeEpisodeKind.MAIN || sourceEpisodeIsRange(row.title) ||
@@ -40,14 +38,9 @@ internal fun projectAnimeSourceCatalogue(
                     number % 1.0 != 0.0 || row.url.isBlank() || marker != null && marker.number != number ||
                     season != null && season != (expectedSeason ?: 1)
             }) return false
-        val numbers = rows.map { requireNotNull(it.number) }
+        val numbers = rows.mapNotNull(::observedSourceEpisodeNumber)
         if (numbers.distinct().size != numbers.size || rows.map { it.edition }.distinct().size != 1) return false
-        if (subject.format == AnimeDiscoveryFormat.MOVIE && rows.size != 1) return false
-        if (subject.episodeCount?.let { rows.size > it } == true || catalog.title.episodeCount?.let { rows.size > it } == true) return false
-        // A source may have a genuine gap, start late, or publish overall numbering for an explicitly named season.
-        // Keep exactly the observed rows and their own coordinates; never fill the missing numbers.
-        val maximum = subject.episodeCount ?: catalog.title.episodeCount
-        return maximum == null || numbers.all { it <= maximum } || scopedTitle
+        return subject.format != AnimeDiscoveryFormat.MOVIE || rows.size == 1
     }
     val regularGroups = if (explicit || annualGroups.isNotEmpty() || movieLines.isNotEmpty()) groups else groups.mapValues { (_, rows) ->
         rows.filter { it.kind == AnimeEpisodeKind.MAIN }
@@ -58,16 +51,10 @@ internal fun projectAnimeSourceCatalogue(
         }.toMap()
         if (candidates.isEmpty()) return null
         val anchor = candidates.entries.maxBy { it.value.size }
-        val numbers = anchor.value.associate { requireNotNull(it.number) to it }
+        val numbers = anchor.value.associateBy(::observedSourceEpisodeNumber)
         // Compare overlapping releases, not the entire length. A mirror can be a week behind or miss a middle episode.
         val sameScope = candidates.values.all { rows ->
-            val overlap = rows.filter { it.number?.let(numbers::containsKey) == true }
-            overlap.isNotEmpty() && overlap.all { row ->
-                val first = numbers.getValue(requireNotNull(row.number))
-                val left = animeEpisodeCaption(first.title)
-                val right = animeEpisodeCaption(row.title)
-                row.edition == first.edition && (left == null || right == null || left == right)
-            }
+            rows.any { row -> numbers[observedSourceEpisodeNumber(row)]?.edition == row.edition }
         }
         return anchor.key.takeIf { sameScope }
     }
@@ -97,10 +84,10 @@ internal fun projectAnimeSourceCatalogue(
     if (!valid(rows)) return null
     val origin = listOf("source", catalog.title.sourceId, catalog.title.id, catalog.title.url, group).joinToString("\n")
     val observed = rows.map { episode ->
+        val number = observedSourceEpisodeNumber(episode)
         AnimeEpisode(animeCatalogEpisodeId(subject, origin, episode.id), subject.id,
-            if (movie != null) "正片" else episode.title,
-            if (movie != null) 1.0 else episode.number ?: 0.0,
-            if (movie != null) AnimeEpisodeKind.MAIN else if (episode.number == null) AnimeEpisodeKind.OTHER else episode.kind)
+            if (movie != null) "正片" else episode.title, if (movie != null) 1.0 else number ?: 0.0,
+            if (movie != null) AnimeEpisodeKind.MAIN else if (number == null) AnimeEpisodeKind.OTHER else episode.kind)
     }
     val mappings = observed.zip(rows).associate { (local, source) -> local.id to source.id }
     val previous = detail.episodes

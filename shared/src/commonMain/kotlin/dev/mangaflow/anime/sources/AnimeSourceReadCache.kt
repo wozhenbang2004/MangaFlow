@@ -13,6 +13,7 @@ import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,15 +25,14 @@ internal class AnimeSourceReadCache(
     private val currentRevision: (String) -> String?,
 ) {
     private val metadata = AnimeMetadataCache.get(context)
+    private val diskCatalogues = AnimeSourceCatalogueCache(metadata)
     private val searches = Reads<List<AnimeSourceTitle>>(context, ContentCacheKind.SEARCH)
     private val catalogues = Reads<AnimeSourceCatalog>(context, ContentCacheKind.DETAILS)
 
     private data class Owner(val sourceId: String, val revision: String,
         val route: DownloadRouteSnapshot, val generation: Long)
     private data class Key(val owner: Owner, val query: String? = null, val page: Int? = null,
-        val title: AnimeSourceTitle? = null)
-    private data class GateKey(val owner: Owner, val query: String?, val page: Int?,
-        val catalogId: String?, val catalogUrl: String?)
+        val catalogId: String? = null, val catalogUrl: String? = null)
 
     private fun owner(provider: AnimeProvider) = Owner(provider.id, provider.revision,
         DownloadRoutingStore.activeSourceSnapshot(provider.id, DownloadCategory.ANIME), metadata.generation)
@@ -57,19 +57,29 @@ internal class AnimeSourceReadCache(
         }
     }
 
+    suspend fun cachedCatalog(provider: AnimeProvider, title: AnimeSourceTitle): AnimeSourceCatalog? =
+        withContext(Dispatchers.Default) {
+            val owner = owner(provider)
+            checkCurrent(owner)
+            val cached = catalogues.retained(Key(owner, catalogId = title.id, catalogUrl = title.url))
+                ?: diskCatalogues.read(title, owner.revision, owner.route)
+            checkCurrent(owner)
+            cached
+        }
+
     suspend fun catalog(provider: AnimeProvider, title: AnimeSourceTitle,
         forceRefresh: Boolean): AnimeSourceCatalog = withContext(Dispatchers.Default) {
         val owner = owner(provider)
         // Refresh a saved native identity with this provider revision, without changing its id or URL.
         val requested = title.copy(sourceRevision = owner.revision)
-        val key = Key(owner, title = requested)
+        val key = Key(owner, catalogId = title.id, catalogUrl = title.url)
         catalogues.read(key, forceRefresh, { checkCurrent(key.owner) }, { catalog ->
             if (catalog.notice != null || catalog.episodes.isEmpty()) null else
                 titleBytes(catalog.title) + catalog.description.length.toLong() * 2 + catalog.episodes.sumOf { episode ->
                     128L + 2L * (episode.id.length.toLong() + episode.title.length + episode.url.length +
                         episode.group.length + episode.edition.length + (episode.playbackData?.length ?: 0))
                 }
-        }, additionalKey = { catalog -> key.copy(title = catalog.title.copy(sourceRevision = key.owner.revision)) }) {
+        }) {
             provider.catalog(requested).also { catalog ->
                 check(catalog.title.sourceId == provider.id && catalog.title.id == title.id && catalog.title.url == title.url &&
                     (catalog.title.sourceRevision == null || catalog.title.sourceRevision == key.owner.revision)) {
@@ -77,6 +87,15 @@ internal class AnimeSourceReadCache(
                 }
             }
         }
+    }
+
+    suspend fun persistCatalog(provider: AnimeProvider, catalog: AnimeSourceCatalog,
+        route: DownloadRouteSnapshot?, generation: Long) = withContext(Dispatchers.Default) {
+        if (route == null || generation != metadata.generation || !contentCachePreferences(context).storeOnDisk)
+            return@withContext
+        try { diskCatalogues.write(catalog, provider.revision, route, generation) }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { /* Cache failures do not invalidate the visible directory. */ }
     }
 
     private fun titleBytes(title: AnimeSourceTitle): Long = 128L + 2L * (
@@ -90,20 +109,23 @@ internal class AnimeSourceReadCache(
         private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
         private val lock = SynchronizedObject()
         private val entries = LinkedHashMap<Key, Entry<T>>()
-        private val gates = mutableMapOf<GateKey, Gate>()
+        private val gates = mutableMapOf<Key, Gate>()
         private var generation = -1L
         private var version = 0L
 
+        fun retained(key: Key): T? = synchronized(lock) {
+            val policy = contentCachePreferences(context)
+            val value = entries[key]
+            value?.takeIf { policy.enabled && wallTimeMillis() - it.savedAt in 0..policy.retentionMillis }?.value
+        }
+
         suspend fun read(key: Key, forceRefresh: Boolean, checkCurrent: () -> Unit,
-            cacheBytes: (T) -> Long?, additionalKey: (T) -> Key? = { null }, fetch: suspend () -> T): T {
-            // Display/enriched title variants can write the same catalogue alias, so they
-            // share admission by native identity while retaining their distinct cache keys.
-            val gateKey = GateKey(key.owner, key.query, key.page, key.title?.id, key.title?.url)
+            cacheBytes: (T) -> Long?, fetch: suspend () -> T): T {
             val (gate, requestedVersion) = synchronized(lock) {
                 val policy = contentCachePreferences(context)
                 if (!policy.enabled || generation < key.owner.generation) entries.clear()
                 generation = maxOf(generation, key.owner.generation)
-                gates.getOrPut(gateKey) { Gate() }.also { it.users++ } to version
+                gates.getOrPut(key) { Gate() }.also { it.users++ } to version
             }
             try {
                 return gate.mutex.withLock {
@@ -111,24 +133,14 @@ internal class AnimeSourceReadCache(
                     val cached = synchronized(lock) {
                         val policy = contentCachePreferences(context)
                         if (!policy.enabled) entries.clear()
-                        entries.remove(key)?.takeIf { value ->
+                        entries[key]?.takeIf { value ->
                             policy.enabled && (value.version > requestedVersion || !forceRefresh &&
                                 wallTimeMillis() - value.savedAt in 0L until policy.freshMillis(kind))
-                        }?.also { entries[key] = it }?.value
+                        }?.also { entries.remove(key); entries[key] = it }?.value
                     }
                     if (cached != null) {
                         checkCurrent()
                         return@withLock cached
-                    }
-                    if (forceRefresh) synchronized(lock) {
-                        // Evict after admission: an older in-flight read may have restored
-                        // aliases while this explicit refresh was waiting for the same gate.
-                        val title = key.title
-                        if (title == null) entries.remove(key) else {
-                            entries.keys.filter { cached -> cached.owner == key.owner &&
-                                cached.title?.let { it.id == title.id && it.url == title.url } == true
-                            }.forEach { entries.remove(it) }
-                        }
                     }
                     val result = fetch()
                     checkCurrent()
@@ -141,12 +153,6 @@ internal class AnimeSourceReadCache(
                             val entry = Entry(result, wallTimeMillis(), ++version, bytes)
                             entries.remove(key)
                             entries[key] = entry
-                            // Automatic bindings keep the provider's enriched title and current revision.
-                            // Retain that exact request identity too, so the first revisit can reuse it.
-                            additionalKey(result)?.takeIf { it != key }?.let { canonical ->
-                                entries.remove(canonical)
-                                entries[canonical] = entry
-                            }
                             while (entries.size > policy.snapshotMemoryEntries || entries.values.sumOf { it.bytes } > maxBytes) {
                                 entries.remove(entries.keys.first())
                             }
@@ -157,7 +163,7 @@ internal class AnimeSourceReadCache(
             } finally {
                 synchronized(lock) {
                     gate.users--
-                    if (gate.users == 0 && gates[gateKey] === gate) gates.remove(gateKey)
+                    if (gate.users == 0 && gates[key] === gate) gates.remove(key)
                 }
             }
         }
