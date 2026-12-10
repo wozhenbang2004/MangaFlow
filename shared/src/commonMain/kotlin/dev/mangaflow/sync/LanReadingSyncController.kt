@@ -34,13 +34,16 @@ internal data class LanReadingSyncState(
     val supported: Boolean = true,
     val enabled: Boolean = false,
     val foreground: Boolean = false,
+    val backgroundReceiving: Boolean = false,
     val active: Boolean = false,
     val devices: List<LanReadingDevice> = emptyList(),
     val pairingOpen: Boolean = false,
     val pairing: LanReadingPairing? = null,
+    val invitation: LanReadingInvitation? = null,
     val conflicts: List<LanReadingConflict> = emptyList(),
     val busy: Boolean = false,
     val lastSyncAt: Long = 0L,
+    val lastPushAt: Long = 0L,
     val error: String? = null,
     val novelCapableDevices: Set<String> = emptySet(),
     val novelSyncedDevices: Set<String> = emptySet(),
@@ -89,8 +92,12 @@ internal class LanReadingSyncController(
         override fun synchronized(deviceId: String) {
             _state.update { it.copy(lastSyncAt = wallTimeMillis(), error = null) }
         }
+        override fun invitation(value: LanReadingInvitation?) { _state.update { it.copy(invitation = value) } }
+        override fun pushed() { _state.update { it.copy(lastPushAt = wallTimeMillis(), error = null) } }
         override suspend fun document(deviceId: String) = transact(deviceId, null)
         override suspend fun merge(deviceId: String, payload: String) = transact(deviceId, payload)
+        override suspend fun pushDocument(allowed: () -> Boolean) = requireNotNull(transactPush(null, allowed))
+        override suspend fun acceptPush(payload: String, allowed: () -> Boolean) { transactPush(payload, allowed) }
     })
 
     init {
@@ -141,13 +148,26 @@ internal class LanReadingSyncController(
         if (_state.value.foreground == value) return
         generation.incrementAndGet()
         _state.update { it.copy(foreground = value, novelSyncedDevices = emptySet()) }
+        transport.receiveInvitations(canConnect())
+        if (!value) transport.closePairing()
         scheduleLifecycle()
     }
+
+    fun setBackgroundReceiving(value: Boolean) {
+        if (_state.value.backgroundReceiving == value) return
+        generation.incrementAndGet()
+        _state.update { it.copy(backgroundReceiving = value) }
+        transport.receiveInvitations(canConnect())
+        scheduleLifecycle()
+    }
+
+    fun receptionFailed(message: String) { _state.update { it.copy(error = message) } }
 
     fun setEnabled(value: Boolean) {
         if (_state.value.enabled == value) return
         generation.incrementAndGet()
         _state.update { it.copy(enabled = value, error = null, novelSyncedDevices = emptySet()) }
+        transport.receiveInvitations(canConnect())
         if (!value) transport.closePairing()
         scope.launch(Dispatchers.IO) {
             try {
@@ -183,6 +203,17 @@ internal class LanReadingSyncController(
     fun confirmPairing(session: String) { if (canPair()) transport.confirm(session) }
     fun rejectPairing(session: String) = transport.reject(session)
     private fun canPair() = _state.value.let { it.active && it.enabled && it.foreground }
+    private fun canConnect() = _state.value.let { it.enabled && (it.foreground || it.backgroundReceiving) }
+
+    fun invite(deviceId: String) {
+        if (!canPair()) return
+        _state.update { it.copy(error = null) }
+        transport.invite(deviceId)
+    }
+
+    fun answerInvitation(session: String, direction: LanReadingDirection?) {
+        if (direction == null || canPair()) transport.answerInvitation(session, direction)
+    }
 
     fun syncNow() {
         _state.update { it.copy(error = null) }
@@ -228,7 +259,8 @@ internal class LanReadingSyncController(
     }
 
     private suspend fun updateLifecycle(persistEnabled: Boolean = false) = lifecycle.withLock {
-        val shouldRun = ready.value && transport.supported && _state.value.enabled && _state.value.foreground
+        val shouldRun = ready.value && transport.supported && canConnect()
+        transport.receiveInvitations(shouldRun)
         if (!shouldRun) {
             transport.stop()
             _state.update { it.copy(active = false, busy = false, pairing = null, pairingOpen = false) }
@@ -236,7 +268,7 @@ internal class LanReadingSyncController(
             _state.update { it.copy(error = null) }
             transport.start()
             // A foreground or enabled change may arrive while platform discovery is starting.
-            if (_state.value.enabled && _state.value.foreground) {
+            if (canConnect()) {
                 _state.update { it.copy(active = true) }
                 transport.synchronize()
             } else {
@@ -261,7 +293,7 @@ internal class LanReadingSyncController(
             val novelSources = currentNovelSources()
             fun current(): Boolean = generation.value == ticket && sources == currentSources() &&
                 novelSources == currentNovelSources() &&
-                ready.value && (deviceId == null || _state.value.enabled && _state.value.foreground && transport.isTrusted(deviceId))
+                ready.value && (deviceId == null || canConnect() && transport.isTrusted(deviceId))
             check(current()) { "同步范围或设备授权已改变。" }
             val remoteFrame = payload?.let(::readNovelFrame)
             val peer = deviceId?.let { peerNovelReceipts[it]?.takeIf { it.generation == ticket } ?: PeerNovelReceipt(ticket) }
@@ -331,6 +363,36 @@ internal class LanReadingSyncController(
             }
             peerNovelReceipts[deviceId] = receipt
             LanReadingDocument(wire, ::current)
+        }
+
+    private suspend fun transactPush(payload: String?, allowed: () -> Boolean): LanReadingDocument? =
+        transactions.withLock {
+            val ticket = generation.value
+            val sources = currentSources()
+            val novelSources = currentNovelSources()
+            fun current() = allowed() && ready.value && canConnect() && generation.value == ticket &&
+                sources == currentSources() && novelSources == currentNovelSources()
+            check(current()) { "推送邀请或同步范围已改变。" }
+            val remote = payload?.let { LanReadingCodec.decode(it, ownId, local = false) }
+            val frame = payload?.let(::readNovelFrame)
+            require(frame == null || frame.reply && frame.acknowledged == null) { "单向推送内容无效。" }
+            val remoteNovel = frame?.ledger?.let { LanReadingCodec.decode(it, ownId, local = false, novel = true) }
+            require(remoteNovel == null || remoteNovel.books.values.all { it.sourceId in requireNotNull(frame).sources }) {
+                "轻小说推送内容超出对端宣布的来源。"
+            }
+            novels.awaitLoaded()
+            val novelAvailable = !novels.state.value.readUnavailable
+            check(remoteNovel == null || novelAvailable) { "本机轻小说书架暂不可写入。" }
+            val manga = commitLedger(sources, remote, null, false, ::current)
+            val novel = if (novelAvailable && (payload == null || remoteNovel != null))
+                commitLedger(novelSources, remoteNovel, null, true, ::current) else null
+            if (payload != null) return@withLock null
+            val mangaWire = LanReadingCodec.encode(manga, local = false, sources = sources)
+            val novelWire = novel?.let { LanReadingCodec.encode(it, local = false, sources = novelSources, novel = true) }
+            val bundle = novelWire?.let {
+                LanNovelFrame(true, randomUuid(), novelSources, lanNovelDigest(it), null, ledger = it)
+            }
+            LanReadingDocument(attachNovelReading(mangaWire, bundle), ::current)
         }
 
     private suspend fun commitLedger(

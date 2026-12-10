@@ -1,5 +1,6 @@
 package dev.mangaflow.sync
 
+import androidx.compose.runtime.Composable
 import dev.mangaflow.APP_DISPLAY_NAME
 
 import dev.mangaflow.platform.PlatformContext
@@ -18,6 +19,9 @@ internal actual fun createLanReadingTransport(
 ): LanReadingTransport = JvmLanReadingTransport(context, scope, listener,
     System.getenv("COMPUTERNAME")?.takeIf(String::isNotBlank) ?: "Windows $APP_DISPLAY_NAME",
     localAddresses = ::desktopLanAddresses, newDiscovery = { DesktopLanServiceDiscovery() })
+
+@Composable
+internal actual fun LanBackgroundReceiveSetting(controller: LanReadingSyncController, state: LanReadingSyncState) = Unit
 
 /** Bind to physical, directly connected adapters; VPN/default proxy settings are not inherited. */
 private fun desktopLanAddresses(): List<LanLocalAddress> =
@@ -65,14 +69,15 @@ private class DesktopLanServiceDiscovery : LanServiceDiscovery {
                         if (info.getPropertyString("v") != "1") return
                         val otherId = info.getPropertyString("id").orEmpty()
                         val otherName = info.getPropertyString("name").orEmpty()
-                        val endpoints = info.inet4Addresses.map { LanReadingEndpoint(otherId, otherName, it, info.port) }
+                        val invites = info.getPropertyString("invite") == "1"
+                        val endpoints = info.inet4Addresses.map { LanReadingEndpoint(otherId, otherName, it, info.port, invites) }
                         val before = synchronized(resolved) { resolved.put(event.name, endpoints.map { it.key }).orEmpty() }
                         before.filter { key -> endpoints.none { it.key == key } }.forEach(lost)
                         endpoints.forEach(found)
                     }
                 })
                 dns.registerService(ServiceInfo.create(TYPE, "MangaFlow-${id.take(12)}", port, 0, 0,
-                    mapOf("id" to id, "name" to name, "v" to "1")))
+                    mapOf("id" to id, "name" to name, "v" to "1", "invite" to "1")))
                 if (closed) { services.remove(dns); dns.close() }
             } catch (_: Exception) {
                 service?.let { services.remove(it); runCatching { it.close() } }

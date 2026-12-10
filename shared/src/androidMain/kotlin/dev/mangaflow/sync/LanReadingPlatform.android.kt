@@ -77,6 +77,7 @@ private class AndroidLanServiceDiscovery(private val application: Context) : Lan
             setAttribute("id", id)
             setAttribute("name", name)
             setAttribute("v", "1")
+            setAttribute("invite", "1")
         }
         manager.registerService(service, NsdManager.PROTOCOL_DNS_SD, registrationListener)
         val discoveryListener = object : NsdManager.DiscoveryListener {
@@ -123,7 +124,8 @@ private class AndroidLanServiceDiscovery(private val application: Context) : Lan
                     val id = serviceInfo.attributes["id"]?.decodeToString().orEmpty()
                     val name = serviceInfo.attributes["name"]?.decodeToString().orEmpty()
                     val hosts = if (Build.VERSION.SDK_INT >= 34) serviceInfo.hostAddresses else listOfNotNull(serviceInfo.host)
-                    val endpoints = hosts.filterIsInstance<Inet4Address>().map { LanReadingEndpoint(id, name, it, serviceInfo.port) }
+                    val invites = serviceInfo.attributes["invite"]?.decodeToString() == "1"
+                    val endpoints = hosts.filterIsInstance<Inet4Address>().map { LanReadingEndpoint(id, name, it, serviceInfo.port, invites) }
                     synchronized(lock) { resolved[serviceInfo.serviceName] = endpoints.map { it.key } }
                     if (!closed) endpoints.forEach { foundCallback?.invoke(it) }
                 }

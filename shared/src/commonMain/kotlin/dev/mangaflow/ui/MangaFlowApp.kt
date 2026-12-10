@@ -1568,6 +1568,7 @@ private fun MangaFlowContent(
     )
     if (!restrictedMode && lanReadingSyncOpen) LanReadingSyncSheet(
         controller = model.services.lanReadingSync, onDismiss = { lanReadingSyncOpen = false })
+    LanReadingInvitationDialog(lanReadingSyncState.invitation, model.services.lanReadingSync::answerInvitation)
     MangaTrackingSheet(visible = mangaTrackingOpen && !restrictedMode,
         state = mangaTrackingState, controller = model.services.mangaTracking,
         onContinueRead = { manga, chapter ->

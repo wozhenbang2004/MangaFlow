@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -30,11 +32,76 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.sync.LanBackgroundReceiveSetting
+import dev.mangaflow.sync.LanReadingDirection
+import dev.mangaflow.sync.LanReadingInvitation
 import dev.mangaflow.sync.LanReadingSyncController
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+
+@Composable
+internal fun LanReadingInvitationDialog(
+    invitation: LanReadingInvitation?, answer: (String, LanReadingDirection?) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val close = { invitation?.takeUnless { it.accepted }?.let { answer(it.session, null) }; Unit }
+    MotionDialog(invitation != null, onDismissRequest = close, maximumWidth = 460.dp) {
+        val request = invitation ?: return@MotionDialog
+        var direction by remember(request.session) { mutableStateOf<LanReadingDirection?>(null) }
+        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .8f)
+            .verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            PreferenceHeading(if (request.incoming) "来自 ${request.deviceName} 的同步邀请" else "邀请 ${request.deviceName} 同步")
+            Text(if (request.incoming) "请先核对两端校验码，再选择阅读数据的传输方向。"
+                else "请在另一台设备核对校验码并选择方向。对方可以接收、发送到本机或双向合并。",
+                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            Text(request.code.split(' ').chunked(4).joinToString("\n") { it.joinToString(" ") },
+                fontFamily = FontFamily.Monospace, fontSize = 17.sp, lineHeight = 26.sp)
+            if (request.incoming && !request.accepted) {
+                val options = listOf(
+                    LanReadingDirection.TO_RECEIVER to "${request.deviceName} → 本机",
+                    LanReadingDirection.TO_INVITER to "本机 → ${request.deviceName}",
+                    LanReadingDirection.MERGE to "双向合并并配对",
+                )
+                options.forEach { (choice, label) ->
+                    MotionTextButton(onClick = { direction = choice },
+                        modifier = Modifier.fillMaxWidth().semantics { selected = direction == choice }) {
+                        Text(label, Modifier.weight(1f))
+                        if (direction == choice) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+                    }
+                }
+                Text(if (direction == LanReadingDirection.MERGE) "合并两端阅读数据，并允许以后自动同步。"
+                    else "单向只传输一次，由接收端合并进自己的阅读记录。",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (!request.incoming && request.direction != null && !request.accepted) {
+                Text(when (request.direction) {
+                    LanReadingDirection.TO_RECEIVER -> "本机 → ${request.deviceName}"
+                    LanReadingDirection.TO_INVITER -> "${request.deviceName} → 本机"
+                    LanReadingDirection.MERGE -> "双向合并并配对"
+                }, style = MaterialTheme.typography.titleSmall)
+            }
+            if (request.accepted) {
+                QuietLoading(if (request.incoming) "等待另一端确认并处理同步…" else "正在处理同步…")
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    MotionTextButton(onClick = close) {
+                        Text(if (request.incoming) "拒绝" else "取消邀请")
+                    }
+                    if (request.incoming) MotionButton(
+                        onClick = { direction?.let { answer(request.session, it) } },
+                        enabled = direction != null,
+                    ) { Text("接受邀请") }
+                    else request.direction?.let { chosen ->
+                        MotionButton(onClick = { answer(request.session, chosen) }) { Text("校验码一致，确认") }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss: () -> Unit) {
@@ -53,7 +120,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
     var removing by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf<String?>(null) }
     val paired = state.devices.filter { it.trusted }
-    val nearby = state.devices.filter { !it.trusted && it.online }
+    val nearby = state.devices.filter { !it.trusted && it.online && (it.supportsInvitations || state.pairingOpen) }
 
     // Leaving the sheet closes first-contact admission, while established sync remains enabled.
     DisposableEffect(controller) { onDispose { controller.closePairing() } }
@@ -99,9 +166,9 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (state.pairingOpen) MotionTextButton(onClick = controller::closePairing) {
-                                    Text("停止添加", fontSize = 12.sp)
+                                    Text("停止旧版配对", fontSize = 12.sp)
                                 } else MotionButton(onClick = controller::beginPairing) {
-                                    Text("添加设备", fontSize = 12.sp)
+                                    Text("添加旧版设备", fontSize = 12.sp)
                                 }
                                 if (paired.isNotEmpty()) MotionTextButton(onClick = controller::syncNow, enabled = !state.busy) {
                                     Text("立即同步", fontSize = 12.sp)
@@ -113,12 +180,14 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                 color = colors.onSurfaceVariant)
                         }
                     }
-                    if (state.pairingOpen && pairing == null) items(nearby, key = { "nearby:${it.id}" }) { device ->
+                    if (pairing == null) items(nearby, key = { "nearby:${it.id}" }) { device ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(device.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            MotionTextButton(onClick = { controller.pair(device.id) }, enabled = !state.busy) {
-                                Text("配对", fontSize = 12.sp)
+                            MotionTextButton(onClick = {
+                                if (device.supportsInvitations) controller.invite(device.id) else controller.pair(device.id)
+                            }, enabled = !state.busy && state.invitation == null) {
+                                Text(if (device.supportsInvitations) "邀请同步" else "配对", fontSize = 12.sp)
                             }
                         }
                     }
@@ -134,6 +203,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         SettingsToggle("自动同步阅读数据", state.enabled, Icons.Outlined.Link,
                             enabled = state.supported, onCheckedChange = controller::setEnabled)
+                        LanBackgroundReceiveSetting(controller, state)
                         if (desktop && state.enabled) MotionTextButton(onClick = { showScope = !showScope },
                             modifier = Modifier.semantics { selected = showScope }) {
                             Text("同步范围", style = MaterialTheme.typography.labelMedium)
@@ -141,7 +211,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                 null, Modifier.size(16.dp))
                         }
                         if (!desktop || !state.enabled || showScope) {
-                            Text("同步在线普通漫画的收藏、阅读位置、页码书签与图片收藏，以及支持轻小说的两端之间的书架、追更、段落位置和书签。两端需打开 $APP_DISPLAY_NAME 并连接同一局域网。",
+                            Text("同步在线漫画收藏、阅读位置、页码书签和图片收藏，以及支持的轻小说书架和进度。两端需要在同一局域网，Android 可开启后台接收。",
                                 fontSize = 12.sp, color = colors.onSurfaceVariant)
                             Text("本地导入和离线文件仍由各设备保存。阅读布局由每台设备单独设置。",
                                 fontSize = 11.sp, color = colors.onSurfaceVariant)
@@ -153,8 +223,10 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                             !state.foreground -> "等待 $APP_DISPLAY_NAME 的窗口恢复。"
                             !state.active -> "正在启动局域网连接。"
                             state.conflicts.isNotEmpty() -> "已采用默认结果，${state.conflicts.size} 处差异仍待你确认。"
+                            state.lastPushAt > state.lastSyncAt -> "已完成本次单向推送。"
                             state.lastSyncAt > 0L -> "已完成同步，后续阅读变化会自动合并。"
-                            paired.isEmpty() -> "先添加一台设备，在两端核对校验码。"
+                            paired.isEmpty() && nearby.isNotEmpty() -> "选择一台设备邀请同步，对方可以选择同步方向。"
+                            paired.isEmpty() -> "正在寻找同一局域网内的设备。"
                             else -> "等待已配对设备连接。"
                         }, fontSize = 12.sp, color = colors.onSurfaceVariant)
                     }

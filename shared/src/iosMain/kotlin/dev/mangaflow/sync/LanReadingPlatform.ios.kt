@@ -1,7 +1,11 @@
 package dev.mangaflow.sync
 
+import androidx.compose.runtime.Composable
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CoroutineScope
+
+@Composable
+internal actual fun LanBackgroundReceiveSetting(controller: LanReadingSyncController, state: LanReadingSyncState) = Unit
 
 internal actual fun createLanReadingTransport(
     context: PlatformContext, scope: CoroutineScope, listener: LanReadingTransportListener,

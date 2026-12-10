@@ -1,9 +1,22 @@
 package dev.mangaflow.sync
 
+import androidx.compose.runtime.Composable
 import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CoroutineScope
 
-internal data class LanReadingDevice(val id: String, val name: String, val online: Boolean, val trusted: Boolean)
+internal data class LanReadingDevice(
+    val id: String, val name: String, val online: Boolean, val trusted: Boolean, val supportsInvitations: Boolean = false,
+)
+internal enum class LanReadingDirection { TO_RECEIVER, TO_INVITER, MERGE }
+
+internal data class LanReadingInvitation(
+    val session: String,
+    val deviceName: String,
+    val code: String,
+    val incoming: Boolean,
+    val direction: LanReadingDirection? = null,
+    val accepted: Boolean = false,
+)
 internal data class LanReadingPairing(
     val session: String, val name: String, val code: String, val confirmedHere: Boolean = false,
 )
@@ -20,6 +33,9 @@ internal interface LanReadingTransport {
     fun pair(deviceId: String)
     fun confirm(session: String)
     fun reject(session: String)
+    fun receiveInvitations(value: Boolean) = Unit
+    fun invite(deviceId: String) = Unit
+    fun answerInvitation(session: String, direction: LanReadingDirection?) = Unit
     fun synchronize(force: Boolean = false)
     suspend fun forget(deviceId: String)
     fun isTrusted(deviceId: String): Boolean
@@ -31,10 +47,17 @@ internal interface LanReadingTransportListener {
     fun pairingOpen(value: Boolean)
     fun activity(deviceId: String?, busy: Boolean, error: String? = null)
     fun synchronized(deviceId: String)
+    fun invitation(value: LanReadingInvitation?)
+    fun pushed()
     suspend fun document(deviceId: String): LanReadingDocument
     suspend fun merge(deviceId: String, payload: String): LanReadingDocument
+    suspend fun pushDocument(allowed: () -> Boolean): LanReadingDocument
+    suspend fun acceptPush(payload: String, allowed: () -> Boolean)
 }
 
 internal expect fun createLanReadingTransport(
     context: PlatformContext, scope: CoroutineScope, listener: LanReadingTransportListener,
 ): LanReadingTransport
+
+@Composable
+internal expect fun LanBackgroundReceiveSetting(controller: LanReadingSyncController, state: LanReadingSyncState)
