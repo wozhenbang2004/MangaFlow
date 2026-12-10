@@ -2863,6 +2863,7 @@ private fun MangaFlowContent(
                                         onOpenSync = { openCopyComparison() },
                                         onGoShelf = { changeSection(Section.LIBRARY) },
                                         onLoginWithPassword = model::loginWithPassword,
+                                        onLoginWithToken = model::loginWithCookie,
                                         onBeginWebsiteLogin = model::beginWebsiteLogin,
                                         onCancelWebsiteLogin = model::cancelWebsiteLogin,
                                         onWebsiteCredential = model::loginWithWebsiteToken,

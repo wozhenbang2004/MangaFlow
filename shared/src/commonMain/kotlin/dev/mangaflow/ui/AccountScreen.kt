@@ -61,11 +61,14 @@ import dev.mangaflow.ui.motion.MotionIconButton as IconButton
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import dev.mangaflow.ui.platform.*
 
+private enum class CopyAccountInput { PASSWORD, TOKEN }
+
 @Composable
 fun AccountScreen(
     state: AccountUiState,
     repository: MangaRepository,
     onLoginWithPassword: (String, String, CopyLoginRoute) -> Unit,
+    onLoginWithToken: (String) -> Unit,
     onBeginWebsiteLogin: () -> Long,
     onCancelWebsiteLogin: (Long) -> Unit,
     onWebsiteCredential: (Long, String) -> Unit,
@@ -107,13 +110,15 @@ fun AccountScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
     var submitting by remember { mutableStateOf(false) }
     var showWebsiteLogin by remember { mutableStateOf(false) }
-    var showDirectLogin by remember { mutableStateOf(false) }
+    var selectedInput by remember { mutableStateOf<CopyAccountInput?>(null) }
     var loginRoute by remember { mutableStateOf(CopyLoginRoute.COPY_SETTINGS) }
     val clearSecrets = {
         password = ""
+        token = ""
         showSecret = false
     }
     val clearInputs = {
@@ -125,7 +130,7 @@ fun AccountScreen(
     LaunchedEffect(active, profile?.username) {
         if (!active || profile != null) {
             showWebsiteLogin = false
-            showDirectLogin = false
+            selectedInput = null
             loginRoute = CopyLoginRoute.COPY_SETTINGS
             clearInputs()
         }
@@ -146,6 +151,14 @@ fun AccountScreen(
             submitting = true
             clearInputs()
             onLoginWithPassword(submittedUsername, submittedPassword, submittedRoute)
+        }
+    }
+    val submitToken = {
+        if (active && !busy && token.isNotBlank()) {
+            val submittedToken = token.trim()
+            submitting = true
+            clearInputs()
+            onLoginWithToken(submittedToken)
         }
     }
 
@@ -208,25 +221,35 @@ fun AccountScreen(
                 }
             }
             val showLoginChoices = !state.savedCredentialPresent || !state.autoRestorePending
-            if (desktop && showLoginChoices) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            if (showLoginChoices) {
+                FlowRow(Modifier.fillMaxWidth().padding(bottom = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = {
-                        clearInputs()
-                        showWebsiteLogin = true
-                    }, enabled = active && !busy, modifier = Modifier.heightIn(min = 44.dp)) {
-                        Text("在应用内登录或注册")
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (desktop) {
+                        Button(onClick = {
+                            clearInputs()
+                            selectedInput = null
+                            showWebsiteLogin = true
+                        }, enabled = active && !busy, modifier = Modifier.heightIn(min = 44.dp)) {
+                            Text("在应用内登录或注册")
+                        }
+                        TextButton(onClick = {
+                            clearInputs()
+                            selectedInput = CopyAccountInput.PASSWORD.takeUnless { it == selectedInput }
+                        }, enabled = active && !busy) {
+                            Text(if (selectedInput == CopyAccountInput.PASSWORD) "收起密码表单" else "使用密码表单")
+                        }
                     }
                     TextButton(onClick = {
                         clearInputs()
-                        showDirectLogin = !showDirectLogin
+                        selectedInput = CopyAccountInput.TOKEN.takeUnless { it == selectedInput }
                     }, enabled = active && !busy) {
-                        Text(if (showDirectLogin) "收起密码表单" else "使用密码表单")
+                        Text(if (selectedInput == CopyAccountInput.TOKEN) "收起 Token 表单" else "使用已有 Token")
                     }
                 }
             }
-            if (showLoginChoices && (!desktop || showDirectLogin)) Column(
+            if (showLoginChoices && selectedInput != CopyAccountInput.TOKEN &&
+                (!desktop || selectedInput == CopyAccountInput.PASSWORD)) Column(
                 Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val formActive = active
@@ -274,6 +297,33 @@ fun AccountScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary,
                         disabledContainerColor = colors.surfaceVariant, disabledContentColor = colors.onSurfaceVariant),
                 ) { Text("登录") }
+            }
+            if (showLoginChoices && selectedInput == CopyAccountInput.TOKEN) {
+                Column(
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { if (active && !busy) token = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = active && !busy,
+                        singleLine = true,
+                        label = { Text("拷贝漫画 Token") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submitToken() }),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = settingsInputColors(),
+                    )
+                    Button(
+                        onClick = submitToken,
+                        enabled = active && !busy && token.isNotBlank(),
+                        modifier = Modifier.align(Alignment.End).widthIn(min = 136.dp).heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) { Text("验证并登录") }
+                }
             }
             CopyShelfReveal(state.busy) {
                 Box(Modifier.padding(bottom = 12.dp)) {

@@ -242,7 +242,7 @@ internal fun AnimeSourcesPanel(
                 it.catalog.referenceKey() == draft.catalogKey && it.episode == draft.episode && it.confirmed
             }) mapping = null
     }
-    AnimeLinePanel(visible, overVideo, backdrop, onDismiss = { if (previewing) closePreview() else closeChooser() },
+    AnimeLinePanel(visible, overVideo, backdrop, onDismiss = { if (previewing) closePreview() else onDismiss() },
         onClosed = {
             val requested = pendingSourceWork
             val owner = presentedOwner
@@ -394,7 +394,7 @@ internal fun AnimeSourcesPanel(
                     if (preview != null && openAsNative && onOpenSourceWork != null) {
                         MotionButton(onClick = {
                             pendingSourceWork = preview.title
-                            closeChooser()
+                            onDismiss()
                         }, enabled = visible && !state.previewLoading,
                             modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(min = 48.dp)) { Text("打开此来源的目录") }
                     } else if (preview != null && !openAsNative && !previewLinked) {
@@ -451,7 +451,7 @@ internal fun AnimeSourcesPanel(
                                     onClick = {
                                         val current = currentSourceIsRecommended()
                                         if (useAutomaticSource()) {
-                                            if (current) closeChooser() else onAutomaticPlay(focusEpisode)
+                                            if (current) onDismiss() else onAutomaticPlay(focusEpisode)
                                         }
                                     },
                                 )
