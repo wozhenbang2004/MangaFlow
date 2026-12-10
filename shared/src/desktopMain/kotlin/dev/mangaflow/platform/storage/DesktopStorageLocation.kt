@@ -254,9 +254,10 @@ private fun relocateOwnedReferences(file: Path, relative: Path, source: Path, ta
     val preferences = relative.nameCount == 2 && top == "preferences"
     val wallpaper = preferences && name == "mangaflow_wallpaper.json"
     val galgame = preferences && name == "galgame_library_v1.json"
+    val galDownloads = preferences && name == "galgame_download_receipts_v1.json"
     val library = preferences && name == "mangaflow_library.json"
     val chapter = relative.nameCount == 3 && top == "chapter-downloads" && name == "manifest.json"
-    if (!wallpaper && !galgame && !library && !chapter) return null
+    if (!wallpaper && !galgame && !galDownloads && !library && !chapter) return null
     if (Files.size(file) > 32L * 1024 * 1024) return null
     val doc = runCatching { JSONObject(Files.readString(file)) }.getOrNull() ?: return null
     var changed = false
@@ -297,6 +298,8 @@ private fun relocateOwnedReferences(file: Path, relative: Path, source: Path, ta
         remapRows("games") { row ->
             for (key in listOf("folder", "cover", "artwork", "saveFolder", "localeLauncher", "pspDocument")) remap(row, key)
         }
+    } else if (galDownloads) {
+        remapRows("files") { remap(it, "location") }
     } else if (library) {
         remapRows("favorites") { remap(it, "coverUrl") }
         remapRows("history") { row -> row.optJSONObject("manga")?.let { remap(it, "coverUrl") } }
