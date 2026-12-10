@@ -16,6 +16,8 @@ import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
@@ -41,9 +43,9 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
     private val sourceLocks = mutableMapOf<String, Mutex>()
     private val running = mutableMapOf<String, () -> Unit>()
     private val playbackParsers = LanercPlaybackParsers()
-    private val slots = Semaphore(4)
+    private val slots = Semaphore(if (platformKind == PlatformKind.DESKTOP) 10 else 4)
     // Catalogue work cannot occupy every slot needed to resolve a playback candidate.
-    private val backgroundSlots = Semaphore(2)
+    private val backgroundSlots = Semaphore(if (platformKind == PlatformKind.DESKTOP) 8 else 2)
 
     fun invalidate(id: String) {
         playbackParsers.invalidate(id)

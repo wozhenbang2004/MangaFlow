@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -70,6 +71,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -412,6 +414,43 @@ internal fun ReaderSeekBar(
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
     val fontScale = density.fontScale.coerceAtLeast(1f)
+    val changeValue by rememberUpdatedState(onValueChange)
+    val finishChange by rememberUpdatedState(onValueChangeFinished)
+    val mouseSeek = if (!canInspect) Modifier else Modifier.pointerInput(valueRange, layoutDirection, interactions) {
+        val inset = 12.dp.toPx()
+        fun seek(x: Float) {
+            val fraction = ((x - inset) / (size.width - 2f * inset).coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val position = if (layoutDirection == LayoutDirection.Rtl) 1f - fraction else fraction
+            changeValue(valueRange.start + position * (valueRange.endInclusive - valueRange.start))
+        }
+        awaitEachGesture {
+            val down = awaitFirstDown(pass = PointerEventPass.Initial)
+            if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            // The mouse tracks the full rail, including clicks away from the thumb.
+            // Leave touch, keyboard and accessibility actions with the existing Slider.
+            down.consume()
+            val drag = DragInteraction.Start()
+            interactions.tryEmit(drag)
+            var released = false
+            try {
+                seek(down.position.x)
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (pointer.isConsumed) break
+                    pointer.consume()
+                    if (!pointer.pressed || pointer.position.x != pointer.previousPosition.x) seek(pointer.position.x)
+                    if (!pointer.pressed) {
+                        released = true
+                        finishChange()
+                        break
+                    }
+                }
+            } finally {
+                interactions.tryEmit(if (released) DragInteraction.Stop(drag) else DragInteraction.Cancel(drag))
+            }
+        }
+    }
     val readPointer = if (!canInspect) Modifier else Modifier.pointerInput(lastHoverIndex, layoutDirection) {
         val inset = 12.dp.toPx()
         awaitPointerEventScope {
@@ -432,7 +471,7 @@ internal fun ReaderSeekBar(
             }
         }
     }
-    BoxWithConstraints(modifier.height(48.dp).then(readPointer)) {
+    BoxWithConstraints(modifier.height(48.dp).then(mouseSeek).then(readPointer)) {
         val bubbleWidth = minOf(76.dp * fontScale, maxWidth)
         val travel = (maxWidth - 24.dp).coerceAtLeast(0.dp)
         val bubbleLimit = (maxWidth - bubbleWidth).coerceAtLeast(0.dp)

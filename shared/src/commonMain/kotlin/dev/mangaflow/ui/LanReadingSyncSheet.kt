@@ -163,11 +163,11 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                 state.error?.let { error -> item(key = "error") {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(error, fontSize = 12.sp, color = colors.error)
-                        MotionTextButton(onClick = controller::syncNow, enabled = state.enabled && state.supported,
+                        MotionTextButton(onClick = controller::retryConnection, enabled = state.enabled && state.supported && !state.busy,
                             modifier = Modifier.heightIn(min = 44.dp)) {
                             Icon(Icons.Outlined.Refresh, null, Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text("重试", fontSize = 12.sp)
+                            Text(if (controller.canRetryPairing) "重试配对" else "重试", fontSize = 12.sp)
                         }
                     }
                 } }

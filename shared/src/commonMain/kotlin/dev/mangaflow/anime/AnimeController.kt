@@ -347,11 +347,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private var cataloguePriority = emptyList<String>()
     private var catalogueJob: Job? = null
     private var catalogueRebuildRequested = false
-    private val associationPermits = Semaphore(4)
-    private val associationScriptPermits = Semaphore(2)
+    private val associationPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 12 else 4)
+    private val associationScriptPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 8 else 2)
     // Leave capacity for a discovered work's catalogue while other sources are still searching.
-    private val associationSearchPermits = Semaphore(3)
-    private val associationScriptSearchPermits = Semaphore(1)
+    private val associationSearchPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 10 else 3)
+    private val associationScriptSearchPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 6 else 1)
     private var boundCatalogJob: Job? = null
     private var relatedJob: Job? = null
     private data class DetailRelatedRequest(val subjectId: String, val referenceId: String,
@@ -502,7 +502,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         var healthStallSince: Long? = null,
         var healthStalledMs: Long = 0L,
         var healthWindowFinished: Boolean = false,
-        var continueEpisodeDiscovery: Boolean? = null,
+        var keepRecoveryPreparation: Boolean? = null,
         var standbyAddressScheduled: Boolean = false,
     ) {
         val sustainedHealth = SustainedLineWatch()
@@ -2657,13 +2657,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 it.standbyAddressScheduled = false
             }
             mutableState.update { it.copy(preferredSourceId = sourceId, playbackRecoveryStopReason = null) }
-            if (sourceId != null) {
-                val stopped = associationJobs.keys.filter { it != sourceId }
-                stopped.forEach { id -> associationJobs.remove(id)?.cancel(); associationSignatures.remove(id) }
-                if (stopped.isNotEmpty()) mutableState.update { state ->
-                    state.withAssociationRows(state.sourceAggregation.filterKeys { it !in stopped })
-                }
-            }
         }
         fun ownsPreference() = pendingPlaybackSourcePreferences[subject.id] === preference &&
             preference.restoreEpoch == library.state.value.restoreEpoch
@@ -3264,6 +3257,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         mutableState.update { it.copy(playbackTarget = AnimePlaybackTarget(episode, option,
             sourceName = fixedSource?.let(::playbackSourceName), sourceId = fixedSource,
             exactSavedPosition = exactSavedPosition, requestedSourceId = requestedSourceId), autoMatching = false) }
+        startSourceAggregation(detail, episodeId = episodeId)
         if (requestedSourceId == null && option == null && !hasAutomaticPlaybackLine(episodeId)) {
             autoAssociateAndPlay(episodeId)
         } else {
@@ -3306,27 +3300,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private fun settlePlaybackDiscovery(owner: ActivePlayback) {
         val settings = mutableState.value.settings
         val keep = owner.localMedia == null && settings.automaticSourceRecovery && settings.automaticRecoveryAttempts > 0
-        val previous = owner.continueEpisodeDiscovery
+        val previous = owner.keepRecoveryPreparation
         if (previous == keep) return
         if (previous == null) unifiedSearch.pauseSourceRequests()
-        owner.continueEpisodeDiscovery = keep
+        owner.keepRecoveryPreparation = keep
         if (keep) {
-            if (previous == false) {
-                startSourceAggregation(owner.detail, episodeId = owner.episode.id)
-                prepareDetailOpeningAddresses()
-            }
-            return
+            if (previous == false) prepareDetailOpeningAddresses()
+        } else if (owner.localMedia != null || settings.automaticRecoveryAttempts <= 0) {
+            releaseOpeningAddresses()
         }
-        if (owner.localMedia != null || settings.automaticRecoveryAttempts <= 0) releaseOpeningAddresses()
-        val explicit = episodeLineLookup?.attempts.orEmpty()
-        val unfinished = mutableState.value.sourceAggregation.filter { (id, progress) ->
-            progress.phase.checking && associationJobs[id]?.isActive == true &&
-                associationAttempts[id] != explicit[id]
-        }.keys
-        if (unfinished.isEmpty()) return
-        // Keep confirmed lines and the fact that another source did not finish.
-        if (explicit.isEmpty()) associationEpisodeId = null
-        interruptLineLookups(unfinished, AnimeAssociationPhase.PAUSED)
     }
 
     private fun interruptLineLookups(sourceIds: Set<String>, phase: AnimeAssociationPhase, message: String? = null) {
@@ -3519,8 +3501,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val detail = mutableState.value.detail?.takeIf { it.subject.id == requestedDetail.subject.id } ?: return
         if (lookup != null && (episodeLineLookup !== lookup || visibleLineLookupVisit !== lookup.visit ||
                 !ownsLineLookupVisit(lookup.visit))) return
-        if (lookup == null && !force && !retryFailed && onlySourceId == null && mutableState.value.playbackTarget == null &&
-            active?.let { it.detail.subject.id == detail.subject.id && it.continueEpisodeDiscovery == false && !it.recoveryHandled } == true) return
         val nativeOrigin = detail.subject.externalIds["native-source"]
         val retiredOrigin = nativeOrigin?.let(::isRetiredAnimeSource) == true
         if (retiredOrigin && (detail.episodes.isEmpty() || detail.episodes.any { it.subjectId != detail.subject.id })) return
@@ -3555,8 +3535,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // associations already saved for its retained episode list.
         val availableProviders = sources.providers.filter { !retiredOrigin || it.id in savedBindings }
         val fixedSource = explicitPlaybackSource(detail.subject.id)
-        val backgroundSource = onlySourceId ?: fixedSource.takeIf { !force && !retryFailed && lookup == null }
-        // Native origin and saved explicit pins keep their unchanged scheduling, not just their final rank.
+        // A pinned source gets the first request. Other sources still verify their own catalogues.
         val startupLead = if (!force && !retryFailed && onlySourceId == null && lookup == null && active == null &&
             foreground && nativeOrigin == null && fixedSource == null) {
             val readySources = focus?.let { episode -> automaticPlaybackLines(episode.id).mapTo(hashSetOf()) { it.sourceId } }
@@ -3587,21 +3566,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         associationJobs.keys.filter { it !in eligible }.forEach { id ->
             associationJobs.remove(id)?.cancel(); associationSignatures.remove(id)
         }
-        val explicitLookupSources = episodeLineLookup?.let(::runningLineLookupSources).orEmpty()
-        val stopped = if (backgroundSource != null && lookup == null && !force && !retryFailed)
-            associationJobs.keys.filter { it != backgroundSource && it !in explicitLookupSources }.toSet() else emptySet()
-        if (stopped.isNotEmpty()) {
-            stopped.forEach { id ->
-                associationJobs.remove(id)?.cancel()
-                associationSignatures.remove(id)
-            }
-        }
         mutableState.update { state ->
-            state.withAssociationRows(state.sourceAggregation.filterKeys { it in eligible && it !in stopped })
+            state.withAssociationRows(state.sourceAggregation.filterKeys { it in eligible })
         }
         for (provider in providers) {
             val sourceId = provider.id
-            if (backgroundSource != null && sourceId != backgroundSource) continue
+            if (onlySourceId != null && sourceId != onlySourceId) continue
             if (lookup != null && sourceId !in lookup.sourceIds) continue
             val revision = discoverySourceRevision(sourceId)
             val route = playbackHistoryRoute(sourceId)
@@ -6048,10 +6018,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 notify
             }))
-        if (owner != null && owner.localMedia == null && libraryState.settings.automaticRecoveryAttempts > 0 &&
+        if (owner != null && owner.localMedia == null &&
             choice.detail.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id)) {
-            if (libraryState.settings.automaticSourceRecovery) startSourceAggregation(choice.detail, episodeId = choice.episode.id)
-            prepareDetailOpeningAddresses()
+            startSourceAggregation(choice.detail, episodeId = choice.episode.id)
+            if (libraryState.settings.automaticRecoveryAttempts > 0) prepareDetailOpeningAddresses()
         }
     }
 

@@ -10,9 +10,12 @@ import dev.mangaflow.platform.storage.writeSecret
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
+import java.net.BindException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
@@ -98,6 +101,7 @@ internal class JvmLanReadingTransport(
     @Volatile private var generation = 0L
     @Volatile private var pairingUntil = 0L
     @Volatile private var discoveryFailed = false
+    private var lastListeningPort = 0
     private var discovery: LanServiceDiscovery? = null
     private val sockets = mutableMapOf<Closeable, String?>()
     private val endpoints = linkedMapOf<String, LanReadingEndpoint>()
@@ -145,7 +149,15 @@ internal class JvmLanReadingTransport(
             server.reuseAddress = true
             server.needClientAuth = true
             server.enabledProtocols = server.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-            server.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0))
+            val anyIpv4 = InetAddress.getByName("0.0.0.0")
+            // Reuse the port across foreground changes so an already discovered address stays usable.
+            try {
+                server.bind(InetSocketAddress(anyIpv4, lastListeningPort))
+            } catch (inUse: BindException) {
+                if (lastListeningPort == 0) throw inUse
+                server.bind(InetSocketAddress(anyIpv4, 0))
+            }
+            lastListeningPort = server.localPort
             server.soTimeout = 1000
             startDiscovery(server.localPort, ticket)
             val admission = Semaphore(4)
@@ -283,7 +295,10 @@ internal class JvmLanReadingTransport(
                         val count = ((retries[endpoint.id]?.first ?: 0) + 1).coerceAtMost(6)
                         retries[endpoint.id] = count to (System.currentTimeMillis() + minOf(60_000L, 1000L shl count))
                     }
-                    listener.activity(endpoint.id, false, readableFailure(failure))
+                    val error = if (pairing && failure is SocketTimeoutException)
+                        "等待配对响应超时，请重新发起配对。"
+                    else readableFailure(failure)
+                    listener.activity(endpoint.id, false, error)
                 }
             } finally {
                 synchronized(guard) { if (active(ticket)) outgoing.remove(endpoint.id) }
@@ -295,11 +310,15 @@ internal class JvmLanReadingTransport(
     private suspend fun connect(endpoint: LanReadingEndpoint, pairing: Boolean, ticket: Long) {
         check(active(ticket)) { "局域网同步已暂停。" }
         val physical = route(endpoint.address) ?: error("该设备已不在当前可达的物理局域网。")
-        val raw = own(Socket(), endpoint.id, ticket)
+        val raw = own(Socket(Proxy.NO_PROXY), endpoint.id, ticket)
         var secure: SSLSocket? = null
         try {
-            physical.bind(raw)
-            raw.connect(InetSocketAddress(endpoint.address, endpoint.port), 8_000)
+            try {
+                physical.bind(raw)
+                raw.connect(InetSocketAddress(endpoint.address, endpoint.port), 8_000)
+            } catch (failure: IOException) {
+                throw LanConnectionFailure("已发现「${cleanName(endpoint.name)}」，但无法连接其局域网端口。请确认两台设备所在的网络允许互访。", failure)
+            }
             raw.soTimeout = 15_000
             secure = sslContext { id -> id == endpoint.id && (pairing && pairingAllowed() || isTrusted(id)) }
                 .socketFactory.createSocket(raw, endpoint.address.hostAddress, endpoint.port, true) as SSLSocket
@@ -518,6 +537,8 @@ internal class JvmLanReadingTransport(
         val approval = CompletableDeferred<Boolean>()
         val view get() = LanReadingPairing(session, name, code)
     }
+
+    private class LanConnectionFailure(message: String, cause: IOException) : IOException(message, cause)
 
     private companion object {
         val ID = Regex("[a-f0-9]{64}")

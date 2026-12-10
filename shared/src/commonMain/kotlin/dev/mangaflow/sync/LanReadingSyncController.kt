@@ -63,6 +63,7 @@ internal class LanReadingSyncController(
     private val lifecycle = Mutex()
     private val transactions = Mutex()
     private val ready = atomic(false)
+    private val pairingRetryDeviceId = atomic<String?>(null)
     private var ownId = ""
     private data class PeerNovelReceipt(
         val generation: Long, val awaitingReply: String? = null, val received: String? = null,
@@ -78,7 +79,10 @@ internal class LanReadingSyncController(
                 novelSyncedDevices = it.novelSyncedDevices.intersect(online)) }
         }
         override fun pairing(value: LanReadingPairing?) { _state.update { it.copy(pairing = value) } }
-        override fun pairingOpen(value: Boolean) { _state.update { it.copy(pairingOpen = value) } }
+        override fun pairingOpen(value: Boolean) {
+            if (!value) pairingRetryDeviceId.value = null
+            _state.update { it.copy(pairingOpen = value) }
+        }
         override fun activity(deviceId: String?, busy: Boolean, error: String?) {
             _state.update { it.copy(busy = busy, error = error ?: it.error) }
         }
@@ -164,8 +168,17 @@ internal class LanReadingSyncController(
     }
     fun closePairing() = transport.closePairing()
     fun pair(deviceId: String) {
+        if (!canPair()) return
+        pairingRetryDeviceId.value = deviceId
         _state.update { it.copy(error = null) }
-        if (canPair()) transport.pair(deviceId)
+        transport.pair(deviceId)
+    }
+
+    val canRetryPairing: Boolean get() = _state.value.pairingOpen && pairingRetryDeviceId.value != null
+
+    fun retryConnection() {
+        val deviceId = pairingRetryDeviceId.value
+        if (_state.value.pairingOpen && deviceId != null) pair(deviceId) else syncNow()
     }
     fun confirmPairing(session: String) { if (canPair()) transport.confirm(session) }
     fun rejectPairing(session: String) = transport.reject(session)
