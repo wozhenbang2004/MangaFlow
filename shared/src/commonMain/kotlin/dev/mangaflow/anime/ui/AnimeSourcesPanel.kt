@@ -283,7 +283,7 @@ internal fun AnimeSourcesPanel(
             if (page != null && state.detail != null && controller.cloud != null) {
                 val frame = when {
                     overVideo -> Modifier.height(window.height)
-                    page.document != null || page.website != null -> Modifier.height(window.panelHeight)
+                    page.website != null || page.folder != null || page.transfer != null -> Modifier.height(window.panelHeight)
                     else -> Modifier.heightIn(max = minOf(540.dp, window.panelHeight))
                 }
                 Column(Modifier.fillMaxWidth().imePadding().then(frame)

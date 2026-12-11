@@ -87,6 +87,9 @@ private fun galWebsiteRequestUrl(value: String): String? = galWebsiteUrl(value)?
 private fun String?.safeGalWebsiteHeader(limit: Int): String? =
     this?.takeIf { it.length in 1..limit && it.isNotBlank() && it.all { c -> c in ' '..'~' } }
 
+// One navigation in the current website session, with the captured request identity retained.
+internal class WebsiteNavigation(val url: String)
+
 @Composable
 internal expect fun GalWebsiteContent(
     url: String,
@@ -98,6 +101,8 @@ internal expect fun GalWebsiteContent(
     onError: (String) -> Unit,
     media: WebsiteMedia = WebsiteMedia.GAME,
     allowPage: (String) -> Boolean = { true },
+    navigation: WebsiteNavigation? = null,
+    onPage: (String) -> Unit = {},
 )
 
 @Composable

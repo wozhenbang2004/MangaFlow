@@ -15,6 +15,8 @@ internal actual fun GalWebsiteContent(
     onError: (String) -> Unit,
     media: WebsiteMedia,
     allowPage: (String) -> Boolean,
+    navigation: WebsiteNavigation?,
+    onPage: (String) -> Unit,
 ) {
     LaunchedEffect(url) { onError("此设备暂未提供 Galgame 网页。") }
 }

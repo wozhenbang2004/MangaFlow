@@ -51,14 +51,17 @@ internal actual fun GalWebsiteContent(
     onError: (String) -> Unit,
     media: WebsiteMedia,
     allowPage: (String) -> Boolean,
+    navigation: WebsiteNavigation?,
+    onPage: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)
     val error = rememberUpdatedState(onError)
     val allowed = rememberUpdatedState(allowPage)
+    val page = rememberUpdatedState(onPage)
     val result = remember(url, media) {
         runCatching {
-            DesktopGalWebsite(url, media, { allowed.value(it) }, { loading, back -> state.value(loading, back) },
+            DesktopGalWebsite(url, media, { allowed.value(it) }, { page.value(it) }, { loading, back -> state.value(loading, back) },
                 { address, name, session -> download.value(address, name, session) }, { error.value(it) })
         }
     }
@@ -84,20 +87,26 @@ internal actual fun GalWebsiteContent(
             session.reload()
         }
     }
+    LaunchedEffect(session, navigation) { if (navigation != null) session.navigate(navigation.url) }
     SwingPanel(factory = { session.panel }, modifier = modifier)
 }
+
+// The isolated cloud browser can reuse an official account between shares during this app session.
+private val cloudWebsiteCookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
 
 private class DesktopGalWebsite(
     rawUrl: String,
     private val media: WebsiteMedia,
     private val allowPage: (String) -> Boolean,
+    private val onPage: (String) -> Unit,
     private val onState: (Boolean, Boolean) -> Unit,
     private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
 ) : DesktopWebsiteSessionOwner {
     val panel = JFXPanel()
     private val initialUrl = requireNotNull(galWebsiteUrl(rawUrl)?.takeIf(allowPage))
-    private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
+    private val cookies = if (media == WebsiteMedia.ANIME) cloudWebsiteCookies
+        else CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     private var previousCookies: CookieHandler? = null
     private var profile: File? = null
     private var view: WebView? = null
@@ -133,7 +142,13 @@ private class DesktopGalWebsite(
                 browser.addEventFilter(KeyEvent.KEY_PRESSED) { event ->
                     if (event.code == KeyCode.ENTER || event.code == KeyCode.SPACE) userAction = System.nanoTime()
                 }
-                engine.locationProperty().addListener { _, _, location -> onLocation(engine, location.orEmpty()) }
+                engine.locationProperty().addListener { _, _, location ->
+                    onLocation(engine, location.orEmpty())
+                    if (media == WebsiteMedia.ANIME && acceptsNavigation() && !engine.loadWorker.isRunning)
+                        galWebsiteUrl(location.orEmpty())?.takeIf(allowPage)?.let { page ->
+                            onUi { if (acceptsNavigation()) onPage(page) }
+                        }
+                }
                 engine.loadWorker.stateProperty().addListener { _, _, state -> onLoadState(engine, state) }
                 engine.history.currentIndexProperty().addListener { _, _, _ -> publishState(engine) }
                 panel.scene = Scene(StackPane(browser))
@@ -224,6 +239,7 @@ private class DesktopGalWebsite(
                 val location = galWebsiteUrl(engine.location.orEmpty())
                 if (location != null && galWebsiteFileName(location, media) == null) {
                     lastPage = location
+                    onUi { if (acceptsNavigation()) onPage(location) }
                     detachDocument()
                     document = engine.document as? EventTarget
                     document?.addEventListener("click", clickListener, true)
@@ -271,6 +287,13 @@ private class DesktopGalWebsite(
         publishState(engine)
     }
 
+    fun navigate(url: String) = Platform.runLater {
+        if (!acceptsNavigation()) return@runLater
+        val address = galWebsiteUrl(url)?.takeIf(allowPage) ?: return@runLater
+        userAction = null
+        view?.engine?.load(address)
+    }
+
     fun reload() = Platform.runLater {
         if (!acceptsNavigation()) return@runLater
         val engine = view?.engine ?: return@runLater
@@ -299,7 +322,7 @@ private class DesktopGalWebsite(
         clean { engine?.load(null) }
         clean { panel.scene = null }
         view = null
-        clean { cookies.cookieStore.removeAll() }
+        if (media != WebsiteMedia.ANIME) clean { cookies.cookieStore.removeAll() }
         clean {
             if (DesktopWebsiteSessions.active === this && CookieHandler.getDefault() === cookies)
                 CookieHandler.setDefault(previousCookies)

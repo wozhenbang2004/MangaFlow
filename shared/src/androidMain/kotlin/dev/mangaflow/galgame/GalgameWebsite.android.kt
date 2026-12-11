@@ -52,11 +52,14 @@ internal actual fun GalWebsiteContent(
     onError: (String) -> Unit,
     media: WebsiteMedia,
     allowPage: (String) -> Boolean,
+    navigation: WebsiteNavigation?,
+    onPage: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)
     val error = rememberUpdatedState(onError)
     val allowed = rememberUpdatedState(allowPage)
+    val page = rememberUpdatedState(onPage)
     val initialUrl = remember(url) { galWebsiteUrl(url)?.takeIf(allowPage) }
     if (initialUrl == null) {
         Box(modifier)
@@ -69,7 +72,7 @@ internal actual fun GalWebsiteContent(
 
     val session = remember(initialUrl, media) {
         AndroidGalWebsiteSession(
-            initialUrl, backRequest, reloadRequest, media, { allowed.value(it) },
+            initialUrl, backRequest, reloadRequest, media, { allowed.value(it) }, { page.value(it) },
             { loading, back -> state.value(loading, back) },
             { address, name, webSession -> download.value(address, name, webSession) },
             { error.value(it) },
@@ -89,7 +92,7 @@ internal actual fun GalWebsiteContent(
     }
     key(session) {
         AndroidView(factory = session::create, modifier = modifier, onReset = null,
-            onRelease = { session.close() }, update = { session.update(backRequest, reloadRequest) })
+            onRelease = { session.close() }, update = { session.update(backRequest, reloadRequest, navigation) })
     }
 }
 
@@ -99,6 +102,7 @@ private class AndroidGalWebsiteSession(
     initialReloadRequest: Int,
     private val media: WebsiteMedia,
     private val allowPage: (String) -> Boolean,
+    private val onPage: (String) -> Unit,
     private val onState: (Boolean, Boolean) -> Unit,
     private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
@@ -110,6 +114,7 @@ private class AndroidGalWebsiteSession(
     private var topUrl = initialUrl
     private var consumedBack = initialBackRequest
     private var consumedReload = initialReloadRequest
+    private var consumedNavigation: WebsiteNavigation? = null
 
     fun create(context: Context): FrameLayout = FrameLayout(context).also { frame ->
         container = frame
@@ -207,11 +212,18 @@ private class AndroidGalWebsiteSession(
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            if (current(view) && isCurrentAddress(view, url)) updateState(false)
+            if (current(view) && isCurrentAddress(view, url)) {
+                updateState(false)
+                galWebsiteUrl(url.orEmpty())?.takeIf(allowPage)?.let(onPage)
+            }
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-            if (current(view) && galWebsiteUrl(url.orEmpty()) != null) updateState(loading)
+            if (!current(view)) return
+            galWebsiteUrl(url.orEmpty())?.takeIf(allowPage)?.let { address ->
+                updateState(loading)
+                if (!loading) onPage(address)
+            }
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -250,13 +262,20 @@ private class AndroidGalWebsiteSession(
         }
     }
 
-    fun update(backRequest: Int, reloadRequest: Int) {
+    fun update(backRequest: Int, reloadRequest: Int, navigation: WebsiteNavigation?) {
+        val next = navigation?.takeIf { it !== consumedNavigation }
+        consumedNavigation = navigation
         val back = backRequest != consumedBack
         val reload = reloadRequest != consumedReload
         consumedBack = backRequest
         consumedReload = reloadRequest
         val web = browser
         when {
+            next != null && web != null -> {
+                val target = galWebsiteUrl(next.url)?.takeIf(allowPage) ?: return
+                downloadCapture?.commit(null)
+                web.loadUrl(target)
+            }
             reload && web == null -> container?.let(::createBrowser)
             reload && web != null -> {
                 downloadCapture?.commit(null)

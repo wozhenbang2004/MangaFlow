@@ -1292,6 +1292,7 @@ private fun AnimeWorkspaceContent(
         val live = controller.state.value.detail?.takeIf { it.subject.id == pickerSubjectId } ?: return null
         return live.episodes.firstOrNull { it.id == id && it.subjectId == live.subject.id }
     }
+    if (active && state.detail != null) controller.cloud?.let { BuiltInResourceCatalog(it.index.documents) }
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
         overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,

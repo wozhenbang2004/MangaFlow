@@ -676,13 +676,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
         }
         scope.launch {
-            combine(state.map { it.detail?.subject }.distinctUntilChanged(), media.index.changes) { subject, _ -> subject }
-                .collectLatest { subject ->
-                    val detail = state.value.detail
-                    shareResults.value = null
-                    if (subject != null && detail?.subject?.id == subject.id)
-                        media.index.watch(detail).collect { shareResults.value = subject.id to it }
-                }
+            combine(state.map { it.detail?.let { detail -> detail.subject to detail.metadataSubject } }.distinctUntilChanged(),
+                media.index.changes) { work, _ -> work }.collectLatest { work ->
+                val detail = state.value.detail
+                val id = detail?.subject?.id
+                if (shareResults.value?.first != id) shareResults.value = null
+                if (work != null && detail != null && detail.subject == work.first && detail.metadataSubject == work.second)
+                    media.index.watch(detail).collect { shareResults.value = detail.subject.id to it }
+            }
         }
     }
 

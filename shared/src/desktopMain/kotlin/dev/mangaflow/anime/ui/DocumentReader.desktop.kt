@@ -57,18 +57,24 @@ internal actual fun DocumentReader(
     onLink: (String) -> Unit,
     onSnapshot: (String) -> Unit,
     onStatus: (Boolean, String?) -> Unit,
+    automatic: Boolean, onFinished: () -> Unit,
 ) {
     val link = rememberUpdatedState(onLink)
     val snapshot = rememberUpdatedState(onSnapshot)
     val status = rememberUpdatedState(onStatus)
-    val reader = remember(url) {
+    val finished = rememberUpdatedState(onFinished)
+    val reader = remember(url, automatic) {
         runCatching {
             initializeJavaFx()
-            DesktopDocument(DocumentOrigin(url), { link.value(it) }, { snapshot.value(it) }, { busy, error -> status.value(busy, error) })
+            DesktopDocument(DocumentOrigin(url), automatic, { link.value(it) },
+                { snapshot.value(it) }, { busy, error -> status.value(busy, error) }, { finished.value() })
         }.getOrNull()
     }
     if (reader == null) {
-        LaunchedEffect(url, reload) { status.value(false, "无法启动文档阅读器，请重新打开。") }
+        LaunchedEffect(url, reload) {
+            status.value(false, "无法启动文档阅读器，请重新打开。")
+            if (automatic) finished.value()
+        }
         return
     }
     DisposableEffect(reader) { onDispose { reader.close() } }
@@ -80,9 +86,11 @@ internal actual fun DocumentReader(
 
 private class DesktopDocument(
     private val origin: DocumentOrigin,
+    private val automatic: Boolean,
     private val onLink: (String) -> Unit,
     private val onSnapshot: (String) -> Unit,
     private val onStatus: (Boolean, String?) -> Unit,
+    private val onFinished: () -> Unit,
 ) : DesktopWebsiteSessionOwner {
     val panel = JFXPanel()
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
@@ -93,6 +101,7 @@ private class DesktopDocument(
     private val click = EventListener(::anchorClicked)
     private var gesture: Long? = null
     private var lastSnapshot: String? = null
+    private var atEnd = 0
     @Volatile private var disposed = false
     @Volatile private var generation = 0L
 
@@ -103,6 +112,25 @@ private class DesktopDocument(
     private val settled = PauseTransition(Duration.millis(480.0)).apply {
         setOnFinished { capture() }
     }
+    private val sweep = Timeline(KeyFrame(Duration.millis(750.0), EventHandler<ActionEvent> { advance() })).apply {
+        cycleCount = 44
+        setOnFinished { finishRead() }
+    }
+
+    private fun advance() {
+        val browser = engine ?: return
+        if (disposed || !origin.loaded(browser.location.orEmpty())) return
+        capture()
+        val moved = runCatching { browser.executeScript(documentAdvanceScript) == true }.getOrDefault(false)
+        atEnd = if (moved) 0 else atEnd + 1
+        if (atEnd >= 15) {
+            sweep.stop()
+            finishRead()
+        }
+    }
+
+    private fun finishRead() { if (automatic) publish(onFinished) }
+
 
     private fun publish(action: () -> Unit) {
         val current = generation
@@ -120,6 +148,7 @@ private class DesktopDocument(
         // JavaFX has a process-wide cookie handler. Never interrupt an ongoing account login.
         if (DesktopWebsiteSessions.active != null && DesktopWebsiteSessions.active !== this) {
             status(false, "请先完成其他应用内网页操作，再刷新文档。")
+            finishRead()
             return@runLater
         }
         try {
@@ -128,6 +157,7 @@ private class DesktopDocument(
         } catch (_: Exception) {
             release()
             status(false, "未能打开文档，请刷新重试。")
+            finishRead()
         }
     }
 
@@ -179,15 +209,21 @@ private class DesktopDocument(
                         document = browser.document as? EventTarget
                         document?.addEventListener("click", click, true)
                         status(false)
-                        if (origin.loaded(browser.location.orEmpty())) initial.playFromStart()
+                        if (origin.loaded(browser.location.orEmpty())) {
+                            if (automatic) sweep.playFromStart() else initial.playFromStart()
+                        }
                     }
                 }
-                Worker.State.FAILED -> status(false, "文档加载失败，请检查网络后刷新。")
+                Worker.State.FAILED -> {
+                    status(false, "文档加载失败，请检查网络后刷新。")
+                    finishRead()
+                }
                 Worker.State.CANCELLED -> status(false)
                 else -> Unit
             }
         }
-        panel.scene = Scene(StackPane(view))
+        panel.scene = if (automatic) Scene(StackPane(view), 860.0, 900.0) else Scene(StackPane(view))
+        if (automatic) view.resize(860.0, 900.0)
         return browser
     }
 
@@ -240,6 +276,8 @@ private class DesktopDocument(
         generation++
         initial.stop()
         settled.stop()
+        sweep.stop()
+        atEnd = 0
         lastSnapshot = null
         document?.removeEventListener("click", click, true)
         document = null
@@ -274,6 +312,7 @@ private class DesktopDocument(
     override fun closeForReplacement(): Boolean {
         val cleared = release()
         status(false, "已切换至其他应用内网页，完成后可刷新文档。")
+        finishRead()
         return cleared
     }
 }

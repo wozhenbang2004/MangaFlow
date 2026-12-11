@@ -74,3 +74,25 @@ internal val documentSnapshotScript = """
         return JSON.stringify({title:document.title.slice(0,120),links:links});
     })()
 """.trimIndent()
+
+// Long catalogues mount paragraphs as their reading area scrolls. Step through that area only.
+internal val documentAdvanceScript = """
+    (function () {
+        const root = document.scrollingElement;
+        if (!root) return false;
+        let target = root, best = 0;
+        for (const e of document.querySelectorAll('main, article, section, div')) {
+            if (e.clientHeight < 200 || e.clientWidth < window.innerWidth * .48 ||
+                e.scrollHeight < e.clientHeight + 96 || e.closest('nav,aside,[hidden],[aria-hidden="true"]')) continue;
+            const overflow = getComputedStyle(e).overflowY;
+            if (overflow !== 'auto' && overflow !== 'scroll') continue;
+            const score = e.clientHeight * e.clientWidth;
+            if (score > best) { best = score; target = e; }
+        }
+        const start = target.scrollTop;
+        if (target.scrollHeight - target.clientHeight - start <= 2) return false;
+        target.scrollTop = Math.min(target.scrollHeight - target.clientHeight,
+            start + Math.max(180, Math.floor(target.clientHeight * .75)));
+        return Math.abs(target.scrollTop - start) > 1;
+    })()
+""".trimIndent()

@@ -23,26 +23,30 @@ import dev.mangaflow.anime.cloud.isDocumentPage
 import dev.mangaflow.anime.cloud.isDocumentShare
 import kotlinx.coroutines.*
 import org.json.JSONTokener
+import kotlin.coroutines.resume
 
 @Composable
 internal actual fun DocumentReader(
     url: String, reload: Int, scan: Int, visible: Boolean, modifier: Modifier,
     onLink: (String) -> Unit, onSnapshot: (String) -> Unit, onStatus: (Boolean, String?) -> Unit,
+    automatic: Boolean, onFinished: () -> Unit,
 ) {
     val link by rememberUpdatedState(onLink)
     val snapshot by rememberUpdatedState(onSnapshot)
     val status by rememberUpdatedState(onStatus)
-    key(url, reload) {
+    val finished by rememberUpdatedState(onFinished)
+    key(url, reload, automatic) {
         AndroidView(
             factory = { context ->
-                DocumentWebView(context, DocumentOrigin(url), scan, { link(it) }, { snapshot(it) }, { busy, error -> status(busy, error) })
+                DocumentWebView(context, DocumentOrigin(url), scan, automatic,
+                    { link(it) }, { snapshot(it) }, { busy, error -> status(busy, error) }, { finished() })
                     .also { if (isDocumentPage(url)) it.loadUrl(url) else it.fail("请检查金山文档分享地址") }
             },
             modifier = modifier,
             onReset = null,
             onRelease = { it.release() },
             update = {
-                it.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+                it.visibility = if (visible || automatic) android.view.View.VISIBLE else android.view.View.INVISIBLE
                 if (visible) it.scanIfRequested(scan)
             },
         )
@@ -54,15 +58,18 @@ private class DocumentWebView(
     context: Context,
     private val origin: DocumentOrigin,
     private var lastScan: Int,
+    private val automatic: Boolean,
     private val link: (String) -> Unit,
     private val snapshot: (String) -> Unit,
     private val status: (Boolean, String?) -> Unit,
+    private val finished: () -> Unit,
 ) : WebView(context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var page = 0
     private var failed = false
     private var idle: Job? = null
     private var lastSnapshot: String? = null
+    private var paging: Job? = null
     private var touched = -10_000L
 
     init {
@@ -71,6 +78,12 @@ private class DocumentWebView(
         }
         isSaveEnabled = false
         isSaveFromParentEnabled = false
+        if (automatic) {
+            isFocusable = false
+            isClickable = false
+            alpha = 0f
+            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
         settings.apply {
             allowFileAccess = false
             allowContentAccess = false
@@ -132,6 +145,10 @@ private class DocumentWebView(
                 if (failed || !scope.isActive || url.substringBefore('#') != view.url?.substringBefore('#')) return
                 status(false, null)
                 if (!origin.loaded(url)) return
+                if (automatic) {
+                    if (paging == null) paging = scope.launch { readPages() }
+                    return
+                }
                 // WPS fills the outline and link rows asynchronously after the shell loads.
                 scope.launch {
                     for (wait in listOf(1_000L, 2_000L, 4_000L)) {
@@ -141,11 +158,12 @@ private class DocumentWebView(
                 }
             }
         }
-        setOnScrollChangeListener { _, _, _, _, _ -> afterScroll() }
+        if (!automatic) setOnScrollChangeListener { _, _, _, _, _ -> afterScroll() }
     }
 
     // Nested document scroll containers may move without changing WebView.scrollY.
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (automatic) return false
         if (event.actionMasked == MotionEvent.ACTION_UP) {
             touched = android.os.SystemClock.uptimeMillis()
             afterScroll()
@@ -189,9 +207,41 @@ private class DocumentWebView(
         }
     }
 
+    private suspend fun readPages() {
+        val owner = page
+        delay(1_000)
+        var atEnd = 0
+        repeat(44) {
+            if (owner != page || !origin.loaded(url.orEmpty())) return
+            val raw = evaluate(documentSnapshotScript)
+            val json = withContext(Dispatchers.Default) {
+                if (raw?.firstOrNull() != '"') null
+                else runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+            }
+            if (owner != page) return
+            if (json != null && json != lastSnapshot) {
+                lastSnapshot = json
+                snapshot(json)
+            }
+            val moved = evaluate(documentAdvanceScript) == "true"
+            atEnd = if (moved) 0 else atEnd + 1
+            if (atEnd >= 8) {
+                finished()
+                return
+            }
+            delay(if (moved) 500 else 1_400)
+        }
+        finished()
+    }
+
+    private suspend fun evaluate(script: String): String? = suspendCancellableCoroutine { continuation ->
+        evaluateJavascript(script) { value -> if (continuation.isActive) continuation.resume(value) }
+    }
+
     private fun resetPage() {
         page++
         lastSnapshot = null
+        paging = null
         scope.coroutineContext.cancelChildren()
     }
 
@@ -200,6 +250,7 @@ private class DocumentWebView(
         resetPage()
         failed = true
         status(false, message)
+        if (automatic) finished()
     }
 
     fun release() {

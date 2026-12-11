@@ -6,16 +6,41 @@ internal class CloudShareWebsite(
     val provider: String,
     val url: String,
     val code: String,
+    val identity: String,
 ) {
+    val signInUrl: String
+        get() = when (provider) {
+            "夸克网盘" -> "https://pan.quark.cn/"
+            "百度网盘" -> "https://pan.baidu.com/"
+            "阿里云盘" -> "https://www.alipan.com/"
+            "OneDrive" -> "https://onedrive.live.com/"
+            else -> "https://" + url.toHttpUrlOrNull()?.host.orEmpty() + "/"
+        }
+
+    fun accountPage(address: String): Boolean {
+        val page = address.toHttpUrlOrNull() ?: return false
+        return when (page.host) {
+            "pan.quark.cn" -> page.encodedPath.startsWith("/list/") || page.encodedPath == "/list" ||
+                page.fragment?.startsWith("/list/") == true
+            "pan.baidu.com" -> page.encodedPath.startsWith("/disk/")
+            "www.alipan.com", "alipan.com" -> page.encodedPath.startsWith("/drive/")
+            else -> false
+        }
+    }
+
     fun allows(address: String): Boolean {
         val host = address.toHttpUrlOrNull()?.host ?: return false
         val first = url.toHttpUrlOrNull()?.host ?: return false
         if (host == first) return true
         val domains = when (provider) {
-            "夸克网盘" -> listOf("quark.cn")
+            "夸克网盘" -> listOf("quark.cn", "account.myquark.cn")
             "百度网盘" -> listOf("pan.baidu.com", "yun.baidu.com", "passport.baidu.com", "wappass.baidu.com", "baidupcs.com")
             "阿里云盘" -> listOf("alipan.com", "aliyundrive.com", "passport.aliyun.com", "account.aliyun.com")
             "OneDrive" -> listOf("onedrive.live.com", "login.live.com", "microsoftonline.com", "sharepoint.com")
+            "迅雷云盘" -> listOf("xunlei.com")
+            "UC 网盘" -> listOf("drive.uc.cn", "account.uc.cn")
+            "天翼云盘" -> listOf("cloud.189.cn", "e.189.cn")
+            "移动云盘" -> listOf("yun.139.com", "passport.139.com")
             else -> return shareProviders[host] == provider
         }
         return domains.any { host == it || host.endsWith(".$it") }
@@ -61,10 +86,13 @@ internal val ShareHint.website: CloudShareWebsite?
             address.encodedPath == "/" || '@' in url.substringAfter("://").substringBefore('/')) return null
         val provider = shareProviders[address.host] ?: return null
         if (address.host in documentShareHosts && !isDocumentShare(url)) return null
-        val accessCode = code.takeIf { it.length in 1..32 && it.all { char -> char in '0'..'9' || char in 'A'..'Z' || char in 'a'..'z' } }
+        val accessCode = code.ifBlank { address.queryParameter("pwd").orEmpty() }.takeIf { it.length in 1..32 && it.all { char -> char in '0'..'9' || char in 'A'..'Z' || char in 'a'..'z' } }
             .orEmpty()
         val link = if (accessCode.isNotEmpty() && address.host in setOf("pan.baidu.com", "pan.quark.cn") &&
             address.queryParameter("pwd").isNullOrBlank()) address.newBuilder().setQueryParameter("pwd", accessCode).build()
             else address
-        return CloudShareWebsite(provider, link.toString(), accessCode)
+        val identity = if (address.encodedPath.startsWith("/s/"))
+            "$provider/${address.encodedPath.trimEnd('/')}"
+        else address.newBuilder().removeAllQueryParameters("pwd").fragment(null).build().toString()
+        return CloudShareWebsite(provider, link.toString(), accessCode, identity)
     }

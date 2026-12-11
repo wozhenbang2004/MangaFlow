@@ -624,7 +624,7 @@ fun SettingsScreen(
                             onOpenMangaTracking?.let { open ->
                                 SettingsLinkRow("漫画账号同步", "Bangumi · AniList", Icons.Outlined.CloudSync, onClick = open)
                             }
-                            if (driveMedia != null) SettingsLinkRow("番剧网盘", "账号与高级设置",
+                            if (driveMedia != null) SettingsLinkRow("自建网盘（高级）", "已部署的个人服务",
                                 Icons.Outlined.CloudSync, onClick = { showDrives = true })
                             SettingsLinkRow("导出阅读备份",
                                 when (backupBusy) {
@@ -783,7 +783,7 @@ fun SettingsScreen(
             onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 配对 书签", open = it)) }
             onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
             if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
-            if (driveMedia != null) add(DesktopSettingsLink(2, "番剧网盘", "网盘账号 片源 搜索",
+            if (driveMedia != null) add(DesktopSettingsLink(2, "自建网盘（高级）", "已有外部服务",
                 Icons.Outlined.CloudSync) { showDrives = true })
             if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
             add(DesktopSettingsLink(3, "体验策略", "画质 补帧 缓冲 预读") { showExperience = true })

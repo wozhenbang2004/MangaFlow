@@ -20,6 +20,15 @@ import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 import kotlinx.coroutines.*
 
+internal fun ShareHint.transferAccounts(accounts: List<CloudAccount>): List<CloudAccount> = when (route()) {
+    ShareRoute.QUARK -> if (quarkShareAvailable) accounts.filter { !it.kind.nativeApi && it.importDir.isNotBlank() } else emptyList()
+    ShareRoute.ONEDRIVE -> accounts.filter { it.kind == CloudKind.ONEDRIVE && it.importDir.isNotBlank() }
+    ShareRoute.VIDEO -> accounts.filter {
+        it.importDir.isNotBlank() && (it.kind == CloudKind.PAN123 || !it.kind.nativeApi && it.username.isNotBlank())
+    }
+    null -> emptyList()
+}
+
 @Composable
 internal fun ColumnScope.ShareTransferPane(
     media: CloudMedia, detail: AnimeDetail, focus: AnimeEpisode?, hint: ShareHint,
@@ -28,39 +37,18 @@ internal fun ColumnScope.ShareTransferPane(
 ) {
     val route = hint.route() ?: return
     val quark = route == ShareRoute.QUARK
-    if (quark && !quarkShareAvailable) {
-        AnimeMessage("当前设备无法转存夸克分享", "需要 Windows 的 WSL、已授权的官方夸克工具和对应挂载。已有文件可以直接从目录播放。",
-            action = "浏览目录", onAction = navigation::browseDrive)
-        return
-    }
-    val choices = accounts.filter {
-        when (route) {
-            ShareRoute.QUARK -> !it.kind.nativeApi
-            ShareRoute.ONEDRIVE -> it.kind == CloudKind.ONEDRIVE
-            ShareRoute.VIDEO -> it.kind == CloudKind.PAN123 || !it.kind.nativeApi && it.username.isNotBlank()
-        }
-    }
-    val label = when (route) {
-        ShareRoute.QUARK -> "夸克挂载"
-        ShareRoute.ONEDRIVE -> "OneDrive"
-        ShareRoute.VIDEO -> "123 云盘或可写的 WebDAV"
-    }
+    val choices = hint.transferAccounts(accounts)
     var chosen by remember(hint) { mutableStateOf<String?>(null) }
     val account = choices.firstOrNull { it.id == chosen } ?: choices.firstOrNull()
     if (account == null) {
-        AnimeMessage("请添加$label", if (quark) "请选择本人夸克账号的 OpenList 或 WebDAV 挂载。"
-            else "授权后，在账号中设置一个已有的转存目录。", action = "管理账号",
-            onAction = { navigation.settings = DriveSettingsNavigation() })
+        AnimeMessage("暂时无法转存这个资源")
         return
     }
     if (choices.size > 1) AnimeChoiceStrip(choices.map { it.label }, choices.indexOf(account),
         { chosen = choices[it].id })
     key(hint, account) {
-        var destination by remember { mutableStateOf(account.importDir) }
-        var mount by remember {
-            val first = account.importDir.ifBlank { account.root }.trimStart('/').substringBefore('/')
-            mutableStateOf("/$first")
-        }
+        val destination = account.importDir
+        val mount = "/" + destination.trimStart('/').substringBefore('/')
         val address = destination.trim().trimEnd('/').ifBlank { "/" }
         val transfers = media.transfers
         var target by remember(mount, destination) { mutableStateOf<QuarkShareTarget?>(null) }
@@ -117,8 +105,6 @@ internal fun ColumnScope.ShareTransferPane(
             }
         }
         fun browse() {
-            navigation.browseDrive()
-            navigation.accountId = account.id
             navigation.folder = DriveFolder(account, target?.destination ?: address)
         }
         val result = status as? TransferState.Ready
@@ -127,7 +113,7 @@ internal fun ColumnScope.ShareTransferPane(
         LaunchedEffect(result, focus?.id, visible) {
             if (!visible || result == null) return@LaunchedEffect
             assets = withContext(Dispatchers.Default) { DriveMatching(detail).match(files, emptySet()) { true } }
-            if (navigation.transfer !== hint || navigation.settings != null || navigation.selected != null || media.account(account.id) != account) return@LaunchedEffect
+            if (navigation.transfer !== hint || navigation.selected != null || navigation.folder != null || media.account(account.id) != account) return@LaunchedEffect
             val single = assets.singleOrNull()
             if (!quark && playRequested && focus != null && single != null &&
                 single.confidence == Confidence.HIGH && single.episodeId == focus.id) {
@@ -140,10 +126,7 @@ internal fun ColumnScope.ShareTransferPane(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     AnimeSectionTitle(hint.label.ifBlank { hint.host }, hint.host + " → " + account.label)
-                    if (quark && result == null) {
-                        AnimeTextField(mount, { mount = it }, "夸克在挂载中的根路径", enabled = !running, emptyHint = "/夸克")
-                        AnimeTextField(destination, { destination = it }, "转存到已有目录", enabled = !running, emptyHint = "/夸克/漫流")
-                    } else if (destination.isNotBlank()) AnimeQuietLabel("保存到 $address")
+                    if (result == null) AnimeQuietLabel("保存到 ${account.label}")
                     if (result == null && !running) {
                         AnimeQuietLabel(when (route) {
                             ShareRoute.QUARK -> "使用 WSL 中已登录的夸克官方工具转存整个分享，可能包含其他文件。"
@@ -208,10 +191,7 @@ internal fun ColumnScope.ShareTransferPane(
                                 rememberChoice = false
                             }) { Text("已确认未转存，清除本次记录") }
                         }
-                        !quark && (destination.isBlank() || !canUpload) ->
-                            MotionButton({ navigation.settings = DriveSettingsNavigation().apply { show(DrivePage.ACCOUNT, account) } }) {
-                                Text(if (destination.isBlank()) "设置转存目录" else "验证目录的上传和移动权限")
-                            }
+                        !canUpload -> AnimeQuietLabel("当前网盘无法接收转存")
                         !prepared -> MotionButton(::inspect, Modifier.fillMaxWidth(), destination.isNotBlank()) {
                             Text(when {
                                 quark && transfers.approvedForAnyLink(account) -> "核对账号并按授权转存整个分享"

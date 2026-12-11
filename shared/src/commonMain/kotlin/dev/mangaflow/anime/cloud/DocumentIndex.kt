@@ -1,12 +1,12 @@
 package dev.mangaflow.anime.cloud
 
-import dev.mangaflow.anime.AnimeSubject
-import dev.mangaflow.anime.animeCatalogueNames
-import dev.mangaflow.anime.animeWorkDisplayKeys
 import dev.mangaflow.anime.animeWorkTitleKey
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.storage.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -14,7 +14,7 @@ import kotlinx.serialization.json.*
 
 private const val storageKey = "anime.documents.v1"
 private const val maxEntries = 5000
-private val aliasSeparator = Regex("""\s*[/／|｜]\s*""")
+
 
 /** A document contains leads for many works, never an automatic episode binding. */
 internal class DocumentSource(val url: String, val title: String = "金山文档", val links: List<ShareHint> = emptyList()) {
@@ -90,40 +90,94 @@ internal class DocumentSource(val url: String, val title: String = "金山文档
 }
 
 internal class DocumentCatalog(val sources: List<DocumentSource> = emptyList(), val unavailable: Boolean = false) {
-    private val titles by lazy {
-        sources.flatMap { source ->
-            source.links.map { row ->
-                val names = listOf(row.label) + row.label.split(aliasSeparator, limit = 10)
-                row to names.distinct().flatMap(::animeWorkDisplayKeys).toSet()
-            }
-        }
-    }
+    fun matching(matching: CloudShareMatching): List<ShareHint> =
+        mergeCloudShares(matching.order(sources.flatMap { it.links })).take(80)
+}
 
-    fun forSubject(subject: AnimeSubject): List<ShareHint> {
-        if (sources.isEmpty()) return emptyList()
-        val keys = animeCatalogueNames(subject).flatMap(::animeWorkDisplayKeys).toSet()
-        val candidates = keys.filter { it.length >= 3 && !it.startsWith("season:") }
-        val exact = mutableListOf<ShareHint>()
-        val related = mutableListOf<ShareHint>()
-        for ((row, names) in titles) {
-            if (names.any { it in keys }) exact.add(row)
-            else if (names.any { name -> !name.startsWith("season:") && candidates.any { it in name } }) related.add(row)
-        }
-        return (exact + related).distinctBy { it.url }.take(80)
-    }
+/** One read of the bundled catalogue, shared across work changes. */
+internal class BuiltInCatalogRead {
+    internal val snapshots = Channel<String>(48)
+
+    fun accept(json: String) { snapshots.trySend(json) }
+    fun close() { snapshots.close() }
 }
 
 /** Local only. Never forward document URLs, contents or codes to the external search service. */
-internal class DocumentIndex(private val context: PlatformContext, scope: CoroutineScope) {
+internal class DocumentIndex(private val context: PlatformContext, private val scope: CoroutineScope) {
     private val mutex = Mutex()
     private val state = MutableStateFlow(DocumentCatalog())
     val catalog = state.asStateFlow()
+    private val scanLock = StorageLock()
+    private val scan = MutableStateFlow<BuiltInCatalogRead?>(null)
+    val builtInRead = scan.asStateFlow()
+    private var lastAttempt = -1L
+    private var completedRead = false
     private val restore = scope.launch(Dispatchers.IO) {
         try {
             val raw = readSecret(context, storageKey) ?: return@launch
             state.value = DocumentCatalog(Json.parseToJsonElement(raw).jsonArray.map { DocumentSource.decode(it) })
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { state.value = DocumentCatalog(unavailable = true) }
+    }
+
+    fun refreshBuiltIn(force: Boolean = false) = synchronized(scanLock) {
+        val interval = if (completedRead) 30 * 60_000L else 90_000L
+        if (scan.value != null || !force && lastAttempt >= 0L &&
+            monotonicTimeMillis() - lastAttempt < interval) return@synchronized
+        val read = BuiltInCatalogRead()
+        scan.value = read
+        scope.launch(Dispatchers.IO) { collectBuiltIn(read) }
+    }
+
+    private suspend fun collectBuiltIn(read: BuiltInCatalogRead) {
+        var arrived = false
+        var changed = false
+        try {
+            restore.join()
+            withTimeoutOrNull(40_000L) {
+                for (raw in read.snapshots) {
+                    val part = runCatching { DocumentSource(DefaultResourceDocument).capture(raw) }.getOrNull()
+                    if (part == null || part.links.isEmpty()) continue
+                    arrived = true
+                    mutex.withLock {
+                        val current = state.value
+                        val before = current.sources.firstOrNull { it.url == DefaultResourceDocument }
+                        val after = before?.append(part.links, part.title) ?: part
+                        if (after !== before) {
+                            changed = true
+                            state.value = DocumentCatalog(listOf(after) + current.sources.filterNot { it.url == after.url },
+                                unavailable = current.unavailable)
+                        }
+                    }
+                }
+            }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { /* Keep already published rows when the site cannot be read further. */ }
+        finally {
+            read.close()
+            try {
+                if (changed) mutex.withLock {
+                    val current = state.value
+                    if (!current.unavailable) runCatching { persist(current.sources) }
+                }
+            } finally {
+                synchronized(scanLock) {
+                    lastAttempt = monotonicTimeMillis()
+                    completedRead = arrived
+                    if (scan.value == read) scan.value = null
+                }
+            }
+        }
+    }
+
+    private fun persist(sources: List<DocumentSource>) {
+        if (sources.isEmpty()) deleteSecret(context, storageKey)
+        else {
+            val json = buildJsonArray { sources.forEach { add(it.encode()) } }.toString()
+            // Leave room for the Windows protected value and its Base64 envelope.
+            require(json.encodeToByteArray().size <= 700 * 1024) { "文档索引已满" }
+            writeSecret(context, storageKey, json)
+        }
     }
 
     suspend fun save(source: DocumentSource, remove: Boolean = false, existingOnly: Boolean = false) =
@@ -145,13 +199,7 @@ internal class DocumentIndex(private val context: PlatformContext, scope: Corout
                         all[index] = updated
                     }
                 }
-                if (all.isEmpty()) deleteSecret(context, storageKey)
-                else {
-                    val json = buildJsonArray { all.forEach { add(it.encode()) } }.toString()
-                    // Leave room for the Windows protected value and its Base64 envelope.
-                    require(json.encodeToByteArray().size <= 700 * 1024) { "文档索引已满，请先移除不再使用的文档" }
-                    writeSecret(context, storageKey, json)
-                }
+                persist(all)
                 state.value = DocumentCatalog(all)
             }
         }

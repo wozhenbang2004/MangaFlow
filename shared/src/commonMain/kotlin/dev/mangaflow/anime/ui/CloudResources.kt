@@ -23,6 +23,7 @@ import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.cloud.*
 import dev.mangaflow.anime.sources.animeHash
 import dev.mangaflow.galgame.GalWebsiteContent
+import dev.mangaflow.galgame.WebsiteNavigation
 import dev.mangaflow.galgame.WebsiteMedia
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.openPlatformUrl
@@ -35,7 +36,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode?, snapshot: SearchSnapshot,
-    index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation, documents: List<DocumentSource>, refresh: (String?) -> Unit) {
+    index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation, refresh: () -> Unit) {
     val owners = remember(accounts) { accounts.associateBy { it.id } }
     val files = remember(snapshot.items, owners, focus?.id) {
         snapshot.items.filter { it.file.accountId in owners }
@@ -63,37 +64,20 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
                 file.quality.height?.let { "${it}p" }).joinToString(" · ")
             AnimePaneChoice(file.file.name, false, { navigation.selected = file }, Icons.Outlined.Cloud, detail = caption)
         }
-        items(shares, key = { (hint, _) -> "share-" + animeHash(hint.url) }) { (hint, website) ->
+        items(shares, key = { (_, website) -> "share-" + animeHash(website.identity) }) { (hint, website) ->
             val title = hint.label.lineSequence().firstOrNull { it.isNotBlank() } ?: detail.subject.title
-            AnimePaneChoice(title, false, { navigation.website = website }, Icons.Outlined.Cloud,
+            AnimePaneChoice(title, false, { navigation.open(hint, website) }, Icons.Outlined.Cloud,
                 detail = website.provider)
         }
-        item {
+        if (loading || index.error != null || files.isEmpty() && shares.isEmpty()) item {
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (files.isNotEmpty() || shares.isNotEmpty()) {
-                    val status = when {
-                        loading -> "正在查找更多资源"
-                        index.error != null -> "已保留上次结果"
-                        else -> null
-                    }
-                    if (status != null) AnimeQuietLabel(status, Modifier.weight(1f))
-                    else Spacer(Modifier.weight(1f))
+                val status = when {
+                    loading && (files.isNotEmpty() || shares.isNotEmpty()) -> "正在查找更多资源"
+                    !loading && shares.isNotEmpty() && index.error != null -> "已保留可用资源"
+                    else -> null
                 }
-                MotionTextButton({ refresh(null) }, enabled = !loading) { Text("刷新") }
-                MotionTextButton({
-                    navigation.openDocument(documents.firstOrNull { it.url == DefaultResourceDocument }
-                        ?: DocumentSource(DefaultResourceDocument, "资源文档"))
-                }) { Text("资源文档") }
-                MotionTextButton({ navigation.advanced = true }) { Text("更多") }
-            }
-        }
-        if (snapshot.failures.isNotEmpty()) item {
-            snapshot.failures.keys.mapNotNull(owners::get).forEach { account ->
-                if (snapshot.failures[account.id]?.contains("授权") == true) {
-                    MotionTextButton({
-                        navigation.settings = DriveSettingsNavigation().apply { show(DrivePage.ACCOUNT, account) }
-                    }) { Text("重新登录${account.kind.label}") }
-                }
+                if (status != null) AnimeQuietLabel(status, Modifier.weight(1f)) else Spacer(Modifier.weight(1f))
+                if (!loading) MotionTextButton(refresh) { Text("重新查找") }
             }
         }
     }
@@ -127,14 +111,19 @@ internal fun ColumnScope.CloudFileActions(detail: AnimeDetail, focus: AnimeEpiso
 }
 
 /** Resource identity and the user's pending episode stay visible while the provider logs in. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: AnimeDetail,
-    website: CloudShareWebsite, back: () -> Unit, dismiss: () -> Unit) {
+    website: CloudShareWebsite, back: () -> Unit, dismiss: () -> Unit, onTransfer: (() -> Unit)? = null) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     var loading by remember(website) { mutableStateOf(true) }
     var reload by remember(website) { mutableIntStateOf(0) }
     var webError by remember(website) { mutableStateOf<String?>(null) }
+    var jump by remember(website) { mutableStateOf<WebsiteNavigation?>(null) }
+    var signingIn by remember(website) { mutableStateOf(false) }
+    var loginReturned by remember(website) { mutableStateOf(false) }
+    var copied by remember(website) { mutableStateOf(false) }
     var video by remember(website) { mutableStateOf<SharedVideo?>(null) }
     var selected by remember(website) { mutableStateOf<String?>(null) }
     var busy by remember(website) { mutableStateOf(false) }
@@ -160,6 +149,13 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
         }
     }
 
+    fun returnToResource(confirmed: Boolean) {
+        loginReturned = confirmed
+        signingIn = false
+        webError = null
+        jump = WebsiteNavigation(website.url)
+    }
+
     val file = video
     if (file != null) {
         AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
@@ -173,21 +169,35 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
             }
         }
     } else {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (website.code.isNotEmpty()) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (signingIn) {
+                MotionTextButton({ returnToResource(false) }) { Text("返回这个资源") }
+            } else if (!loginReturned || webError != null) {
                 MotionTextButton({
-                    if (!copyText(context, "网盘提取码", website.code)) webError = "无法复制，请手动输入提取码"
-                }) { Text("提取码 ${website.code} · 复制") }
+                    signingIn = true
+                    webError = null
+                    jump = WebsiteNavigation(website.signInUrl)
+                }) { Text("登录${website.provider}") }
             }
-            Spacer(Modifier.weight(1f))
-            if (webError != null) {
-                MotionIconButton({ webError = null; reload++ }, Modifier.size(44.dp), tooltip = "重试打开网页") {
-                    Icon(Icons.Outlined.Refresh, "重试")
-                }
+            if (!signingIn && website.code.isNotEmpty()) {
+                MotionTextButton({
+                    copied = copyText(context, "网盘提取码", website.code)
+                    if (!copied) webError = "无法复制，请手动输入提取码"
+                }) { Text(if (copied) "提取码已复制" else "复制提取码") }
             }
-            MotionTextButton({
-                if (!openPlatformUrl(context, website.url)) webError = "无法打开浏览器"
-            }) { Text("浏览器打开") }
+            if (webError != null || signingIn) {
+                MotionTextButton({
+                    val url = if (signingIn) website.signInUrl else website.url
+                    if (!openPlatformUrl(context, url)) webError = "无法打开官方网盘"
+                }) { Text("在官方网盘中打开") }
+            }
+            if (!signingIn && onTransfer != null) MotionTextButton(onTransfer) { Text("转存") }
+            if (webError != null) MotionIconButton({
+                webError = null
+                reload++
+            }, Modifier.size(44.dp), tooltip = "重试打开网页") {
+                Icon(Icons.Outlined.Refresh, "重试")
+            }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         webError?.let { AnimeQuietLabel(it, Modifier.padding(vertical = 4.dp)) }
@@ -196,7 +206,7 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
     GalWebsiteContent(website.url, Modifier.fillMaxWidth().then(if (file == null) Modifier.weight(1f) else Modifier.height(1.dp)),
         backRequest = 0, reloadRequest = reload, onState = { active, _ -> loading = active },
         onDownload = { url, name, session ->
-            if (video == null) {
+            if (!signingIn && video == null) {
                 val match = DriveMatching(detail).match(listOf(CloudFile("", "/$name")), emptySet()) { false }
                     .singleOrNull()?.takeIf { it.confidence == Confidence.HIGH }
                 selected = match?.episodeId ?: detail.episodes.singleOrNull()?.id
@@ -204,7 +214,9 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
             }
         }, onError = { webError = it },
         media = WebsiteMedia.ANIME,
-        allowPage = website::allows)
+        allowPage = website::allows,
+        navigation = jump,
+        onPage = { address -> if (signingIn && website.accountPage(address)) returnToResource(true) })
 }
 
 @Composable
