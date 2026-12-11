@@ -112,6 +112,7 @@ internal actual fun GalRuntimeManagement(
     runner: GalRunner?,
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
+    onPlayReady: (() -> Unit)?,
 ) {
     val selectedRunner = game?.let { entry ->
         (runner?.takeUnless { it == GalRunner.AUTO } ?: resolveGalRunner(entry)).takeIf { it in galRunnersForGame(entry) }
@@ -208,7 +209,7 @@ internal actual fun GalRuntimeManagement(
         }
         runtimes.forEachIndexed { index, runtime ->
             if (showWebCore || showRenpy || native.isNotEmpty() || index > 0) HorizontalDivider()
-            GalRuntimeRow(context, game, runtime, snapshots[runtime.runner], downloads, onNotice)
+            GalRuntimeRow(context, game, runtime, snapshots[runtime.runner], downloads, onNotice, onPlayReady)
         }
     }
 }
@@ -221,6 +222,7 @@ private fun GalRuntimeRow(
     snapshot: AndroidGalRuntimeSnapshot?,
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
+    onPlayReady: (() -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val asset = runtime.download
@@ -229,6 +231,29 @@ private fun GalRuntimeRow(
     val compatibleAbi = Build.SUPPORTED_ABIS.any { it in runtime.supportedAbis }
     var verifying by remember(asset.key) { mutableStateOf(false) }
     var preparingCore by remember(asset.key, game?.id) { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+    fun requestInstall(file: GalDownloadedFile) {
+        if (verifying || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        verifying = true
+        scope.launch {
+            try {
+                if (!context.packageManager.canRequestPackageInstalls()) {
+                    val opened = openInstallSourceSettings(context)
+                    onNotice(if (opened) "在系统设置授权后，返回这里安装组件。" else "系统暂时无法打开安装权限设置。")
+                    return@launch
+                }
+                val digest = requireNotNull(asset.sha256)
+                if (!verifyAndroidGalRuntimeApk(context, file, digest)) {
+                    downloads.forget(asset.key)
+                    onNotice("安装包校验失败，请重新下载。")
+                } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    !openAndroidGalRuntimeInstaller(context, file, digest)) {
+                    onNotice("无法打开系统安装器。")
+                }
+            } finally { verifying = false }
+        }
+    }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(runtime.name, style = MaterialTheme.typography.titleMedium)
@@ -260,7 +285,8 @@ private fun GalRuntimeRow(
 
         if (installed?.launchAvailable == true) {
             val selectedGameHasFolder = game?.folderUri != null
-            if (runtime.runner == GalRunner.ENGINEHOST && game != null && selectedGameHasFolder) {
+            if (runtime.runner == GalRunner.ENGINEHOST && game != null && selectedGameHasFolder &&
+                (snapshot?.coreLabels.isNullOrEmpty() || onPlayReady == null)) {
                 MotionButton(enabled = !preparingCore, onClick = {
                     if (preparingCore) return@MotionButton
                     preparingCore = true
@@ -272,7 +298,7 @@ private fun GalRuntimeRow(
                         }
                     }
                 }) { Text(if (preparingCore) "正在打开…" else "准备所需核心并启动") }
-            }
+            } else if (onPlayReady != null) MotionButton(onClick = onPlayReady) { Text("开始游戏") }
         } else if (snapshot != null && compatibleAbi) {
             when (transfer?.phase) {
                 GalDownloadPhase.PREPARING -> Unit
@@ -293,34 +319,19 @@ private fun GalRuntimeRow(
                     MotionTextButton(onClick = { downloads.cancel(asset.key) }) { Text("取消下载") }
                 }
                 GalDownloadPhase.READY -> transfer?.file?.let { file ->
-                    MotionButton(enabled = !verifying, onClick = {
-                        if (verifying) return@MotionButton
-                        if (!context.packageManager.canRequestPackageInstalls()) {
-                            val opened = openInstallSourceSettings(context)
-                            onNotice(if (opened) "允许此来源安装应用后，返回点「安装运行器」。"
-                                else "系统暂时不允许从此来源安装应用。")
-                            return@MotionButton
-                        }
-                        verifying = true
-                        scope.launch {
-                            try {
-                                if (!verifyAndroidGalRuntimeApk(context, file, requireNotNull(asset.sha256))) {
-                                    downloads.forget(asset.key)
-                                    onNotice("安装包已失效或校验失败，请重新下载。")
-                                } else if (!openAndroidGalRuntimeInstaller(context, file, requireNotNull(asset.sha256))) {
-                                    onNotice("无法打开系统安装器。")
-                                }
-                            } finally {
-                                verifying = false
-                            }
-                        }
-                    }) { Text(if (verifying) "正在校验安装包…" else "安装运行器") }
+                    MotionButton(enabled = !verifying, onClick = { requestInstall(file) }) {
+                        Text(if (verifying) "正在校验安装包…" else "安装组件")
+                    }
                 }
                 GalDownloadPhase.FAILED, null -> {
                     transfer?.message?.let { Text(it, color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall) }
-                    MotionButton(onClick = { downloads.start(asset) {} }) {
-                        Text(if (transfer == null) "下载运行器" else "重新下载")
+                    MotionButton(onClick = {
+                        downloads.start(asset) {
+                            downloads.states[asset.key]?.file?.let(::requestInstall)
+                        }
+                    }) {
+                        Text(if (transfer == null) "下载并安装" else "重新下载")
                     }
                 }
             }

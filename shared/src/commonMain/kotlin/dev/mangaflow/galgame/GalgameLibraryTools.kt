@@ -84,7 +84,8 @@ internal fun galLibraryResults(
         GalLibrarySort.DEFAULT -> when (view) {
             GalView.STAGE -> compareByDescending<GalGame> { it.lastOpenedAt }.thenByDescending { it.addedAt }
             GalView.RECENT -> compareByDescending<GalGame> { it.lastOpenedAt }
-            else -> compareBy<GalGame> { it.title.lowercase() }
+            else -> compareBy<GalGame> { it.title.lowercase() }.thenByDescending { it.folderUri != null ||
+                it.androidPackageName != null || it.pspDocumentUri != null }
         }
     }
     return matched.sortedWith(ordering.thenBy { it.title.lowercase() }.thenBy { it.id })

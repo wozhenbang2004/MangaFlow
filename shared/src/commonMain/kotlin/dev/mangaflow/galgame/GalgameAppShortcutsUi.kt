@@ -15,7 +15,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
 
-internal fun GalGame.hasGalLaunchTarget(): Boolean = resolveGalRunner(this) != GalRunner.AUTO
+internal fun GalGame.hasGalLaunchTarget(): Boolean = hasWindowsFolder || resolveGalRunner(this) != GalRunner.AUTO
 
 @Composable
 internal fun GalInstalledAppPicker(onDismiss: () -> Unit, busy: Boolean, onSelect: (GalAppShortcut) -> Unit) {

@@ -11,6 +11,7 @@ internal expect fun GalRuntimeManagement(
     runner: GalRunner?,
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
+    onPlayReady: (() -> Unit)? = null,
 )
 
 internal enum class GalControllerAction { LEFT, RIGHT, UP, DOWN, CONFIRM, BACK }

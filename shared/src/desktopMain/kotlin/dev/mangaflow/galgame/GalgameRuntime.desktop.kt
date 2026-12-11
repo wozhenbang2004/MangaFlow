@@ -10,4 +10,5 @@ internal actual fun GalRuntimeManagement(
     runner: GalRunner?,
     downloads: GalDownloadCenter,
     onNotice: (String) -> Unit,
+    onPlayReady: (() -> Unit)?,
 ) = Unit

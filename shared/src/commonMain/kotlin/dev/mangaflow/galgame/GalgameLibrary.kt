@@ -117,6 +117,7 @@ internal data class GalFolder(
     val runnerPathAvailable: Boolean = true,
     val kirikiriWebCompatible: Boolean = false,
     val androidEdition: GalAndroidEdition? = null,
+    val preferredWindowsExecutable: String? = null,
 )
 
 internal enum class GalLaunchStatus { STARTED, OPENING, HANDED_OFF, RUNNER_MISSING, SETUP_REQUIRED, INVALID_ENTRY, FAILED }
@@ -137,7 +138,7 @@ private val galEnginehostFamilies = setOf(GalEngine.KIRIKIRI, GalEngine.RENPY, G
 private const val GalAndroidLocalTree = "content://com.android.externalstorage.documents/tree/"
 
 internal fun GalFolder.hasGalDeviceLaunchTarget(): Boolean = galPlatformAvailable && when (platformKind) {
-    PlatformKind.DESKTOP -> executables.any(::galWindowsExecutable)
+    PlatformKind.DESKTOP -> galWindowsGameCandidates(executables).isNotEmpty()
     PlatformKind.ANDROID -> (runnerPathAvailable && engine in galEnginehostFamilies) || kirikiriWebCompatible ||
         androidEdition?.let { it.nativeRunner != null || it.needsKiri16 || it.renpyVersion != null || it.htmlIdentity != null ||
             uri.startsWith(GalAndroidLocalTree) && it.windowsExecutables.isNotEmpty() } == true
@@ -185,9 +186,11 @@ internal fun galRunnersForGame(game: GalGame): List<GalRunner> {
 
 internal fun resolveGalRunner(game: GalGame): GalRunner {
     val choices = galRunnersForGame(game)
-    return game.runner.takeIf { it in choices } ?: choices.firstOrNull {
+    return game.runner.takeIf {
+        it in choices && (it != GalRunner.WINDOWS_JAPANESE || game.localeLauncherUri != null)
+    } ?: choices.firstOrNull {
         it != GalRunner.ENGINEHOST && it != GalRunner.WINLATOR && it != GalRunner.HITODE
-    } ?: GalRunner.AUTO
+    } ?: GalRunner.ENGINEHOST.takeIf { it in choices } ?: GalRunner.AUTO
 }
 
 internal fun GalRunner.displayTitle(): String = title
@@ -240,8 +243,7 @@ internal fun rankGalExecutables(paths: List<String>, title: String): List<String
         val name = relative.substringAfterLast('/').lowercase().removeSuffix(".exe")
         val key = name.filter(Char::isLetterOrDigit)
         val rank = when {
-            listOf("setup", "install", "unins", "redist", "dxsetup", "config", "patch", "update", "crash", "repair")
-                .any { key.startsWith(it) } -> 0
+            isGalWindowsUtility(relative) -> 0
             key.isNotEmpty() && key == folderKey -> 100
             key in setOf("game", "start", "main", "launcher", "bgi", "siglusengine", "cmvs32", "cmvs64") -> 80
             else -> 50
@@ -252,20 +254,45 @@ internal fun rankGalExecutables(paths: List<String>, title: String): List<String
         .distinct().sortedWith(compareByDescending<String>(::score).thenBy { it.lowercase() }).take(36).toList()
 }
 
-internal fun suggestedGalExecutable(paths: List<String>): String? = paths.singleOrNull()?.takeUnless {
-    val leaf = it.substringAfterLast('/').lowercase()
-    listOf("setup", "install", "unins", "redist", "dxsetup", "config", "patch", "update", "crash", "repair")
-        .any(leaf::startsWith)
+private val galWindowsUtilityPrefixes = listOf("setup", "install", "unins", "redist", "dxsetup", "dxwebsetup",
+    "config", "patch", "update", "crash", "repair", "unitycrashhandler", "unitycrashreporter",
+    "vcredist", "vc_redist", "dotnet-install", "unityshadercompiler", "unitypackage")
+
+private val galWindowsDependencyFolders = setOf("_commonredist", "redist", "redistributables", "prerequisites")
+
+private fun isGalWindowsUtility(path: String): Boolean {
+    val parts = path.lowercase().split('/')
+    return galWindowsUtilityPrefixes.any(parts.last()::startsWith) ||
+        parts.dropLast(1).any(galWindowsDependencyFolders::contains)
+}
+
+internal fun galWindowsGameCandidates(paths: List<String>): List<String> =
+    paths.mapNotNull(::galRelativePath).filter { galWindowsExecutable(it) && !isGalWindowsUtility(it) }.distinct()
+
+internal val GalGame.hasWindowsFolder: Boolean
+    get() = platformKind == PlatformKind.DESKTOP && folderUri?.startsWith("file:", ignoreCase = true) == true
+
+internal fun suggestedGalExecutable(paths: List<String>, title: String = "", directoryEntries: List<String> = emptyList()): String? {
+    val entries = galWindowsGameCandidates(paths)
+    entries.singleOrNull()?.let { return it }
+    val files = directoryEntries.map { it.lowercase() }.toSet()
+    val unity = entries.filter { relative ->
+        val stem = relative.substringBeforeLast('.').lowercase()
+        val dataFolder = "${stem}_data/"
+        val directory = relative.substringBeforeLast('/', "").lowercase().let { if (it.isEmpty()) "" else "$it/" }
+        val player = "${directory}unityplayer.dll"
+        (dataFolder in files || files.any { it.startsWith(dataFolder) }) && player in files
+    }
+    if (unity.isNotEmpty()) return unity.singleOrNull()
+    val titleKey = title.lowercase().filter(Char::isLetterOrDigit)
+    return entries.singleOrNull {
+        titleKey.isNotEmpty() && it.substringAfterLast('/').substringBeforeLast('.').lowercase().filter(Char::isLetterOrDigit) == titleKey
+    }
 }
 
 internal fun GalGame.withGalFolder(folder: GalFolder): GalGame {
-    val entries = folder.executables.filter { suggestedGalExecutable(listOf(it)) != null }
-    val titleKey = title.lowercase().filter(Char::isLetterOrDigit)
-    val executable = entries.singleOrNull() ?: entries.singleOrNull {
-        it.substringAfterLast('/').substringBeforeLast('.').lowercase().filter(Char::isLetterOrDigit) == titleKey
-    } ?: entries.singleOrNull {
-        it.substringAfterLast('/').lowercase() in setOf("game.exe", "start.exe", "main.exe", "bgi.exe", "siglusengine.exe")
-    }
+    val prior = executable?.takeIf { folderUri?.trimEnd('/') == folder.uri.trimEnd('/') && it in folder.executables }
+    val executable = prior ?: folder.preferredWindowsExecutable ?: suggestedGalExecutable(folder.executables, title)
     return copy(folderUri = folder.uri, executable = executable, engine = folder.engine,
         kirikiriWebCompatible = folder.kirikiriWebCompatible, androidEdition = folder.androidEdition,
         cover = if (GalMetadataField.COVER in lockedMetadata) cover else cover ?: folder.cover,
@@ -415,6 +442,20 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         return matches.firstOrNull { it.executable.equals(executable, ignoreCase = platformKind == PlatformKind.DESKTOP) }
     }
 
+    suspend fun rememberWindowsEntry(game: GalGame, executable: String, keepLocale: Boolean): GalGame? {
+        val path = galRelativePath(executable)?.takeIf(::galWindowsExecutable) ?: return null
+        var saved: GalGame? = null
+        mutate { entries ->
+            entries.map { entry ->
+                if (entry.id != game.id || entry.folderUri != game.folderUri ||
+                    entry.executable != game.executable && entry.executable != path) entry else
+                    entry.copy(executable = path,
+                        runner = if (keepLocale) entry.runner else GalRunner.AUTO).also { saved = it }
+            }
+        }
+        return saved
+    }
+
     fun newGame(title: String) = GalGame(randomUuid(), title.take(200), addedAt = wallTimeMillis())
 
     suspend fun save(game: GalGame) = mutate { current ->
@@ -538,8 +579,8 @@ internal class GalGameLibrary(private val context: PlatformContext) {
             val folderKey = folder.uri.galFolderKey()
             val alreadyInstalled = current.filter { it.folderUri?.galFolderKey() == folderKey }.findOnline(online)
             if (alreadyInstalled != null) {
-                registered = alreadyInstalled
-                return@mutate current
+                registered = alreadyInstalled.withOnlineDetails(online).withGalFolder(folder)
+                return@mutate current.map { if (it.id == alreadyInstalled.id) registered else it }
             }
             val original = current.filterNot { it.hasLocalLaunchTarget }.findOnline(online)
             val base = original?.withOnlineDetails(online) ?: online.newOnlineEntry(current)

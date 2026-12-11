@@ -171,7 +171,8 @@ internal suspend fun launchGalNative(context: PlatformContext, game: GalGame, ru
         val token = GalNativeProvider.offer(app, core, game.id, folder)
         val uri = Uri.Builder().scheme("content").authority(app.packageName + ".gal.native").appendPath(token).build()
         val intent = if (installed) Intent("dev.mangaflow.gal.PLAY").setComponent(core.activity).setData(uri)
-        else Intent(context, GalNativeInstallActivity::class.java).putExtra("core", core.slug).setData(uri)
+        else Intent(context, GalNativeInstallActivity::class.java).putExtra("core", core.slug)
+            .putExtra("gameTitle", game.title).setData(uri)
         // An Application context needs NEW_TASK. That would give the companion an independent task.
         // Resolve Kayo's foreground activity, whose normal startActivity keeps the game on its back stack.
         val activity = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext?.takeUnless { base -> base === it } }.filterIsInstance<android.app.Activity>().firstOrNull()

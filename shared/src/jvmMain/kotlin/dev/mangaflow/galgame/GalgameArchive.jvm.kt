@@ -258,8 +258,10 @@ internal suspend fun describeGalExtraction(destination: Path, gameDir: Path, fil
         val leaf = relative.substringAfterLast('/').lowercase()
         leaf.substringBeforeLast('.') in names && leaf.substringAfterLast('.') in setOf("jpg", "jpeg", "png", "webp")
     }?.let { gameDir.resolve(it).toUri().toString() }
-    val folder = GalFolder(gameDir.toUri().toString(), title, detectGalEngine(paths), rankGalExecutables(paths, title),
-        artwork("cover", "poster", "folder", "封面"), artwork("banner", "artwork", "background", "横幅"))
+    val executables = rankGalExecutables(paths, title)
+    val folder = GalFolder(gameDir.toUri().toString(), title, detectGalEngine(paths), executables,
+        artwork("cover", "poster", "folder", "封面"), artwork("banner", "artwork", "background", "横幅"),
+        preferredWindowsExecutable = suggestedGalExecutable(executables, title, paths))
     return GalPreparedPackage(folder, installedRoot.toUri().toString())
 }
 

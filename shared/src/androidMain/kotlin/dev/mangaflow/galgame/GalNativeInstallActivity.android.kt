@@ -3,78 +3,132 @@ package dev.mangaflow.galgame
 import android.app.Activity
 import android.content.ClipData
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
-import android.view.Gravity
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import dev.mangaflow.ui.MangaFlowTheme
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import java.io.File
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.*
 
 /** Runs in Kayo, never in the network-free game package. Installation uses Android's package UI. */
-class GalNativeInstallActivity : Activity() {
+class GalNativeInstallActivity : ComponentActivity() {
     private lateinit var core: GalNativeCore
-    private lateinit var status: TextView
-    private lateinit var action: Button
-    private lateinit var meter: ProgressBar
+    private var status by mutableStateOf<String?>(null)
+    private var progress by mutableStateOf<Float?>(null)
+    private var busy by mutableStateOf(false)
+    private var ready by mutableStateOf<Boolean?>(null)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var task: Job? = null
-    private fun dp(n: Int) = (resources.displayMetrics.density * n).toInt()
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         core = GalNativeCore.entries.firstOrNull { it.slug == intent.getStringExtra("core") } ?: run { finish(); return }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(32), dp(16), dp(32), dp(16))
-            addView(TextView(context).apply { text = core.runner.title; textSize = 24f })
-            status = TextView(context).apply { setPadding(0, dp(10), 0, dp(6)) }
-            addView(status)
-            meter = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
-            addView(meter)
-            action = Button(context)
-            addView(action)
-            addView(Button(context).apply { text = "返回"; setOnClickListener { finish() } })
-        })
+        val title = intent.getStringExtra("gameTitle")
+        val deviceIssue = core.deviceIssue()
+        enableEdgeToEdge()
+        setContent {
+            CompositionLocalProvider(LocalMangaContext provides this@GalNativeInstallActivity) {
+                MangaFlowTheme {
+                    val colors = MaterialTheme.colorScheme
+                    Box(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().padding(24.dp),
+                        contentAlignment = Alignment.Center) {
+                        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(title ?: "游戏运行组件", style = MaterialTheme.typography.headlineMedium, color = colors.onBackground)
+                            Text(core.runner.title.removePrefix("Kayo · ") + if (core.requires16kBuild()) " · 16 KiB" else "",
+                                style = MaterialTheme.typography.titleMedium, color = colors.onBackground)
+                            Text(deviceIssue ?: when {
+                                ready == true -> "组件已安装，可以开始游戏。"
+                                status != null -> status.orEmpty()
+                                ready == null -> "正在检查本机组件…"
+                                else -> "从漫流的官方发布下载组件，随后由 Android 确认安装。"
+                            }, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                            if (busy) {
+                                val fraction = progress
+                                if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MotionTextButton(onClick = { finish() }) { Text(if (busy) "取消下载" else "返回") }
+                                MotionButton(enabled = !busy && ready != null && deviceIssue == null, onClick = {
+                                    if (ready == true) startReadyGame() else acquire()
+                                }) {
+                                    Text(when {
+                                        busy -> "正在准备"
+                                        ready == true -> if (intent.data == null) "完成" else "开始游戏"
+                                        else -> "下载并安装"
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
     override fun onResume() {
         super.onResume()
         if (!::core.isInitialized || task?.isActive == true) return
-        meter.visibility = android.view.View.GONE
-        action.isEnabled = core.deviceIssue() == null
-        if (core.deviceIssue() == null && hasGalNativeCore(this, core)) {
-            status.text = if (core.requires16kBuild()) "已核验官方签名和 16 KiB ARM64 核心。" else "已安装官方 ARM64 组件。"
-            action.text = if (intent.data != null) "开始游戏" else "完成"
-            action.setOnClickListener {
-                intent.data?.let { startActivity(Intent("dev.mangaflow.gal.PLAY").setComponent(core.activity).setData(it)) }
-                finish()
-            }
-        } else {
-            status.text = core.deviceIssue() ?: if (core.requires16kBuild())
-                "本机需要 16 KiB 版本。下载后将核验组件签名与实际 ARM64 库的内存页对齐，再由 Android 安装。"
-                else "从 Kayo 官方发布下载。Android 将核对安装权限，游戏进程只接收所选作品的文件。"
-            action.text = if (core.requires16kBuild()) "获取 16 KiB 组件" else "下载并安装"
-            action.setOnClickListener { acquire() }
+        scope.launch {
+            ready = withContext(Dispatchers.IO) { core.deviceIssue() == null && hasGalNativeCore(this@GalNativeInstallActivity, core) }
         }
     }
+
+    private fun startReadyGame() {
+        try {
+            intent.data?.let { startActivity(Intent("dev.mangaflow.gal.PLAY").setComponent(core.activity).setData(it)) }
+            finish()
+        } catch (_: android.content.ActivityNotFoundException) {
+            ready = false
+            status = "组件已移除或停用，请重新安装。"
+        } catch (_: SecurityException) {
+            ready = false
+            status = "组件无法接收启动请求，请核对已安装的官方版本。"
+        }
+    }
+
     private fun acquire() {
         if (task?.isActive == true) return
         task = scope.launch {
-            action.isEnabled = false
-            meter.visibility = android.view.View.VISIBLE
-            meter.isIndeterminate = true
-            status.text = "正在下载组件"
+            busy = true
+            progress = null
+            status = "正在下载组件…"
             try {
                 val file = withContext(Dispatchers.IO) {
                     val directory = File(cacheDir, "updates").apply { mkdirs() }
@@ -102,11 +156,9 @@ class GalNativeInstallActivity : Activity() {
                                         if (size - reported >= 1024 * 1024) {
                                             reported = size
                                             withContext(Dispatchers.Main.immediate) {
-                                                if (total > 0) {
-                                                    meter.isIndeterminate = false
-                                                    meter.progress = (size * 1000 / total).toInt()
-                                                }
-                                                status.text = "已下载 ${size / 1048576} MB"
+                                                progress = total.takeIf { it > 0 }?.let { (size.toDouble() / it).toFloat().coerceIn(0f, 1f) }
+                                                status = "已下载 ${size / 1048576} MB" +
+                                                    total.takeIf { it > 0 }?.let { " / ${it / 1048576} MB" }.orEmpty()
                                             }
                                         }
                                     }
@@ -124,10 +176,10 @@ class GalNativeInstallActivity : Activity() {
                 val install = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 install.clipData = ClipData.newRawUri("Kayo", uri)
-                status.text = "等待 Android 安装结果。"
+                status = "下载和校验完成。请在 Android 的安装确认中继续。"
                 startActivity(install)
-            } catch (e: CancellationException) { throw e } catch (e: Exception) { status.text = e.localizedMessage ?: "下载或安装失败，请重试。" }
-            finally { action.isEnabled = true; meter.visibility = android.view.View.GONE }
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { status = e.localizedMessage ?: "下载或安装失败，请重试。" }
+            finally { busy = false }
         }
     }
     private fun checked(file: File): Boolean = file.isFile && isKayoGalCore(this,

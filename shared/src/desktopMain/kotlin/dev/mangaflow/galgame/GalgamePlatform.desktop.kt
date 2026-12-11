@@ -28,13 +28,15 @@ internal actual suspend fun inspectGalFolder(context: PlatformContext, uri: Stri
         }
         val title = root.fileName?.toString()?.takeIf { it.isNotBlank() } ?: "未命名游戏"
         val executablePaths = paths.filter { it.endsWith(".exe", ignoreCase = true) }
+        val ranked = rankGalExecutables(executablePaths, title)
         GalFolder(
             uri = root.toUri().toString(),
             title = title,
             engine = detectGalEngine(paths),
-            executables = rankGalExecutables(executablePaths, title),
+            executables = ranked,
             cover = namedArtwork(root, paths, listOf("cover", "poster", "folder", "boxart", "keyart", "封面")),
             artwork = namedArtwork(root, paths, listOf("banner", "artwork", "background", "backdrop", "hero", "横幅", "背景")),
+            preferredWindowsExecutable = suggestedGalExecutable(ranked, title, paths),
         )
     }
 
