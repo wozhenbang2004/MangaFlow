@@ -40,6 +40,8 @@ import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import javax.swing.SwingUtilities
 
+internal actual fun quarkWebLoginSupported(): Boolean = false
+
 @Composable
 internal actual fun GalWebsiteContent(
     url: String,
@@ -53,6 +55,7 @@ internal actual fun GalWebsiteContent(
     allowPage: (String) -> Boolean,
     navigation: WebsiteNavigation?,
     onPage: (String) -> Unit,
+    onQuarkLogin: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)

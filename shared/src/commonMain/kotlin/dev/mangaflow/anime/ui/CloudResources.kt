@@ -220,7 +220,7 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
 }
 
 @Composable
-private fun CloudEpisodeChooser(detail: AnimeDetail, selected: String?, onSelect: (String) -> Unit, enabled: Boolean = true) {
+internal fun CloudEpisodeChooser(detail: AnimeDetail, selected: String?, onSelect: (String) -> Unit, enabled: Boolean = true) {
     val episodes = detail.episodes
     var editing by remember { mutableStateOf(false) }
     val selectedEpisode = episodes.firstOrNull { it.id == selected }
@@ -242,14 +242,15 @@ private fun CloudEpisodeChooser(detail: AnimeDetail, selected: String?, onSelect
 }
 
 @Composable
-private fun CloudVideoActions(enabled: Boolean, play: () -> Unit, download: () -> Unit) {
+internal fun CloudVideoActions(enabled: Boolean, play: () -> Unit, download: () -> Unit,
+    playLabel: String = "在线播放", downloadLabel: String = "下载") {
     Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        MotionButton(play, Modifier.weight(1f), enabled) { Text("在线播放") }
+        MotionButton(play, Modifier.weight(1f), enabled) { Text(playLabel) }
         MotionTextButton(download, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
             Icon(Icons.Outlined.Download, null, Modifier.size(18.dp))
             Spacer(Modifier.width(4.dp))
-            Text("下载")
+            Text(downloadLabel)
         }
     }
 }

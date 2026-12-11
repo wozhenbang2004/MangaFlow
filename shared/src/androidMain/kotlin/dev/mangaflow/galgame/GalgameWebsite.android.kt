@@ -35,11 +35,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import dev.mangaflow.anime.cloud.QuarkWebApi
+import dev.mangaflow.platform.randomUuid
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 
 private const val GalWebsiteProfile = "kayo-galgame-web"
+private const val QuarkLoginProfilePrefix = "kayo-quark-login-"
+
+internal actual fun quarkWebLoginSupported(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
 @Composable
 internal actual fun GalWebsiteContent(
@@ -54,12 +61,14 @@ internal actual fun GalWebsiteContent(
     allowPage: (String) -> Boolean,
     navigation: WebsiteNavigation?,
     onPage: (String) -> Unit,
+    onQuarkLogin: (String) -> Unit,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)
     val error = rememberUpdatedState(onError)
     val allowed = rememberUpdatedState(allowPage)
     val page = rememberUpdatedState(onPage)
+    val login = rememberUpdatedState(onQuarkLogin)
     val initialUrl = remember(url) { galWebsiteUrl(url)?.takeIf(allowPage) }
     if (initialUrl == null) {
         Box(modifier)
@@ -79,6 +88,17 @@ internal actual fun GalWebsiteContent(
         )
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    if (media == WebsiteMedia.QUARK_LOGIN) LaunchedEffect(session) {
+        var delivered: String? = null
+        while (true) {
+            val cookie = session.quarkLoginCookie()
+            if (cookie != null && cookie != delivered) {
+                delivered = cookie
+                login.value(cookie)
+            }
+            delay(1_200L)
+        }
+    }
     DisposableEffect(lifecycle, session) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -110,6 +130,8 @@ private class AndroidGalWebsiteSession(
     private var container: FrameLayout? = null
     private var browser: WebView? = null
     private var downloadCapture: AndroidGalWebsiteDownloadCapture? = null
+    private val quarkProfile = if (media == WebsiteMedia.QUARK_LOGIN) QuarkLoginProfilePrefix + randomUuid() else null
+    private var quarkLoginCookies: CookieManager? = null
     private var loading = false
     private var topUrl = initialUrl
     private var consumedBack = initialBackRequest
@@ -124,15 +146,21 @@ private class AndroidGalWebsiteSession(
     @SuppressLint("SetJavaScriptEnabled")
     private fun createBrowser(frame: FrameLayout) {
         try {
+            if (quarkProfile != null && !quarkWebLoginSupported()) {
+                fail("此设备的 WebView 暂不支持夸克网页登录，请使用扫码登录。")
+                return
+            }
             val web = WebView(frame.context)
             browser = web
             val isolatedCookies = if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 WebViewCompat.setProfile(web, when (media) {
                     WebsiteMedia.GAME -> GalWebsiteProfile
                     WebsiteMedia.ANIME -> "kayo-anime-drive"
+                    WebsiteMedia.QUARK_LOGIN -> requireNotNull(quarkProfile)
                 })
                 WebViewCompat.getProfile(web).cookieManager
             } else null
+            if (quarkProfile != null) quarkLoginCookies = isolatedCookies
             (isolatedCookies ?: CookieManager.getInstance()).setAcceptThirdPartyCookies(web, false)
             val capture = AndroidGalWebsiteDownloadCapture(isolatedCookies)
             downloadCapture = capture
@@ -298,6 +326,9 @@ private class AndroidGalWebsiteSession(
         container = null
     }
 
+    fun quarkLoginCookie(): String? = quarkLoginCookies?.getCookie("$QuarkWebApi/file/sort")
+        ?.takeIf { header -> header.split(';').any { it.trimStart().startsWith("__pus=") || it.trimStart().startsWith("__puus=") } }
+
     private fun current(web: WebView): Boolean = web === browser && container != null
 
     private fun isCurrentAddress(web: WebView, raw: String?): Boolean {
@@ -324,6 +355,11 @@ private class AndroidGalWebsiteSession(
             web.setDownloadListener(null)
         }
         web.destroy()
+        if (quarkProfile != null) {
+            quarkLoginCookies?.removeAllCookies(null)
+            quarkLoginCookies = null
+            runCatching { ProfileStore.getInstance().deleteProfile(quarkProfile) }
+        }
     }
 }
 

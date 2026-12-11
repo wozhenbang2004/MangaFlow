@@ -36,6 +36,7 @@ internal fun galWebsiteUrl(raw: String): String? {
 internal enum class WebsiteMedia(val extensions: Set<String>) {
     GAME(setOf("apk", "exe", "msi", "zip", "7z", "rar")),
     ANIME(setOf("mp4", "m4v", "mkv", "webm", "ts", "mov")),
+    QUARK_LOGIN(emptySet()),
 }
 
 internal fun galWebsiteFileName(url: String, media: WebsiteMedia = WebsiteMedia.GAME): String? {
@@ -90,6 +91,8 @@ private fun String?.safeGalWebsiteHeader(limit: Int): String? =
 // One navigation in the current website session, with the captured request identity retained.
 internal class WebsiteNavigation(val url: String)
 
+internal expect fun quarkWebLoginSupported(): Boolean
+
 @Composable
 internal expect fun GalWebsiteContent(
     url: String,
@@ -103,6 +106,7 @@ internal expect fun GalWebsiteContent(
     allowPage: (String) -> Boolean = { true },
     navigation: WebsiteNavigation? = null,
     onPage: (String) -> Unit = {},
+    onQuarkLogin: (String) -> Unit = {},
 )
 
 @Composable

@@ -792,9 +792,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             ?: error("请重新选择集数")
         val url = animeMediaUrl(video.url)
         require(url.isHttps && CloudFile("", video.name).isVideo) { "网页没有提供可用的视频文件" }
-        val key = animeHash(url.toString() + "\u0000" + video.name)
+        val key = video.file?.key ?: animeHash(url.toString() + "\u0000" + video.name)
         val asset = AnimePlaybackAsset("share-$key", CLOUD_SHARE_SOURCE, key, url.toString(), media.route(),
-            episodeId = episode.id, title = video.name, headers = video.headers, edition = "原文件")
+            episodeId = episode.id, title = video.name, headers = video.headers, edition = "原文件",
+            driveFile = video.file.takeIf { download })
         if (download) {
             downloads.enqueue(detail.subject, episode, asset, provider)
             notice("已加入下载")

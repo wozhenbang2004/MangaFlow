@@ -1,0 +1,299 @@
+package dev.mangaflow.anime.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.PlayCircleOutline
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.mangaflow.anime.AnimeController
+import dev.mangaflow.anime.AnimeDetail
+import dev.mangaflow.anime.AnimeEpisode
+import dev.mangaflow.anime.cloud.CloudFile
+import dev.mangaflow.anime.cloud.CloudShareWebsite
+import dev.mangaflow.anime.cloud.Confidence
+import dev.mangaflow.anime.cloud.DriveAuthRequired
+import dev.mangaflow.anime.cloud.DriveMatching
+import dev.mangaflow.anime.cloud.QuarkLink
+import dev.mangaflow.anime.cloud.QuarkShareEntry
+import dev.mangaflow.anime.cloud.QuarkWebShares
+import dev.mangaflow.anime.cloud.driveMessage
+import dev.mangaflow.galgame.GalWebsiteContent
+import dev.mangaflow.galgame.WebsiteMedia
+import dev.mangaflow.galgame.quarkWebLoginSupported
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTextButton
+import io.github.alexzhirkevich.qrose.rememberQrCodePainter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal enum class QuarkSignIn { QR, WEB }
+
+internal class QuarkFolder(val id: String = "0", val name: String? = null, val parent: QuarkFolder? = null) {
+    val scroll = LazyListState()
+    var entries by mutableStateOf<List<QuarkShareEntry>>(emptyList())
+    var page by mutableIntStateOf(0)
+    var requestedPage by mutableIntStateOf(1)
+    var more by mutableStateOf(false)
+    var loginRequired by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+}
+
+internal class QuarkFileAction(val file: QuarkShareEntry, val episode: AnimeEpisode, val download: Boolean)
+
+internal class QuarkShareVisit(val link: QuarkLink) {
+    var folder by mutableStateOf(QuarkFolder())
+    var selected by mutableStateOf<QuarkShareEntry?>(null)
+    var login by mutableStateOf<QuarkSignIn?>(null)
+    var pending by mutableStateOf<QuarkFileAction?>(null)
+
+    fun back(): Boolean {
+        val parent = folder.parent
+        when {
+            login != null -> { login = null; pending = null }
+            selected != null -> { selected = null; pending = null }
+            parent != null -> folder = parent
+            else -> return false
+        }
+        return true
+    }
+}
+
+@Composable
+internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
+    shares: QuarkWebShares, visit: QuarkShareVisit, website: CloudShareWebsite, visible: Boolean, dismiss: () -> Unit,
+) {
+    val context = LocalMangaContext.current
+    val scope = rememberCoroutineScope()
+    val account by shares.auth.account.collectAsStateWithLifecycle()
+    val folder = visit.folder
+    val file = visit.selected
+    val signIn = visit.login
+    val pending = visit.pending
+    var loadRequest by remember(folder) { mutableIntStateOf(0) }
+    var loading by remember(folder) { mutableStateOf(false) }
+    var progress by remember(file) { mutableStateOf<String?>(null) }
+    var actionError by remember(file) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(visible, folder, signIn, file, loadRequest, folder.requestedPage) {
+        if (!visible || signIn != null || file != null || folder.loginRequired ||
+            folder.page >= folder.requestedPage) return@LaunchedEffect
+        loading = true
+        folder.error = null
+        val page = folder.page + 1
+        try {
+            val reply = shares.list(visit.link, folder.id, page)
+            folder.entries = (folder.entries + reply.entries).distinctBy { it.id }
+            folder.page = page
+            folder.more = reply.hasMore
+            if (page == 1 && !reply.hasMore) visit.selected = reply.entries.singleOrNull()?.takeIf { it.video }
+        } catch (required: DriveAuthRequired) {
+            folder.loginRequired = true
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            folder.error = failure.driveMessage()
+        } finally {
+            loading = false
+        }
+    }
+
+    LaunchedEffect(visible, pending, signIn) {
+        if (!visible || pending == null || signIn != null) return@LaunchedEffect
+        actionError = null
+        progress = "正在准备视频…"
+        try {
+            val video = shares.video(visit.link, pending.file) { step -> withContext(Dispatchers.Main) { progress = step } }
+            controller.useSharedVideo(pending.episode, video, website.provider, pending.download)
+            visit.pending = null
+            if (pending.download) visit.selected = null else dismiss()
+        } catch (required: DriveAuthRequired) {
+            visit.login = QuarkSignIn.QR
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            actionError = failure.driveMessage()
+            visit.pending = null
+        } finally {
+            progress = null
+        }
+    }
+
+    if (signIn != null) {
+        QuarkSignInPane(shares, website, visit, signIn, visible) {
+            folder.loginRequired = false
+            visit.login = null
+        }
+        return
+    }
+
+    if (file != null) {
+        val suggestedEpisode = remember(detail.episodes, file, focus?.id) {
+            val match = DriveMatching(detail).match(listOf(CloudFile("", "/${file.name}")), emptySet()) { true }
+                .singleOrNull()?.takeIf { it.confidence == Confidence.HIGH }?.episodeId
+            match ?: focus?.id ?: detail.episodes.singleOrNull()?.id
+        }
+        var chosen by remember(file) { mutableStateOf<String?>(null) }
+        val episode = detail.episodes.firstOrNull { it.id == (chosen ?: suggestedEpisode) }
+        fun start(download: Boolean) {
+            if (episode != null && visit.pending == null) visit.pending = QuarkFileAction(file, episode, download)
+        }
+        AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
+            item {
+                Text(file.name, style = MaterialTheme.typography.titleSmall)
+                CloudEpisodeChooser(detail, episode?.id, { chosen = it }, enabled = pending == null)
+                CloudVideoActions(episode != null && pending == null, { start(false) }, { start(true) },
+                    playLabel = "转存并播放", downloadLabel = "转存并下载")
+                AnimeQuietLabel(progress ?: actionError ?: "所选视频将保存到夸克网盘的漫流文件夹", Modifier.padding(top = 6.dp))
+                if (actionError != null) MotionTextButton({ openPlatformUrl(context, website.url) }) { Text("打开夸克网盘") }
+            }
+        }
+        return
+    }
+
+    val rows = folder.entries
+    val episodeByFile = remember(detail.episodes, rows) {
+        DriveMatching(detail).match(rows.filter { it.video }.map { CloudFile(it.id, "/${it.name}") }, emptySet()) { true }
+            .filter { it.confidence == Confidence.HIGH }.associate { it.file.accountId to it.episodeId }
+    }
+    val ordered = remember(rows, episodeByFile, focus?.id) {
+        if (focus == null) rows else rows.sortedBy { if (episodeByFile[it.id] == focus.id) 0 else 1 }
+    }
+    AnimeScrollableList(Modifier.weight(1f, fill = false), state = folder.scroll, contentPadding = PaddingValues(bottom = 12.dp)) {
+        folder.name?.let { name -> item { AnimeQuietLabel(name, Modifier.padding(vertical = 6.dp)) } }
+        items(ordered, key = { it.id }) { entry ->
+            val label = detail.episodes.firstOrNull { it.id == episodeByFile[entry.id] }?.let(::animeEpisodeLabel)
+            AnimePaneChoice(entry.name, false, {
+                if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
+            }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label)
+        }
+        item {
+            when {
+                loading || folder.page == 0 && folder.error == null && !folder.loginRequired ->
+                    AnimeQuietLabel("正在读取分享目录…", Modifier.padding(vertical = 12.dp))
+                folder.loginRequired -> MotionButton({ visit.login = QuarkSignIn.QR }, Modifier.fillMaxWidth()) { Text("登录夸克网盘") }
+                folder.error != null -> {
+                    AnimeQuietLabel(folder.error.orEmpty(), Modifier.padding(top = 8.dp))
+                    MotionTextButton({ loadRequest++ }) { Text("重试") }
+                    MotionTextButton({ openPlatformUrl(context, website.url) }) { Text("打开夸克网盘") }
+                }
+                folder.more -> MotionTextButton({ folder.requestedPage = folder.page + 1 }) { Text("加载更多") }
+                folder.page > 0 && rows.isEmpty() -> AnimeQuietLabel("这个目录里没有视频", Modifier.padding(vertical = 12.dp))
+            }
+            if (account != null && folder.parent == null) MotionTextButton({
+                scope.launch {
+                    try {
+                        shares.auth.signOut()
+                        visit.folder = QuarkFolder()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        folder.error = failure.driveMessage()
+                    }
+                }
+            }, enabled = !loading) { Text("退出夸克登录") }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudShareWebsite,
+    visit: QuarkShareVisit, mode: QuarkSignIn, visible: Boolean, onSuccess: () -> Unit,
+) {
+    val context = LocalMangaContext.current
+    var error by remember(mode) { mutableStateOf<String?>(null) }
+    var attempt by remember(mode) { mutableIntStateOf(0) }
+    var qr by remember(mode) { mutableStateOf<String?>(null) }
+    var browserLogin by remember(mode) { mutableStateOf<QuarkBrowserLogin?>(null) }
+    val webLogin = remember { quarkWebLoginSupported() }
+
+    if (mode == QuarkSignIn.WEB) {
+        LaunchedEffect(visible, browserLogin) {
+            val grant = browserLogin ?: return@LaunchedEffect
+            if (!visible) return@LaunchedEffect
+            try {
+                if (shares.auth.authorizeBrowser(grant.cookie)) onSuccess()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                error = failure.driveMessage()
+            }
+        }
+        MotionTextButton({ visit.login = QuarkSignIn.QR }) { Text("改用扫码") }
+        error?.let { AnimeQuietLabel(it) }
+        GalWebsiteContent(website.signInUrl, Modifier.fillMaxWidth().weight(1f),
+            backRequest = 0, reloadRequest = attempt, onState = { _, _ -> }, onDownload = { _, _, _ -> },
+            onError = { error = it }, media = WebsiteMedia.QUARK_LOGIN,
+            allowPage = { it.startsWith("https://") && website.allows(it) },
+            onQuarkLogin = { if (visible) browserLogin = QuarkBrowserLogin(it) })
+        if (error != null) MotionTextButton({
+            error = null
+            browserLogin = browserLogin?.let { QuarkBrowserLogin(it.cookie) }
+            attempt++
+        }) { Text("重试") }
+        return
+    }
+
+    LaunchedEffect(visible, attempt) {
+        if (!visible) return@LaunchedEffect
+        qr = null
+        error = null
+        try {
+            shares.auth.signIn { qr = it }
+            onSuccess()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            qr = null
+            error = if (failure is DriveAuthRequired) "夸克未确认登录，请重新扫码" else failure.driveMessage()
+        }
+    }
+    AnimeScrollableList(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
+        item {
+            Column(Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val code = qr
+                if (code != null) {
+                    Image(rememberQrCodePainter(code), "夸克网盘登录二维码", Modifier.size(208.dp)
+                        .background(Color.White, RoundedCornerShape(14.dp)).padding(14.dp))
+                    AnimeQuietLabel("用夸克网盘扫一扫，确认后继续")
+                    if (webLogin) MotionTextButton({
+                        if (!openPlatformUrl(context, code)) error = "无法打开夸克网盘，可使用网页登录"
+                    }) { Text("在夸克中确认") }
+                } else AnimeQuietLabel(error ?: "正在获取登录二维码…")
+                if (error != null) MotionTextButton({ attempt++ }) { Text("重新获取二维码") }
+                if (webLogin) MotionTextButton({ visit.login = QuarkSignIn.WEB }) { Text("网页登录") }
+            }
+        }
+    }
+}
+
+private class QuarkBrowserLogin(val cookie: String)

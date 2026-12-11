@@ -184,9 +184,15 @@ class NetworkClient(
         client.close()
         media?.close()
     }
-    suspend fun execute(request: Request, maximumBytes: Long = 8L * 1024 * 1024): NetworkResponse = coroutineScope {
+    suspend fun execute(request: Request, maximumBytes: Long = 8L * 1024 * 1024): NetworkResponse =
+        executeWithCookies(request, maximumBytes, null)
+
+    internal suspend fun executeWithCookies(request: Request, maximumBytes: Long,
+        onSetCookies: ((List<String>) -> Unit)?,
+    ): NetworkResponse = coroutineScope {
         val output = Buffer()
-        val response = transfer(request, maximumBytes, { _, _ -> }, { buffer, count -> output.write(buffer, 0, count) })
+        val response = transfer(request, maximumBytes, { _, _ -> }, { buffer, count -> output.write(buffer, 0, count) },
+            onSetCookies = onSetCookies)
         NetworkResponse(response.first, response.second, output.readByteArray())
     }
     /** A real bounded download path; chunks are delivered before the next read rather than buffered in memory. */
@@ -275,6 +281,7 @@ class NetworkClient(
         write: suspend (ByteArray, Int) -> Unit, streaming: Boolean = false,
         prefixOnly: Boolean = false,
         upload: OutgoingContent? = null, timeoutMs: Long = STREAM_TOTAL_TIMEOUT_MILLIS,
+        onSetCookies: ((List<String>) -> Unit)? = null,
         acceptResponse: (Int, Map<String, String>) -> Boolean = { _, _ -> true },
     ): Pair<Int, Map<String, String>> = coroutineScope {
         selectedRoute?.checkedActive()
@@ -318,6 +325,7 @@ class NetworkClient(
                     throw DownloadRouteException("这个代理需要身份验证；当前仅支持无需账号密码的 HTTP / SOCKS 代理。")
                 }
                 val responseHeaders = response.headers.entries().associate { it.key to it.value.joinToString(", ") }
+                onSetCookies?.invoke(response.headers.getAll("Set-Cookie").orEmpty())
                 observedCode = response.status.value
                 observedHeaders = responseHeaders
                 if (!acceptResponse(response.status.value, responseHeaders)) return@execute response.status.value to responseHeaders

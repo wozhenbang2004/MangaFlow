@@ -51,7 +51,7 @@ internal const val DefaultResourceDocument = "https://www.kdocs.cn/l/cnOBXUamMBJ
 
 internal const val CLOUD_SHARE_SOURCE = "anime-cloud-share"
 
-internal class SharedVideo(val url: String, val name: String, val headers: Map<String, String>)
+internal class SharedVideo(val url: String, val name: String, val headers: Map<String, String>, val file: CloudFile? = null)
 
 
 private val shareProviders = mapOf(

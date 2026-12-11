@@ -28,6 +28,7 @@ internal class CloudNavigation {
     var selected by mutableStateOf<MediaAsset?>(null)
     var website by mutableStateOf<CloudShareWebsite?>(null)
     var hint by mutableStateOf<ShareHint?>(null)
+    var quark by mutableStateOf<QuarkShareVisit?>(null)
     var transfer by mutableStateOf<ShareHint?>(null)
     var folder by mutableStateOf<DriveFolder?>(null)
     val resources = LazyListState()
@@ -35,6 +36,7 @@ internal class CloudNavigation {
     fun open(hint: ShareHint, website: CloudShareWebsite) {
         this.hint = hint
         this.website = website
+        quark = hint.quarkLink()?.let(::QuarkShareVisit)
     }
 
     fun back(): Boolean {
@@ -43,6 +45,8 @@ internal class CloudNavigation {
             folder != null -> folder = folder?.parent
             transfer != null -> transfer = null
             website != null -> {
+                if (quark?.back() == true) return true
+                quark = null
                 website = null
                 hint = null
             }
@@ -95,9 +99,11 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     val website = navigation.website
     val transfer = navigation.transfer
     val hint = navigation.hint
+    val quark = navigation.quark
     fun showMatches() {
         navigation.folder = null
         navigation.transfer = null
+        navigation.quark = null
         navigation.website = null
         navigation.hint = null
     }
@@ -135,6 +141,8 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     dismiss()
                     controller.playDrive(episode, file)
                 })
+            quark != null && website != null -> QuarkSharePane(controller, detail, focus, media.quarkShares,
+                quark, website, visible, dismiss)
             website != null -> CloudSharePane(controller, detail, website, back, dismiss,
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }

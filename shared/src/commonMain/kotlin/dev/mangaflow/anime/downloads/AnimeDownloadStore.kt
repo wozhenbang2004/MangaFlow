@@ -2,6 +2,8 @@ package dev.mangaflow.anime.downloads
 
 import dev.mangaflow.anime.cloud.CloudFile
 import dev.mangaflow.anime.cloud.CLOUD_SOURCE
+import dev.mangaflow.anime.cloud.CLOUD_SHARE_SOURCE
+import dev.mangaflow.anime.cloud.CloudMedia
 import dev.mangaflow.anime.cloud.driveAccounts
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeDocumentCodec
@@ -414,11 +416,15 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         var lastSaved = 0L
         val drive = if (initial.entry.sourceId == CLOUD_SOURCE) driveAccounts(context) else null
         var grant: dev.mangaflow.anime.cloud.CloudAccount? = null
+        var quarkGrant: String? = null
         fun guard() = synchronized(lock) {
             if (records[id]?.let { it.generation == generation && it.desired && !it.removed } != true)
                 throw CancellationException("Offline task replaced")
             grant?.let { account ->
                 check(drive?.accounts?.value?.contains(account) == true) { "网盘授权已变化，请重新授权后继续" }
+            }
+            quarkGrant?.let { owner ->
+                check(CloudMedia.get(context)?.quarkShares?.auth?.account?.value?.id == owner) { "请重新登录夸克网盘后继续下载" }
             }
             if (!executionAllowed() || playbackBusy.value) {
                 deferActiveIfNeeded()
@@ -441,6 +447,17 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             val stored = decodeAsset(JSONObject(encoded))
             // Reacquire the account at execution time. A queued task cannot outlive a revoked grant.
             suspend fun reacquire(): AnimePlaybackAsset {
+                val quarkFile = stored.driveFile
+                if (stored.sourceId == CLOUD_SHARE_SOURCE && quarkFile != null) {
+                    val shares = requireNotNull(CloudMedia.get(context)?.quarkShares) { "当前平台不支持夸克下载" }
+                    check(stored.id == "share-${quarkFile.key}" && stored.sourceEpisodeId == quarkFile.key) {
+                        "夸克下载文件与所选资源不匹配"
+                    }
+                    val fresh = shares.open(quarkFile)
+                    quarkGrant = quarkFile.accountId
+                    guard()
+                    return stored.copy(url = fresh.url, headers = fresh.headers)
+                }
                 if (stored.sourceId != CLOUD_SOURCE) return stored
                 val file = requireNotNull(stored.driveFile) { "下载缺少网盘文件记录，请重新添加" }
                 val accounts = requireNotNull(drive) { "当前平台不支持网盘下载" }
