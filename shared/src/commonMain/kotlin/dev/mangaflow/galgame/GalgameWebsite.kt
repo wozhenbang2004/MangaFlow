@@ -33,10 +33,15 @@ internal fun galWebsiteUrl(raw: String): String? {
     return runCatching { publicPluginUrl(value).toString() }.getOrNull()
 }
 
-internal fun galWebsiteFileName(url: String): String? {
+internal enum class WebsiteMedia(val extensions: Set<String>) {
+    GAME(setOf("apk", "exe", "msi", "zip", "7z", "rar")),
+    ANIME(setOf("mp4", "m4v", "mkv", "webm", "ts", "mov")),
+}
+
+internal fun galWebsiteFileName(url: String, media: WebsiteMedia = WebsiteMedia.GAME): String? {
     val leaf = url.toHttpUrlOrNull()?.encodedPath?.substringAfterLast('/')?.takeIf(String::isNotEmpty) ?: return null
     val name = runCatching { leaf.decodeURLPart() }.getOrNull() ?: return null
-    return name.takeIf { it.substringAfterLast('.', "").lowercase() in setOf("apk", "exe", "msi", "zip", "7z", "rar") }
+    return name.takeIf { it.substringAfterLast('.', "").lowercase() in media.extensions }
 }
 
 /** Only accompanies the user's confirmed download of one exact HTTPS address. */
@@ -91,6 +96,8 @@ internal expect fun GalWebsiteContent(
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
     onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
+    media: WebsiteMedia = WebsiteMedia.GAME,
+    allowPage: (String) -> Boolean = { true },
 )
 
 @Composable

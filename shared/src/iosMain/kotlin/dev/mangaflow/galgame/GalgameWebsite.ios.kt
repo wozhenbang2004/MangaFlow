@@ -13,6 +13,8 @@ internal actual fun GalWebsiteContent(
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
     onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
+    media: WebsiteMedia,
+    allowPage: (String) -> Boolean,
 ) {
     LaunchedEffect(url) { onError("此设备暂未提供 Galgame 网页。") }
 }

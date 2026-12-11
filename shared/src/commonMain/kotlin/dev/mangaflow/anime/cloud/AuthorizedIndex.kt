@@ -7,6 +7,7 @@ import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.RequestBody
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.*
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
@@ -34,25 +35,23 @@ private class PanSou(private val endpoint: String, private val token: String?) :
     override suspend fun find(query: String, refresh: Boolean): List<ShareHint> {
         val request = Request.Builder().url(endpoint).post(RequestBody(buildJsonObject {
             put("kw", query)
-            put("res", "merge")
             put("refresh", refresh)
         }.toString().encodeToByteArray(), "application/json"))
         if (!token.isNullOrBlank()) request.header("Authorization", "Bearer $token")
         val client = NetworkClient(callTimeoutMillis = 20_000L)
         val response = try { client.execute(request.build(), 3L * 1024 * 1024) } finally { client.close() }
-        if (response.code in listOf(401, 403)) error("请更新索引服务的授权")
-        check(response.code == 200) { "索引服务返回 HTTP ${response.code}" }
+        check(response.code == 200) { "网盘搜索暂不可用" }
         val root = Json.parseToJsonElement(response.text()).jsonObject
-        check(root["code"]?.jsonPrimitive?.intOrNull == 0) { "索引服务未完成搜索" }
-        val data = root.getValue("data").jsonObject
+        check(root["code"]?.jsonPrimitive?.intOrNull == 0) { "网盘搜索暂不可用" }
+        val data = root["data"] as? JsonObject ?: return emptyList()
         val groups = data["merged_by_type"] as? JsonObject ?: return emptyList()
         return groups.flatMap { (kind, rows) ->
             (rows as? JsonArray).orEmpty().mapNotNull { raw ->
                 val row = raw as? JsonObject ?: return@mapNotNull null
-                val url = row["url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val url = (row["url"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
                 if (!allowedLink(url)) return@mapNotNull null
-                ShareHint(kind.take(24), row["note"]?.jsonPrimitive?.contentOrNull.orEmpty().take(150),
-                    url, row["password"]?.jsonPrimitive?.contentOrNull.orEmpty().take(128))
+                ShareHint(kind.take(24), (row["note"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim().take(150),
+                    url, (row["password"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim().take(128))
             }
         }.distinctBy { it.url }.take(80)
     }
@@ -63,13 +62,19 @@ private fun allowedLink(url: String): Boolean {
     return url.length <= 4096 && parsed.isHttps && parsed.username.isEmpty() && parsed.password.isEmpty()
 }
 
-/** Optional server. Share codes and the bookmark list stay in protected local storage. */
+// The service documents unauthenticated search at https://pansou.app/api.
+private const val BuiltInIndex = "https://pansou.app/api/search"
+private const val ResultsFreshMs = 30 * 60 * 1000L
+private const val EmptyFreshMs = 3 * 60 * 1000L
+
+/** Share codes and bookmarks stay in protected local storage. */
 internal class AuthorizedIndex(private val context: PlatformContext) {
     private val disk = preferences(context, "anime_authorized_index")
     private val config = Mutex()
     private val revision = MutableStateFlow(0)
     val changes = revision.asStateFlow()
     val endpoint get() = disk.getString("endpoint").orEmpty()
+    private val searchEndpoint get() = endpoint.ifEmpty { BuiltInIndex }
     private val serviceKey get() = "anime.index." + animeHash(endpoint)
     private val guard = StorageLock()
     private val jobs = dev.mangaflow.background.ApplicationOperations.get(context).scope
@@ -99,8 +104,12 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
             else deleteSecret(context, key)
             disk.edit().putString("endpoint", address).apply()
             if (old != key) deleteSecret(context, old)
-            cachedKeys().forEach { deleteSecret(context, it) }
-            disk.edit().remove("recent").apply()
+            val edit = disk.edit()
+            cachedKeys().forEach {
+                deleteSecret(context, it)
+                edit.remove("$it.time")
+            }
+            edit.remove("recent").apply()
             synchronized(guard) {
                 recent.values.forEach { it.job?.cancel() }
                 recent.clear()
@@ -115,42 +124,47 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         recent[id] = row
         while (recent.size > 8) recent.remove(recent.keys.first())?.job?.cancel()
         if (row.job?.isActive != true) {
-            val server = endpoint
+            val server = searchEndpoint
             row.job = jobs.launch(Dispatchers.IO) {
                 row.state.update { it.copy(busy = true, error = null) }
                 try {
                     val key = "anime.hints." + animeHash(server + "\u0000" + id)
                     val provider = config.withLock {
-                        if (server != endpoint) return@launch
+                        if (server != searchEndpoint) return@launch
                         val bookmarks = saved(id)
-                        val cached = if (server.isNotEmpty() && key in cachedKeys() && row.state.value.hits.isEmpty())
+                        val cached = if (key in cachedKeys() && row.state.value.hits.isEmpty())
                             runCatching { readHints(key) }.getOrNull() else null
                         row.state.update { it.copy(saved = bookmarks, hits = cached ?: it.hits) }
-                        if (server.isEmpty()) return@launch
-                        PanSou(server, readSecret(context, serviceKey))
+                        val age = wallTimeMillis() - (disk.getString("$key.time")?.toLongOrNull() ?: 0)
+                        val lifetime = if (row.state.value.hits.isEmpty()) EmptyFreshMs else ResultsFreshMs
+                        if (!refresh && key in cachedKeys() && age in 0L until lifetime) return@launch
+                        PanSou(server, if (endpoint.isEmpty()) null else readSecret(context, serviceKey))
                     }
                     var hits = emptyList<ShareHint>()
                     val names = (listOf(detail.subject.title, detail.subject.originalTitle) + detail.subject.aliases)
                         .filter { it.isNotBlank() }.distinct().take(3)
                     for (name in names) {
                         hits = provider.find(name, refresh)
-                        if (hits.isNotEmpty()) break
+                        val visibleHits = if (server == BuiltInIndex) hits.filter { it.website != null } else hits
+                        if (visibleHits.isNotEmpty()) break
                     }
-                    row.state.update { it.copy(hits = hits) }
                     config.withLock {
                         currentCoroutineContext().ensureActive()
-                        if (server == endpoint) {
-                            // Sharing URLs may carry access codes. Evict them separately from saved bookmarks.
-                            val keys = listOf(key) + (cachedKeys() - key)
-                            writeHints(key, hits)
-                            keys.drop(8).forEach { deleteSecret(context, it) }
-                            disk.edit().putString("recent", keys.take(8).joinToString(",")).apply()
+                        if (server != searchEndpoint) return@withLock
+                        row.state.update { it.copy(hits = hits) }
+                        val keys = listOf(key) + (cachedKeys() - key)
+                        writeHints(key, hits)
+                        val edit = disk.edit()
+                        keys.drop(8).forEach {
+                            deleteSecret(context, it)
+                            edit.remove("$it.time")
                         }
+                        edit.putString("$key.time", wallTimeMillis().toString())
+                            .putString("recent", keys.take(8).joinToString(",")).apply()
                     }
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (failure: Exception) {
-                    row.state.update { it.copy(error = if (failure is IllegalStateException) failure.driveMessage()
-                        else "索引服务暂不可用，已保留本机结果") }
+                    row.state.update { it.copy(error = "网盘搜索暂不可用") }
                 } finally { row.state.update { it.copy(busy = false) } }
             }
         }

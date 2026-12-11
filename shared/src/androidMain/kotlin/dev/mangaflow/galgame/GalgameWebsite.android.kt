@@ -50,11 +50,14 @@ internal actual fun GalWebsiteContent(
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
     onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
+    media: WebsiteMedia,
+    allowPage: (String) -> Boolean,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)
     val error = rememberUpdatedState(onError)
-    val initialUrl = remember(url) { galWebsiteUrl(url) }
+    val allowed = rememberUpdatedState(allowPage)
+    val initialUrl = remember(url) { galWebsiteUrl(url)?.takeIf(allowPage) }
     if (initialUrl == null) {
         Box(modifier)
         LaunchedEffect(url) {
@@ -64,9 +67,9 @@ internal actual fun GalWebsiteContent(
         return
     }
 
-    val session = remember(initialUrl) {
+    val session = remember(initialUrl, media) {
         AndroidGalWebsiteSession(
-            initialUrl, backRequest, reloadRequest,
+            initialUrl, backRequest, reloadRequest, media, { allowed.value(it) },
             { loading, back -> state.value(loading, back) },
             { address, name, webSession -> download.value(address, name, webSession) },
             { error.value(it) },
@@ -94,6 +97,8 @@ private class AndroidGalWebsiteSession(
     private val initialUrl: String,
     initialBackRequest: Int,
     initialReloadRequest: Int,
+    private val media: WebsiteMedia,
+    private val allowPage: (String) -> Boolean,
     private val onState: (Boolean, Boolean) -> Unit,
     private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
@@ -117,7 +122,10 @@ private class AndroidGalWebsiteSession(
             val web = WebView(frame.context)
             browser = web
             val isolatedCookies = if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                WebViewCompat.setProfile(web, GalWebsiteProfile)
+                WebViewCompat.setProfile(web, when (media) {
+                    WebsiteMedia.GAME -> GalWebsiteProfile
+                    WebsiteMedia.ANIME -> "kayo-anime-drive"
+                })
                 WebViewCompat.getProfile(web).cookieManager
             } else null
             (isolatedCookies ?: CookieManager.getInstance()).setAcceptThirdPartyCookies(web, false)
@@ -149,7 +157,7 @@ private class AndroidGalWebsiteSession(
             web.setDownloadListener { raw, userAgent, disposition, mime, _ ->
                 if (!current(web)) return@setDownloadListener
                 val address = galWebsiteUrl(raw.orEmpty())
-                val name = address?.let { androidGalWebsiteFileName(it, disposition, mime) }
+                val name = address?.let { androidGalWebsiteFileName(it, disposition, mime, media) }
                 updateState(false)
                 if (address == null || name == null) onError("这个网页未提供可加入下载队列的 HTTPS 文件。")
                 else onDownload(address, name, capture.take(address, userAgent))
@@ -169,7 +177,7 @@ private class AndroidGalWebsiteSession(
             if (!current(view)) return true
             val address = galWebsiteUrl(request.url.toString())
             capture.observe(request, address)
-            if (address != null) return false
+            if (address != null && (!request.isForMainFrame || allowPage(address))) return false
             if (request.isForMainFrame && request.hasGesture()) fail("Kayo 网页只支持公开 HTTPS 链接。")
             return true
         }
@@ -184,7 +192,7 @@ private class AndroidGalWebsiteSession(
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             if (!current(view)) return
             val address = galWebsiteUrl(url.orEmpty())
-            if (address == null) {
+            if (address == null || !allowPage(address)) {
                 capture.commit(null)
                 view.stopLoading()
                 fail("该网页跳转到不支持的地址。")
@@ -331,15 +339,15 @@ private class AndroidGalWebsiteDownloadCapture(private val isolatedCookies: Cook
     }
 }
 
-private fun androidGalWebsiteFileName(address: String, disposition: String?, mime: String?): String? {
-    val fromPath = galWebsiteFileName(address)?.takeIf(::safeGalWebsiteLeaf)
+private fun androidGalWebsiteFileName(address: String, disposition: String?, mime: String?, media: WebsiteMedia): String? {
+    val fromPath = galWebsiteFileName(address, media)?.takeIf(::safeGalWebsiteLeaf)
     if (disposition.isNullOrBlank() && fromPath != null) return fromPath
     val guess = runCatching { URLUtil.guessFileName(address, disposition?.take(4_096), mime?.take(160)) }.getOrNull()
     val safeGuess = guess?.takeIf(::safeGalWebsiteLeaf)
     val candidate = safeGuess?.let { leaf ->
         val host = Uri.parse(address).host ?: return@let null
         val nameUrl = Uri.Builder().scheme("https").authority(host).appendPath(leaf).build().toString()
-        galWebsiteFileName(nameUrl)
+        galWebsiteFileName(nameUrl, media)
     }
     return candidate ?: fromPath
 }

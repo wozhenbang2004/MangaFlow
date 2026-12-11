@@ -233,9 +233,15 @@ private fun ColumnScope.DocumentShare(hint: ShareHint, subject: AnimeSubject, bo
         item { SelectionContainer { Text(hint.url, style = MaterialTheme.typography.bodySmall) } }
         item { CloudSecretInput(code, "提取码（可选）", !saving) { code = it.take(128) } }
         item { AnimeQuietLabel("当前作品为《${subject.title}》，请核对作品和季度。") }
+        val website = share.website
+        if (website != null) item {
+            MotionButton({ navigation.website = website }, Modifier.fillMaxWidth(), enabled = !saving) {
+                Text("打开${website.provider}")
+            }
+        }
         if (canTransfer) item {
-            MotionButton({ navigation.transfer = share }, Modifier.fillMaxWidth(), enabled = !saving) { Text("选择转存账号") }
-        } else item {
+            MotionTextButton({ navigation.transfer = share }, enabled = !saving) { Text("转存到网盘") }
+        } else if (website == null) item {
             AnimeQuietLabel(if (route == ShareRoute.QUARK) "本机无法转存夸克分享，已有文件可从挂载目录播放。"
                 else "该分享暂不支持自动转存，可先保存链接。")
         }

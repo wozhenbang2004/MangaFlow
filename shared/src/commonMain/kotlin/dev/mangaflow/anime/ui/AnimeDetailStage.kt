@@ -141,7 +141,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
     val alternate = listOf(subject.originalTitle, metadata?.originalTitle.orEmpty(), metadata?.title.orEmpty())
         .firstOrNull { it.isNotBlank() && it != subject.title }
-    val summary = subject.description.ifBlank { metadata?.description.orEmpty() }
+    val summary = remember(subject.description, metadata?.description) { animeChineseSynopsis(subject, metadata) }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {

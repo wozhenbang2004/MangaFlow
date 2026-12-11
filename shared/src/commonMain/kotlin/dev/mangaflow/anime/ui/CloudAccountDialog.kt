@@ -108,6 +108,7 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
         }
     }
     val homeScroll = rememberScrollState()
+    var advanced by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().weight(1f, fill = embedded).padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (embedded || page != DrivePage.HOME) MotionIconButton(back, Modifier.size(44.dp), enabled, "返回上一级") {
@@ -116,7 +117,7 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
             PreferenceHeading(when (page) {
                 DrivePage.HOME -> "网盘账号"
                 DrivePage.ACCOUNT -> if (editing == null) "添加网盘" else "账号与授权"
-                DrivePage.INDEX -> "资源索引"
+                DrivePage.INDEX -> "自定义网盘搜索"
                 DrivePage.PREFERENCES -> "片源偏好"
             }, Modifier.weight(1f))
             if (navigation.pending) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
@@ -135,22 +136,23 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                 .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (page) {
                     DrivePage.HOME -> {
-                        if (accounts.isEmpty()) DriveHint("添加网盘后，打开番剧就会自动查找授权目录中的视频。每台设备单独登录。")
+                        if (accounts.isEmpty()) DriveHint("选中网盘资源后，可在对应网盘页面登录。")
                         accounts.forEach { account ->
                             val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认" else "已启用"
-                            SettingsLinkRow(account.label, "$status · ${account.kind.label} · ${account.root}",
+                            SettingsLinkRow(account.label, "$status · ${account.kind.label}",
                                 Icons.Outlined.CloudSync, compact = true, enabled = enabled) {
                                 show(DrivePage.ACCOUNT, account)
                             }
                         }
-                        MotionButton({ show(DrivePage.ACCOUNT) }, Modifier.fillMaxWidth(), enabled) { Text("添加网盘") }
-                        SettingsLinkRow("片源偏好", if (preference.fast) "优先小文件" else "优先高清片源",
-                            Icons.Outlined.Tune, compact = true, enabled = enabled) {
-                            show(DrivePage.PREFERENCES)
-                        }
-                        SettingsLinkRow("资源索引", if (media.index.endpoint.isBlank()) "可选 · PanSou" else "已配置 PanSou",
-                            Icons.Outlined.Search, compact = true, enabled = enabled) {
-                            show(DrivePage.INDEX)
+                        SettingsLinkRow(if (advanced) "收起高级设置" else "高级设置", "",
+                            Icons.Outlined.Tune, compact = true, enabled = enabled) { advanced = !advanced }
+                        if (advanced) {
+                            SettingsLinkRow("连接自有网盘", "已部署的网盘服务", Icons.Outlined.CloudSync,
+                                compact = true, enabled = enabled) { show(DrivePage.ACCOUNT) }
+                            SettingsLinkRow("片源偏好", if (preference.fast) "优先小文件" else "优先高清片源",
+                                Icons.Outlined.Tune, compact = true, enabled = enabled) { show(DrivePage.PREFERENCES) }
+                            SettingsLinkRow("自定义网盘搜索", if (media.index.endpoint.isBlank()) "正在使用内置搜索" else "正在使用自定义服务",
+                                Icons.Outlined.Search, compact = true, enabled = enabled) { show(DrivePage.INDEX) }
                         }
                     }
                     DrivePage.ACCOUNT -> DriveForm(
@@ -162,7 +164,7 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                         perform {
                             media.index.configure(address, token)
                             show(DrivePage.HOME)
-                            navigation.note = if (address.isBlank()) "已停用索引" else "已保存索引设置"
+                            navigation.note = if (address.isBlank()) "已恢复内置搜索" else "已保存搜索设置"
                         }
                     }
                     DrivePage.PREFERENCES -> PreferenceForm(preference, accounts.filter { it.enabled }) {
@@ -418,14 +420,14 @@ private fun DriveForm(
 private fun IndexForm(current: String, enabled: Boolean, onSave: (String, String) -> Unit) {
     var address by remember { mutableStateOf(current) }
     var token by remember { mutableStateOf("") }
-    DriveHint("启用后，漫流会把番剧标题和原名发送到你指定的 PanSou 服务。不会发送网盘账号或登录凭据。")
+    DriveHint("使用已有的 PanSou 服务搜索番剧标题。")
     AnimeTextField(address, { address = it }, "PanSou 服务地址", enabled = enabled, emptyHint = "https://")
     CloudSecretInput(token, "索引专用令牌 · 可选", enabled) { token = it }
-    DriveHint("保存时留空令牌会清除原令牌。请勿填写网盘密码。")
+    DriveHint("令牌留空会清除已保存的令牌。")
     MotionButton({ onSave(address.trim(), token) }, Modifier.fillMaxWidth(), enabled && address.isNotBlank()) {
         Text("保存索引")
     }
-    if (current.isNotBlank()) MotionTextButton({ onSave("", "") }, enabled = enabled) { Text("停用索引并清除令牌") }
+    if (current.isNotBlank()) MotionTextButton({ onSave("", "") }, enabled = enabled) { Text("恢复内置搜索") }
 }
 
 @Composable

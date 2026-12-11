@@ -141,6 +141,7 @@ internal fun AnimeDetailPane(
     onTag: (AnimeSubject, String) -> Unit,
     onOpenSourceRelated: (AnimeRelatedSourceRequest, AnimeSourceTitle) -> Unit,
     onSources: (AnimeEpisode?) -> Unit,
+    onCloudSources: (AnimeEpisode?) -> Unit,
     onTracking: () -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = true,
@@ -286,11 +287,6 @@ internal fun AnimeDetailPane(
     val savedLineEpisode = savedProgress?.let { controller.savedResumeEpisode(detail, it) }
     val first = stockFirst ?: savedLineEpisode
     val offeredSavedLine = savedLineEpisode != null && savedLineEpisode.id == first?.id
-    val driveState by controller.driveResults.collectAsStateWithLifecycle()
-    val driveSearch = driveState?.takeIf { it.first == subject.id }?.second
-    val driveCount = remember(first?.id, driveSearch?.items) {
-        driveSearch?.items?.count { first == null || it.episodeId == first.id } ?: 0
-    }
     val firstAvailability = first?.let { controller.episodeAvailability(it.id, state) }
     val bindings = remember(state.sourceBindings, subject.id) { state.sourceBindings.filter { it.subjectId == subject.id } }
     val firstLines = first?.let { controller.confirmedPlaybackLines(it.id, state) }.orEmpty()
@@ -632,11 +628,11 @@ internal fun AnimeDetailPane(
                                         state = position, userScrollEnabled = paneActive,
                                         contentPadding = PaddingValues(start = horizontal, end = horizontal, bottom = listEnd)) {
                                         item(key = "description") {
-                                            val description = subject.description.ifBlank { canonicalInfo?.description.orEmpty() }
+                                            val description = animeChineseSynopsis(subject, canonicalInfo)
                                             if (description.isNotBlank() || tagOwner != null) AnimeDetailDescription(
                                                 subject.id, description, tagOwner, paneActive, onTag)
-                                            else if (!native || !checkingCommentWork) AnimeMessage("暂无简介",
-                                                subject.originalTitle.takeIf { it != subject.title && it.isNotBlank() })
+                                            if (description.isBlank() && (!native || !checkingCommentWork))
+                                                AnimeQuietLabel("暂无中文简介", Modifier.padding(vertical = 12.dp))
                                         }
                                         if (supportsMetadataLink && !state.libraryReadUnavailable) metadataPicker(paneActive)
                                     }
@@ -804,8 +800,9 @@ internal fun AnimeDetailPane(
                                 AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
                                     compact = landscapeStage || compactHero,
-                                    cloudCount = driveCount, cloudSearching = !driveSearch?.running.isNullOrEmpty(),
-                                    onOpen = { onSources(first) }, onManage = { onSources(null) })
+                                    onOpen = { onSources(first) },
+                                    onCloud = controller.cloud?.let { { onCloudSources(first) } },
+                                    onManage = { onSources(null) })
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
                                     .motionInputGate(paneActive),
                                     verticalAlignment = Alignment.CenterVertically) {
@@ -1004,7 +1001,7 @@ internal fun AnimeDetailPane(
                     Column(Modifier.fillMaxSize().verticalScroll(summaryPosition)
                         .padding(end = 12.dp, bottom = if (showDock) 8.dp else listEnd)) {
                         hero()
-                        val summary = subject.description.ifBlank { canonicalInfo?.description.orEmpty() }
+                        val summary = animeChineseSynopsis(subject, canonicalInfo)
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
                             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -1313,27 +1310,21 @@ private fun AnimeDetailSourceRow(
     active: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
-    cloudCount: Int,
-    cloudSearching: Boolean,
     onOpen: () -> Unit,
+    onCloud: (() -> Unit)?,
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val caption = when {
-        cloudCount > 0 && sourceCount == 0 -> "网盘 $cloudCount 个候选"
-        cloudCount > 0 -> "在线 $sourceCount · 网盘 $cloudCount"
-        cloudSearching && sourceCount == 0 -> "正在查找网盘片源"
-        else -> when (availability) {
-            AnimeEpisodeAvailability.MATCHED -> "$sourceCount 个来源 · 自动选择"
-            AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
-            AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
-            AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
-            AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"
-            null -> when {
-                looking -> "正在查找播放来源"
-                hasIssues -> "部分来源暂不可用"
-                else -> "查看作品来源"
-            }
+    val caption = when (availability) {
+        AnimeEpisodeAvailability.MATCHED -> "$sourceCount 个来源 · 自动选择"
+        AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
+        AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
+        AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
+        AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"
+        null -> when {
+            looking -> "正在查找播放来源"
+            hasIssues -> "部分来源暂不可用"
+            else -> "查看作品来源"
         }
     }
     val interaction = remember { MutableInteractionSource() }
@@ -1348,12 +1339,12 @@ private fun AnimeDetailSourceRow(
             .semantics(mergeDescendants = true) {
                 if (lastSource != null) stateDescription = "上次使用 ${lastSource.second}"
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            if (cloudSearching || availability == AnimeEpisodeAvailability.CHECKING || (availability == null && looking)) {
+            if (availability == AnimeEpisodeAvailability.CHECKING || (availability == null && looking)) {
                 MotionBusyIndicator(Modifier.size(16.dp), color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
             } else if (availability == AnimeEpisodeAvailability.MATCHED && lastSource != null) {
                 AnimeSourceMark(lastSource.first, lastSource.second, size = 17.dp)
             } else Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-            val sourceLabel = episode?.let { "${animeEpisodeLabel(it)} 来源" } ?: "播放来源"
+            val sourceLabel = episode?.let { "${animeEpisodeLabel(it)} 在线片源" } ?: "在线片源"
             if (compact) Text("$sourceLabel · $caption", Modifier.weight(1f), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             else Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1363,6 +1354,12 @@ private fun AnimeDetailSourceRow(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+        }
+        if (onCloud != null) MotionTextButton(onCloud, enabled = active, modifier = Modifier.heightIn(min = 44.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Icon(Icons.Outlined.Cloud, null, Modifier.size(17.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("网盘", maxLines = 1, softWrap = false)
         }
         if (episode != null) DetailAction(Icons.Outlined.Link, "管理作品来源", enabled = active, onClick = onManage)
     }

@@ -50,9 +50,12 @@ private fun MediaAsset.description(account: CloudAccount) = listOf(
     }, quality.height?.let { "推测 ${it}p" }.orEmpty()).filter(String::isNotEmpty).distinct().joinToString(" · ")
 
 /** Scoped to the open sources panel. The account and share drafts never enter saved-state bundles. */
-internal class CloudNavigation(private val shortcut: MediaAsset? = null, private val settingsOnly: Boolean = false) {
-    var selected by mutableStateOf(shortcut)
-    var settings by mutableStateOf(if (settingsOnly) DriveSettingsNavigation() else null)
+internal class CloudNavigation {
+    var selected by mutableStateOf<MediaAsset?>(null)
+    var settings by mutableStateOf<DriveSettingsNavigation?>(null)
+    var website by mutableStateOf<CloudShareWebsite?>(null)
+    var advanced by mutableStateOf(false)
+    val resources = LazyListState()
     var tab by mutableIntStateOf(0)
     var all by mutableStateOf(false)
     val matches = LazyListState()
@@ -72,12 +75,12 @@ internal class CloudNavigation(private val shortcut: MediaAsset? = null, private
         address = ""
         code = ""
         importing = false
-        tab = 2
     }
 
     fun browseDrive() {
         transfer = null
         document = null
+        advanced = true
         tab = 1
     }
 
@@ -87,13 +90,14 @@ internal class CloudNavigation(private val shortcut: MediaAsset? = null, private
         when {
             current != null -> {
                 if (current.back()) return true
-                if (settingsOnly) return false
                 settings = null
             }
-            selected != null && shortcut == null -> selected = null
+            website != null -> website = null
+            selected != null -> selected = null
             transfer != null -> transfer = null
             document != null -> if (document?.back() != true) document = null
-            tab == 1 && parent != null -> folder = parent
+            advanced && tab == 1 && parent != null -> folder = parent
+            advanced -> advanced = false
             else -> return false
         }
         return true
@@ -119,49 +123,31 @@ private fun SearchSnapshot.summary(enabled: Int, count: Int, focus: AnimeEpisode
 
 @Composable
 internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    dismiss: () -> Unit, open: (CloudNavigation) -> Unit) {
-    val media = controller.cloud ?: return
-    val accounts by media.accounts.accounts.collectAsStateWithLifecycle()
-    val enabled = remember(accounts) { accounts.filter { it.enabled } }
+    dismiss: () -> Unit, open: () -> Unit) {
     val projection by controller.driveResults.collectAsStateWithLifecycle()
     val indexed by controller.indexResults.collectAsStateWithLifecycle()
     val snapshot = projection?.takeIf { it.first == detail.subject.id }?.second ?: SearchSnapshot()
-    val index = indexed?.takeIf { it.first == detail.subject.id }?.second ?: IndexState()
+    val index = indexed?.takeIf { it.first == detail.subject.id }?.second ?: IndexState(busy = true)
     val downloads by controller.downloads.state.collectAsStateWithLifecycle()
     val local = downloads.entries.firstOrNull { it.status == AnimeDownloadStatus.COMPLETED &&
         it.subject.id == detail.subject.id && it.episode.id == focus?.id }
-    val relevant = remember(snapshot.items, focus?.id, enabled) {
-        snapshot.items.filter { row -> (focus == null || row.episodeId == focus.id) && enabled.any { it.id == row.file.accountId } }
-    }
-    val shares = when {
-        index.rows.isNotEmpty() -> " · ${index.rows.size} 条分享"
-        index.busy -> " · 检索分享中"
-        else -> ""
+    val cloudCount = snapshot.items.count { focus == null || it.episodeId == focus.id } +
+        index.rows.count { it.website != null }
+    val status = when {
+        cloudCount > 0 -> "$cloudCount 个资源"
+        index.busy || snapshot.running.isNotEmpty() -> "正在查找"
+        else -> null
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         if (local != null) AnimePaneChoice("播放已下载文件", false,
-            { dismiss(); controller.playDownload(local.id) }, Icons.Outlined.DownloadDone, detail = local.sourceName)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
-                AnimePaneChoice("网盘片源", false, { open(CloudNavigation()) }, Icons.Outlined.Cloud,
-                    detail = snapshot.summary(enabled.size, relevant.size, focus) + shares)
-            }
-            if (snapshot.running.isNotEmpty() || index.busy) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
-            MotionTextButton(onClick = { open(CloudNavigation(settingsOnly = true)) }) { Text("账号") }
-        }
-        if (focus != null) relevant.firstOrNull()?.let { best ->
-            enabled.firstOrNull { it.id == best.file.accountId }?.let { owner ->
-                AnimePaneChoice(best.file.name, false, { open(CloudNavigation(best)) },
-                    icon = Icons.Outlined.PlayCircle, detail = best.description(owner))
-            }
-        }
+            { dismiss(); controller.playDownload(local.id) }, Icons.Outlined.DownloadDone)
+        AnimePaneChoice("网盘播放与下载", false, open, Icons.Outlined.Cloud, detail = status)
     }
 }
 
 @Composable
 internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    media: CloudMedia, navigation: CloudNavigation, visible: Boolean,
-    back: () -> Unit, returnToSources: () -> Unit, dismiss: () -> Unit) {
+    media: CloudMedia, navigation: CloudNavigation, visible: Boolean, back: () -> Unit, dismiss: () -> Unit) {
     val settings = navigation.settings
     if (settings != null) {
         DriveSettingsPane(media, settings, visible, embedded = true, back = back, close = dismiss)
@@ -172,8 +158,9 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     val projection by controller.driveResults.collectAsStateWithLifecycle()
     val indexed by controller.indexResults.collectAsStateWithLifecycle()
     val snapshot = projection?.takeIf { it.first == detail.subject.id }?.second ?: SearchSnapshot()
-    val index = indexed?.takeIf { it.first == detail.subject.id }?.second ?: IndexState()
+    val index = indexed?.takeIf { it.first == detail.subject.id }?.second ?: IndexState(busy = true)
     val selected = navigation.selected
+    val website = navigation.website
     val tab = navigation.tab
     fun manage() { navigation.settings = DriveSettingsNavigation() }
     fun select(file: MediaAsset) { navigation.selected = file }
@@ -190,33 +177,34 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(when {
-                selected != null -> "确认播放"
+            Text(website?.provider ?: when {
+                selected != null -> "网盘文件"
                 navigation.transfer != null -> "转存到网盘"
                 document != null -> document.source.title
-                else -> "网盘片源"
+                navigation.advanced -> "更多网盘操作"
+                else -> "网盘播放与下载"
             }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             AnimeQuietLabel(listOfNotNull(focus?.let { animeEpisodeLabel(it) }, detail.subject.title).joinToString(" · "))
         }
-        if (selected == null && !reading) MotionTextButton(::manage) { Text("账号") }
+        if (navigation.advanced && selected == null && website == null && !reading)
+            MotionTextButton(::manage) { Text("账号") }
         MotionIconButton(dismiss, Modifier.size(44.dp), tooltip = "关闭来源面板") {
             Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
         }
     }
-    Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp)
-        .mediaSettingsPage(selected?.file?.key ?: tab, true)) {
-        if (selected != null) {
-            val owner = enabled.firstOrNull { it.id == selected.file.accountId }
-            if (owner == null) AnimeMessage("账号不可用", action = "管理账号", onAction = ::manage)
-            else DriveActions(detail, focus, selected, owner, snapshot.items, controller, media,
-                play = { episode, copy, cache, transcode ->
-                    dismiss()
-                    controller.playDrive(episode, selected, copyFirst = copy, cache = cache, transcode = transcode)
-                }, close = returnToSources)
+    Column(Modifier.fillMaxWidth().weight(1f, fill = website != null || reading || navigation.advanced || navigation.transfer != null)
+        .padding(horizontal = 16.dp)
+        .mediaSettingsPage(website ?: document ?: selected?.file?.key ?: if (navigation.advanced) tab else "resources", true)) {
+        if (website != null) {
+            CloudSharePane(controller, detail, website, back, dismiss)
+            return@Column
+        }
+        if (reading && document != null) {
+            key(document) { DocumentPane(document, media.index, navigation, index, detail.subject) }
             return@Column
         }
         val transfer = navigation.transfer
-        if (transfer != null) {
+        if (transfer != null && selected == null) {
             ShareTransferPane(media, detail, focus, transfer, enabled, navigation, visible, ::select, ::showMatches,
                 play = { episode, file ->
                     dismiss()
@@ -224,8 +212,26 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                 })
             return@Column
         }
-        if (document != null) {
-            key(document) { DocumentPane(document, media.index, navigation, index, detail.subject) }
+        if (!navigation.advanced) {
+            if (selected == null) {
+                val documents by media.index.documents.catalog.collectAsStateWithLifecycle()
+                CloudResources(detail, focus, snapshot, index, enabled, navigation, documents.sources,
+                    refresh = controller::refreshDrives)
+            } else {
+                val owner = enabled.firstOrNull { it.id == selected.file.accountId }
+                if (owner == null) AnimeMessage("请重新登录此网盘", action = "网盘账号", onAction = ::manage)
+                else CloudFileActions(detail, focus, selected, owner, controller, dismiss, back)
+            }
+            return@Column
+        }
+        if (selected != null) {
+            val owner = enabled.firstOrNull { it.id == selected.file.accountId }
+            if (owner == null) AnimeMessage("账号不可用", action = "管理账号", onAction = ::manage)
+            else DriveActions(detail, focus, selected, owner, snapshot.items, controller, media,
+                play = { episode, copy, cache, transcode ->
+                    dismiss()
+                    controller.playDrive(episode, selected, copyFirst = copy, cache = cache, transcode = transcode)
+                }, close = back)
             return@Column
         }
         AnimeChoiceStrip(listOf("匹配", "目录", "分享与导入"), tab, { navigation.tab = it })
@@ -583,12 +589,10 @@ private fun ColumnScope.SharePicker(media: CloudMedia, detail: AnimeDetail, resu
             AnimeSectionTitle("分享线索", when {
                 results.busy -> "正在搜索"
                 results.error != null -> results.error
-                results.fromDocuments.isNotEmpty() -> "文档中找到 ${results.fromDocuments.size} 条相关分享，请核对作品和季度"
-                media.index.endpoint.isBlank() -> if (rows.isNotEmpty()) "已保存到本机" else "可导入金山文档，也可在网盘账号中添加 PanSou 服务"
-                else -> "${results.hits.size} 条索引结果"
+                results.fromDocuments.isNotEmpty() -> "文档中找到 ${results.fromDocuments.size} 条相关分享"
+                else -> "${results.hits.size} 条搜索结果"
             }) {
-                if (media.index.endpoint.isNotBlank())
-                    MotionTextButton(onClick = retry, enabled = !results.busy) { Text("刷新") }
+                MotionTextButton(onClick = retry, enabled = !results.busy) { Text("刷新") }
             }
         }
         items(rows, key = { dev.mangaflow.anime.sources.animeHash(it.url) }) { hit ->

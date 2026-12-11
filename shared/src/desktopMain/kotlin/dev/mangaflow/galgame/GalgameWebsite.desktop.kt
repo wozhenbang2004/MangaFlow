@@ -49,13 +49,16 @@ internal actual fun GalWebsiteContent(
     onState: (loading: Boolean, canGoBack: Boolean) -> Unit,
     onDownload: (url: String, fileName: String, session: GalWebsiteDownloadSession?) -> Unit,
     onError: (String) -> Unit,
+    media: WebsiteMedia,
+    allowPage: (String) -> Boolean,
 ) {
     val state = rememberUpdatedState(onState)
     val download = rememberUpdatedState(onDownload)
     val error = rememberUpdatedState(onError)
-    val result = remember(url) {
+    val allowed = rememberUpdatedState(allowPage)
+    val result = remember(url, media) {
         runCatching {
-            DesktopGalWebsite(url, { loading, back -> state.value(loading, back) },
+            DesktopGalWebsite(url, media, { allowed.value(it) }, { loading, back -> state.value(loading, back) },
                 { address, name, session -> download.value(address, name, session) }, { error.value(it) })
         }
     }
@@ -86,12 +89,14 @@ internal actual fun GalWebsiteContent(
 
 private class DesktopGalWebsite(
     rawUrl: String,
+    private val media: WebsiteMedia,
+    private val allowPage: (String) -> Boolean,
     private val onState: (Boolean, Boolean) -> Unit,
     private val onDownload: (String, String, GalWebsiteDownloadSession?) -> Unit,
     private val onError: (String) -> Unit,
 ) : DesktopWebsiteSessionOwner {
     val panel = JFXPanel()
-    private val initialUrl = requireNotNull(galWebsiteUrl(rawUrl))
+    private val initialUrl = requireNotNull(galWebsiteUrl(rawUrl)?.takeIf(allowPage))
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
     private var previousCookies: CookieHandler? = null
     private var profile: File? = null
@@ -132,7 +137,7 @@ private class DesktopGalWebsite(
                 engine.loadWorker.stateProperty().addListener { _, _, state -> onLoadState(engine, state) }
                 engine.history.currentIndexProperty().addListener { _, _, _ -> publishState(engine) }
                 panel.scene = Scene(StackPane(browser))
-                val fileName = galWebsiteFileName(initialUrl)
+                val fileName = galWebsiteFileName(initialUrl, media)
                 if (fileName == null) engine.load(initialUrl) else publishDownload(initialUrl, fileName)
                 publishState(engine)
             } catch (_: Exception) {
@@ -166,7 +171,7 @@ private class DesktopGalWebsite(
             if (hasRecentUserAction() && !href.startsWith("javascript:", ignoreCase = true)) publishError("此网页链接不受支持。")
             return
         }
-        val urlFile = galWebsiteFileName(resolved)
+        val urlFile = galWebsiteFileName(resolved, media)
         val explicitFile = anchor.getAttribute("download").orEmpty().let { name ->
             if (!anchor.hasAttribute("download")) null else declaredFileName(resolved, name)
         }
@@ -175,6 +180,9 @@ private class DesktopGalWebsite(
             event.preventDefault()
             event.stopPropagation()
             if (hasRecentUserAction()) publishDownload(resolved, file)
+        } else if (!allowPage(resolved)) {
+            event.preventDefault()
+            if (hasRecentUserAction()) publishError("请在浏览器中打开该页面。")
         } else if (anchor.getAttribute("target").equals("_blank", ignoreCase = true)) {
             event.preventDefault()
             if (hasRecentUserAction()) Platform.runLater {
@@ -187,7 +195,7 @@ private class DesktopGalWebsite(
         val name = raw.trim()
         if (name.length !in 1..160 || name.any { it.isISOControl() || it in "\\/:*?\"<>|" }) return null
         val path = address.toHttpUrlOrNull()?.newBuilder()?.addPathSegment(name)?.build()?.toString() ?: return null
-        return galWebsiteFileName(path)
+        return galWebsiteFileName(path, media)
     }
 
     private fun onLocation(engine: WebEngine, candidate: String) {
@@ -198,8 +206,13 @@ private class DesktopGalWebsite(
             publishError("网页跳转地址不受支持。")
             return
         }
-        val file = galWebsiteFileName(normalized) ?: return
+        val file = galWebsiteFileName(normalized, media)
+        if (file == null && allowPage(normalized)) return
         engine.loadWorker.cancel()
+        if (file == null) {
+            publishError("请在浏览器中打开该页面。")
+            return
+        }
         if (hasRecentUserAction()) publishDownload(normalized, file)
         publishState(engine)
     }
@@ -209,7 +222,7 @@ private class DesktopGalWebsite(
         when (state) {
             Worker.State.SUCCEEDED -> {
                 val location = galWebsiteUrl(engine.location.orEmpty())
-                if (location != null && galWebsiteFileName(location) == null) {
+                if (location != null && galWebsiteFileName(location, media) == null) {
                     lastPage = location
                     detachDocument()
                     document = engine.document as? EventTarget
@@ -262,10 +275,10 @@ private class DesktopGalWebsite(
         if (!acceptsNavigation()) return@runLater
         val engine = view?.engine ?: return@runLater
         userAction = null
-        val displayed = galWebsiteUrl(engine.location.orEmpty())?.takeUnless { galWebsiteFileName(it) != null }
+        val displayed = galWebsiteUrl(engine.location.orEmpty())?.takeUnless { galWebsiteFileName(it, media) != null }
         if (displayed != null) engine.reload()
         else (lastPage ?: initialUrl).let { page ->
-            val fileName = galWebsiteFileName(page)
+            val fileName = galWebsiteFileName(page, media)
             if (fileName == null) engine.load(page) else publishDownload(page, fileName)
         }
     }

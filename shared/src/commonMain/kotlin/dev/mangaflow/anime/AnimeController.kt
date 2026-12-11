@@ -35,6 +35,8 @@ import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.AnimeTrackingRepository
 import dev.mangaflow.anime.sources.TvtFunPlaybackException
+import dev.mangaflow.anime.sources.animeHash
+import dev.mangaflow.anime.sources.animeMediaUrl
 import dev.mangaflow.anime.sources.animeContentIdentity
 import dev.mangaflow.anime.sources.isRetiredAnimeSource
 import dev.mangaflow.anime.sources.sourceEpisodeKind
@@ -650,7 +652,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal val driveResults = cloudResults.asStateFlow()
     private val shareResults = MutableStateFlow<Pair<String, IndexState>?>(null)
     internal val indexResults = shareResults.asStateFlow()
-    private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val copyFirst: Boolean, val cache: Boolean, val transcode: Boolean)
+    private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val copyFirst: Boolean,
+        val cache: Boolean, val transcode: Boolean, val allowAutomaticCopy: Boolean)
     private var lastDriveAttempt: DriveAttempt? = null
 
     private fun observeDrives(media: CloudMedia) {
@@ -707,7 +710,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     internal fun playDrive(requested: AnimeEpisode, selected: MediaAsset? = null, copyFirst: Boolean = false,
         retry: Boolean = false, checkpoint: AnimeWatchProgress? = null,
-        cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false) {
+        cache: Boolean = state.value.driveCacheRequested, transcode: Boolean = false, allowAutomaticCopy: Boolean = true) {
         val media = cloud ?: return
         val detail = state.value.detail?.takeIf { it.subject.id == requested.subjectId } ?: return
         val episode = detail.episodes.singleOrNull { it.id == requested.id && it.subjectId == requested.subjectId } ?: return
@@ -728,7 +731,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val epoch = library.state.value.restoreEpoch
         val saved = checkpoint ?: library.progressFor(episode.subjectId, episode.id)
         val label = selected?.let { media.account(it.file.accountId)?.label } ?: "网盘"
-        lastDriveAttempt = DriveAttempt(episode, selected, copyFirst, cache, transcode)
+        lastDriveAttempt = DriveAttempt(episode, selected, copyFirst, cache, transcode, allowAutomaticCopy)
         mutableState.update { it.copy(resolving = true, sourceError = null, playbackRecoveryStopReason = null,
             playbackTarget = AnimePlaybackTarget(episode, sourceId = CLOUD_SOURCE, sourceName = label)) }
         fun current() = generation == resolveGeneration && currentDetail(visit, episode.subjectId) &&
@@ -747,16 +750,16 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     driveSelection(episode, snapshot.items)
                 } ?: error("未找到已确认的网盘文件，请在来源中选择本集或重新授权")
                 if (!current()) return@launch
-                lastDriveAttempt = DriveAttempt(episode, item, copyFirst, cache, transcode)
+                lastDriveAttempt = DriveAttempt(episode, item, copyFirst, cache, transcode, allowAutomaticCopy)
                 val account = media.account(item.file.accountId) ?: throw DriveAuthRequired()
-                val chosen = if (!transcode && (copyFirst || account.autoImport)) media.copies.save(item) else item
+                val chosen = if (!transcode && (copyFirst || allowAutomaticCopy && account.autoImport)) media.copies.save(item) else item
                 if (!current()) return@launch
                 val opened = media.resolve(detail, episode, chosen, transcode = transcode)
                 if (!current()) return@launch
                 if (!chosen.confirmed || chosen.episodeId != episode.id || chosen.file != item.file)
                     media.discovery.confirm(detail, episode.id, chosen)
                 if (!current()) return@launch
-                lastDriveAttempt = DriveAttempt(episode, chosen, false, cache, transcode)
+                lastDriveAttempt = DriveAttempt(episode, chosen, false, cache, transcode, allowAutomaticCopy)
                 val previous = active?.takeIf { it.detail.subject.id == episode.subjectId }
                 val live = previous?.takeIf { it.episode.id == episode.id }?.let { old ->
                     playerInstance?.state?.value?.takeIf { belongsTo(old, it) && !it.ended }
@@ -779,6 +782,40 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
+    internal suspend fun useSharedVideo(requested: AnimeEpisode, video: SharedVideo, provider: String,
+        download: Boolean) {
+        val media = cloud ?: error("网盘暂不可用")
+        val detail = state.value.detail?.takeIf { it.subject.id == requested.subjectId }
+            ?: error("请重新打开这部番剧")
+        val episode = detail.episodes.firstOrNull { it.id == requested.id && it.subjectId == requested.subjectId }
+            ?: error("请重新选择集数")
+        val url = animeMediaUrl(video.url)
+        require(url.isHttps && CloudFile("", video.name).isVideo) { "网页没有提供可用的视频文件" }
+        val key = animeHash(url.toString() + "\u0000" + video.name)
+        val asset = AnimePlaybackAsset("share-$key", CLOUD_SHARE_SOURCE, key, url.toString(), media.route(),
+            episodeId = episode.id, title = video.name, headers = video.headers, edition = "原文件")
+        if (download) {
+            downloads.enqueue(detail.subject, episode, asset, provider)
+            notice("已加入下载")
+            return
+        }
+        restoreFullPlayback()
+        changePlaybackSourcePreference(detail.subject, null)
+        cancelPendingResume()
+        cancelPlaybackResolution()
+        resetPlaybackRecoveryWindow()
+        val generation = resolveGeneration
+        val visit = detailGeneration
+        library.awaitLoaded()
+        if (generation != resolveGeneration || !currentDetail(visit, episode.subjectId)) return
+        val source = AnimeSourceTitle(CLOUD_SHARE_SOURCE, key, provider, "share:$key")
+        val line = AnimeSourceEpisode(key, video.name, "share:$key", episode.number, episode.kind, edition = "原文件")
+        val option = AnimeEpisodeOption(CLOUD_SHARE_SOURCE, provider, source, line, confirmed = true)
+        val position = library.progressFor(episode.subjectId, episode.id)?.takeUnless { it.completed }?.positionMs ?: 0L
+        startPlayback(PendingPlayback(detail, episode, option, asset, position, generation,
+            useSourceStart = false, bypassMediaCache = true))
+    }
+
     internal fun setDriveMode(cache: Boolean, transcode: Boolean) {
         val owner = active ?: return
         val file = owner.asset.driveFile ?: return
@@ -786,7 +823,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             (transcode || state.value.driveCacheRequested == cache)) return
         val selected = lastDriveAttempt?.item?.takeIf { it.file.key == file.key }
             ?: MediaAsset(file, owner.episode.id, Confidence.HIGH, MediaQuality(), owner.asset.driveSubtitles, confirmed = true)
-        playDrive(owner.episode, selected, cache = cache, transcode = transcode)
+        playDrive(owner.episode, selected, cache = cache, transcode = transcode,
+            allowAutomaticCopy = lastDriveAttempt?.allowAutomaticCopy != false)
     }
 
     internal fun downloadDrive(detail: AnimeDetail, entries: List<Pair<AnimeEpisode, MediaAsset>>) {
@@ -4154,7 +4192,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     // Invalid saved routes are candidate failures, never a reason to abort the UI callback
     // or silently substitute a direct/system route while ordering other sources.
     private fun playbackHistoryRoute(sourceId: String): DownloadRouteSnapshot? = runCatching {
-        if (sourceId == CLOUD_SOURCE) routing.snapshot(DownloadCategory.WEBDAV)
+        if (sourceId == CLOUD_SOURCE || sourceId == CLOUD_SHARE_SOURCE) routing.snapshot(DownloadCategory.WEBDAV)
         else DownloadRoutingStore.activeSourceSnapshot(sourceId, DownloadCategory.ANIME)
     }.getOrNull()
 
@@ -5909,6 +5947,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun validCandidate(choice: PendingPlayback, respectFixedSource: Boolean = true): Boolean =
         choice.localMedia != null ||
+            (choice.option.sourceId == CLOUD_SHARE_SOURCE && choice.asset.sourceId == CLOUD_SHARE_SOURCE &&
+                choice.option.episode.id == choice.asset.sourceEpisodeId && choice.asset.episodeId == choice.episode.id &&
+                choice.asset.route == cloud?.route() &&
+                mutableState.value.detail?.ownsResumeEpisode(choice.detail.subject.id, choice.episode.id) == true) ||
             (choice.asset.driveFile?.let { file ->
                 choice.option.sourceId == CLOUD_SOURCE && choice.asset.sourceId == CLOUD_SOURCE &&
                     choice.option.episode.id == file.key && choice.asset.sourceEpisodeId == file.key &&
@@ -6176,7 +6218,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             val selection = lastDriveAttempt?.takeIf { it.episode.id == episode.id && it.episode.subjectId == episode.subjectId }
             playDrive(episode, selection?.item, copyFirst = selection?.copyFirst == true, retry = true,
                 cache = selection?.cache ?: state.value.driveCacheRequested,
-                transcode = selection?.transcode ?: (active?.asset?.driveTranscoded == true))
+                transcode = selection?.transcode ?: (active?.asset?.driveTranscoded == true),
+                allowAutomaticCopy = selection?.allowAutomaticCopy != false)
             return
         }
         mutableState.value.playbackTarget?.takeIf { it.error != null }?.let {
@@ -7129,7 +7172,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (owner.asset.driveFile != null) {
             if (stalled == null && playbackStartupRefreshes.add(owner.asset.sourceEpisodeId)) {
                 val choice = lastDriveAttempt?.item?.takeIf { it.file.key == owner.asset.sourceEpisodeId }
-                playDrive(owner.episode, choice, retry = true, transcode = owner.asset.driveTranscoded)
+                playDrive(owner.episode, choice, retry = true, transcode = owner.asset.driveTranscoded,
+                    allowAutomaticCopy = lastDriveAttempt?.allowAutomaticCopy != false)
             }
             return
         }

@@ -215,6 +215,7 @@ private fun AnimeWorkspaceContent(
     var searchPresent by remember { mutableStateOf(false) }
     var searchForeground by remember { mutableStateOf<State<Float>?>(null) }
     var sourcesVisible by remember { mutableStateOf(false) }
+    var sourcesStartWithCloud by remember { mutableStateOf(false) }
     var sourcesOverVideo by remember { mutableStateOf(false) }
     var sourceManagerVisible by remember { mutableStateOf(false) }
     var downloadsVisible by remember { mutableStateOf(false) }
@@ -658,13 +659,19 @@ private fun AnimeWorkspaceContent(
     }
     fun dismissSources() {
         sourcesVisible = false
+        sourcesStartWithCloud = false
         controller.dismissSourcePreview()
     }
     fun showSources(episode: AnimeEpisode? = null) {
+        sourcesStartWithCloud = false
         controller.cancelPendingResume()
         sourceEpisode = episode
         sourcesOverVideo = playing
         sourcesVisible = true
+    }
+    fun showCloudSources(episode: AnimeEpisode?) {
+        showSources(episode)
+        sourcesStartWithCloud = true
     }
     fun requestPlayback(episode: AnimeEpisode, option: AnimeEpisodeOption?, onlineOnly: Boolean = false) {
         if (option == null && controller.episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
@@ -1025,6 +1032,7 @@ private fun AnimeWorkspaceContent(
                                         onPlay = { requestPlayback(it, null) }, onOpenRelated = ::openRelated,
                                         onTag = { owner, label -> searchDetailTag(shownDetail.subject.id, owner, label) },
                                         onOpenSourceRelated = ::openSourceRelated, onSources = ::showSources,
+                                        onCloudSources = ::showCloudSources,
                                         onTracking = { trackingVisible = true }, modifier = Modifier.fillMaxSize(),
                                         onHeroCollapsed = { heroCollapsed = it }, contentTopPadding = headerInset,
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
@@ -1285,7 +1293,7 @@ private fun AnimeWorkspaceContent(
         return live.episodes.firstOrNull { it.id == id && it.subjectId == live.subject.id }
     }
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
-        overVideo = sourcesOverVideo,
+        overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,
         onDismiss = ::dismissSources, onAutomaticPlay = { shown ->
             currentPickerEpisode(shown.id)?.takeIf { it.subjectId == shown.subjectId }?.let { episode ->

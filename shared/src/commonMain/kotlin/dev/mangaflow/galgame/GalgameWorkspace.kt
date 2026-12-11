@@ -766,18 +766,12 @@ internal fun GalgameWorkspace(
                     else -> "关联游戏目录"
                 }
             },
-            sourceTools = {
-                val label = when {
-                    discover -> "线上来源 · ${source?.title ?: "全部来源"}"
-                    libraryFilter != clearFilter -> "游戏库工具，筛选已启用"
-                    else -> "游戏库工具"
-                }
-                MotionIconButton(onClick = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true },
-                    enabled = acceptsStageInput, tooltip = label) {
-                    Icon(if (discover) Icons.Outlined.Language else Icons.Outlined.Tune, contentDescription = label,
-                        modifier = Modifier.size(18.dp), tint = LocalContentColor.current)
-                }
+            sourceToolsLabel = when {
+                discover -> "线上来源 · ${source?.title ?: "全部来源"}"
+                libraryFilter != clearFilter -> "游戏库工具 · 筛选已启用"
+                else -> "游戏库工具"
             },
+            onSourceTools = { if (discover) sourcePickerOpen = true else libraryToolsOpen = true },
             emptyMessage = if (!discover) {
                 when {
                     library.unreadable -> "暂时无法读取本机游戏库，已有数据未改动。"
