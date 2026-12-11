@@ -2,6 +2,7 @@ package dev.mangaflow.anime.cloud
 
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeDiscoveryFormat
+import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.anime.AnimeEpisodeKind
 import dev.mangaflow.anime.animeCatalogueNames
 import dev.mangaflow.anime.animeDeclaredHeight

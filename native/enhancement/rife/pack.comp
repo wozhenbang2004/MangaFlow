@@ -1,0 +1,15 @@
+#version 450
+
+layout(binding = 0) readonly buffer Frame { float rgb[]; };
+layout(binding = 1) writeonly buffer Pixels { uint rgba[]; };
+layout(push_constant) uniform parameter { int width; int height; int stride; int plane; } p;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= p.width || y >= p.height) return;
+    int at = y * p.stride + x;
+    vec3 color = vec3(rgb[at], rgb[at + p.plane], rgb[at + 2 * p.plane]);
+    rgba[(p.height - 1 - y) * p.width + x] = packUnorm4x8(vec4(color, 1.0));
+}

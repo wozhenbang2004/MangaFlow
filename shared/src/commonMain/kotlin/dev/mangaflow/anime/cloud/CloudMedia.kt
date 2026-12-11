@@ -10,11 +10,12 @@ internal enum class CloudKind(val label: String, val api: String? = null) {
     PAN123("123 云盘", "https://open-api.123pan.com"),
     PAN115("115", "https://proapi.115.com"),
     ALIPAN("阿里云盘", "https://openapi.alipan.com"),
-    BAIDU("百度网盘", "https://pan.baidu.com");
+    BAIDU("百度网盘", "https://pan.baidu.com"),
+    ONEDRIVE("OneDrive", "https://graph.microsoft.com/v1.0");
 
     val nativeApi get() = api != null
 }
-internal enum class CloudCapability { LIST, ORIGINAL, DOWNLOAD, SUBTITLE, COPY, QUOTA, SEARCH, TRANSCODE }
+internal enum class CloudCapability { LIST, ORIGINAL, DOWNLOAD, SUBTITLE, COPY, QUOTA, SEARCH, TRANSCODE, REMOTE_IMPORT }
 internal data class CloudAccount(
     val id: String, val kind: CloudKind, val label: String, val endpoint: String,
     val username: String, val root: String = "/", val enabled: Boolean = true,
@@ -58,6 +59,24 @@ internal interface CloudTranscodeProvider {
 internal interface CloudSearchProvider {
     suspend fun searchFolders(query: String): List<String>
 }
+// A preview can contain a private share URL. Only the durable receipt is safe for the job journal.
+internal class RemoteMedia(val accountId: String, val url: String, val host: String, val fileName: String,
+    val size: Long, val directory: String, internal val proof: String)
+internal data class RemoteImportTask(val accountId: String, val id: String, val directory: String,
+    val fileName: String, val size: Long, val directoryId: String, val proof: String = "")
+internal fun oneDriveReceiptKey(task: RemoteImportTask) =
+    "anime.onedrive.task." + animeHash(task.accountId + ":" + task.id)
+internal data class RemoteImportProgress(val percent: Double?, val file: CloudFile? = null)
+internal interface CloudRemoteImportProvider {
+    suspend fun inspectRemote(url: String): RemoteMedia
+    suspend fun startRemote(media: RemoteMedia, beforeWrite: () -> Unit): RemoteImportTask
+    suspend fun pollRemote(task: RemoteImportTask): RemoteImportProgress
+}
+
+internal interface CloudStreamImportProvider : CloudRemoteImportProvider {
+    suspend fun uploadRemote(task: RemoteImportTask, media: RemoteMedia, progress: (Double) -> Unit)
+}
+
 internal interface DriveAccounts {
     suspend fun authorizeWithCode(account: CloudAccount, password: String,
         onCode: suspend (String, String) -> Unit): CloudAccount

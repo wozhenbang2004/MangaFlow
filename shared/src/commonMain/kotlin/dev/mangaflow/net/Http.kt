@@ -12,11 +12,14 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.appendPathSegments
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.encodedPath
 import io.ktor.http.takeFrom
 import io.ktor.utils.io.readAvailable
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Job
@@ -201,6 +204,56 @@ class NetworkClient(
         }
         return NetworkResponse(response.first, response.second, ByteArray(0))
     }
+
+    /** One bounded HTTPS stream. The source never receives the PUT credentials or follows redirects. */
+    internal suspend fun relayToPut(
+        source: Request, target: Request, length: Long, prefixBytes: Int,
+        verifyPrefix: (ByteArray) -> Unit, onWrite: (ByteArray, Int) -> Unit,
+    ): NetworkResponse {
+        require(source.method == "GET" && source.url.isHttps && source.body == null &&
+            source.headers.keys.none { it.equals("Authorization", true) || it.equals("Cookie", true) })
+        require(target.method == "PUT" && target.url.isHttps && target.body == null)
+        require(prefixBytes in 1..262144 && length >= prefixBytes)
+        val stream = object : OutgoingContent.WriteChannelContent() {
+            override val contentLength = length
+            override suspend fun writeTo(channel: ByteWriteChannel) {
+                val prefix = ByteArray(prefixBytes)
+                var filled = 0
+                var sent = 0L
+                suspend fun write(bytes: ByteArray, count: Int) {
+                    channel.writeFully(bytes, 0, count)
+                    sent += count
+                    onWrite(bytes, count)
+                }
+                transfer(source, length, { _, _ -> }, { bytes, count ->
+                    val take = minOf(count, prefix.size - filled)
+                    if (take > 0) {
+                        bytes.copyInto(prefix, filled, 0, take)
+                        filled += take
+                        if (filled == prefix.size) {
+                            verifyPrefix(prefix)
+                            write(prefix, filled)
+                        }
+                    }
+                    if (count > take) {
+                        if (take != 0) bytes.copyInto(bytes, 0, take, count)
+                        write(bytes, count - take)
+                    }
+                }, streaming = true, timeoutMs = RELAY_TIMEOUT_MILLIS) { code, headers ->
+                    val reply = NetworkResponse(code, headers, ByteArray(0))
+                    check(code == 200 && reply.header("Content-Length")?.toLongOrNull() == length &&
+                        reply.header("Content-Encoding")?.equals("identity", true) != false) {
+                        "视频直链已改变或不允许读取完整原文件"
+                    }
+                    true
+                }
+                check(sent == length) { "视频传输中断，未收到完整原文件" }
+            }
+        }
+        val result = transfer(target, 0L, { _, _ -> }, { _, _ -> },
+            upload = stream, timeoutMs = RELAY_TIMEOUT_MILLIS) { _, _ -> false }
+        return NetworkResponse(result.first, result.second, ByteArray(0))
+    }
     /** Read at most the requested prefix and preserve bytes received before this read's deadline. */
     internal suspend fun readPrefix(request: Request, maximumBytes: Int, timeoutMs: Long,
         accept: (NetworkResponse) -> Boolean): NetworkResponse? {
@@ -221,6 +274,7 @@ class NetworkClient(
         request: Request, maximumBytes: Long, progress: (Long, Long) -> Unit,
         write: suspend (ByteArray, Int) -> Unit, streaming: Boolean = false,
         prefixOnly: Boolean = false,
+        upload: OutgoingContent? = null, timeoutMs: Long = STREAM_TOTAL_TIMEOUT_MILLIS,
         acceptResponse: (Int, Map<String, String>) -> Boolean = { _, _ -> true },
     ): Pair<Int, Map<String, String>> = coroutineScope {
         selectedRoute?.checkedActive()
@@ -246,13 +300,14 @@ class NetworkClient(
             clientFor(request.url).prepareRequest {
                 // A progressing large image may take longer than the ordinary API
                 // call budget. Inactivity remains independently bounded below.
-                if (streaming) timeout {
-                    requestTimeoutMillis = STREAM_TOTAL_TIMEOUT_MILLIS
+                if (streaming || upload != null) timeout {
+                    requestTimeoutMillis = timeoutMs
                     socketTimeoutMillis = STREAM_IDLE_TIMEOUT_MILLIS
                 }
                 url.takeFrom(request.url.toString())
                 method = HttpMethod.parse(request.method)
                 request.headers.forEach { (name, value) -> headers.append(name, value) }
+                if (upload != null) setBody(upload)
                 request.body?.let { body ->
                     if (request.headers.keys.none { it.equals("Content-Type", true) }) body.contentType?.let { headers.append("Content-Type", it) }
                     setBody(body.bytes)
@@ -320,6 +375,7 @@ class NetworkClient(
 private const val STREAM_RESPONSE_TIMEOUT_MILLIS = 45_000L
 private const val STREAM_IDLE_TIMEOUT_MILLIS = 45_000L
 private const val STREAM_TOTAL_TIMEOUT_MILLIS = 30L * 60L * 1000L
+private const val RELAY_TIMEOUT_MILLIS = 12L * 60L * 60L * 1000L
 
 private fun streamIdleTimeout(received: Long) = NetworkTransferException(
     if (received == 0L) NetworkFailureKind.RESPONSE_TIMEOUT else NetworkFailureKind.TRANSFER_TIMEOUT,

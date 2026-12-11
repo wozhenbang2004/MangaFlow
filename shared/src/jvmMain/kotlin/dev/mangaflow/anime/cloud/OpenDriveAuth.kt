@@ -30,6 +30,7 @@ internal class OpenGrant(val token: String, private val renewal: String, val exp
     fun encode(): String = JSONObject().put("access", token).put("renew", renewal).put("expires", expires).toString()
 
     suspend fun renew(account: CloudAccount, client: NetworkClient): OpenGrant = when (account.kind) {
+        CloudKind.ONEDRIVE -> renewOneDrive(client, account.username, renewal)
         CloudKind.ALIPAN -> renewAlipan(client, account.username, renewal)
         CloudKind.BAIDU -> renewBaidu(client, account.username, renewal)
         CloudKind.PAN123 -> exchange123(client, account.username, renewal)
@@ -160,14 +161,25 @@ internal class OpenSession {
         next[key] = monotonicTimeMillis() + interval
     }
 
+    internal fun pause(wait: Long) {
+        pausedUntil = maxOf(pausedUntil, monotonicTimeMillis() + wait.coerceIn(1_000L, 86_400_000L))
+    }
+
     suspend fun request(client: NetworkClient, kind: CloudKind, path: String,
         token: suspend (String?) -> String, vararg params: Pair<String, String>): JSONObject {
         val url = requireNotNull(kind.api).toHttpUrl().newBuilder().encodedPath(path)
         val post = path == "/open/ufile/downurl" || path == "/open/ufile/copy" ||
             path == "/open/folder/get_info" && params.any { it.first == "path" }
-        if (!post) params.forEach { (k, v) -> url.addQueryParameter(k, v) }
+        val offline = path == "/api/v1/offline/download"
+        if (!post && !offline) params.forEach { (k, v) -> url.addQueryParameter(k, v) }
         val request = Request.Builder().url(url.build().toString()).header("User-Agent", OPEN_AGENT)
         if (post) request.post(form(*params))
+        if (offline) {
+            require(kind == CloudKind.PAN123)
+            val body = JSONObject()
+            params.forEach { (name, value) -> body.put(name, if (name == "dirID") value.toLong() else value) }
+            request.post(RequestBody(body.toString().encodeToByteArray(), "application/json"))
+        }
         if (kind == CloudKind.PAN123) request.header("Platform", "open_platform").header("Content-Type", "application/json")
         val interval = when (path) {
             "/api/v1/user/info" -> 1100L
@@ -181,7 +193,7 @@ internal class OpenSession {
             try {
                 return client.json(request.header("Authorization", "Bearer $access").build(), kind)
             } catch (limit: RateLimit) {
-                pausedUntil = monotonicTimeMillis() + limit.wait.coerceIn(1_000L, 86_400_000L)
+                pause(limit.wait)
                 throw limit
             } catch (auth: DriveAuthRequired) {
                 if (rejected != null) throw auth

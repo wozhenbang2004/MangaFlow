@@ -41,7 +41,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
                 !runtime.installed && model != null -> "RIFE 4.6 权重已校验，只需安装签名 Vulkan 组件。"
                 !runtime.installed -> "先安装签名 ncnn Vulkan 组件，再准备 RIFE 4.6 权重"
                 model == null -> "下载并校验官方 RIFE 4.6 ncnn 参数和权重"
-                else -> "接受最高 1080p SDR 原尺寸输入，先补帧再画质增强；这是输入范围，实时速度取决于设备与组合负载，超预算保留原帧率"
+                else -> "实时补帧使用 GPU 共享纹理，支持最高 1080p SDR 输入。设备不支持共享纹理或处理超时会保留源帧率。"
             }, setOf(1), setOf(EngineContent.VIDEO), canInstall = hardware && !runtime.pendingRemoval &&
                 (!runtime.installed || runtime.requiresUpdate || model == null), supportsInterpolation = true, realtime = true,
             downloadBytes = MODEL_BYTES.takeIf { runtime.installed && model == null },
@@ -52,7 +52,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
         if (PARTS.any { !it.matches(File(installed, it.name)) }) return null
         return EngineModel("rife-vulkan:4.6-a7532fc", EnhancementEngineIds.ANDROID_RIFE_VULKAN, "RIFE 4.6 · Vulkan",
             installed.canonicalPath, DIGEST, 1, setOf(EngineContent.VIDEO), "MIT", "4.6", MODEL_BYTES,
-            inputType = "NCNN_RGB_PAIR_TIME_VKMAT")
+            inputType = "NCNN_AHB_RGB_PAIR_TIME_VKMAT")
     }
 
     suspend fun install(progress: (EngineProgress) -> Unit) = installLock.withLock {
@@ -61,7 +61,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
     }
 
     suspend fun open(expected: EngineModel): Long {
-        check(!ready.requiresUpdate) { "组件需要更新至 1.2.0；请在补帧组件中更新，已下载的 RIFE 权重会保留" }
+        check(!ready.requiresUpdate) { "组件需要更新至 1.3.0；请在补帧组件中更新，已下载的 RIFE 权重会保留" }
         check(hardware && ready.installed && !ready.pendingRemoval) { "签名 Vulkan 组件尚未准备好" }
         require(model() == expected) { "RIFE 4.6 Vulkan 参数或权重尚未通过本机校验" }
         runtime.ensureLoaded(PanelRuntimeId.CUGAN)
@@ -72,7 +72,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
 
     companion object {
         private const val UPSTREAM = "a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7"
-        private const val VERSION = "ncnn-20261020 / RIFE 4.6 a7532fc / 2"
+        private const val VERSION = "ncnn-20261020 / RIFE 4.6 a7532fc / 3"
         private const val SOURCE = "https://github.com/nihui/rife-ncnn-vulkan/tree/$UPSTREAM"
         private const val MODEL_URL = "https://raw.githubusercontent.com/nihui/rife-ncnn-vulkan/$UPSTREAM/models/rife-v4.6"
         private const val MODEL_BYTES = 10_630_852L
@@ -106,22 +106,55 @@ internal class AndroidLiveRifeVulkan private constructor(
         }
     }
 
+    // Media3 owns GL lifetimes. The playback thread can retire the model before the
+    // GL program's release callback, but it must not destroy resources in that context.
+    private var textureOwner: Any? = null
+    private var retiring = false
+
     @Synchronized
-    fun infer(previous: IntArray, next: IntArray, width: Int, height: Int, timestep: Float, destination: IntArray) {
+    fun bind(owner: Any, width: Int, height: Int, outputTexture: Int) {
+        check(!retiring && textureOwner == null && outputTexture != 0) { "补帧纹理正在切换" }
         prepareFrameSize(width, height)
-        require(timestep > 0f && timestep < 1f && previous.size == width * height &&
-            next.size == previous.size && destination.size == previous.size) { "RIFE Vulkan 帧对或时间参数不匹配" }
-        val result = AndroidRifeVulkanJni.infer(handle, previous, next, width, height, timestep, destination)
-        check(result == 0) { when (result) {
-            -2 -> "RIFE Vulkan 推理缓冲未准备完成"
-            -3 -> "RIFE Vulkan 命令提交或计算失败"
-            -4 -> "RIFE Vulkan 输出形状或像素未通过校验"
-            else -> "RIFE Vulkan 未收到完整的帧对"
-        } }
+        val result = AndroidRifeVulkanJni.configureTextures(handle, width, height, outputTexture)
+        check(result == 0) { "当前 GPU 不支持 OpenGL 与 Vulkan 共享视频纹理" }
+        textureOwner = owner
+    }
+
+    @Synchronized
+    fun push(owner: Any, inputTexture: Int, slot: Int): Boolean {
+        check(!retiring && owner === textureOwner && handle != 0L)
+        val status = AndroidRifeVulkanJni.pushTexture(handle, inputTexture, slot)
+        check(status == 0 || status == 1) { "无法将视频纹理交给 Vulkan" }
+        return status == 1
+    }
+
+    @Synchronized
+    fun render(owner: Any, previousSlot: Int, timestep: Float) {
+        check(!retiring && owner === textureOwner && handle != 0L)
+        require(timestep >= 0f && timestep < 1f)
+        check(AndroidRifeVulkanJni.inferTexture(handle, previousSlot, timestep) == 0) {
+            "本机 Vulkan 补帧推理或纹理输出失败"
+        }
+    }
+
+    @Synchronized
+    fun unbind(owner: Any) {
+        if (owner !== textureOwner) return
+        try {
+            AndroidRifeVulkanJni.releaseTextures(handle)
+        } finally {
+            textureOwner = null
+            if (retiring) destroy()
+        }
     }
 
     @Synchronized
     override fun close() {
+        retiring = true
+        if (textureOwner == null) destroy()
+    }
+
+    private fun destroy() {
         val current = handle
         handle = 0L
         if (current != 0L) try { AndroidRifeVulkanJni.close(current) } finally { releaseBudget() }
@@ -162,7 +195,9 @@ internal class AndroidLiveRifeVulkan private constructor(
 
 internal object AndroidRifeVulkanJni {
     external fun open(graph: String, weights: String): Long
-    external fun infer(handle: Long, previous: IntArray, next: IntArray, width: Int, height: Int,
-        timestep: Float, destination: IntArray): Int
+    external fun configureTextures(handle: Long, width: Int, height: Int, outputTexture: Int): Int
+    external fun pushTexture(handle: Long, inputTexture: Int, slot: Int): Int
+    external fun inferTexture(handle: Long, previousSlot: Int, timestep: Float): Int
+    external fun releaseTextures(handle: Long)
     external fun close(handle: Long)
 }

@@ -9,9 +9,6 @@ import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlUtil
 import androidx.media3.effect.GlShaderProgram
 import dev.mangaflow.enhancement.engine.AndroidLiveRifeVulkan
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.IntBuffer
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -32,8 +29,7 @@ internal class AndroidLiveRifeProgram(
     private var outputListener: GlShaderProgram.OutputListener = object : GlShaderProgram.OutputListener {}
     private var errorListener: GlShaderProgram.ErrorListener = GlShaderProgram.ErrorListener {}
     private var errorExecutor: Executor = Executor { it.run() }
-    private val readFbo = IntArray(1)
-    private val lastFbo = IntArray(1)
+    private val owner = Any()
     private var output: GlTextureInfo? = null
     // Keep the decoder/effect texture until the last consumer releases this pair.
     // Original frames can then flow straight to the next GL stage with their own PTS.
@@ -41,12 +37,10 @@ internal class AndroidLiveRifeProgram(
     private var outstanding: GlTextureInfo? = null
     private var width = 0
     private var height = 0
-    private lateinit var pixelBytes: ByteBuffer
-    private lateinit var packed: IntBuffer
-    private lateinit var uploadRow: IntArray
-    private var previous = IntArray(0)
-    private var current = IntArray(0)
-    private var generated = IntArray(0)
+    // slot names describe the last committed input and the next texture to replace.
+    private var previousSlot = 1
+    private var skipPair = false
+    private var interopFailure: String? = null
     private var inputGeneration = NONE
     private var previousTimelinePts = NONE
     private var previousPts = NONE
@@ -79,11 +73,6 @@ internal class AndroidLiveRifeProgram(
     private var detachReason: String? = null
     private var lastInferenceNanos: Long? = null
 
-    init {
-        GLES20.glGenFramebuffers(1, readFbo, 0)
-        GlUtil.checkGlError()
-    }
-
     override fun setInputListener(listener: GlShaderProgram.InputListener) {
         inputListener = listener
         listener.onReadyToAcceptInputFrame()
@@ -99,26 +88,20 @@ internal class AndroidLiveRifeProgram(
     override fun queueInputFrame(provider: GlObjectsProvider, input: GlTextureInfo, presentationTimeUs: Long) = guard {
         check(!inFlight && !pairPending && !endRequested)
         if (input.width != width || input.height != height) {
-            output?.release()
+            releaseOutput()
             width = input.width
             height = input.height
-            val count = Math.multiplyExact(width, height)
-            model.prepareFrameSize(width, height)
-            val maximumTexture = IntArray(1)
-            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maximumTexture, 0)
-            GlUtil.checkGlError()
-            require(width <= maximumTexture[0] && height <= maximumTexture[0]) { "当前画面超过设备纹理尺寸限制" }
-            previous = IntArray(count)
-            current = IntArray(count)
-            generated = IntArray(count)
-            pixelBytes = ByteBuffer.allocateDirect(count * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN)
-            packed = pixelBytes.asIntBuffer()
-            uploadRow = IntArray(width)
-            val texture = GlUtil.createTexture(width, height, false)
-            output = try { provider.createBuffersForTexture(texture, width, height) }
-                catch (failure: Exception) { GlUtil.deleteTexture(texture); throw failure }
             previousPts = NONE
             resetCadence()
+            interopFailure = try {
+                configureOutput(provider)
+                null
+            } catch (_: LinkageError) {
+                "请更新签名 Vulkan 组件至 1.3.0，已保留源帧率"
+            } catch (error: Exception) {
+                error.message?.takeIf { it.contains("GPU") || it.contains("1080p") }
+                    ?: "本机未能建立共享视频纹理，已保留源帧率"
+            }
         }
         val generation = seekGeneration()
         if (inputGeneration != generation) {
@@ -153,7 +136,7 @@ internal class AndroidLiveRifeProgram(
             slowPairs = if (pairWorkNanos > pairBudgetNanos) slowPairs + 1 else 0
             if (slowPairs >= 3 || pairWorkNanos > MAX_PAIR_WORK_NANOS) {
                 sourceOnly = true
-                detachReason = "补帧读回、推理与回传超过实时预算，已恢复源帧率"
+                detachReason = "共享纹理处理与推理超过实时预算，已恢复源帧率"
             }
         }
         sourceTexture = input
@@ -162,18 +145,18 @@ internal class AndroidLiveRifeProgram(
             fallback(checkNotNull(detachReason))
             return@guard
         }
+        interopFailure?.let { fallback(it); return@guard }
         val wasLimited = displayLimited
-        val readStart = System.nanoTime()
-        if (!wasLimited) read(input, current)
-        pairWorkNanos = System.nanoTime() - readStart
+        pairWorkNanos = 0
         pairBudgetNanos = 0L
+        if (!wasLimited && !stage(input)) return@guard
         if (previousPts == NONE || currentPts - previousPts !in 1L..MAX_INTERVAL_US) {
             resetCadence()
-            if (wasLimited) read(input, current)
+            if (wasLimited && !stage(input)) return@guard
             originPts = currentPts
             gridIndex = 1
             commitInput()
-            emit(previousPts, previous, false)
+            emit(previousPts, false)
             return@guard
         }
         val interval = currentPts - previousPts
@@ -185,27 +168,24 @@ internal class AndroidLiveRifeProgram(
         }
         if (wasLimited && !displayLimited) {
             // This frame starts a fresh RIFE pair after a display-limited stretch.
-            read(input, current)
+            if (!stage(input)) return@guard
             commitInput()
-            emit(previousPts, previous, false)
+            emit(previousPts, false)
             return@guard
         }
         if (automatic && resolvedTargetFps == null) {
             // Only timestamps arriving before interpolation determine AUTO's cadence.
             commitInput()
-            emit(previousPts, previous, false)
+            emit(previousPts, false)
             return@guard
         }
-        val cutStart = System.nanoTime()
-        val preserveSource = isCutOrHeld()
-        pairWorkNanos += System.nanoTime() - cutStart
-        if (preserveSource) {
+        if (skipPair) {
             // Do not resubmit a held drawing at each target tick or show the new
             // shot before its actual PTS. Restart the output grid at this frame.
             originPts = currentPts
             gridIndex = 1L
             commitInput()
-            emit(previousPts, previous, false)
+            emit(previousPts, false)
             return@guard
         }
         pairPending = true
@@ -264,12 +244,46 @@ internal class AndroidLiveRifeProgram(
         onReset(generation)
     }
 
-    override fun release() {
-        try { output?.release() }
-        finally {
-            onRelease()
-            GLES20.glDeleteFramebuffers(1, readFbo, 0)
+    private fun configureOutput(provider: GlObjectsProvider) {
+        val name = IntArray(1)
+        GLES20.glGenTextures(1, name, 0)
+        GlUtil.checkGlError()
+        val texture = name[0]
+        // Native config attaches an EGLImage. No separate glTexImage allocation.
+        try {
+            model.bind(owner, width, height, texture)
+            output = provider.createBuffersForTexture(texture, width, height)
+        } catch (error: Throwable) {
+            try { if (texture != 0) GlUtil.deleteTexture(texture) }
+            finally { model.unbind(owner) }
+            throw error
         }
+    }
+
+    private fun releaseOutput() {
+        val texture = output ?: return
+        output = null
+        try { texture.release() } finally { model.unbind(owner) }
+    }
+
+    override fun release() {
+        try { releaseOutput() } finally { onRelease() }
+    }
+
+    private fun stage(input: GlTextureInfo): Boolean {
+        val start = System.nanoTime()
+        try {
+            skipPair = model.push(owner, input.texId, 1 - previousSlot)
+        } catch (_: Exception) {
+            fallback("GPU 共享纹理不可用，保留源帧率")
+            return false
+        } catch (_: LinkageError) {
+            fallback("请更新 Vulkan 组件，保留源帧率")
+            return false
+        } finally {
+            pairWorkNanos += System.nanoTime() - start
+        }
+        return true
     }
 
     private fun drain() {
@@ -295,7 +309,7 @@ internal class AndroidLiveRifeProgram(
                 originPts = currentPts
                 gridIndex = 1
                 commitInput()
-                emit(previousPts, previous, false)
+                emit(previousPts, false)
                 return
             }
             if (nextStamp > currentPts) {
@@ -309,22 +323,22 @@ internal class AndroidLiveRifeProgram(
                 gridIndex++
                 if (nextStamp == currentPts) {
                     commitInput()
-                    emit(previousPts, previous, false)
+                    emit(previousPts, false)
                 } else if (nextStamp == previousPts) {
-                    emit(nextStamp, previous, false)
+                    emit(nextStamp, false)
                 } else {
                     val nanos = System.nanoTime()
                     try {
-                        model.infer(previous, current, width, height,
-                            (nextStamp - previousPts).toFloat() / (currentPts - previousPts), generated)
+                        model.render(owner, previousSlot,
+                            (nextStamp - previousPts).toFloat() / (currentPts - previousPts))
                         val elapsed = System.nanoTime() - nanos
                         lastInferenceNanos = elapsed
                         pairWorkNanos += elapsed
                         if (pairWorkNanos > MAX_PAIR_WORK_NANOS) {
-                            fallback("补帧读回与推理超过实时预算，已恢复源帧率")
+                            fallback("补帧推理超过实时预算，已恢复源帧率")
                             return
                         }
-                        emit(nextStamp, generated, true)
+                        emit(nextStamp, true)
                     } catch (_: Exception) {
                         fallback("本机 Vulkan 补帧中断，已恢复源帧率")
                     } catch (_: LinkageError) {
@@ -337,7 +351,7 @@ internal class AndroidLiveRifeProgram(
         if (endRequested) {
             // Media3 marks the stream ended once the last original PTS has reached its renderer.
             if (inputGeneration == seekGeneration() && previousPts != NONE && lastPts < previousPts)
-                emit(previousPts, previous, false)
+                emit(previousPts, false)
             else {
                 ended = true
                 releaseSource()
@@ -359,20 +373,26 @@ internal class AndroidLiveRifeProgram(
         sourceOnly = true
         detachReason = reason
         commitInput()
-        emit(previousPts, previous, false)
+        emit(previousPts, false)
     }
 
     private fun commitInput() {
-        val old = previous
-        previous = current
-        current = old
+        previousSlot = 1 - previousSlot
         previousPts = currentPts
         pairPending = false
     }
 
-    private fun emit(pts: Long, frame: IntArray, interpolated: Boolean) {
-        val original = sourceTexture.takeIf { !interpolated && pts == currentPts }
-        val texture = original ?: upload(frame)
+    private fun emit(pts: Long, interpolated: Boolean) {
+        val texture = when {
+            interpolated -> checkNotNull(output)
+            pts == currentPts && sourceTexture != null -> checkNotNull(sourceTexture)
+            else -> {
+                // EOS can arrive after the decoder has reclaimed the original.
+                // Copy the retained GPU slot without reporting a generated frame.
+                model.render(owner, previousSlot, 0f)
+                checkNotNull(output)
+            }
+        }
         lastPts = pts
         outstanding = texture
         val now = System.nanoTime()
@@ -399,24 +419,6 @@ internal class AndroidLiveRifeProgram(
             sampledSynthesized = synthesized
         }
         outputListener.onOutputFrameAvailable(texture, pts)
-    }
-
-    private fun upload(frame: IntArray): GlTextureInfo {
-        val start = System.nanoTime()
-        val texture = checkNotNull(output)
-        val row = uploadRow
-        packed.clear()
-        for (y in height - 1 downTo 0) {
-            val offset = y * width
-            for (x in 0 until width) row[x] = swap(frame[offset + x])
-            packed.put(row, 0, width)
-        }
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.texId)
-        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height, GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE, pixelBytes)
-        GlUtil.checkGlError()
-        pairWorkNanos += System.nanoTime() - start
-        return texture
     }
 
     private fun resetCadence() {
@@ -459,41 +461,6 @@ internal class AndroidLiveRifeProgram(
             gridIndex = 1L
         }
     }
-
-    private fun read(texture: GlTextureInfo, frame: IntArray) {
-        val bytes = pixelBytes
-        packed.clear()
-        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, lastFbo, 0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, readFbo[0])
-        try {
-            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, texture.texId, 0)
-            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
-            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
-            GlUtil.checkGlError()
-            // One direct-buffer transfer per row instead of an indexed NIO call per pixel.
-            for (y in height - 1 downTo 0) packed.get(frame, y * width, width)
-            for (i in frame.indices) frame[i] = swap(frame[i]) or (255 shl 24)
-        } finally {
-            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, 0, 0)
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lastFbo[0])
-        }
-    }
-
-    private fun isCutOrHeld(): Boolean {
-        var luminanceDelta = 0L
-        var samples = 0
-        for (y in 0 until height step (height / 48).coerceAtLeast(1)) {
-            for (x in 0 until width step (width / 48).coerceAtLeast(1)) {
-                val i = y * width + x
-                luminanceDelta += abs(luma(previous[i]) - luma(current[i]))
-                samples++
-            }
-        }
-        return luminanceDelta >= samples * 255 * 0.15 || previous.contentEquals(current)
-    }
-
-    private fun luma(pixel: Int) = ((pixel ushr 16 and 255) * 77 + (pixel ushr 8 and 255) * 150 + (pixel and 255) * 29) ushr 8
-    private fun swap(pixel: Int) = (pixel and 0xff00ff00.toInt()) or ((pixel ushr 16) and 255) or ((pixel and 255) shl 16)
 
     private inline fun guard(action: () -> Unit) {
         if (failed) return

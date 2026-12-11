@@ -42,7 +42,9 @@ private fun CloudAccount.normalized(): CloudAccount {
         }
         val base = davPath(root)
         val canCopy = kind == CloudKind.PAN115
-        val dest = if (canCopy && importDir.isNotBlank()) davPath(importDir) else ""
+        val canImport = canCopy || kind == CloudKind.PAN123 || kind == CloudKind.ONEDRIVE
+        val dest = if (canImport && importDir.isNotBlank()) davPath(importDir) else ""
+        require(kind != CloudKind.PAN123 || dest != "/") { "123 云盘转存需选择已存在的非根目录" }
         require(dest.isEmpty() || dest.underRoot(base)) { "转存目录必须在授权目录内" }
         require(!canCopy || !autoImport || dest.isNotBlank()) { "请选择转存目录" }
         return copy(id = id.ifBlank { randomUuid() }, endpoint = requireNotNull(kind.api), username = app,
@@ -71,6 +73,7 @@ private data class Registration(val account: CloudAccount, val features: Set<Clo
             .put("endpoint", endpoint).put("username", username).put("root", root).put("ownerId", ownerId)
             .put("enabled", enabled).put("importDir", importDir).put("autoImport", autoImport)
             .put("copy", CloudCapability.COPY in features).put("quota", CloudCapability.QUOTA in features)
+            .put("remoteImport", CloudCapability.REMOTE_IMPORT in features)
     }
 }
 
@@ -90,7 +93,8 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
                 row.getString("label"), row.getString("endpoint"), row.getString("username"), row.getString("root"),
                 row.optBoolean("enabled", true), row.optString("importDir"), row.optBoolean("autoImport"), row.optString("ownerId")).normalized()
             Registration(account, if (account.kind.nativeApi) nativeCapabilities(account)
-                else davCapabilities(row.optBoolean("copy"), row.optBoolean("quota")))
+                else davCapabilities(row.optBoolean("copy"), row.optBoolean("quota"),
+                    account.username.isNotBlank() && account.importDir.isNotBlank() && row.optBoolean("remoteImport")))
         }
     }
 
@@ -113,14 +117,18 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
     override fun provider(id: String): CloudDriveProvider {
         val registration = find(id) ?: throw DriveAuthRequired()
         if (registration.account.kind.nativeApi) return nativeProvider(registration, registration.account)
-        return DavDrive(context, registration.account, registration.features) {
+        fun checkActive() {
             if (find(id) !== registration || !registration.account.enabled) throw DriveAuthRequired()
+        }
+        return DavDrive(context, registration.account, registration.features, ::checkActive) {
+            checkActive()
             authorization(registration.account)
         }
     }
 
     private fun createProvider(account: CloudAccount, session: OpenSession,
         token: suspend (dev.mangaflow.net.NetworkClient, String?) -> String): NativeMediaDrive = when (account.kind) {
+        CloudKind.ONEDRIVE -> OneDrive(context, account, session, token)
         CloudKind.BAIDU -> BaiduDrive(context, account, session, token)
         CloudKind.ALIPAN -> AlipanDrive(context, account, session, token)
         CloudKind.PAN115, CloudKind.PAN123 -> OpenDrive(context, account, session, token)
@@ -153,8 +161,9 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
 
     override suspend fun authorizeWithCode(account: CloudAccount, password: String,
         onCode: suspend (String, String) -> Unit): CloudAccount {
-        require(account.kind == CloudKind.BAIDU || account.kind == CloudKind.ALIPAN)
-        require(password.isNotBlank()) { "请填写已获批应用的密钥" }
+        require(account.kind == CloudKind.BAIDU || account.kind == CloudKind.ALIPAN || account.kind == CloudKind.ONEDRIVE)
+        if (account.kind == CloudKind.ONEDRIVE) require(password.isEmpty()) { "OneDrive 公共客户端无需密钥" }
+        else require(password.isNotBlank()) { "请填写已获批应用的密钥" }
         return register(account, password.trim(), onCode)
     }
 
@@ -183,6 +192,8 @@ private class RegisteredDrives(private val context: PlatformContext) : DriveAcco
         // Network work stays outside the registration lock. A changed user cannot inherit a previous library.
         if (draft.kind.nativeApi) {
             val grant = when {
+                draft.kind == CloudKind.ONEDRIVE && onCode != null ->
+                    openExchange(context) { signInOneDrive(it, draft.username, onCode) }
                 draft.kind == CloudKind.PAN115 && onCode != null ->
                     openExchange(context) { signIn115(it, draft.username) { url -> onCode(url, "") } }
                 draft.kind == CloudKind.ALIPAN && onCode != null ->

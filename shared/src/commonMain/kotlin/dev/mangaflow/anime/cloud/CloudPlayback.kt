@@ -35,6 +35,7 @@ internal class CloudMedia private constructor(private val context: PlatformConte
     val discovery: CloudDiscovery = DriveDiscovery(context, accounts)
     val index = AuthorizedIndex(context)
     val copies = CloudImports(context, accounts)
+    val transfers = ShareTransfers(context, accounts)
     fun account(id: String) = accounts.accounts.value.firstOrNull { it.id == id && it.enabled }
     fun route() = DownloadRoutingStore.get(context).snapshot(DownloadCategory.WEBDAV)
 

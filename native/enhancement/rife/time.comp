@@ -1,0 +1,11 @@
+#version 450
+
+layout(binding = 0) writeonly buffer Time { float values[]; };
+layout(push_constant) uniform parameter { int stride; int height; float fraction; } p;
+
+void main()
+{
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x < p.stride && y < p.height) values[y * p.stride + x] = p.fraction;
+}

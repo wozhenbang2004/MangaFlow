@@ -1,0 +1,15 @@
+#version 450
+
+layout(binding = 0) readonly buffer Stats { uint motion; uint delta; };
+layout(binding = 1) writeonly buffer Decision { uint skipInterpolation; };
+layout(push_constant) uniform parameter { uint samples; } p;
+
+// Exactly one invocation writes to host-coherent storage. All workgroup
+// reductions and atomics operate on GPU-local storage in unpack.comp.
+void main()
+{
+    // ncnn may round a nominal 1x1x1 group up to a full hardware subgroup.
+    if (gl_LocalInvocationIndex != 0u) return;
+    bool cut = delta * 100u >= p.samples * 255u * 15u;
+    skipInterpolation = (motion == 0u || cut) ? 1u : 0u;
+}

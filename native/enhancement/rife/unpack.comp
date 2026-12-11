@@ -1,0 +1,45 @@
+#version 450
+
+layout(binding = 0) readonly buffer Pixels { uint rgba[]; };
+layout(binding = 1) writeonly buffer Frame { float rgb[]; };
+layout(binding = 2) readonly buffer Previous { float previous[]; };
+layout(binding = 3) buffer Stats { uint motion; uint delta; };
+layout(push_constant) uniform parameter {
+    int width;
+    int height;
+    int stride;
+    int paddedHeight;
+    int plane;
+    int compare;
+} p;
+
+shared uint changed;
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0u) changed = 0u;
+    barrier();
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x < p.stride && y < p.paddedHeight) {
+        int at = y * p.stride + x;
+        vec3 color = vec3(0.0);
+        if (x < p.width && y < p.height) {
+            // GL framebuffer memory starts at the lower left. RIFE expects top down.
+            color = unpackUnorm4x8(rgba[(p.height - 1 - y) * p.width + x]).rgb;
+            if (p.compare != 0) {
+                vec3 before = vec3(previous[at], previous[at + p.plane], previous[at + 2 * p.plane]);
+                if (any(notEqual(color, before))) atomicOr(changed, 1u);
+                if (x % max(1, p.width / 48) == 0 && y % max(1, p.height / 48) == 0) {
+                    vec3 weights = vec3(77., 150., 29.) * (255. / 256.);
+                    atomicAdd(delta, uint(abs(floor(dot(color, weights)) - floor(dot(before, weights)))));
+                }
+            }
+        }
+        rgb[at] = color.r;
+        rgb[at + p.plane] = color.g;
+        rgb[at + 2 * p.plane] = color.b;
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && changed != 0u) atomicOr(motion, 1u);
+}

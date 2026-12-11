@@ -2,7 +2,7 @@
 // a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7, MIT.
 #include <jni.h>
 #include <algorithm>
-#include <cmath>
+
 #include <memory>
 #include <new>
 #include <vector>
@@ -12,7 +12,12 @@
 #include <net.h>
 #include <pipeline.h>
 
+#include "rife/interop.h"
 #include "rife_warp_shader.h"
+#include "rife_unpack_shader.h"
+#include "rife_decide_shader.h"
+#include "rife_time_shader.h"
+#include "rife_pack_shader.h"
 
 const ncnn::VulkanDevice* mangaflow_vulkan_device();
 
@@ -76,10 +81,54 @@ ncnn::Layer* create_warp(void*) {
     return new (std::nothrow) Warp;
 }
 
+struct Frames {
+    explicit Frames(const ncnn::VulkanDevice* device)
+        : unpack(device), decide(device), time(device), pack(device), bridge(device, unpack, decide) {}
+
+    static bool compile(ncnn::Pipeline& pipeline, const char* shader, const ncnn::Option& options,
+        bool scalar = false) {
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(shader, options, spirv) != 0 || spirv.empty()) return false;
+        if (scalar) pipeline.set_local_size_xyz(1, 1, 1);
+        else pipeline.set_optimal_local_size_xyz(8, 8, 1);
+        return pipeline.create(spirv.data(), spirv.size() * sizeof(uint32_t), {}) == 0;
+    }
+
+    bool configure(int width, int height, GLuint output, const ncnn::Option& options) {
+        if (!compile(unpack, kUnpackShader, options) || !compile(decide, kDecideShader, options, true) ||
+            !compile(time, kTimeShader, options) || !compile(pack, kPackShader, options) ||
+            !bridge.configure(width, height, output)) return false;
+        const int paddedWidth = (width + 31) & ~31;
+        const int paddedHeight = (height + 31) & ~31;
+        auto* allocator = options.blob_vkallocator;
+        for (auto& frame : rgb)
+            frame.create(paddedWidth, paddedHeight, 3, size_t{4}, 1, allocator);
+        timestep.create(paddedWidth, paddedHeight, 1, size_t{4}, 1, allocator);
+        packed.create(width, height, size_t{4}, 1, allocator);
+        stats.create(2, size_t{4}, 1, allocator);
+        // 20261020 VkStagingAllocator allocates mapped STORAGE_BUFFERs with
+        // HOST_VISIBLE | HOST_COHERENT. No image, tensor or counter is staged.
+        decision.create(1, size_t{4}, 1, options.staging_vkallocator);
+        const int dx = std::max(1, width / 48);
+        const int dy = std::max(1, height / 48);
+        samples = ((width + dx - 1) / dx) * ((height + dy - 1) / dy);
+        return !rgb[0].empty() && !rgb[1].empty() && !timestep.empty() && !packed.empty() && !stats.empty() &&
+            !decision.empty() && decision.allocator->mappable && decision.allocator->coherent &&
+            decision.data->mapped_ptr != nullptr;
+    }
+
+    ncnn::Pipeline unpack, decide, time, pack;
+    ncnn::VkMat rgb[2], packed, timestep, stats, decision;
+    rife::Interop bridge;
+    bool valid[2]{};
+    unsigned samples = 0;
+};
+
 struct Model {
     explicit Model(const ncnn::VulkanDevice* value) : device(value),
         blob(device->acquire_blob_allocator()), staging(device->acquire_staging_allocator()) {}
     ~Model() {
+        frames.reset();
         net.clear();
         if (blob) device->reclaim_blob_allocator(blob);
         if (staging) device->reclaim_staging_allocator(staging);
@@ -89,9 +138,7 @@ struct Model {
     ncnn::VkAllocator* blob;
     ncnn::VkAllocator* staging;
     ncnn::Net net;
-    ncnn::Mat first, second, timestep;
-    std::unique_ptr<jint[]> pixels;
-    int pixel_capacity = 0;
+    std::unique_ptr<Frames> frames;
 };
 
 struct ScopedPath {
@@ -103,28 +150,6 @@ struct ScopedPath {
     ~ScopedPath() { if (value) env->ReleaseStringUTFChars(string, value); }
 };
 
-bool load_input(JNIEnv* env, jintArray pixels, int width, int height, int padded_width, int padded_height,
-    jint* scratch, ncnn::Mat& rgb) {
-    env->GetIntArrayRegion(pixels, 0, width * height, scratch);
-    if (env->ExceptionCheck()) return false;
-    rgb.create(padded_width, padded_height, 3);
-    if (rgb.empty()) return false;
-    for (int channel = 0; channel < 3; ++channel) {
-        auto plane = rgb.channel(channel);
-        plane.fill(0.f);
-        for (int y = 0; y < height; ++y) {
-            float* target = plane.row(y);
-            const jint* source = scratch + y * width;
-            for (int x = 0; x < width; ++x)
-                target[x] = ((static_cast<unsigned>(source[x]) >> (16 - channel * 8)) & 255u) * (1.f / 255.f);
-        }
-    }
-    return true;
-}
-
-unsigned channel_byte(float normalized) {
-    return static_cast<unsigned>(std::lround(std::clamp(normalized, 0.f, 1.f) * 255.f));
-}
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -139,6 +164,9 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_open(
     auto model = std::unique_ptr<Model>(new (std::nothrow) Model(device));
     if (!model || !model->blob || !model->staging) return 0;
     model->net.opt.use_vulkan_compute = true;
+    model->net.opt.blob_vkallocator = model->blob;
+    model->net.opt.workspace_vkallocator = model->blob;
+    model->net.opt.staging_vkallocator = model->staging;
     model->net.opt.use_fp16_packed = false;
     model->net.opt.use_fp16_storage = false;
     model->net.opt.use_fp16_arithmetic = false;
@@ -157,67 +185,79 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_open(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_infer(
-    JNIEnv* env, jobject, jlong handle, jintArray previous, jintArray next, jint width, jint height,
-    jfloat timestep, jintArray destination) {
-    if (!handle || width <= 0 || height <= 0 || width > kMaximumSide || height > kMaximumSide ||
-        width * height > kMaximumPixels || !(timestep > 0.f && timestep < 1.f)) return -1;
-    const int pixels = width * height;
-    if (env->GetArrayLength(previous) != pixels || env->GetArrayLength(next) != pixels ||
-        env->GetArrayLength(destination) != pixels) return -1;
+Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_configureTextures(
+    JNIEnv*, jobject, jlong handle, jint width, jint height, jint outputTexture) {
+    if (!handle || !outputTexture || width <= 0 || height <= 0 ||
+        width > kMaximumSide || height > kMaximumSide || width * height > kMaximumPixels) return -1;
+    auto& model = *reinterpret_cast<Model*>(handle);
+    model.frames.reset();
+    auto frames = std::unique_ptr<Frames>(new (std::nothrow) Frames(model.device));
+    if (!frames || !frames->configure(width, height, outputTexture, model.net.opt)) return -2;
+    model.frames = std::move(frames);
+    return 0;
+}
 
-    auto* model = reinterpret_cast<Model*>(handle);
-    const int padded_width = (width + 31) / 32 * 32;
-    const int padded_height = (height + 31) / 32 * 32;
-    if (pixels > model->pixel_capacity) {
-        auto replacement = std::unique_ptr<jint[]>(new (std::nothrow) jint[pixels]);
-        if (!replacement) return -2;
-        model->pixels = std::move(replacement);
-        model->pixel_capacity = pixels;
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_pushTexture(
+    JNIEnv*, jobject, jlong handle, jint inputTexture, jint slot) {
+    if (!handle || !inputTexture || slot < 0 || slot > 1) return -1;
+    auto& model = *reinterpret_cast<Model*>(handle);
+    if (!model.frames) return -1;
+    auto& f = *model.frames;
+    f.valid[slot] = false;
+    const int other = 1 - slot;
+    const rife::Capture pair{f.rgb[slot], f.rgb[other], f.stats, f.decision, f.samples, f.valid[other]};
+    if (!f.bridge.capture(inputTexture, f.packed, pair)) return -2;
+    f.valid[slot] = true;
+    if (!pair.compare) return 0;
+    // capture has completed the shader -> host dependency and waited its fence.
+    return *static_cast<const uint32_t*>(f.decision.mapped_ptr()) != 0u ? 1 : 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
+    JNIEnv*, jobject, jlong handle, jint previousSlot, jfloat fraction) {
+    if (!handle || previousSlot < 0 || previousSlot > 1 || !(fraction >= 0.f && fraction < 1.f)) return -1;
+    auto& model = *reinterpret_cast<Model*>(handle);
+    if (!model.frames) return -1;
+    auto& f = *model.frames;
+    if (!f.valid[previousSlot] || (fraction > 0.f && !f.valid[1 - previousSlot])) return -1;
+    ncnn::VkMat output;
+    ncnn::VkCompute commands(model.device);
+    auto extractor = model.net.create_extractor();
+    if (fraction == 0.f) {
+        // Drain an original kept past the GL input lease. Never count it as synthesis.
+        output = f.rgb[previousSlot];
+    } else {
+        std::vector<ncnn::vk_constant_type> time(3);
+        time[0].i = f.timestep.w;
+        time[1].i = f.timestep.h;
+        time[2].f = fraction;
+        commands.record_pipeline(&f.time, std::vector<ncnn::VkMat>{f.timestep}, time, f.timestep);
+        extractor.set_blob_vkallocator(model.blob);
+        extractor.set_workspace_vkallocator(model.blob);
+        extractor.set_staging_vkallocator(model.staging);
+        if (extractor.input("in0", f.rgb[previousSlot]) != 0 ||
+            extractor.input("in1", f.rgb[1 - previousSlot]) != 0 ||
+            extractor.input("in2", f.timestep) != 0 || extractor.extract("out0", output, commands) != 0)
+            return -3;
     }
-    if (!load_input(env, previous, width, height, padded_width, padded_height, model->pixels.get(), model->first) ||
-        !load_input(env, next, width, height, padded_width, padded_height, model->pixels.get(), model->second)) return -2;
-    model->timestep.create(padded_width, padded_height, 1);
-    if (model->timestep.empty()) return -2;
-    model->timestep.fill(timestep);
-
-    auto options = model->net.opt;
-    options.blob_vkallocator = model->blob;
-    options.workspace_vkallocator = model->blob;
-    options.staging_vkallocator = model->staging;
-    ncnn::VkMat first_gpu, second_gpu, timestep_gpu, output_gpu;
-    ncnn::Mat output;
-    ncnn::VkCompute commands(model->device);
-    commands.record_upload(model->first, first_gpu, options);
-    commands.record_upload(model->second, second_gpu, options);
-    commands.record_upload(model->timestep, timestep_gpu, options);
-    if (first_gpu.empty() || second_gpu.empty() || timestep_gpu.empty()) return -2;
-
-    auto extractor = model->net.create_extractor();
-    extractor.set_blob_vkallocator(model->blob);
-    extractor.set_workspace_vkallocator(model->blob);
-    extractor.set_staging_vkallocator(model->staging);
-    if (extractor.input("in0", first_gpu) != 0 || extractor.input("in1", second_gpu) != 0 ||
-        extractor.input("in2", timestep_gpu) != 0 || extractor.extract("out0", output_gpu, commands) != 0 ||
-        output_gpu.empty()) return -3;
-    commands.record_download(output_gpu, output, options);
+    if (output.empty() || output.dims != 3 || output.c != 3 || output.elempack != 1 ||
+        output.elemsize != 4u || output.w != f.timestep.w || output.h != f.timestep.h) return -4;
+    std::vector<ncnn::vk_constant_type> shape(4);
+    shape[0].i = f.packed.w;
+    shape[1].i = f.packed.h;
+    shape[2].i = output.w;
+    shape[3].i = output.cstep;
+    commands.record_pipeline(&f.pack, std::vector<ncnn::VkMat>{output, f.packed}, shape, f.packed);
     if (commands.submit_and_wait() != 0) return -3;
+    return f.bridge.publish(f.packed) ? 0 : -2;
+}
 
-    if (output.empty() || output.dims != 3 || output.c != 3 || output.elempack != 1 || output.elemsize != 4u ||
-        output.w != padded_width || output.h != padded_height) return -4;
-    const float* red = output.channel(0);
-    const float* green = output.channel(1);
-    const float* blue = output.channel(2);
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const int i = y * padded_width + x;
-            if (!std::isfinite(red[i]) || !std::isfinite(green[i]) || !std::isfinite(blue[i])) return -4;
-            model->pixels[y * width + x] = static_cast<jint>(0xff000000u |
-                channel_byte(red[i]) << 16 | channel_byte(green[i]) << 8 | channel_byte(blue[i]));
-        }
-    }
-    env->SetIntArrayRegion(destination, 0, pixels, model->pixels.get());
-    return env->ExceptionCheck() ? -1 : 0;
+extern "C" JNIEXPORT void JNICALL
+Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_releaseTextures(
+    JNIEnv*, jobject, jlong handle) {
+    if (handle) reinterpret_cast<Model*>(handle)->frames.reset();
 }
 
 extern "C" JNIEXPORT void JNICALL

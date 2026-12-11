@@ -192,8 +192,10 @@ private fun DriveForm(
     var userCode by remember { mutableStateOf("") }
     var picking by remember { mutableStateOf(account == null) }
     val native = draft.kind.nativeApi
+    val microsoft = draft.kind == CloudKind.ONEDRIVE
+    val remote = draft.kind == CloudKind.PAN123 || microsoft
     val allowCopy = !native || draft.kind == CloudKind.PAN115
-    val deviceCode = draft.kind == CloudKind.ALIPAN || draft.kind == CloudKind.BAIDU
+    val deviceCode = microsoft || draft.kind == CloudKind.ALIPAN || draft.kind == CloudKind.BAIDU
     val scan = draft.kind == CloudKind.PAN115 || deviceCode
     fun startScan() {
         if (scanning || !active) return
@@ -254,6 +256,7 @@ private fun DriveForm(
             MotionButton({
                 perform {
                     media.accounts.remove(account.id)
+                    media.transfers.forget(account)
                     val preference = media.discovery.preference.value
                     if (preference.accountId == account.id) media.discovery.setPreference(preference.copy(accountId = ""))
                     onSaved("已移除本机账号")
@@ -271,6 +274,7 @@ private fun DriveForm(
                 SettingsLinkRow(kind.label, when (kind) {
                     CloudKind.WEBDAV -> "已有的 HTTPS 文件目录"
                     CloudKind.OPENLIST -> "夸克等已授权挂载的网盘"
+                    CloudKind.ONEDRIVE -> "个人账号 · 设备码授权"
                     CloudKind.PAN123 -> "开放平台应用授权"
                     CloudKind.PAN115 -> "App ID · 扫码授权"
                     else -> "开放平台应用 · 扫码授权"
@@ -278,7 +282,7 @@ private fun DriveForm(
                     if (draft.kind != kind) {
                         password = ""
                         draft = original.copy(kind = kind)
-                        advanced = false
+                        advanced = kind == CloudKind.ONEDRIVE || kind == CloudKind.PAN123
                     }
                     picking = false
                 }
@@ -291,7 +295,8 @@ private fun DriveForm(
         }
         DriveHint(when (draft.kind) {
             CloudKind.PAN115 -> "填写获批应用的 App ID，随后用 115 客户端扫码。"
-            CloudKind.PAN123 -> "使用本人 123 云盘开放平台应用的凭据授权。"
+            CloudKind.ONEDRIVE -> "使用允许个人账号和设备码登录的 Microsoft 应用 ID。授权文件读写后，可将分享复制到指定目录。"
+            CloudKind.PAN123 -> "使用本人 123 云盘开放平台应用的凭据授权。可将视频直链转存到非根目录。"
             CloudKind.ALIPAN, CloudKind.BAIDU -> "填写本人获批应用的凭据，随后在官方页面确认授权。"
             CloudKind.OPENLIST -> "填写 OpenList 站点地址。可直接浏览已授权挂载的夸克等目录。"
             else -> "填写公网可访问的 HTTPS 地址。匿名目录可留空用户名和密码。"
@@ -302,6 +307,7 @@ private fun DriveForm(
         AnimeTextField(draft.username, { draft = draft.copy(username = it) },
             when (draft.kind) {
                 CloudKind.PAN115 -> "已获批的应用 App ID"
+                CloudKind.ONEDRIVE -> "应用程序（客户端）ID"
                 CloudKind.PAN123, CloudKind.ALIPAN -> "Client ID"
                 CloudKind.BAIDU -> "API Key"
                 else -> "用户名"
@@ -317,7 +323,12 @@ private fun DriveForm(
             if (CloudCapability.DOWNLOAD in features) add("下载")
             if (CloudCapability.SUBTITLE in features) add("外挂字幕")
             if (CloudCapability.TRANSCODE in features) add("网盘转码")
-            if (CloudCapability.COPY in features) add("转存")
+            if (CloudCapability.COPY in features) add("盘内复制")
+            if (CloudCapability.REMOTE_IMPORT in features) add(when {
+                microsoft -> "分享转存"
+                native -> "直链云下载"
+                else -> "直链上传"
+            })
         }.joinToString(" · ").ifBlank { "当前账号不可用" })
         if (account.enabled) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -339,10 +350,15 @@ private fun DriveForm(
             }
             quota?.let { DriveHint(it) }
         }
+        var approved by remember(account) { mutableStateOf(media.transfers.approvedForAnyLink(account)) }
+        if (approved) MotionTextButton({
+            media.transfers.revoke(account)
+            approved = false
+        }, enabled = active) { Text("取消分享自动转存授权") }
         SettingsToggle("启用此账号", draft.enabled, Icons.Outlined.CloudSync, active) { draft = draft.copy(enabled = it) }
     }
     if (draft.enabled) {
-        if (draft.kind != CloudKind.PAN115 && (account == null || account.username.isNotBlank())) {
+        if (!microsoft && draft.kind != CloudKind.PAN115 && (account == null || account.username.isNotBlank())) {
             val secretName = when {
                 draft.kind == CloudKind.BAIDU -> "Secret Key"
                 native -> "Client Secret"
@@ -352,7 +368,7 @@ private fun DriveForm(
                 password = it
             }
         }
-        if (account != null && draft.kind == CloudKind.PAN115) {
+        if (account != null && (microsoft || draft.kind == CloudKind.PAN115)) {
             MotionTextButton(::startScan, enabled = active) { Text("重新扫码授权") }
         } else if (account != null && deviceCode && password.isBlank()) {
             DriveHint("重新授权时填写应用密钥，再扫码确认。只改目录可留空。")
@@ -360,15 +376,17 @@ private fun DriveForm(
         AnimeTextField(draft.label, { draft = draft.copy(label = it) }, "显示名称（可选）", enabled = active,
             emptyHint = if (native) draft.kind.label else "默认使用站点域名")
         MotionTextButton({ advanced = !advanced }, enabled = active) {
-            Text(if (advanced) "收起目录设置" else if (allowCopy) "搜索与转存目录" else "搜索目录 · /")
+            Text(if (advanced) "收起目录设置" else if (allowCopy || remote) "搜索与转存目录" else "搜索目录 · /")
         }
         if (advanced) {
             AnimeTextField(draft.root, { draft = draft.copy(root = it) }, "自动搜索目录", enabled = active, emptyHint = "/")
-            if (allowCopy) {
+            if (allowCopy || remote) {
                 AnimeTextField(draft.importDir, {
                     draft = draft.copy(importDir = it, autoImport = draft.autoImport && it.isNotBlank())
                 }, "转存到已有目录（可选）", enabled = active, emptyHint = "使用搜索目录下的完整路径")
-                if (draft.importDir.isNotBlank()) {
+                if (!native && draft.importDir.isNotBlank())
+                    DriveHint("已登录且目录允许上传和移动时，可经本机流式转存视频直链。")
+                if (allowCopy && draft.importDir.isNotBlank()) {
                     SettingsToggle("允许播放前自动转存", draft.autoImport, Icons.Outlined.FolderOpen, active) {
                         draft = draft.copy(autoImport = it)
                     }
@@ -379,7 +397,7 @@ private fun DriveForm(
     } else DriveHint("停用后不再搜索或读取该账号，保留本机授权，随时可以重新启用。")
     val needsScan = scan && draft.enabled && (account == null || deviceCode && password.isNotBlank())
     val ready = if (native) draft.username.isNotBlank() &&
-        (draft.kind == CloudKind.PAN115 || account != null || password.isNotBlank())
+        (microsoft || draft.kind == CloudKind.PAN115 || account != null || password.isNotBlank())
         else draft.endpoint.isNotBlank()
     MotionButton({
         if (needsScan) startScan() else perform {

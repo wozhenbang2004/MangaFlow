@@ -20,13 +20,14 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 
-internal fun davCapabilities(copy: Boolean, quota: Boolean): Set<CloudCapability> = buildSet {
+internal fun davCapabilities(copy: Boolean, quota: Boolean, remoteImport: Boolean = false): Set<CloudCapability> = buildSet {
     add(CloudCapability.LIST)
     add(CloudCapability.ORIGINAL)
     add(CloudCapability.DOWNLOAD)
     add(CloudCapability.SUBTITLE)
     if (copy) add(CloudCapability.COPY)
     if (quota) add(CloudCapability.QUOTA)
+    if (remoteImport) add(CloudCapability.REMOTE_IMPORT)
 }
 
 /**
@@ -37,8 +38,9 @@ internal class DavDrive(
     private val context: PlatformContext,
     private val account: CloudAccount,
     override val capabilities: Set<CloudCapability>,
+    private val checkActive: () -> Unit = {},
     private val authorization: () -> String?,
-) : CloudCopyProvider {
+) : CloudCopyProvider, CloudStreamImportProvider {
     private val endpoint = account.endpoint.toHttpUrl()
 
     private fun address(path: String, folder: Boolean): HttpUrl {
@@ -71,10 +73,28 @@ internal class DavDrive(
         if (destination != account.root) {
             check(inspect(target, destination).item.directory) { "转存目标必须是已有目录。" }
         }
-        val copy = allowsCopy(target)
+        val allowed = allowedMethods(target)
+        val copy = "COPY" in allowed
         require(!account.autoImport || copy) { "当前网盘没有声明 COPY 能力，请关闭自动转存。" }
-        davCapabilities(copy, quota)
+        davCapabilities(copy, quota, account.username.isNotBlank() && account.importDir.isNotBlank() &&
+            "PUT" in allowed && "MOVE" in allowed)
     }
+
+    private fun DavRequest.importer(): DavImport {
+        require(CloudCapability.REMOTE_IMPORT in capabilities && headers.isNotEmpty() &&
+            account.importDir.isNotBlank()) { "请授权支持 PUT 和 MOVE 的网盘并保存转存目录" }
+        return DavImport(context, account, this, this@DavDrive::address, checkActive) {
+            if (headers != davHeaders(this@DavDrive.authorization())) throw DriveAuthRequired()
+        }
+    }
+
+    override suspend fun inspectRemote(url: String) = exchange { importer().preview(url) }
+    // PUT starts only after the caller has journaled the returned local task.
+    override suspend fun startRemote(media: RemoteMedia, beforeWrite: () -> Unit) =
+        exchange { importer().prepare(media) }
+    override suspend fun uploadRemote(task: RemoteImportTask, media: RemoteMedia, progress: (Double) -> Unit) =
+        exchange { importer().upload(task, media, progress) }
+    override suspend fun pollRemote(task: RemoteImportTask) = exchange { importer().finish(task) }
 
     override suspend fun list(path: String): CloudDirectory = exchange {
         val folder = davPath(path)
@@ -143,13 +163,13 @@ internal class DavRequest(
     private val accountId: String,
     private val endpoint: HttpUrl,
     authorization: String?,
-    private val client: NetworkClient,
+    internal val client: NetworkClient,
     private val agent: String = "MangaFlow-WebDAV",
 ) {
     val headers = davHeaders(authorization)
     fun close() = client.close()
 
-    private fun request(url: HttpUrl) = Request.Builder().url(url.toString())
+    internal fun request(url: HttpUrl) = Request.Builder().url(url.toString())
         .header("User-Agent", agent)
         .header("Accept-Encoding", "identity")
         .header("Cache-Control", "no-store").apply {
@@ -158,7 +178,7 @@ internal class DavRequest(
             }
         }
 
-    private suspend fun send(request: Request, sample: Boolean = false): NetworkResponse {
+    internal suspend fun send(request: Request, sample: Boolean = false): NetworkResponse {
         val retry = backoff[endpoint.host]
         check(retry == null || monotonicTimeMillis() >= retry) { "网盘请求过于频繁，请稍后重试。" }
         if (retry != null) backoff.remove(endpoint.host, retry)
@@ -177,10 +197,14 @@ internal class DavRequest(
         return response
     }
 
-    suspend fun inspect(url: HttpUrl, path: String, includeChildren: Boolean = false): DavListing {
+    suspend fun inspect(url: HttpUrl, path: String, includeChildren: Boolean = false): DavListing =
+        inspectIfPresent(url, path, includeChildren) ?: fail(404)
+
+    suspend fun inspectIfPresent(url: HttpUrl, path: String, includeChildren: Boolean = false): DavListing? {
         val body = RequestBody(DAV_PROPERTIES.encodeToByteArray(), "application/xml; charset=utf-8")
         val reply = send(request(url).method("PROPFIND", body)
             .header("Depth", if (includeChildren) "1" else "0").build())
+        if (reply.code == 404) return null
         if (reply.code != 207) fail(reply.code)
         return try { davListing(reply.bytes, accountId, url, path) }
         catch (_: Exception) { error("无法读取网盘目录，请确认 WebDAV 地址和访问权限。") }
@@ -195,9 +219,10 @@ internal class DavRequest(
         return actual
     }
 
-    suspend fun allowsCopy(target: HttpUrl): Boolean {
+    suspend fun allowedMethods(target: HttpUrl): Set<String> {
         val result = send(request(target).method("OPTIONS", null).build())
-        return result.isSuccessful && result.header("Allow")?.split(',')?.any { it.trim().equals("COPY", true) } == true
+        if (!result.isSuccessful) return emptySet()
+        return result.header("Allow")?.split(',').orEmpty().mapTo(mutableSetOf()) { it.trim().uppercase() }
     }
 
     suspend fun copyTo(source: HttpUrl, target: HttpUrl) {
@@ -287,7 +312,7 @@ internal class DavRequest(
         error("网盘原文件跳转次数过多。")
     }
 
-    private fun fail(code: Int): Nothing {
+    internal fun fail(code: Int): Nothing {
         if (code == 401) throw DriveAuthRequired()
         error(when (code) {
             in 300..399 -> "请填写重定向后的 WebDAV HTTPS 地址。"

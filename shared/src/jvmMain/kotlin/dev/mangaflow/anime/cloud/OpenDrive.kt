@@ -11,9 +11,10 @@ import kotlinx.coroutines.ensureActive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 internal fun nativeCapabilities(account: CloudAccount): Set<CloudCapability> = buildSet {
+    if (account.kind == CloudKind.PAN123 || account.kind == CloudKind.ONEDRIVE) add(CloudCapability.REMOTE_IMPORT)
     addAll(davCapabilities(copy = account.kind == CloudKind.PAN115, quota = true))
     // 123's search ignores parentFileId. Never run a global query for a restricted mount.
-    if (account.root == "/" || account.kind == CloudKind.PAN115 || account.kind == CloudKind.BAIDU)
+    if (account.kind != CloudKind.ONEDRIVE && (account.root == "/" || account.kind == CloudKind.PAN115 || account.kind == CloudKind.BAIDU))
         add(CloudCapability.SEARCH)
     if (account.kind == CloudKind.PAN115 || account.kind == CloudKind.ALIPAN) add(CloudCapability.TRANSCODE)
 }
@@ -24,7 +25,7 @@ internal class OpenDrive(
     private val account: CloudAccount,
     private val session: OpenSession,
     private val token: suspend (NetworkClient, String?) -> String,
-) : NativeMediaDrive, CloudSearchProvider, CloudTranscodeProvider, CloudCopyProvider {
+) : NativeMediaDrive, CloudSearchProvider, CloudTranscodeProvider, CloudCopyProvider, CloudRemoteImportProvider {
     init { require(account.kind == CloudKind.PAN115 || account.kind == CloudKind.PAN123) }
     private val is115 = account.kind == CloudKind.PAN115
     override val capabilities = nativeCapabilities(account)
@@ -39,7 +40,7 @@ internal class OpenDrive(
         val uid = client.owner().getString(if (is115) "user_id" else "uid")
         check(uid.isNotBlank()) { "网盘未返回用户信息" }
         client.page(client.folder(account.root), null, null)
-        if (is115 && account.importDir.isNotEmpty() && account.importDir != account.root) client.folder(account.importDir)
+        if (account.importDir.isNotEmpty() && account.importDir != account.root) client.folder(account.importDir)
         uid
     }
 
@@ -279,6 +280,55 @@ internal class OpenDrive(
             "115 已接收转存请求，暂未确认目标文件，请稍后重新核对"
         }
         result.cloud(account, directory)
+    }
+
+    override suspend fun inspectRemote(url: String): RemoteMedia = openExchange(context) { client ->
+        require(!is115 && account.importDir.isNotBlank() && account.importDir != "/") {
+            "请为 123 云盘选择非根转存目录"
+        }
+        inspectVideoLink(client, account, url)
+    }
+
+    override suspend fun startRemote(media: RemoteMedia, beforeWrite: () -> Unit): RemoteImportTask = openExchange(context) { client ->
+        require(!is115 && media.accountId == account.id && media.directory == account.importDir &&
+            media.directory.isNotBlank() && media.directory != "/") { "转存账号或目录已更改，请重新确认" }
+        val target = client.folder(media.directory)
+        check(client.contents(target, media.fileName).isEmpty()) { "转存目录已存在同名文件，请从目录选择或更换目录" }
+        val current = inspectVideoLink(client, account, media.url)
+        check(current.proof == media.proof && current.fileName == media.fileName && current.size == media.size &&
+            current.host == media.host) { "视频直链发生变化，请重新确认" }
+        beforeWrite()
+        val data = client.api("/api/v1/offline/download", "url" to current.url,
+            "fileName" to current.fileName, "dirID" to target).getJSONObject("data")
+        val task = data.getLong("taskID")
+        check(task > 0) { "123 云盘没有返回有效任务号，请先核对转存目录" }
+        RemoteImportTask(account.id, task.toString(), current.directory, current.fileName, current.size, target, current.proof)
+    }
+
+    override suspend fun pollRemote(task: RemoteImportTask): RemoteImportProgress = openExchange(context) { client ->
+        require(!is115 && task.accountId == account.id && task.directory == account.importDir &&
+            task.directory.isNotBlank() && task.id.toLongOrNull()?.let { it > 0 } == true) {
+            "请使用发起转存的 123 云盘账号与目录"
+        }
+        val data = client.api("/api/v1/offline/download/process", "taskID" to task.id).getJSONObject("data")
+        val percent = data.optDouble("process").takeIf { it.isFinite() && it in 0.0..100.0 }
+        when (data.getInt("status")) {
+            0, 3 -> RemoteImportProgress(percent)
+            1 -> throw RemoteImportRejected("123 云盘云下载失败，请检查链接和授权")
+            2 -> {
+                check(client.folder(task.directory) == task.directoryId) { "转存目录已更改，请重新选择文件" }
+                val item = client.contents(task.directoryId, task.fileName).singleOrNull()
+                    ?: return@openExchange RemoteImportProgress(percent)
+                check(!item.directory && item.size == task.size && item.digest.isNotBlank() && task.proof.isNotBlank()) {
+                    "123 云盘返回的文件与确认时不符，请手动核对"
+                }
+                val (size, proof) = client.videoSample(https(client.link(item)).toHttpUrl(),
+                    item.name.substringAfterLast('.').lowercase(), followCdn = true)
+                check(size == task.size && proof == task.proof) { "转存后的视频与授权时不一致，请手动核对" }
+                RemoteImportProgress(100.0, item.cloud(account, task.directory))
+            }
+            else -> error("123 云盘任务状态未知，请稍后重新核对")
+        }
     }
 
     override suspend fun transcode(file: CloudFile): MediaAccessSession = openExchange(context) { client ->

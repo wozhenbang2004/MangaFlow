@@ -9,7 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from package_runtimes import ABIS, require_elf
 
 ROOT = Path(__file__).resolve().parents[1]
-# The pinned upstream ncnn/glslang archive uses the r30 libc++ ABI.
+# Build the pinned ncnn/glslang sources and JNI bridge with a single NDK.
 NDK_VERSION = "30.0.16248370"
 CMAKE_VERSION = "3.22.1"
 LIBRARY = "libmangaflow_cugan.so"
@@ -23,8 +23,9 @@ def build():
     strip = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
     source = ROOT / "native/enhancement"
     scratch = source / "build"
-    destination = ROOT / "app/build/outputs/inference-aars/mangaflow-cugan-1.2.0.aar"
+    destination = ROOT / "app/build/outputs/inference-aars/mangaflow-cugan-1.3.0.aar"
     destination.parent.mkdir(parents=True, exist_ok=True)
+    jobs = str(min(4, os.cpu_count() or 2))
     temporary = destination.with_suffix(".tmp")
     try:
         with ZipFile(temporary, "w", ZIP_DEFLATED) as artifact:
@@ -39,7 +40,7 @@ def build():
                     "-DANDROID_STL=c++_static", "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
                     "-DCMAKE_BUILD_TYPE=Release",
                 ], check=True)
-                subprocess.run([cmake, "--build", output, "--parallel", "2", "--target", "mangaflow_cugan"], check=True)
+                subprocess.run([cmake, "--build", output, "--parallel", jobs, "--target", "mangaflow_cugan"], check=True)
                 library = output / LIBRARY
                 staged = output / "stripped" / LIBRARY
                 staged.parent.mkdir(exist_ok=True)
