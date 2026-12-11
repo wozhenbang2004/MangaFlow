@@ -15,6 +15,7 @@ import org.openani.mediamp.mpv.MPVHandle
 internal class DesktopAnimeJaNai(private val root: File) {
     private val native = File(root, "animejanai-player-$HOST_VERSION")
     private val previousNative = File(root, "animejanai-player-3.12.3")
+    private val frameIdNative = File(root, "animejanai-frame-ids-3e5c98b6d")
     private val rife = File(root, "rife-v4.22")
     private val previousRife = File(root, "animejanai-player-rife-3.12.3")
 
@@ -22,6 +23,13 @@ internal class DesktopAnimeJaNai(private val root: File) {
         available(native, runtimeFiles, digest) -> native
         available(previousNative, previousRuntimeFiles, digest) -> previousNative
         else -> null
+    }
+
+    private fun installedFrameIdRuntime(): File? = frameIdNative.takeIf { folder ->
+        available(folder, frameIdRuntimeFiles) &&
+            folder.resolve("animejanai/inference").listFiles()?.all {
+                !it.extension.equals("dll", ignoreCase = true) || "animejanai/inference/${it.name}" in frameIdRuntimeFiles
+            } == true
     }
 
     fun models(digest: (File) -> String): List<EngineModel> {
@@ -128,9 +136,18 @@ internal class DesktopAnimeJaNai(private val root: File) {
             return@synchronized
         }
         try {
-            val player = preparePlayerDirectory(host)
+            var accelerated = installedFrameIdRuntime()
+            val player = try {
+                accelerated?.let { preparePlayerDirectory(it, mpvDigest = frameIdRuntimeFiles.getValue("libmpv-2.dll")) }
+                    ?: preparePlayerDirectory(host)
+            } catch (failure: Exception) {
+                if (accelerated == null) throw failure
+                accelerated = null
+                preparePlayerDirectory(host)
+            }
             check(started.createNewFile())
             MPVHandle.setRuntimeLibraryDirectory(player.absolutePath, extractRuntimeLibrary = false)
+            selectedFrameIdRuntime = accelerated
             selectedNative = host
             pendingReceipt = started
         } catch (_: LinkageError) {
@@ -197,7 +214,7 @@ internal class DesktopAnimeJaNai(private val root: File) {
         file.isFile && owned(file) && engineSha256(file) == weight.sha256
     }
 
-    fun canUseCudaVulkan() = usesNativeRuntime() && cudaPerformanceWeight
+    fun canUseCudaVulkan() = usesNativeRuntime() && (selectedFrameIdRuntime != null || cudaPerformanceWeight)
 
     fun canUseCudaRife() = cudaReadbackAdapter && usesNativeRuntime() && cudaInference != null
 
@@ -212,7 +229,11 @@ internal class DesktopAnimeJaNai(private val root: File) {
             rifeWeights[requested.id]?.takeIf { it.sha256 == requested.sha256 && fraction != null } ?: return null
         }
         val frameHost = motion?.let { installedRife(it) ?: return null }
-        val inference = if (cuda) {
+        val accelerated = selectedFrameIdRuntime?.takeIf { cuda && vulkanOutput &&
+            weight == videoWeights.getValue("performance") && motion != null }
+        val packedPerformance = accelerated != null && frame?.id == DesktopRealtimeRifeModels.LITE_ID &&
+            fraction != null && fraction.first > 2 * fraction.second
+        val inference = if (cuda && accelerated == null) {
             if (!vulkanOutput && (model != null || frame?.id != DesktopRealtimeRifeModels.LITE_ID)) return null
             val runtime = cudaInference ?: return null
             if (weight != null) {
@@ -227,12 +248,20 @@ internal class DesktopAnimeJaNai(private val root: File) {
             conf.writeText(buildString {
                 appendLine("[global]")
                 appendLine("config_version=3")
-                appendLine(if (cuda) "backend=TensorRT" else "backend=DirectML")
+                appendLine(when {
+                    accelerated != null -> "backend=CUDA"
+                    cuda -> "backend=TensorRT"
+                    else -> "backend=DirectML"
+                })
                 if (cuda) appendLine("native=on")
                 appendLine("logging=yes")
                 appendLine("default_slot=1")
                 appendLine("[slot_1]")
                 appendLine("profile_name=MangaFlow")
+                if (packedPerformance) {
+                    // libaji selects the packed SPANF3 body only when the active CUDA device supports it.
+                    appendLine("native_span_precision=fp8")
+                }
                 appendLine("chain_1_max_resolution=1920x1080")
                 appendLine("chain_1_max_fps=61")
                 val modelName = weight?.let { File(it.path).nameWithoutExtension }
@@ -259,9 +288,15 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 return "%${value.toByteArray(Charsets.UTF_8).size}%$value"
             }
             val filterLabel = "@${temporary.name}"
-            val filter = "${filterLabel}:animejanai:slot=1:lib=${path(inference.resolve("inference/aji.dll"))}" +
-                ":conf=${path(conf)}:model-dir=${path(inference.resolve("onnx"))}" +
-                (frameHost?.let { ":rife-model-dir=${path(it.resolve("animejanai/rife"))}" } ?: "") + ":stats=${path(stats)}"
+            val library = accelerated?.resolve("animejanai/inference/aji.dll") ?: inference.resolve("inference/aji.dll")
+            val filter = buildString {
+                append("$filterLabel:animejanai:slot=1:lib=${path(library)}")
+                append(":conf=${path(conf)}:model-dir=${path(inference.resolve("onnx"))}")
+                frameHost?.let { append(":rife-model-dir=${path(it.resolve("animejanai/rife"))}") }
+                append(":stats=${path(stats)}")
+                // Keep source chroma on the device instead of expanding 4:2:0 input to three 16-bit planes.
+                if (packedPerformance) append(":output-444=no")
+            }
             FilterSession(temporary, filterLabel, filter, stats, weight?.let { File(it.path).nameWithoutExtension },
                 weight?.scale ?: 1, weight?.temporal == true, motion?.code,
                 motion?.let { File(it.path).nameWithoutExtension }, cuda && !vulkanOutput, vulkanOutput)
@@ -346,20 +381,27 @@ internal class DesktopAnimeJaNai(private val root: File) {
     }
 
     // These DLLs belong to the app, while patched libmpv and the model weights belong to the pinned upstream.
-    private fun preparePlayerDirectory(folder: File, fresh: Boolean = false): File = synchronized(processLock) {
+    private fun preparePlayerDirectory(folder: File, fresh: Boolean = false,
+        mpvDigest: String = runtimeFiles.getValue("libmpv-2.dll")): File = synchronized(processLock) {
         val original = folder.resolve("player")
         val mpv = "libmpv-2.dll"
-        val expected = bundledLibraries + (mpv to runtimeFiles.getValue(mpv))
+        val expected = bundledLibraries + (mpv to mpvDigest)
         fun knownDlls(directory: File) = directory.listFiles()?.all {
             !it.extension.equals("dll", ignoreCase = true) || it.name in expected
         } == true
+        fun sameLibrary(name: String, digest: String, allowMissing: Boolean = false): Boolean {
+            val file = original.resolve(name)
+            return owned(file) && if (file.exists()) file.isFile && engineSha256(file) == digest else allowMissing
+        }
         // Earlier processes may still be using the old DLL set. Leave it available to them.
         val player = if (fresh) original else {
-            if (knownDlls(original) && bundledLibraries.all { (name, digest) ->
-                    val file = original.resolve(name)
-                    owned(file) && file.isFile && engineSha256(file) == digest
-                }) return@synchronized original
-            folder.resolve("player-$bundledIdentity").also {
+            val known = knownDlls(original)
+            if (known && bundledLibraries.all { (name, digest) -> sameLibrary(name, digest) }) {
+                return@synchronized original
+            }
+            if (folder == frameIdNative && known &&
+                bundledLibraries.all { (name, digest) -> sameLibrary(name, digest, allowMissing = true) }) original
+            else folder.resolve("player-$bundledIdentity").also {
                 check(owned(it) && (it.isDirectory || it.mkdir() || it.isDirectory) && knownDlls(it)) { "播放器依赖目录不可用" }
             }
         }
@@ -437,29 +479,33 @@ internal class DesktopAnimeJaNai(private val root: File) {
     ) : AutoCloseable {
         /** The stats file belongs to this filter. Match the actual input and each ONNX basename. */
         fun receipt(text: String?, width: Int, height: Int): FilterReceipt? {
-            val lines = text?.lineSequence()?.map { it.trim().replaceFirst(statsStepPrefix, "") }?.toList()
-                ?: return null
+            val sourceLines = text?.lines() ?: return null
+            val lines = sourceLines.map { it.trim().replaceFirst(statsStepPrefix, "") }
             if (lines.none { it.startsWith("Original Video Resolution: ${width}x$height;") }) return null
             val gpu = lines.firstOrNull { it.startsWith("GPU: ") }
                 ?.removePrefix("GPU: ")?.filterNot(Char::isISOControl)?.take(100)?.takeIf(String::isNotBlank)
-            fun backend(name: String): ExecutionBackend = when {
+            fun backend(name: String, application: Int): ExecutionBackend = when {
                 !cudaReadback && !vulkanOutput -> ExecutionBackend.DIRECT_ML
+                sourceLines.getOrNull(application + 1)?.trimStart()?.startsWith("native kernels: ") == true ->
+                    ExecutionBackend.CUDA_KERNELS
                 lines.any { it.startsWith("Native kernels: $name (") } -> ExecutionBackend.CUDA_KERNELS
                 lines.any { it.startsWith("Native kernels not used for $name: ") && it.endsWith("; using TensorRT") } ->
                     ExecutionBackend.TENSORRT
                 else -> ExecutionBackend.UNKNOWN
             }
-            val spatial = weightName?.takeIf { name ->
+            val spatial = weightName?.let { name ->
                 val applied = if (temporal) "Applied Temporal Model: $name (" else "Applied Model: $name;"
-                lines.any { it.startsWith(applied) }
-            }?.let(::backend)
-            val motion = rifeWeightName?.takeIf {
+                val index = lines.indexOfFirst { it.startsWith(applied) }
+                if (index >= 0) backend(name, index) else null
+            }
+            val motion = rifeWeightName?.let { name ->
                 val applied = "Applied RIFE v$rifeCode Interpolation "
-                lines.any { line ->
+                val index = lines.indexOfFirst { line ->
                     line.startsWith(applied, ignoreCase = true) ||
                         line.startsWith("Padded to ") && line.substringAfter(", ").startsWith(applied, ignoreCase = true)
                 }
-            }?.let(::backend)
+                if (index >= 0) backend(name, index) else null
+            }
             return FilterReceipt(gpu, spatial, motion, lines.any { it.contains("Building TensorRT engine") })
         }
 
@@ -518,6 +564,12 @@ internal class DesktopAnimeJaNai(private val root: File) {
             "runtime/packs/trt-runtime/11.4.0.106-cuda13.4/trtexec.exe" to 981104L,
             "runtime/packs/trt-sm120/11.4.0.106/nvinfer_builder_resource_sm120_11.dll" to 269390448L,
         )
+        private val frameIdRuntimeFiles = mapOf(
+            "libmpv-2.dll" to "cd1268612465c643d7cb6b7963cecabd95745ad11ac3a0db6171e0fce9771acf",
+            "animejanai/inference/aji.dll" to "20b439b2a1181fa5ae60d747c1b90ab356c9883a762ddd42523db55160d7e078",
+            "animejanai/inference/aji_cuda.dll" to "dd3bc141ca57657cb5464ceae4bff370a7b92ce4773a96af3939301085192cae",
+            "animejanai/inference/cudart64_13.dll" to "05bfafcb97bd53b0089568a96e1e5bd6921637bd0853ff7f5342bd31a6a16890",
+        )
         private val runtimeFiles = mapOf(
             "libmpv-2.dll" to "e4cecd94750a9eb23a8686fdd9e4a8dfcc8b63fbdcd6cfdcb03698193e9c9c58",
             "License.txt" to "af12b683565da402c7c5936c7c965229e5255002d5d5ffdd4ac5323b4d975558",
@@ -535,6 +587,7 @@ internal class DesktopAnimeJaNai(private val root: File) {
         private val processLock = Any()
         private var processStarted = false
         @Volatile private var selectedNative: File? = null
+        @Volatile private var selectedFrameIdRuntime: File? = null
         @Volatile private var processIssue: String? = null
         private var pendingReceipt: File? = null
 

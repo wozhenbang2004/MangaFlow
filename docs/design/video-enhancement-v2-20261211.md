@@ -1,5 +1,17 @@
 # 实时视频增强 V2
 
+## 第三轮 Windows 4K 60 FPS · 2026-12-12
+
+用户要求「继续把电脑端 4K 超分加 60 帧补帧搞定吧，刚恢复的这套 UI 别再改了。实测跑稳以后再推主线，覆盖安装到原来的位置给我看看。」保留 `3684a17` 的 Windows 界面。原验收配置延续为 1920×1080、24000/1001 源片、1001/400 插值比例、原始播放速度、RIFE v4.22 Lite 先生成中间帧、Performance 再做 3840×2160 超分。两模型均使用 Native CUDA。发布以应用内长测的屏幕更新与丢帧计数为准。
+
+此前对照的 3.13.0 发布包仍用 mpv `41868e1757`。上游 mpv `3e5c98b6d` 将真实源帧 ID 交给 libaji `v0.35.1`，复用 RIFE 输入转换与特征编码。官方 Win64 独立播放器用相同片源、模型、Vulkan 和音频同步，20 秒短测呈现 60.032 FPS、P99 25.061 ms。用同一构建关闭帧 ID 复用后短测呈现 59.919 FPS、P99 31.276 ms。期间滤镜输出均为 3840×2160，短测结果用于选定运行时。 [mpv 集成](https://github.com/the-database/mpv/pull/84) · [libaji 复用](https://github.com/the-database/animejanai-inference/pull/134)
+
+Windows 可选组件沿用现有模型目录。解包官方 [LGPL Win64 制品](https://github.com/the-database/mpv/actions/runs/45323106824/artifacts/14890646292) 和 [AnimeJaNai 3.13.0](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.13.0) 的 CUDA 组件，然后用 `scripts/stage-windows-frame-id-engine.ps1` 校验并安装到应用的 `enhancement/engines`。组件保存在独立目录，保留已安装的基线播放器和模型。Windows UI 和配置入口沿用主线版本。
+
+从片头开始的原版对照发现，FP16 Performance 加 RIFE 原始设置在 40 秒内实际呈现 7.761 FPS。关闭 VO 丢帧的诊断仅测得 50.822 FPS，同时出现播放落后，因此没有用它作为播放配置。保留原 4:4:4 输出、同一模型与 RIFE 时序，仅采用 libaji 在支持设备上提供的 FP8 SPANF3 主体后，55 秒原版对照实际呈现 59.660 FPS，P99 为 31.335 ms。漫流仅为超过 2× 的轻量 RIFE 与原生 Performance 组合请求这条精度路径，由 libaji 根据实际 CUDA 设备选择 FP8 或 FP16。 [上游精度说明](https://github.com/the-database/animejanai-inference/blob/v0.35.1/README.md#hd-video-precision)
+
+应用内 FP8 和完整 4:4:4 输出在片源约 312 秒处触发连续丢帧保护。超过 2× 的这一组合保留 GPU 输出的源色度格式，实际 NV12 源在解码和超分输出两端都用 NV12，超分后的亮度几何仍为 3840×2160。原版从 280 秒开始对照，覆盖触发保护的片段，60 秒实测呈现 59.95 FPS、P99 31.27 ms，解码与输出丢帧未增长。
+
 ## 第二轮 Windows GPU 直出 · 2026-12-11
 
 当前用户要求「继续在现有 V2 独立工作树上开发，不要推倒现有成果」，并指出「关闭增强只是过载保护，不是性能优化成果」。Windows 首先在 i5-14600K、RTX 5060 8 GB 上复现原版的 NVDEC、原始尺寸 RIFE Lite 2×、Native CUDA Performance 2× 和 Vulkan 呈现。首轮验收采用 1080p 24000/1001 → 3840×2160 48000/1001，两个模型持续运行至少 30 分钟。下一目标用真实非整数插值验证 3840×2160 60 FPS。
