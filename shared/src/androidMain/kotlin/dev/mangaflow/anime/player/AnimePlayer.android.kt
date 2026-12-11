@@ -7,6 +7,7 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.media.MediaCodecList
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -56,6 +57,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.dash.DefaultDashChunkSource
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory
@@ -123,6 +125,7 @@ internal class AndroidAnimePlayer(
 ) : SessionAnimePlayer(scope) {
     val engine = MutableStateFlow<ExoPlayer?>(null)
     private val loadControls = WeakHashMap<ExoPlayer, AndroidAnimeLoadControl>()
+    private val videoDecoders = WeakHashMap<ExoPlayer, AnimeVideoDecoderEvidence>()
     private var lastAcceptedForwardBytes = AnimePlayerOptions().bufferForwardBytes
     private var session: MediaSession? = null
     private var listener: Player.Listener? = null
@@ -236,6 +239,7 @@ internal class AndroidAnimePlayer(
     private var lastSampleAt = 0L
     private var outputFrameReleases = AtomicLong(0L)
     private val frameWindow = AnimePlaybackFrameWindow()
+    private var releaseCadence: AnimeVideoCadenceWindow? = null
     private data class VisibleWatchSample(val at: Long, val position: Long, val frames: Long, val timeline: Long)
     private var visibleWatchSample: VisibleWatchSample? = null
     private var bufferingSince: Long? = null
@@ -865,6 +869,7 @@ internal class AndroidAnimePlayer(
             .setPriority(if (gate == null) C.PRIORITY_PLAYBACK else C.PRIORITY_PLAYBACK_PRELOAD)
             .build().also { player ->
                 loadControls[player] = loadControl
+                observeVideoDecoder(player)
                 if (preferredHeight > 0) player.trackSelectionParameters = player.trackSelectionParameters
                     .buildUpon().setMaxVideoSize(Int.MAX_VALUE, preferredHeight).build()
             }
@@ -874,9 +879,43 @@ internal class AndroidAnimePlayer(
         throw AnimePlayerInitializationException("本机播放器初始化失败：$detail", failure)
     }
 
+    private fun observeVideoDecoder(player: ExoPlayer) {
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                // Record the decoder that actually opened. Store it per player
+                // because a warmed player may open its decoder before hand-off.
+                val observed = AnimeVideoDecoderEvidence(decoderName, hardwareAccelerated = null)
+                videoDecoders[player] = observed
+                if (Build.VERSION.SDK_INT >= 29) playerScope.launch(Dispatchers.IO) {
+                    val hardware = runCatching {
+                        MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.firstOrNull {
+                            !it.isEncoder && (it.name == decoderName || it.canonicalName == decoderName)
+                        }?.isHardwareAccelerated
+                    }.getOrNull()
+                    withContext(Dispatchers.Main.immediate) {
+                        if (videoDecoders[player] === observed) {
+                            videoDecoders[player] = observed.copy(hardwareAccelerated = hardware)
+                        }
+                    }
+                }
+            }
+
+            override fun onVideoDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
+                if (videoDecoders[player]?.name == decoderName) videoDecoders.remove(player)
+            }
+        })
+    }
+
     private fun connectEngine(generation: Long, exo: ExoPlayer) {
         val releases = AtomicLong(0L)
         val lastPresentationTimeUs = AtomicLong(C.TIME_UNSET)
+        val cadence = AnimeVideoCadenceWindow()
+        releaseCadence = cadence
         outputFrameReleases = releases
         issuedSeeks.clear()
         rewindAwaitingOutput = null
@@ -888,6 +927,10 @@ internal class AndroidAnimePlayer(
         exo.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
             if (releaseTimeNs != C.TIME_UNSET &&
                 lastPresentationTimeUs.getAndSet(presentationTimeUs) != presentationTimeUs) {
+                val playback = state.value
+                if (playback.isPlaying && !playback.playbackSuppressed) {
+                    cadence.record(System.nanoTime(), playback.timelineGeneration)
+                }
                 releases.incrementAndGet()
                 motionOutputs.release(exo, presentationTimeUs, releaseTimeNs)
             }
@@ -902,7 +945,10 @@ internal class AndroidAnimePlayer(
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isCurrent(generation) || engine.value !== exo) return
-                if (!isPlaying) visibleWatchSample = null
+                if (!isPlaying) {
+                    visibleWatchSample = null
+                    cadence.reset()
+                }
                 // The first live sample after preroll or a pause starts its own effect and overload observations.
                 clearLiveEnhancement()
             }
@@ -923,7 +969,10 @@ internal class AndroidAnimePlayer(
                         beginPlaybackSeek(newPosition.positionMs)
                         resetAfterPlaybackSeek()
                     }
-                    if (seek) lastPresentationTimeUs.set(C.TIME_UNSET)
+                    if (seek) {
+                        lastPresentationTimeUs.set(C.TIME_UNSET)
+                        cadence.reset()
+                    }
                     rewindAwaitingOutput = when {
                         !sameItem || localLease != null || oldPosition.adGroupIndex != C.INDEX_UNSET ||
                             newPosition.adGroupIndex != C.INDEX_UNSET -> null
@@ -1176,6 +1225,7 @@ internal class AndroidAnimePlayer(
         val effects = if (restoreFirst) baseVideoEffects + motion else motion + baseVideoEffects
         // Clearing the list does not guarantee that Media3 retired the old graph.
         if (engine.value === exo && effects.isNotEmpty()) submittedVideoEffects = true
+        releaseCadence?.reset()
         exo.setVideoEffects(effects)
     }
 
@@ -1228,7 +1278,8 @@ internal class AndroidAnimePlayer(
             outputFrames: Long?) = AnimeRealtimeMotionState(wanted.model.title, phase, detail,
                 sample?.synthesized ?: 0L, sample?.graphFps, sample?.generationFps, sample?.inferenceNanos,
                 inputWidth = sample?.inputWidth?.takeIf { it > 0 }, inputHeight = sample?.inputHeight?.takeIf { it > 0 },
-                targetFps = sample?.targetFps?.takeIf { it.isFinite() && it > 0.0 }, outputInterpolatedFrames = outputFrames)
+                targetFps = sample?.targetFps?.takeIf { it.isFinite() && it > 0.0 }, outputInterpolatedFrames = outputFrames,
+                stageTimings = sample?.stageTimings)
         fun publishMotion(phase: AnimeVideoEnhancementPhase, detail: String, sample: AndroidLiveRifeProgram.RifeSample? = null,
             outputFrames: Long? = null) {
             if (!current()) return
@@ -1329,7 +1380,7 @@ internal class AndroidAnimePlayer(
                                 rejectMotion(sample.failure, sample, output.frames)
                             } else if (sample.displayLimited) {
                                 publishMotion(AnimeVideoEnhancementPhase.CONFIGURED,
-                                    "当前倍速已达到屏幕刷新率，暂停插帧", sample, output.frames)
+                                    "当前刷新率与补帧上限无法匹配更高的节奏，保留源帧率", sample, output.frames)
                             } else if (sample.inferenceNanos != null) {
                                 publishMotion(AnimeVideoEnhancementPhase.ACTIVE, "Vulkan 已生成补帧画面", sample, output.frames)
                             } else if (sample.graphFps?.let { it.isFinite() && it > 0.0 } == true) {
@@ -1751,17 +1802,20 @@ internal class AndroidAnimePlayer(
         if (!enhancementActive) lastEnhancementSubmissionAt = null
         val elapsed = now - lastSampleAt
         val counters = exo.videoDecoderCounters?.also { it.ensureUpdated() }
+        val flowing = exo.isPlaying && exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+            (foreground || snapshot.inPictureInPicture) && snapshot.hasVideoTracks != false && snapshot.firstFrameRendered == true
+        if (!flowing) releaseCadence?.reset()
         val frameMetrics = frameWindow.sample(now,
-            epoch = listOf(generation, state.value.timelineGeneration, enhancementRevision, counters,
+            epoch = listOf(generation, snapshot.timelineGeneration, enhancementRevision, counters,
                 exo.playbackParameters.speed, outputFrameReleases),
-            flowing = exo.isPlaying && exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
-                (foreground || state.value.inPictureInPicture) && state.value.hasVideoTracks != false &&
-                state.value.firstFrameRendered == true,
+            flowing = flowing,
             outputFrames = outputFrames, droppedFrames = counters?.droppedBufferCount?.toLong(),
             // Interpolation mixes pre-synthesis and post-synthesis drop stages. Do not invent
             // a percentage with the decoder's input-frame count as an output denominator.
             comparableDropDenominator = options.realtimeFrames == null,
-        )
+        )?.let { metrics ->
+            metrics.copy(releaseCadence = releaseCadence?.measure(System.nanoTime(), snapshot.timelineGeneration))
+        }
         val speed = if (elapsed >= 1_000L) {
             val bytes = receivedBytes.get()
             ((bytes - lastSampleBytes).coerceAtLeast(0L) * 1_000L / elapsed).also {
@@ -1802,6 +1856,7 @@ internal class AndroidAnimePlayer(
                 decoderOutputFrames = counters?.renderedOutputBufferCount?.toLong(),
                 droppedFrames = counters?.droppedBufferCount?.toLong(),
                 frameMetrics = frameMetrics,
+                videoDecoder = videoDecoders[exo],
                 visibleWatchMillis = if (watchDelta > 0L) (previous.visibleWatchMillis ?: 0L) + watchDelta
                     else previous.visibleWatchMillis,
                 videoEnhancement = previous.videoEnhancement.let { last ->
@@ -2163,6 +2218,7 @@ internal class AndroidAnimePlayer(
     private fun resetAfterPlaybackSeek() {
         visibleWatchSample = null
         frameWindow.reset()
+        releaseCadence?.reset()
         motionOutputs.seek()
         lastMotionSample = null
         lastMotionSampleAt = null
@@ -2197,6 +2253,7 @@ internal class AndroidAnimePlayer(
 
     override fun setSpeedNative(speed: Float): Float {
         frameWindow.reset()
+        releaseCadence?.reset()
         val exo = engine.value ?: return speed
         exo.setPlaybackSpeed(speed)
         return exo.playbackParameters.speed
@@ -2242,6 +2299,7 @@ internal class AndroidAnimePlayer(
         engine.value = null
         listener?.let { old?.removeListener(it) }
         listener = null
+        releaseCadence = null
         val oldClient = http
         http = null
         oldClient?.let(::closeAnimeMediaHttpClient)

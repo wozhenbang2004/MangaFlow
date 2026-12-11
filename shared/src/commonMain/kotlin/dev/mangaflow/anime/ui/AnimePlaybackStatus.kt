@@ -394,7 +394,7 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         val presented = playback?.presentedFps?.takeIf { flowing && it.isFinite() && it >= 0.0 }
         val current = when {
             presented != null -> "呈现 ${formatDecimal(presented, 1)} fps"
-            output != null -> "视频输出 ${formatDecimal(output, 1)} fps"
+            output != null -> "输出 ${formatDecimal(output, 1)} fps · 屏幕未测"
             playback == null -> "帧率 —"
             playback.isBuffering -> "帧率 · 缓冲中"
             !flowing -> "帧率 · 已暂停"
@@ -403,7 +403,20 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         }
         val description = when {
             presented != null -> "播放器实际呈现帧率 ${formatDecimal(presented, 1)} 帧每秒"
-            output != null -> "最近 ${formatDecimal(checkNotNull(recent).windowDurationMs / 1000.0, 1)} 秒的实测视频输出。"
+            output != null -> buildString {
+                append("最近 ${formatDecimal(checkNotNull(recent).windowDurationMs / 1000.0, 1)} 秒的视频输出。屏幕呈现未测。")
+                recent.releaseCadence?.let {
+                    append(" 输出回调间隔 P95 ${formatDecimal(it.p95Millis, 1)} 毫秒，P99 ${formatDecimal(it.p99Millis, 1)} 毫秒。")
+                }
+                playback?.videoDecoder?.let {
+                    val mode = when (it.hardwareAccelerated) {
+                        true -> "硬解"
+                        false -> "软解"
+                        null -> "硬件状态未测"
+                    }
+                    append(" 解码器 ${it.name}（$mode）。")
+                }
+            }
             else -> current
         }
         add(EnhancementReadout(EnhancementMetric.PRESENTED_FPS, current, description))
@@ -414,6 +427,9 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         val duration = recent?.windowDurationMs?.let { if (it >= 4_500L) "近5秒" else "近${formatDecimal(it / 1000.0, 1)}秒" }
         val durationLabel = duration ?: "近期"
         val percent = recent?.recentDropPercent?.let { " · ${formatDecimal(it, 1)}%" }.orEmpty()
+        val sync = playback?.nativeVideoStatistics?.avSyncSeconds?.takeIf { flowing }?.let {
+            "。音画偏差 ${formatDecimal(it * 1000.0, 1)} ms（播放器时钟）"
+        }.orEmpty()
         val value = when {
             playback == null -> "丢帧 —"
             !flowing -> "丢帧 · 待播放"
@@ -424,7 +440,7 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
         }
         add(EnhancementReadout(EnhancementMetric.DROPPED_FRAMES, value,
             "$value；滚动窗口最长5秒，暂停、定位与处理档位变化后重新采样。" +
-                "仅已观测的丢帧与输出分母可比时显示比例，补帧时不混用输入/输出分母；累计计数见状态详情"))
+                "累计计数见状态详情$sync"))
     }
     if (EnhancementMetric.MOTION_STATUS in metrics) {
         val value = when {
@@ -449,8 +465,14 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
             motion != null && motion.phase != AnimeVideoEnhancementPhase.OFF -> "补帧待运行"
             else -> "未实时补帧"
         }
+        val source = playback?.sourceFps?.takeIf { it.isFinite() && it > 0.0 }
+        val target = policy.requestedTargetFps(source)
+        val requested = if (policy.frameMode == dev.mangaflow.enhancement.FrameMode.AUTO) "目标由自动模式选择"
+            else target?.let { "设置目标 ${formatDecimal(it, 2)} fps" }
+        val resolved = motion?.targetFps?.let { "采用 ${formatDecimal(it, 2)} fps" }
         add(EnhancementReadout(EnhancementMetric.MOTION_STATUS, value,
-            listOfNotNull(value, motion?.detail).joinToString("，")))
+            listOfNotNull(value, source?.let { "片源 ${formatDecimal(it, 2)} fps" }, requested, resolved,
+                motion?.detail).joinToString("，")))
     }
     if (EnhancementMetric.MOTION_THROUGHPUT in metrics) {
         val fps = activeMotion?.generationFps?.takeIf { it.isFinite() && it >= 0.0 }
@@ -459,9 +481,21 @@ private fun animeEnhancementReadouts(playback: AnimePlayerState?, metrics: Set<E
             "插值画面生成速度 $value，不是最终视频输出或屏幕呈现帧率"))
     }
     if (EnhancementMetric.MOTION_LATENCY in metrics) {
-        val elapsed = activeMotion?.inferenceNanos?.takeIf { it >= 0L }
+        val stage = activeMotion?.stageTimings
+        val elapsed = (stage?.inferenceSubmitWaitNanos ?: activeMotion?.inferenceNanos)?.takeIf { it >= 0L }
         val value = elapsed?.let { formatDecimal(it / 1_000_000.0, 1) + " ms" } ?: "—"
-        add(EnhancementReadout(EnhancementMetric.MOTION_LATENCY, "插值推理 $value", "单次插值推理耗时 $value"))
+        val detail = if (stage == null) "插值路径观测耗时 $value"
+            else listOfNotNull(
+                stage.captureSubmitNanos?.let { "输入提交 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.captureWaitNanos?.let { "输入等待 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.inferenceRecordNanos?.let { "推理录制 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.inferenceSubmitWaitNanos?.let { "推理提交与等待 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.publishSubmitNanos?.let { "输出提交 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.publishWaitNanos?.let { "输出等待 ${formatDecimal(it / 1e6, 1)} ms" },
+                stage.repeatedInputPairs?.let { "重复帧对 $it" },
+                stage.hardCutInputPairs?.let { "硬切帧对 $it" },
+            ).joinToString("，", prefix = "CPU 侧观测。")
+        add(EnhancementReadout(EnhancementMetric.MOTION_LATENCY, "插值耗时 $value", detail))
     }
     if (EnhancementMetric.GPU_TIME in metrics) {
         val elapsed = observation?.takeIf { flowing && effect?.phase == AnimeVideoEnhancementPhase.ACTIVE && it.recentlySubmitting }

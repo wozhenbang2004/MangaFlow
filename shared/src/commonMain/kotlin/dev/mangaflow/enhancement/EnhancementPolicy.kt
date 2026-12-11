@@ -66,15 +66,13 @@ data class EnhancementPolicy(
         }
     }
 
-    fun targetFps(sourceFps: Double?, refreshHz: Double?): Double? = when (frameMode) {
+    fun requestedTargetFps(sourceFps: Double?): Double? = when (frameMode) {
         FrameMode.ORIGINAL -> sourceFps?.takeIf { it.isFinite() && it > 0 }
         FrameMode.DOUBLE -> sourceFps?.takeIf { it.isFinite() && it > 0 }?.times(2)?.takeIf { it.isFinite() }
         FrameMode.FPS60 -> 60.0
         FrameMode.FPS120 -> 120.0
         FrameMode.CUSTOM -> customFps.toDouble()
-        FrameMode.AUTO -> if (sourceFps != null && sourceFps.isFinite() && sourceFps > 0 &&
-            refreshHz != null && refreshHz.isFinite() && refreshHz > 0)
-            maxOf(sourceFps, minOf(sourceFps * 2, refreshHz)) else null
+        FrameMode.AUTO -> null
     }
 }
 

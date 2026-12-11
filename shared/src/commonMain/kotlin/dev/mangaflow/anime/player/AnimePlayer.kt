@@ -134,6 +134,23 @@ data class AnimePlayerTrack(
 
 data class AnimeRealtimeFrameRequest(val model: EngineModel, val targetFps: Double?, val automatic: Boolean = false)
 
+/** Observed CPU wall times for the native submission/hand-off stages. */
+data class AnimeRealtimeStageTimings(
+    val captureSubmitNanos: Long? = null,
+    val captureWaitNanos: Long? = null,
+    val inferenceRecordNanos: Long? = null,
+    val inferenceSubmitWaitNanos: Long? = null,
+    val publishSubmitNanos: Long? = null,
+    val publishWaitNanos: Long? = null,
+    val repeatedInputPairs: Long? = null,
+    val hardCutInputPairs: Long? = null,
+)
+
+data class AnimeVideoDecoderEvidence(
+    val name: String,
+    val hardwareAccelerated: Boolean?,
+)
+
 data class AnimeRealtimeMotionState(
     val modelName: String,
     val phase: AnimeVideoEnhancementPhase,
@@ -149,11 +166,12 @@ data class AnimeRealtimeMotionState(
     val targetFps: Double? = null,
     /** Interpolated PTS matched by the final video-output release callback; not physical Present. */
     val outputInterpolatedFrames: Long? = null,
+    val stageTimings: AnimeRealtimeStageTimings? = null,
 )
 
 internal fun AnimeRealtimeMotionState.withoutTimelineSamples(): AnimeRealtimeMotionState = copy(
     synthesizedFrames = 0L, graphFps = null, generationFps = null, inferenceNanos = null,
-    inputWidth = null, inputHeight = null, targetFps = null, outputInterpolatedFrames = null,
+    inputWidth = null, inputHeight = null, targetFps = null, outputInterpolatedFrames = null, stageTimings = null,
 )
 
 /** mpv property observations; filter throughput and delayed-frame estimates are not display presentation. */
@@ -173,6 +191,7 @@ data class AnimeNativeVideoStatistics(
     val confirmedSpatialOutputSize: IntSize? = null,
     /** Measured video area in the renderer's published buffer, independent of model scale. */
     val renderedVideoSize: IntSize? = null,
+    val avSyncSeconds: Double? = null,
 )
 
 /** Native compressed-buffer observations. Missing measurements are deliberately not inferred from targets. */
@@ -302,6 +321,7 @@ data class AnimePlayerState(
     /** Policy actually sent to this session, independent of optional diagnostics and render receipts. */
     val enhancementProtection: AnimeEnhancementProtection? = null,
     val enhancementIntent: Long = 0L,
+    val videoDecoder: AnimeVideoDecoderEvidence? = null,
 ) {
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
     val isPlaying: Boolean get() = phase == AnimePlayerPhase.READY && playWhenReady && !isBuffering

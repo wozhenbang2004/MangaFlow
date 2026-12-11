@@ -157,10 +157,26 @@ internal class DesktopAnimeJaNai(private val root: File) {
         else -> processIssue ?: "重新打开应用后可启用支持在线增强窗口的 AnimeJaNai 内核"
     }
 
+    // The CUDA renderer must be wired into the same MediaMP artifact as the player.
+    // Stock MediaMP does not have the WGL readback consumer.
+    private fun hasCudaReadbackAdapter(): Boolean = runCatching {
+        val handleClass = MPVHandle::class.java
+        val loader = handleClass.classLoader
+        val source = handleClass.protectionDomain.codeSource?.location ?: return@runCatching false
+        val player = Class.forName("org.openani.mediamp.mpv.MpvMediampPlayer", false, loader)
+        val renderer = Class.forName(
+            "org.openani.mediamp.mpv.internal.WindowsCudaReadbackSurfaceBackend", false, loader,
+        )
+        val readback = Class.forName("org.openani.mediamp.mpv.internal.MpvReadbackBackend", false, loader)
+        player.protectionDomain.codeSource?.location == source &&
+            renderer.protectionDomain.codeSource?.location == source &&
+            readback.isAssignableFrom(renderer) &&
+            player.declaredFields.any { it.name == "cudaReadback" && it.type == renderer }
+    }.getOrDefault(false)
+
     // Reuse the matching CUDA inference stack already installed by VideoJaNai.
-    // The optional Windows launcher enables it only with the WGL MediaMP adapter.
     private val cudaInference by lazy {
-        if (!isWindows() || !java.lang.Boolean.getBoolean("mangaflow.cudaRife")) return@lazy null
+        if (!isWindows()) return@lazy null
         val video = DesktopEngineRuntime(root).folder(DesktopEnginePackages.video)
         val candidate = video.resolve("animejanai")
         val verified = cudaPackFiles.all { (path, digest) ->
@@ -173,10 +189,20 @@ internal class DesktopAnimeJaNai(private val root: File) {
         candidate.takeIf { verified }
     }
 
-    fun canUseCudaRife() = usesNativeRuntime() && cudaInference != null
+    private val cudaReadbackAdapter by lazy { hasCudaReadbackAdapter() }
+
+    private val cudaPerformanceWeight by lazy {
+        val weight = videoWeights.getValue("performance")
+        val file = cudaInference?.resolve("onnx/${File(weight.path).name}") ?: return@lazy false
+        file.isFile && owned(file) && engineSha256(file) == weight.sha256
+    }
+
+    fun canUseCudaVulkan() = usesNativeRuntime() && cudaPerformanceWeight
+
+    fun canUseCudaRife() = cudaReadbackAdapter && usesNativeRuntime() && cudaInference != null
 
     fun session(model: EngineModel?, frame: EngineModel?, fraction: Pair<Int, Int>?,
-        cuda: Boolean = false): FilterSession? {
+        cuda: Boolean = false, vulkanOutput: Boolean = false): FilterSession? {
         val host = selectedNative?.takeIf { usesNativeRuntime() } ?: return null
         if (model == null && frame == null) return null
         val weight = model?.let { value -> videoWeights.entries.find { "animejanai-live:${it.key}" == value.id }?.value }
@@ -187,8 +213,13 @@ internal class DesktopAnimeJaNai(private val root: File) {
         }
         val frameHost = motion?.let { installedRife(it) ?: return null }
         val inference = if (cuda) {
-            if (model != null || frame?.id != DesktopRealtimeRifeModels.LITE_ID) return null
-            cudaInference ?: return null
+            if (!vulkanOutput && (model != null || frame?.id != DesktopRealtimeRifeModels.LITE_ID)) return null
+            val runtime = cudaInference ?: return null
+            if (weight != null) {
+                val cudaWeight = runtime.resolve("onnx/${File(weight.path).name}")
+                if (!cudaWeight.isFile || !owned(cudaWeight) || engineSha256(cudaWeight) != weight.sha256) return null
+            }
+            runtime
         } else host.resolve("animejanai")
         val temporary = Files.createTempDirectory("mangaflow-animejanai-").toFile()
         return try {
@@ -227,11 +258,13 @@ internal class DesktopAnimeJaNai(private val root: File) {
                 val value = file.absolutePath.replace('\\', '/')
                 return "%${value.toByteArray(Charsets.UTF_8).size}%$value"
             }
-            val filter = "@mangaflow-aji:animejanai:slot=1:lib=${path(inference.resolve("inference/aji.dll"))}" +
+            val filterLabel = "@${temporary.name}"
+            val filter = "${filterLabel}:animejanai:slot=1:lib=${path(inference.resolve("inference/aji.dll"))}" +
                 ":conf=${path(conf)}:model-dir=${path(inference.resolve("onnx"))}" +
                 (frameHost?.let { ":rife-model-dir=${path(it.resolve("animejanai/rife"))}" } ?: "") + ":stats=${path(stats)}"
-            FilterSession(temporary, filter, stats, weight?.let { File(it.path).nameWithoutExtension },
-                weight?.scale ?: 1, weight?.temporal == true, motion?.code)
+            FilterSession(temporary, filterLabel, filter, stats, weight?.let { File(it.path).nameWithoutExtension },
+                weight?.scale ?: 1, weight?.temporal == true, motion?.code,
+                motion?.let { File(it.path).nameWithoutExtension }, cuda && !vulkanOutput, vulkanOutput)
         } catch (failure: Throwable) {
             temporary.deleteRecursively()
             throw failure
@@ -378,9 +411,64 @@ internal class DesktopAnimeJaNai(private val root: File) {
         else -> EngineReadiness.NOT_INSTALLED
     }
 
-    class FilterSession(val directory: File, val filter: String, val stats: File, val weightName: String?,
-        val scale: Int, val temporal: Boolean, val rifeCode: Int?) : AutoCloseable {
+    enum class ExecutionBackend(val title: String) {
+        CUDA_KERNELS("原生 CUDA"), TENSORRT("TensorRT 回退"), DIRECT_ML("DirectML"), UNKNOWN("计算后端未确认"),
+    }
+
+    data class FilterReceipt(
+        val gpuName: String?,
+        val spatial: ExecutionBackend?,
+        val motion: ExecutionBackend?,
+        val buildingTensorRtEngine: Boolean,
+    )
+
+    class FilterSession(
+        val directory: File,
+        val label: String,
+        val filter: String,
+        val stats: File,
+        val weightName: String?,
+        val scale: Int,
+        val temporal: Boolean,
+        val rifeCode: Int?,
+        private val rifeWeightName: String?,
+        val cudaReadback: Boolean,
+        val vulkanOutput: Boolean = false,
+    ) : AutoCloseable {
+        /** The stats file belongs to this filter. Match the actual input and each ONNX basename. */
+        fun receipt(text: String?, width: Int, height: Int): FilterReceipt? {
+            val lines = text?.lineSequence()?.map { it.trim().replaceFirst(statsStepPrefix, "") }?.toList()
+                ?: return null
+            if (lines.none { it.startsWith("Original Video Resolution: ${width}x$height;") }) return null
+            val gpu = lines.firstOrNull { it.startsWith("GPU: ") }
+                ?.removePrefix("GPU: ")?.filterNot(Char::isISOControl)?.take(100)?.takeIf(String::isNotBlank)
+            fun backend(name: String): ExecutionBackend = when {
+                !cudaReadback && !vulkanOutput -> ExecutionBackend.DIRECT_ML
+                lines.any { it.startsWith("Native kernels: $name (") } -> ExecutionBackend.CUDA_KERNELS
+                lines.any { it.startsWith("Native kernels not used for $name: ") && it.endsWith("; using TensorRT") } ->
+                    ExecutionBackend.TENSORRT
+                else -> ExecutionBackend.UNKNOWN
+            }
+            val spatial = weightName?.takeIf { name ->
+                val applied = if (temporal) "Applied Temporal Model: $name (" else "Applied Model: $name;"
+                lines.any { it.startsWith(applied) }
+            }?.let(::backend)
+            val motion = rifeWeightName?.takeIf {
+                val applied = "Applied RIFE v$rifeCode Interpolation "
+                lines.any { line ->
+                    line.startsWith(applied, ignoreCase = true) ||
+                        line.startsWith("Padded to ") && line.substringAfter(", ").startsWith(applied, ignoreCase = true)
+                }
+            }?.let(::backend)
+            return FilterReceipt(gpu, spatial, motion, lines.any { it.contains("Building TensorRT engine") })
+        }
+
         override fun close() { directory.deleteRecursively() }
+
+        private companion object {
+            // The pinned filter numbers each applied step, including native-kernel receipts.
+            val statsStepPrefix = Regex("^\\d+\\.\\s+")
+        }
     }
 
     private data class Weight(val path: String, val title: String, val bytes: Long, val sha256: String,

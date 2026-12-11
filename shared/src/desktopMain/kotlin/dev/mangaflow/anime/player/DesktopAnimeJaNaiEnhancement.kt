@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -16,6 +17,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.openani.mediamp.mpv.MPVHandle
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -28,6 +31,7 @@ internal class DesktopAnimeJaNaiEnhancement(
     private val renderingActive: StateFlow<Boolean>,
     private val refreshHz: () -> Double?,
     private val observationEpoch: () -> Pair<Long, Long>,
+    private val onVulkanDecoderUnavailable: (MPVHandle) -> Unit,
     private val update: (Long, AnimeVideoEnhancementState?, AnimeRealtimeMotionState?) -> Unit,
 ) {
     private data class Target(
@@ -36,11 +40,13 @@ internal class DesktopAnimeJaNaiEnhancement(
         val mode: AnimeVideoEnhancementMode,
         val model: EngineModel?,
         val frames: AnimeRealtimeFrameRequest?,
+        val vulkanOutput: Boolean,
     )
 
     private var target: Target? = null
     private var job: Job? = null
     private var filter: DesktopAnimeJaNai.FilterSession? = null
+    private val attachment = Mutex()
     private data class SpatialReceipt(
         val epoch: Pair<Long, Long>, val input: IntSize, val output: IntSize, val observedAt: Long,
     )
@@ -57,9 +63,9 @@ internal class DesktopAnimeJaNaiEnhancement(
     }
 
     fun configure(handle: MPVHandle?, generation: Long, mode: AnimeVideoEnhancementMode,
-        mediaReady: Boolean, model: EngineModel?, frames: AnimeRealtimeFrameRequest?) {
+        mediaReady: Boolean, model: EngineModel?, frames: AnimeRealtimeFrameRequest?, vulkanOutput: Boolean) {
         val next = handle?.takeIf { mediaReady && (model != null || frames != null) }
-            ?.let { Target(it, generation, if (model == null) AnimeVideoEnhancementMode.OFF else mode, model, frames) }
+            ?.let { Target(it, generation, if (model == null) AnimeVideoEnhancementMode.OFF else mode, model, frames, vulkanOutput) }
         if (target == next) return
         release()
         target = next
@@ -72,14 +78,18 @@ internal class DesktopAnimeJaNaiEnhancement(
             var motionIssue: String? = null
             val frames = next.frames
             val lite = frames?.model?.id == DesktopRealtimeRifeModels.LITE_ID
-            fun state(phase: AnimeVideoEnhancementPhase, detail: String, width: Int? = null, height: Int? = null,
-                outputFps: Double? = null, pictureObserved: Boolean = false, motionObserved: Boolean = false) {
+            fun state(
+                phase: AnimeVideoEnhancementPhase, detail: String, width: Int? = null, height: Int? = null,
+                outputFps: Double? = null, pictureObserved: Boolean = false, motionObserved: Boolean = false,
+                observedPictureDetail: String? = null, observedMotionDetail: String? = null,
+            ) {
                 if (target != next) return
                 val confirmingOutput = phase == AnimeVideoEnhancementPhase.ACTIVE
                 val quality = next.model?.let { model ->
                     val awaitingPicture = confirmingOutput && !pictureObserved
                     val picturePhase = if (awaitingPicture) AnimeVideoEnhancementPhase.CONFIGURED else phase
-                    val pictureDetail = if (awaitingPicture) "DirectML 已挂载，等待画质增强输出" else detail
+                    val pictureDetail = if (awaitingPicture) "画质滤镜已挂载，等待原生输出回执"
+                    else observedPictureDetail ?: detail
                     AnimeVideoEnhancementState(next.mode, picturePhase, pictureDetail, inputWidth, inputHeight, width, height,
                         modelName = model.title.takeIf { pictureObserved || picturePhase == AnimeVideoEnhancementPhase.CONFIGURED })
                 }
@@ -93,11 +103,14 @@ internal class DesktopAnimeJaNaiEnhancement(
                     }
                     val motionDetail = when {
                         noTarget -> motionIssue ?: "目标帧率未落在当前源帧率的可补帧范围"
-                        awaitingMotion -> "补帧已挂载，等待输出帧率确认"
-                        else -> detail
+                        awaitingMotion -> "补帧滤镜已挂载，等待原生输出回执"
+                        else -> observedMotionDetail ?: detail
+                    }
+                    val resolved = targetFps.takeIf {
+                        motionPhase == AnimeVideoEnhancementPhase.CONFIGURED || motionPhase == AnimeVideoEnhancementPhase.ACTIVE
                     }
                     AnimeRealtimeMotionState(request.model.title, motionPhase, motionDetail,
-                        graphFps = outputFps, inputWidth = inputWidth, inputHeight = inputHeight, targetFps = targetFps)
+                        graphFps = outputFps, inputWidth = inputWidth, inputHeight = inputHeight, targetFps = resolved)
                 }
                 update(generation, quality, motion)
             }
@@ -108,23 +121,28 @@ internal class DesktopAnimeJaNaiEnhancement(
                 }
                 var initialPts: Double? = null
                 var outputDeadlineNanos = Long.MAX_VALUE
+                var engineDeadlineNanos = Long.MAX_VALUE
                 var lastDropCount: Long? = null
                 var overloadSamples = 0
+                var lateSamples = 0
+                var shadersWereActive = false
                 var precedingSpatialPosition: Pair<Pair<Long, Long>, Double>? = null
                 var precedingActivationPosition: Pair<Pair<Long, Long>, Double>? = null
                 var liteSizeSupportedAtAttach: Boolean? = null
                 var settleUntil = 0L
                 var sampleEpoch = observationEpoch()
                 var sampleSpeed = playbackState.value.speed
+                var viewport = playbackState.value.playbackViewportSize
                 var keepPictureOnly = false
                 var autoFactorAtAttach: Double? = null
                 suspend fun waitForInput(phase: AnimeVideoEnhancementPhase, detail: String) {
-                    clearFilter()
+                    check(clearFilter()) { "旧滤镜移除未获确认" }
                     targetFps = null
                     motionIssue = null
                     liteSizeSupportedAtAttach = null
                     lastDropCount = null
                     overloadSamples = 0
+                    lateSamples = 0
                     precedingSpatialPosition = null
                     precedingActivationPosition = null
                     state(phase, detail)
@@ -142,17 +160,20 @@ internal class DesktopAnimeJaNaiEnhancement(
                     val playback = playbackState.value
                     val flowing = renderingActive.value && playback.isPlaying &&
                         !playback.playbackSuppressed && !observation.paused && !observation.seeking
-                    if (sampleEpoch != epoch || sampleSpeed != playback.speed || !flowing) {
+                    val resized = next.vulkanOutput && viewport != playback.playbackViewportSize
+                    if (sampleEpoch != epoch || sampleSpeed != playback.speed || resized || !flowing) {
+                        viewport = playback.playbackViewportSize
                         sampleEpoch = epoch
                         sampleSpeed = playback.speed
                         lastDropCount = null
                         overloadSamples = 0
+                        lateSamples = 0
                         initialPts = observation.position
                         precedingActivationPosition = null
                         precedingSpatialPosition = null
                         spatialReceipt = null
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
-                        settleUntil = maxOf(settleUntil, sampledAt + 1_500L)
+                        settleUntil = maxOf(settleUntil, sampledAt + if (resized) 3_000L else 1_500L)
                     }
                     inputWidth = observation.width
                     inputHeight = observation.height
@@ -162,7 +183,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                     val height = inputHeight
                     val format = observation.hardwareDecoder
                     val paused = observation.paused
-                    val cuda = lite && next.model == null && format == "nvdec"
+                    val cuda = format == "nvdec" && (next.vulkanOutput || lite && next.model == null)
                     when {
                         width == null || height == null || color.isNullOrBlank() || color in setOf("auto", "unknown") -> {
                             waitForInput(AnimeVideoEnhancementPhase.WAITING, "等待解码画面与色彩信息")
@@ -175,6 +196,10 @@ internal class DesktopAnimeJaNaiEnhancement(
                         color !in sdr || width.toLong() * height > 1920L * 1080L || sourceFps !in 12.0..61.0 -> {
                             waitForInput(AnimeVideoEnhancementPhase.UNAVAILABLE, "当前片源不在 SDR 1080p 与 12–61 FPS 的试用范围")
                             continue
+                        }
+                        next.vulkanOutput && !cuda -> {
+                            onVulkanDecoderUnavailable(backend)
+                            return@launch
                         }
                         !cuda && format != "d3d11va" && !(lite && next.model == null && format == "no") -> {
                             // Lite alone can let the pinned native filter auto-upload software-decoded frames.
@@ -195,8 +220,10 @@ internal class DesktopAnimeJaNaiEnhancement(
                         continue
                     }
                     val autoFactor = if (frames?.automatic == true && liteSizeSupported && !keepPictureOnly) {
-                        val ceiling = (playback.displayRefreshHz ?: refreshHz())?.takeIf { it.isFinite() && it > 0 } ?: 240.0
-                        minOf(2.0, ceiling / (sourceFps * playback.speed))
+                        val displayHz = (playback.displayRefreshHz ?: refreshHz())?.takeIf { it.isFinite() && it > 0 }
+                        if (displayHz == null) 2.0 else
+                            animeAutomaticCadence(sourceFps, playback.speed, displayHz, sourceFps * 2)
+                                ?.div(sourceFps) ?: 1.0
                     } else null
                     val changedCadence = autoFactor != null && autoFactorAtAttach?.let { old ->
                         // Rebuild only for a meaningful rate change or crossing the native cadence.
@@ -209,6 +236,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                         precedingSpatialPosition = null
                         lastDropCount = null
                         overloadSamples = 0
+                        lateSamples = 0
                         targetFps = null
                     }
                     if (filter == null) {
@@ -217,12 +245,15 @@ internal class DesktopAnimeJaNaiEnhancement(
                             else request.targetFps ?: sourceFps * 2
                         }
                         val requestedRatio = requestedFps?.let { rationalFactor(it, sourceFps) }
+                        val nativeCadence = cuda && next.vulkanOutput
+                        val liteLimit = if (nativeCadence) maxOf(sourceFps * 2, 60.0) else sourceFps * 2
                         motionIssue = when {
                             keepPictureOnly -> "组合处理持续丢帧，已暂停补帧并保留画质增强"
                             !liteSizeSupported -> sizeIssue
-                            autoFactor != null && autoFactor <= 1.01 -> "当前倍速已达到屏幕刷新率，暂停插帧"
-                            lite && requestedFps != null && requestedFps > sourceFps * 2 ->
-                                "轻量补帧最多支持源帧率的 2×，请选择 2× 或自动"
+                            autoFactor != null && autoFactor <= 1.01 -> "当前屏幕节奏与模型预算下保留源帧"
+                            lite && requestedFps != null && requestedFps > liteLimit ->
+                                if (nativeCadence) "轻量补帧支持最高 60 FPS 或源帧率的 2×"
+                                else "当前视频输出的轻量补帧支持最高源帧率的 2×"
                             frames != null && requestedRatio == null -> "目标帧率未落在当前源帧率的可补帧范围"
                             else -> null
                         }
@@ -249,28 +280,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                             if (renderingActive.value) delay(150L) else renderingActive.first { it }
                             continue
                         }
-                        val current = withContext(Dispatchers.IO) {
-                            val prepared = runtime.session(next.model, frames?.model?.takeIf { ratio != null }, ratio, cuda)
-                            var attached = false
-                            try {
-                                // Preparation may outlive a new pause, seek or playback target.
-                                val canAttach = !isPaused(backend) && !isSeeking(backend)
-                                withContext(Dispatchers.Main.immediate) {
-                                    if (target != next || !canAttach || !renderingActive.value ||
-                                        observationEpoch() != epoch) false
-                                    else {
-                                        if (prepared != null) {
-                                            check(backend.command("vf", "add", prepared.filter)) { "原生滤镜无法加载" }
-                                            filter = prepared
-                                            attached = true
-                                        }
-                                        true
-                                    }
-                                }
-                            } finally {
-                                if (!attached) prepared?.close()
-                            }
-                        }
+                        val current = attach(next, epoch, frames?.model?.takeIf { ratio != null }, ratio, cuda)
                         if (target != next) return@launch
                         if (!current) {
                             precedingActivationPosition = null
@@ -284,30 +294,30 @@ internal class DesktopAnimeJaNaiEnhancement(
                         autoFactorAtAttach = autoFactor
                         targetFps = ratio?.let { (numerator, denominator) -> sourceFps * numerator / denominator }
                         initialPts = position
-                        outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
+                        val attachedAt = System.nanoTime()
+                        outputDeadlineNanos = attachedAt + 12_000_000_000L
+                        engineDeadlineNanos = attachedAt + 120_000_000_000L
                         settleUntil = monotonicTimeMillis() + if (cuda) 6_000L else 1_500L
-                        state(AnimeVideoEnhancementPhase.CONFIGURED,
-                            if (cuda) "NVIDIA 补帧正在预热，等待实际输出" else "DirectML 已配置，等待实际输出")
+                        state(AnimeVideoEnhancementPhase.CONFIGURED, "滤镜已挂载，等待原生输出回执")
                     }
                     val native = checkNotNull(filter)
                     val receipt = withContext(Dispatchers.IO) {
-                        runCatching { native.stats.takeIf { it.isFile && it.length() in 1L..32768L }?.readText() }.getOrNull()
+                        val text = runCatching {
+                            native.stats.takeIf { it.isFile && it.length() in 1L..32768L }?.readText()
+                        }.getOrNull()
+                        native.receipt(text, width, height)
                     }
                     if (target != next || filter !== native || observationEpoch() != epoch) continue
                     val outWidth = observation.outputWidth
                     val outHeight = observation.outputHeight
                     val position = observation.position
                     val filteredFps = observation.filteredFps
-                    val modelReceipt = if (native.temporal) "Applied Temporal Model: ${native.weightName} ("
-                        else "Applied Model: ${native.weightName};"
                     // The graph can produce enhanced pictures before mpv has an interpolation
                     // rate estimate. Each effect owns its own execution receipt.
                     val advanced = flowing && position != null && position != initialPts
-                    val pictureObserved = advanced && native.weightName != null && receipt?.contains(modelReceipt) == true &&
+                    val pictureObserved = advanced && receipt?.spatial != null &&
                         outWidth == width * native.scale && outHeight == height * native.scale
-                    val rifeCode = native.rifeCode
-                    val motionObserved = advanced && rifeCode != null &&
-                        receipt?.contains("applied RIFE v$rifeCode Interpolation ", ignoreCase = true) == true &&
+                    val motionObserved = advanced && receipt?.motion != null &&
                         filteredFps != null && filteredFps > sourceFps * 1.07
                     val spatialPosition = position?.takeIf {
                         pictureObserved && !paused && renderingActive.value && observationEpoch() == epoch
@@ -320,49 +330,66 @@ internal class DesktopAnimeJaNaiEnhancement(
                     }
                     precedingSpatialPosition = spatialPosition?.let { epoch to it }
                     if (pictureObserved || motionObserved) {
+                        val shaderPhase = playback.videoEnhancement.phase
+                        val shaders = next.model == null && (shaderPhase == AnimeVideoEnhancementPhase.ACTIVE ||
+                            shaderPhase == AnimeVideoEnhancementPhase.CONFIGURED)
+                        if (shadersWereActive && !shaders) {
+                            // Judge motion after the spatial stage has been removed, using a fresh window.
+                            settleUntil = maxOf(settleUntil, sampledAt + 1_500L)
+                        }
+                        shadersWereActive = shaders
                         val dropped = observation.droppedFrames
                         val previousDrops = lastDropCount
                         if (sampledAt >= settleUntil && dropped != null &&
                             previousDrops != null && dropped - previousDrops >= 4) overloadSamples++
                         else overloadSamples = 0
                         lastDropCount = dropped
+                        val videoBehindAudio = observation.avSyncSeconds?.let { it > 0.25 } == true
+                        lateSamples = if (sampledAt >= settleUntil && videoBehindAudio) lateSamples + 1 else 0
                         // GLSL has its own cost-based downshift. Give it a full output
                         // window before withdrawing the independent motion filter.
-                        val shaderPhase = playback.videoEnhancement.phase
-                        val shaders = next.model == null && (shaderPhase == AnimeVideoEnhancementPhase.ACTIVE ||
-                            shaderPhase == AnimeVideoEnhancementPhase.CONFIGURED)
                         val threshold = if (shaders) 12 else 3
-                        if (overloadSamples >= threshold) {
+                        if (overloadSamples >= threshold || lateSamples >= 2) {
+                            val reason = if (lateSamples >= 2) "画面持续落后于音频" else "处理持续丢帧"
                             check(clearFilter()) { "旧滤镜未释放" }
                             if (next.model != null && native.rifeCode != null && !keepPictureOnly) {
                                 keepPictureOnly = true
-                                waitForInput(AnimeVideoEnhancementPhase.WAITING, "组合处理持续丢帧，正在保留画质增强")
+                                waitForInput(AnimeVideoEnhancementPhase.WAITING, "$reason，正在保留画质增强")
                                 continue
                             }
-                            state(AnimeVideoEnhancementPhase.UNAVAILABLE, if (next.model == null)
-                                "补帧持续丢帧，已恢复源帧率" else "画面处理持续丢帧，已恢复原画")
+                            state(AnimeVideoEnhancementPhase.UNAVAILABLE,
+                                if (next.model == null) "$reason，已恢复源帧率" else "$reason，已恢复原画")
                             return@launch
                         }
-                        val nativePasses = receipt?.lineSequence()?.any { "Native kernels:" in it } == true
-                        val directMlPasses = receipt?.contains("; using DirectML") == true
-                        val executedBackend = when {
-                            cuda -> "NVIDIA CUDA 补帧已输出"
-                            nativePasses && directMlPasses -> "原生 GPU Kernel / DirectML 已输出"
-                            nativePasses -> "原生 GPU Kernel 已输出"
-                            else -> "DirectML 已输出"
+                        val presentation = when {
+                            native.vulkanOutput -> "NVDEC · Vulkan 原生呈现"
+                            native.cudaReadback -> "NVDEC · CUDA/OpenGL CPU 读回，呈现输入上限 1920×1080"
+                            format == "no" -> "软件解码 · 滤镜上传"
+                            else -> "D3D11VA 解码"
                         }
-                        val detail = listOfNotNull(executedBackend,
-                            if (pictureObserved) "${outWidth}×$outHeight" else null,
-                            filteredFps?.takeIf { motionObserved }?.let { "滤镜输出估计 ${(it * 10).roundToInt() / 10.0} FPS" })
-                        state(AnimeVideoEnhancementPhase.ACTIVE, detail.joinToString(" · "),
+                        fun details(backend: DesktopAnimeJaNai.ExecutionBackend?, output: String?): String? =
+                            backend?.let { listOfNotNull(it.title, receipt?.gpuName, presentation, output).joinToString(" · ") }
+                        val pictureDetail = details(receipt?.spatial?.takeIf { pictureObserved }, "${outWidth}×$outHeight")
+                        val graphRate = filteredFps?.takeIf { motionObserved }
+                        val motionDetail = details(receipt?.motion?.takeIf { motionObserved },
+                            graphRate?.let { "滤镜时间轴估计 ${(it * 10).roundToInt() / 10.0} FPS" })
+                        state(AnimeVideoEnhancementPhase.ACTIVE, "等待原生输出回执",
                             outWidth.takeIf { pictureObserved }, outHeight.takeIf { pictureObserved },
-                            filteredFps.takeIf { motionObserved }, pictureObserved = pictureObserved, motionObserved = motionObserved)
+                            graphRate, pictureObserved = pictureObserved, motionObserved = motionObserved,
+                            observedPictureDetail = pictureDetail, observedMotionDetail = motionDetail)
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
                     } else if (!flowing) {
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
+                    } else if (receipt?.buildingTensorRtEngine == true && System.nanoTime() < engineDeadlineNanos) {
+                        state(AnimeVideoEnhancementPhase.CONFIGURED, "TensorRT 正在后台构建引擎，等待滤镜输出")
                     } else if (System.nanoTime() >= outputDeadlineNanos) {
-                        clearFilter()
-                        state(AnimeVideoEnhancementPhase.UNAVAILABLE, "未观察到模型输出，已恢复原画与源帧率")
+                        val restored = clearFilter()
+                        state(AnimeVideoEnhancementPhase.UNAVAILABLE,
+                            when {
+                                !restored -> "未观察到模型输出，移除旧滤镜尚未确认"
+                                next.model == null -> "未观察到补帧输出，已恢复源帧率"
+                                else -> "未观察到模型输出，已恢复原画与源帧率"
+                            })
                         return@launch
                     }
                     delay(600)
@@ -371,6 +398,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                         outputDeadlineNanos = System.nanoTime() + 12_000_000_000L
                         lastDropCount = null
                         overloadSamples = 0
+                        lateSamples = 0
                     }
                 }
             } catch (cancelled: CancellationException) {
@@ -380,6 +408,41 @@ internal class DesktopAnimeJaNaiEnhancement(
                 if (target == next) {
                     clearFilter()
                     state(AnimeVideoEnhancementPhase.FAILED, "原生增强暂不可用，已请求恢复原画与源帧率")
+                }
+            }
+        }
+    }
+
+    private suspend fun attach(
+        owner: Target, epoch: Pair<Long, Long>, model: EngineModel?, ratio: Pair<Int, Int>?, cuda: Boolean,
+    ): Boolean = attachment.withLock {
+        withContext(Dispatchers.IO) io@{
+            val handle = owner.handle
+            val prepared = runtime.session(owner.model, model, ratio, cuda, owner.vulkanOutput)
+            var attached = false
+            var adopted = false
+            fun isCurrent() = target == owner && renderingActive.value && observationEpoch() == epoch
+            try {
+                if (isPaused(handle) || isSeeking(handle) || !withContext(Dispatchers.Main.immediate) { isCurrent() }) {
+                    return@io false
+                }
+                if (prepared == null) return@io true
+                attached = handle.command("vf", "add", prepared.filter)
+                check(attached) { "原生滤镜无法加载" }
+                withContext(Dispatchers.Main.immediate) {
+                    if (!isCurrent()) false
+                    else {
+                        filter = prepared
+                        adopted = true
+                        true
+                    }
+                }
+            } finally {
+                if (!adopted && prepared != null) {
+                    if (attached) withContext(NonCancellable) {
+                        runCatching { handle.command("vf", "remove", prepared.label) }
+                    }
+                    prepared.close()
                 }
             }
         }
@@ -396,7 +459,7 @@ internal class DesktopAnimeJaNaiEnhancement(
         spatialReceipt = null
         val prepared = filter ?: return true
         filter = null
-        val removed = runCatching { target?.handle?.command("vf", "remove", "@mangaflow-aji") }.getOrNull()
+        val removed = runCatching { target?.handle?.command("vf", "remove", prepared.label) }.getOrNull()
         prepared.close()
         return removed == true
     }
@@ -408,7 +471,7 @@ internal class DesktopAnimeJaNaiEnhancement(
         val width: Int?, val height: Int?, val color: String?, val sourceFps: Double?,
         val hardwareDecoder: String?, val paused: Boolean, val seeking: Boolean,
         val outputWidth: Int?, val outputHeight: Int?,
-        val position: Double?, val filteredFps: Double?, val droppedFrames: Long?,
+        val position: Double?, val filteredFps: Double?, val droppedFrames: Long?, val avSyncSeconds: Double?,
     )
 
     private fun isPaused(handle: MPVHandle): Boolean =
@@ -432,6 +495,7 @@ internal class DesktopAnimeJaNaiEnhancement(
         filteredFps = if (inspectOutput) handle.getPropertyDoubleOrNull("estimated-vf-fps")
             ?.takeIf { it.isFinite() && it in 1.0..240.0 } else null,
         droppedFrames = if (inspectOutput) handle.getPropertyLongOrNull("frame-drop-count")?.takeIf { it >= 0L } else null,
+        avSyncSeconds = if (inspectOutput) handle.getPropertyDoubleOrNull("avsync")?.takeIf(Double::isFinite) else null,
     )
 
     private fun rationalFactor(target: Double, source: Double): Pair<Int, Int>? {

@@ -25,12 +25,15 @@ import androidx.compose.ui.window.rememberWindowState
 import dev.mangaflow.MangaApplicationServices
 import dev.mangaflow.anime.AnimePlaybackPresentation
 import dev.mangaflow.anime.player.AnimePlayerSurface
+import dev.mangaflow.anime.player.LocalWindowsVideoOwner
+import dev.mangaflow.anime.player.usesWindowsVulkanPresentation
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.storage.getSharedPreferences
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
+import java.awt.GraphicsDevice
 import java.awt.MouseInfo
 import java.awt.Rectangle
 import java.awt.Toolkit
@@ -84,11 +87,20 @@ fun ApplicationScope.DesktopAnimePictureInPicture(context: PlatformContext, onRe
     DisposableEffect(state) { onDispose { saveBounds() } }
     val screen by owner.state.collectAsState()
     val player = owner.player
+    val transparentVideo = remember(player, bounds) {
+        val graphics = GraphicsEnvironment.getLocalGraphicsEnvironment()
+        val device = graphics.screenDevices.firstOrNull {
+            it.defaultConfiguration.bounds.contains(bounds.x, bounds.y)
+        } ?: graphics.defaultScreenDevice
+        player.usesWindowsVulkanPresentation() &&
+            device.isWindowTranslucencySupported(GraphicsDevice.WindowTranslucency.PERPIXEL_TRANSLUCENT)
+    }
     Window(
         onCloseRequest = owner::closePlayback,
         state = state,
         alwaysOnTop = true,
         undecorated = true,
+        transparent = transparentVideo,
         title = screen.detail?.subject?.title?.let { "$it · 画中画" } ?: "Kayo · 画中画",
     ) {
         val nativeWindow = window
@@ -107,7 +119,9 @@ fun ApplicationScope.DesktopAnimePictureInPicture(context: PlatformContext, onRe
         }
         MaterialTheme {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
-                AnimePlayerSurface(player, Modifier.fillMaxSize())
+                CompositionLocalProvider(LocalWindowsVideoOwner provides nativeWindow) {
+                    AnimePlayerSurface(player, Modifier.fillMaxSize())
+                }
                 Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()
                     .heightIn(min = 36.dp).background(Brush.verticalGradient(
                         listOf(Color.Black.copy(alpha = .8f), Color.Transparent)))

@@ -39,6 +39,8 @@ internal class AndroidLiveRifeProgram(
     private var height = 0
     // slot names describe the last committed input and the next texture to replace.
     private var previousSlot = 1
+    private var previousInputCaptured = false
+    private var currentInputCaptured = false
     private var skipPair = false
     private var interopFailure: String? = null
     private var inputGeneration = NONE
@@ -72,6 +74,7 @@ internal class AndroidLiveRifeProgram(
     private var emptyIntervals = 0
     private var detachReason: String? = null
     private var lastInferenceNanos: Long? = null
+    private val stageProbe = AndroidLiveRifeStageProbe()
 
     override fun setInputListener(listener: GlShaderProgram.InputListener) {
         inputListener = listener
@@ -92,7 +95,9 @@ internal class AndroidLiveRifeProgram(
             width = input.width
             height = input.height
             previousPts = NONE
+            previousInputCaptured = false
             resetCadence()
+            stageProbe.clearWindow()
             interopFailure = try {
                 configureOutput(provider)
                 null
@@ -141,6 +146,7 @@ internal class AndroidLiveRifeProgram(
         }
         sourceTexture = input
         currentPts = presentationTimeUs
+        currentInputCaptured = false
         if (sourceOnly) {
             fallback(checkNotNull(detachReason))
             return@guard
@@ -222,6 +228,8 @@ internal class AndroidLiveRifeProgram(
         inputGeneration = generation
         previousPts = NONE
         currentPts = NONE
+        previousInputCaptured = false
+        currentInputCaptured = false
         lastPts = NONE
         originPts = NONE
         gridIndex = 0L
@@ -240,6 +248,7 @@ internal class AndroidLiveRifeProgram(
         pairBudgetNanos = 0L
         emptyIntervals = 0
         lastInferenceNanos = null
+        stageProbe.reset()
         resetCadence()
         onReset(generation)
     }
@@ -272,10 +281,16 @@ internal class AndroidLiveRifeProgram(
 
     private fun stage(input: GlTextureInfo): Boolean {
         val start = System.nanoTime()
+        val comparablePair = previousInputCaptured && previousPts != NONE &&
+            currentPts - previousPts in 1L..MAX_INTERVAL_US
         try {
-            skipPair = model.push(owner, input.texId, 1 - previousSlot)
+            val skip = model.push(owner, input.texId, 1 - previousSlot)
+            currentInputCaptured = true
+            skipPair = comparablePair && skip
+            stageProbe.capture(successful = true, comparablePair = comparablePair)
         } catch (_: Exception) {
-            fallback("GPU 共享纹理不可用，保留源帧率")
+            val glLate = stageProbe.capture(successful = false)
+            fallback(if (glLate) "等待 OpenGL 输入交接超时，已恢复源帧率" else "GPU 共享纹理不可用，保留源帧率")
             return false
         } catch (_: LinkageError) {
             fallback("请更新 Vulkan 组件，保留源帧率")
@@ -331,6 +346,7 @@ internal class AndroidLiveRifeProgram(
                     try {
                         model.render(owner, previousSlot,
                             (nextStamp - previousPts).toFloat() / (currentPts - previousPts))
+                        stageProbe.output(successful = true)
                         val elapsed = System.nanoTime() - nanos
                         lastInferenceNanos = elapsed
                         pairWorkNanos += elapsed
@@ -340,7 +356,8 @@ internal class AndroidLiveRifeProgram(
                         }
                         emit(nextStamp, true)
                     } catch (_: Exception) {
-                        fallback("本机 Vulkan 补帧中断，已恢复源帧率")
+                        val glLate = stageProbe.output(successful = false)
+                        fallback(if (glLate) "等待 OpenGL 输出交接超时，已恢复源帧率" else "本机 Vulkan 补帧中断，已恢复源帧率")
                     } catch (_: LinkageError) {
                         fallback("Vulkan 补帧组件加载失败，已恢复源帧率")
                     }
@@ -379,6 +396,7 @@ internal class AndroidLiveRifeProgram(
     private fun commitInput() {
         previousSlot = 1 - previousSlot
         previousPts = currentPts
+        previousInputCaptured = currentInputCaptured
         pairPending = false
     }
 
@@ -390,6 +408,7 @@ internal class AndroidLiveRifeProgram(
                 // EOS can arrive after the decoder has reclaimed the original.
                 // Copy the retained GPU slot without reporting a generated frame.
                 model.render(owner, previousSlot, 0f)
+                stageProbe.output(successful = true)
                 checkNotNull(output)
             }
         }
@@ -412,7 +431,12 @@ internal class AndroidLiveRifeProgram(
                 if (wall > 0L) (synthesized - sampledSynthesized) * 1_000_000_000.0 / wall else null,
                 lastInferenceNanos.takeIf { synthesized > sampledSynthesized }, detachReason, width, height,
                 displayLimited,
-                if (automatic) resolvedTargetFps else targetFps ?: observedInputFps?.times(2.0), observedInputFps))
+                when {
+                    sourceOnly || displayLimited -> observedInputFps
+                    automatic -> resolvedTargetFps
+                    else -> targetFps ?: observedInputFps?.times(2.0)
+                }, observedInputFps,
+                stageProbe.takeWindow()))
             sampleStart = pts
             sampleFrames = 1
             sampleWallTime = now
@@ -444,15 +468,15 @@ internal class AndroidLiveRifeProgram(
             return
         }
         if (!automatic) return
-        val limit = minOf(120.0, checkNotNull(targetFps) / speed)
-        // A temporary speed change is not a model failure. Continue sampling PTS
-        // without readbacks until a source/display budget becomes available again.
-        displayLimited = sourceRate >= limit * 0.99
-        if (displayLimited) {
+        val nextTarget = animeAutomaticCadence(sourceRate, speed, checkNotNull(targetFps),
+            maximumTimelineFps = minOf(sourceRate * 2.0, 120.0))
+        // A display or speed limit is not a model failure. Keep sampling
+        // source PTS without copying frames to the interpolation buffers.
+        displayLimited = nextTarget == null
+        if (nextTarget == null) {
             resolvedTargetFps = null
             return
         }
-        val nextTarget = minOf(sourceRate * 2.0, limit)
         val previousTarget = resolvedTargetFps
         if (previousTarget == null || abs(nextTarget - previousTarget) / previousTarget > 0.1) {
             resolvedTargetFps = nextTarget
@@ -476,7 +500,7 @@ internal class AndroidLiveRifeProgram(
 
     data class RifeSample(val generation: Long, val synthesized: Long, val graphFps: Double?, val generationFps: Double?,
         val inferenceNanos: Long?, val failure: String?, val inputWidth: Int, val inputHeight: Int,
-        val displayLimited: Boolean, val targetFps: Double?, val inputFps: Double?)
+        val displayLimited: Boolean, val targetFps: Double?, val inputFps: Double?, val stageTimings: AnimeRealtimeStageTimings?)
 
     companion object {
         private const val MAX_INTERVAL_US = 150_000L

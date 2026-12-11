@@ -7,7 +7,9 @@
 #include <gpu.h>
 #include <pipeline.h>
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <cstdint>
 
 namespace rife {
 
@@ -20,6 +22,14 @@ struct Capture {
     bool compare;
 };
 
+// CPU-side elapsed times. They describe submission and synchronization, not
+// execution time measured on the GPU.
+struct HandoffTiming {
+    int64_t submitNanos = 0;
+    int64_t waitNanos = 0;
+    bool glFenceTimedOut = false;
+};
+
 // The player owns the output GL texture. Only the input texture and the
 // temporary read framebuffer below are owned by this GL context.
 class Interop final {
@@ -30,8 +40,8 @@ public:
     Interop& operator=(const Interop&) = delete;
 
     bool configure(int width, int height, GLuint output);
-    bool capture(GLuint source, ncnn::VkMat& packed, const Capture& pair);
-    bool publish(ncnn::VkMat& packed);
+    bool capture(GLuint source, ncnn::VkMat& packed, const Capture& pair, HandoffTiming& timing);
+    bool publish(ncnn::VkMat& packed, HandoffTiming& timing);
 
 private:
     struct Image {
@@ -39,7 +49,8 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
     };
     bool allocate(Image& image, GLuint texture, VkImageUsageFlags usage);
-    bool transfer(ncnn::VkMat& packed, const Capture* pair);
+    bool transfer(ncnn::VkMat& packed, const Capture* pair, HandoffTiming& timing);
+    bool waitForGl(HandoffTiming& timing);
     void classify(ncnn::VkMat& packed, const Capture& pair);
 
     const ncnn::VulkanDevice* device;
@@ -58,6 +69,9 @@ private:
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    PFNEGLCREATESYNCKHRPROC createGlFence = nullptr;
+    PFNEGLCLIENTWAITSYNCKHRPROC waitGlFence = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC destroyGlFence = nullptr;
     bool es3 = false;
 };
 }

@@ -283,12 +283,17 @@ private fun AnimeEnhancementStatus(
                 if (playbackDetails) {
                     if (desktop) {
                         AnimeMetricRow("原始帧率", animeFps(playback?.sourceFps))
-                        AnimeMetricRow("补帧目标", animeFps(playback?.realtimeMotion?.targetFps ?: metrics?.targetFps))
+                        AnimeMetricRow("设置目标", animeFps(metrics?.targetFps))
                         AnimeMetricRow("视频输入尺寸", inputSize ?: "—")
                         AnimeMetricRow("渲染前尺寸", native?.filterOutputSize?.let { dimensions(it.width, it.height) } ?: "—")
                         AnimeMetricRow("前方缓冲", animeSeconds(playback?.bufferedAheadMs?.takeIf { it >= 0 }?.div(1000.0)))
                         playback?.displayRefreshHz?.let { AnimeMetricRow("屏幕刷新率", formatDecimal(it, 1) + " Hz") }
-                    } else AnimeMetricRow("屏幕呈现帧率", animeFps(presentedFps))
+                        native?.avSyncSeconds?.takeIf { playing }?.let {
+                            AnimeMetricRow("音画偏差", formatDecimal(it * 1000.0, 1) + " ms")
+                        }
+                    }
+                    AnimeMetricRow("实际采用目标", animeFps(playback?.realtimeMotion?.targetFps))
+                    AnimeMetricRow("屏幕呈现帧率", presentedFps?.let { animeFps(it) } ?: "未测得")
                     AnimeMetricRow("已呈现帧 · 累计", animeCount(playback?.presentedFrames.takeIf { hasSession }))
                     if (playback?.nativeVideoStatistics == null) {
                         AnimeMetricRow("解码/输出缓冲丢弃 · 累计", animeCount(playback?.droppedFrames.takeIf { hasSession }))

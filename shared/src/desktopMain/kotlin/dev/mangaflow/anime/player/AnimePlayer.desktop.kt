@@ -4,6 +4,8 @@ import dev.mangaflow.APP_DISPLAY_NAME
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -15,6 +17,10 @@ import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.monotonicTimeMillis
 import java.io.File
+import jdk.jfr.Enabled
+import jdk.jfr.Event
+import jdk.jfr.Name
+import jdk.jfr.StackTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +57,7 @@ private class DesktopAnimePlayer(
     override val supportsVideoEnhancement = true
     private val windows = System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
     override val supportsModelEnhancement = windows
-    override val supportsDecoderStartup = windows
+    override val supportsDecoderStartup get() = windows && !(wantsVulkanOutput(options) && animeJaNai.canUseCudaVulkan())
     override val onlineStartupWaitMillis = 12_000L.takeIf { windows }
     override val onlineRebufferWaitMillis = 12_000L.takeIf { windows }
     override val streamCache by lazy { DesktopAnimeStreamCache.get(context) }
@@ -98,6 +104,7 @@ private class DesktopAnimePlayer(
     private var windowOwnsVideo = false
     private var viewportSize: IntSize? = null
     private var viewportOwner: Any? = null
+    private var rejectedVulkanSession: Long? = null
     private val animeJaNai = DesktopAnimeJaNai(File(context.dataRoot, "enhancement/engines"))
     private val nativeEnhancement = DesktopAnimeJaNaiEnhancement(
         runtime = animeJaNai,
@@ -106,6 +113,10 @@ private class DesktopAnimePlayer(
         renderingActive = videoRenderingActive,
         refreshHz = { context.playbackDisplayRefreshHz?.invoke() },
         observationEpoch = { state.value.timelineGeneration to statisticsRevision },
+        onVulkanDecoderUnavailable = { handle ->
+            val direct = engine.value as? WindowsVulkanMpvPlayer
+            if (direct != null && direct.impl === handle) rejectVulkanSurface(direct.surface)
+        },
     ) { generation, quality, motion ->
         publish(generation) { it.copy(videoEnhancement = quality ?: it.videoEnhancement, realtimeMotion = motion) }
     }
@@ -207,37 +218,61 @@ private class DesktopAnimePlayer(
     private fun usesDirectMlPicture(configuration: AnimePlayerOptions) =
         configuration.enhancementModel?.engineId == EnhancementEngineIds.DESKTOP_REALTIME
 
-    // The CUDA filter interpolates at source size. libmpv can apply GLSL after it;
-    // only a picture model in the same native filter requires the DirectML backend.
+    // The qualified CUDA surface reads back at up to 1080p. Keep the native
+    // spatial models on the D3D11 route until a CUDA presentation path is verified.
     private fun wantsCudaRife(configuration: AnimePlayerOptions) =
         configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID && !usesDirectMlPicture(configuration)
 
+    private fun wantsVulkanOutput(configuration: AnimePlayerOptions): Boolean =
+        windows && context.playbackUsesTransparentWindow && rejectedVulkanSession != state.value.sessionGeneration &&
+            configuration.enhancementModel?.id == "animejanai-live:performance" && configuration.realtimeFrames != null
+
     private suspend fun createMpv(startupByteLimit: Long? = null): MediampPlayer {
-        val cudaAvailable = withContext(Dispatchers.IO) {
+        val (cudaAvailable, vulkanAvailable) = withContext(Dispatchers.IO) {
             // Runtime verification and shader/inference library loading stay off Swing.
             animeJaNai.configureProcess()
-            animeJaNai.canUseCudaRife()
+            animeJaNai.canUseCudaRife() to animeJaNai.canUseCudaVulkan()
         }
         val preroll = startupByteLimit != null
         while (true) {
             val configuration = options
             val cudaRife = cudaAvailable && wantsCudaRife(configuration)
+            val vulkan = vulkanAvailable && !preroll && wantsVulkanOutput(configuration)
             val tracks = rendererTracks?.takeIf { !preroll && it.session == state.value.sessionGeneration }
-            val backend = createMpvBackend(startupByteLimit, configuration, cudaRife, tracks)
+            val surface = if (vulkan) withContext(Dispatchers.Main.immediate) {
+                WindowsVulkanVideoSurface.create(::rejectVulkanSurface) {
+                    val current = state.value
+                    current.isPlaying && !current.playbackSuppressed &&
+                        current.hasVideoTracks != false && videoBeforeBackground == null
+                }
+            } else null
+            if (vulkan && surface == null) {
+                rejectedVulkanSession = state.value.sessionGeneration
+                continue
+            }
+            val backend = try {
+                createMpvBackend(startupByteLimit, configuration, cudaRife, tracks, surface)
+            } catch (failure: Throwable) {
+                if (!vulkan || failure is CancellationException ||
+                    failure !is Exception && failure !is LinkageError) throw failure
+                rejectedVulkanSession = state.value.sessionGeneration
+                continue
+            }
             // A user can change an effect while the first renderer is being constructed.
-            val explicitChange = configuration.realtimeMotionIntent != options.realtimeMotionIntent
-            if (preroll || !explicitChange || cudaRife == (cudaAvailable && wantsCudaRife(options))) return backend
+            if (preroll || vulkan == (vulkanAvailable && wantsVulkanOutput(options)) &&
+                (configuration.realtimeMotionIntent == options.realtimeMotionIntent ||
+                    cudaRife == (cudaAvailable && wantsCudaRife(options)))) return backend
             backend.close()
         }
     }
 
     private suspend fun createMpvBackend(startupByteLimit: Long?, configuration: AnimePlayerOptions,
-        cudaRife: Boolean, tracks: TrackSelection?): MediampPlayer {
+        cudaRife: Boolean, tracks: TrackSelection?, surface: WindowsVulkanVideoSurface?): MediampPlayer {
         var pending: MediampPlayer? = null
         val preroll = startupByteLimit != null
         return try {
             withContext(Dispatchers.IO) {
-                MpvMediampPlayerFactory().create(context, playerScope.coroutineContext) { handle ->
+                val configure: (MPVHandle) -> Unit = { handle ->
                     handle.option("hwdec", if (cudaRife) "nvdec" else hardwareDecoder(configuration))
                     tracks?.audio?.let { handle.option("aid", it) }
                     tracks?.subtitle?.let { handle.option("sid", it) }
@@ -266,10 +301,15 @@ private class DesktopAnimePlayer(
                     handle.option("prefetch-playlist", "no")
                     handle.option("ytdl", "no")
                     check(handle.option("access-references", "no")) { "播放器无法关闭外部资源引用" }
-                }.also { pending = it }
+                }
+                val backend = if (surface != null) {
+                    WindowsVulkanMpvPlayer(context, playerScope.coroutineContext, surface, configure)
+                } else MpvMediampPlayerFactory().create(context, playerScope.coroutineContext, configure)
+                backend.also { pending = it }
             }
         } catch (failure: Throwable) {
             runCatching { pending?.close() }
+            if (pending == null && surface != null) java.awt.EventQueue.invokeLater { surface.retire() }
             throw failure
         }
     }
@@ -306,9 +346,27 @@ private class DesktopAnimePlayer(
         val visibleSize = size?.takeIf { it.width > 0 && it.height > 0 }
         if (visibleSize == null && viewportOwner !== owner) return@command
         viewportOwner = owner.takeIf { visibleSize != null }
+        if (viewportSize != visibleSize && (visibleSize == null || engine.value is WindowsVulkanMpvPlayer)) {
+            invalidateSpatialReadout()
+        }
         viewportSize = visibleSize
-        if (viewportSize == null) invalidateSpatialReadout()
         publish(nativeGeneration) { it.copy(playbackViewportSize = viewportSize) }
+    }
+
+    private fun rejectVulkanSurface(surface: WindowsVulkanVideoSurface) = command(fatal = false) {
+        val direct = engine.value as? WindowsVulkanMpvPlayer ?: return@command
+        val session = state.value.sessionGeneration
+        if (direct.surface !== surface || rejectedVulkanSession == session) return@command
+        rejectedVulkanSession = session
+        rememberRendererTracks(direct.impl as MPVHandle)
+        reopenForRendererChange()
+    }
+
+    private fun rememberRendererTracks(handle: MPVHandle) {
+        val session = state.value.sessionGeneration
+        val previous = rendererTracks?.takeIf { it.session == session }
+        rendererTracks = TrackSelection(session, handle.getPropertyString("aid") ?: previous?.audio,
+            handle.getPropertyString("sid") ?: previous?.subtitle)
     }
 
     private fun invalidateSpatialReadout() {
@@ -410,7 +468,8 @@ private class DesktopAnimePlayer(
                             return if (width != null && height != null) IntSize(width.toInt(), height.toInt()) else null
                         }
                         val fps = handle.getPropertyDoubleOrNull("container-fps")?.takeIf { it.isFinite() && it > 0 }
-                        val frame = try { readRenderedFrame(handle) } catch (_: LinkageError) { null }
+                        val frame = if (engine.value is WindowsVulkanMpvPlayer) null
+                            else try { readRenderedFrame(handle) } catch (_: LinkageError) { null }
                         val statistics = AnimeNativeVideoStatistics(
                             sampledAtMillis = monotonicTimeMillis(),
                             hardwareDecoder = handle.getPropertyString("hwdec-current")?.takeIf { it.isNotBlank() },
@@ -423,6 +482,7 @@ private class DesktopAnimePlayer(
                             // Unlike video-params, video-dec-params does not fall back to container dimensions.
                             decoderInputSize = size("video-dec-params"),
                             renderedVideoSize = frame?.let { renderedVideoSize(handle, it) },
+                            avSyncSeconds = handle.getPropertyDoubleOrNull("avsync")?.takeIf(Double::isFinite),
                         )
                         if (alternateRuntime && handle.getPropertyBooleanOrNull("video-frame-info/interlaced") != null)
                             animeJaNai.confirmFirstFrame()
@@ -472,6 +532,27 @@ private class DesktopAnimePlayer(
                         nativeVideoStatistics = drops.copy(confirmedSpatialOutputSize = resolution),
                         displayRefreshHz = refreshHz, bufferMetrics = buffers,
                         frameMetrics = frames) }
+                    if (flowing) {
+                        val playback = state.value
+                        val event = AnimeVideoSample()
+                        if (event.isEnabled) {
+                            event.mediaPositionMs = playback.positionMs
+                            event.timelineGeneration = timeline
+                            event.publishedFrames = if (frame != null) publishedFrameCount else -1
+                            event.decoderDrops = drops.decoderDroppedFrames ?: -1
+                            event.outputDrops = drops.outputDroppedFrames ?: -1
+                            event.avSyncSeconds = drops.avSyncSeconds ?: Double.NaN
+                            event.sourceFps = fps ?: Double.NaN
+                            event.targetFps = playback.realtimeMotion?.targetFps ?: Double.NaN
+                            event.filterFps = drops.estimatedFilterFps ?: Double.NaN
+                            event.rendererFps = frames?.outputFps ?: Double.NaN
+                            event.decoder = drops.hardwareDecoder
+                            event.output = drops.videoOutput
+                            event.motion = playback.realtimeMotion?.detail
+                            event.picture = playback.videoEnhancement.detail
+                            event.commit()
+                        }
+                    }
                 } else {
                     publishedFrame = null
                     frameWindow.reset()
@@ -497,17 +578,17 @@ private class DesktopAnimePlayer(
             previous.videoEnhancement != next.videoEnhancement || previous.realtimeFrames != next.realtimeFrames)
             onlinePreparation.clear(retainReusable = true)
         val current = state.value
-        val rendererIntentChanged = previous.realtimeMotionIntent != next.realtimeMotionIntent
+        val rendererIntentChanged = wantsVulkanOutput(previous) != wantsVulkanOutput(next) ||
+            previous.realtimeMotionIntent != next.realtimeMotionIntent && wantsCudaRife(previous) != wantsCudaRife(next)
         if (windows && rendererIntentChanged && (next.enhancementSessionGeneration ?: current.sessionGeneration) ==
             current.sessionGeneration && current.phase in setOf(AnimePlayerPhase.OPENING, AnimePlayerPhase.READY)) {
             val handle = engine.value?.impl as? MPVHandle
             if (handle != null) {
                 val cuda = handle.getPropertyString("hwdec") == "nvdec"
-                if (cuda != (wantsCudaRife(next) && animeJaNai.canUseCudaRife())) {
-                    val previousTracks = rendererTracks?.takeIf { it.session == current.sessionGeneration }
-                    rendererTracks = TrackSelection(current.sessionGeneration,
-                        handle.getPropertyString("aid") ?: previousTracks?.audio,
-                        handle.getPropertyString("sid") ?: previousTracks?.subtitle)
+                val desiredVulkan = wantsVulkanOutput(next) && animeJaNai.canUseCudaVulkan()
+                val vulkan = engine.value is WindowsVulkanMpvPlayer
+                if (vulkan != desiredVulkan || !vulkan && cuda != (wantsCudaRife(next) && animeJaNai.canUseCudaRife())) {
+                    rememberRendererTracks(handle)
                     reopenForRendererChange()
                     return
                 }
@@ -544,6 +625,7 @@ private class DesktopAnimePlayer(
             publish(nativeGeneration) { it.copy(realtimeMotion = null) }
         fun configureNativeGraph() = nativeEnhancement.configure(
             nativeHandle, nativeGeneration, options.videoEnhancement, nativeReady, nativeModel, options.realtimeFrames,
+            vulkanOutput = engine.value is WindowsVulkanMpvPlayer,
         )
         // Retire the old DirectML spatial graph before accepting a shader install.
         // An independent, requested frame interpolation graph can still coexist.
@@ -646,10 +728,37 @@ private class DesktopAnimePlayer(
 
 }
 
+internal fun AnimePlayer.usesWindowsVulkanPresentation(): Boolean =
+    (this as? DesktopAnimePlayer)?.engine?.value is WindowsVulkanMpvPlayer
+
+/** Opt-in JFR samples reuse the existing native observation and carry no media paths. */
+@Name("dev.mangaflow.AnimeVideoSample")
+@Enabled(false)
+@StackTrace(false)
+private class AnimeVideoSample : Event() {
+    @JvmField var mediaPositionMs = 0L
+    @JvmField var timelineGeneration = 0L
+    @JvmField var publishedFrames = -1L
+    @JvmField var decoderDrops = -1L
+    @JvmField var outputDrops = -1L
+    @JvmField var avSyncSeconds = Double.NaN
+    @JvmField var sourceFps = Double.NaN
+    @JvmField var targetFps = Double.NaN
+    @JvmField var filterFps = Double.NaN
+    @JvmField var rendererFps = Double.NaN
+    @JvmField var decoder: String? = null
+    @JvmField var output: String? = null
+    @JvmField var motion: String? = null
+    @JvmField var picture: String? = null
+}
+
 @Composable
 actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val desktop = player as? DesktopAnimePlayer ?: return
     val owner = remember(desktop) { Any() }
     DisposableEffect(desktop, owner) { onDispose { desktop.updateViewport(owner, null) } }
-    NativeAnimeSurface(desktop, modifier.onSizeChanged { desktop.updateViewport(owner, it) })
+    val backend by desktop.engine.collectAsState()
+    val bounded = modifier.onSizeChanged { desktop.updateViewport(owner, it) }
+    val direct = backend as? WindowsVulkanMpvPlayer
+    if (direct != null) direct.surface.Display(bounded) else NativeAnimeSurface(desktop, bounded)
 }

@@ -45,6 +45,7 @@ import dev.mangaflow.initializeMangaFlow
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
+import dev.mangaflow.anime.player.LocalWindowsVideoOwner
 import dev.mangaflow.platform.WindowFullscreen
 import dev.mangaflow.update.DesktopUpdateExit
 import dev.mangaflow.update.UpdateManager
@@ -208,6 +209,7 @@ fun main(args: Array<String>) {
                 DisposableEffect(window) {
                     fullscreen.window = window
                     window.minimumSize = java.awt.Dimension(320, 320)
+                    context.playbackUsesTransparentWindow = liveGlass
                     context.playbackDisplayRefreshHz = {
                         window.graphicsConfiguration?.device?.displayMode?.refreshRate
                             ?.takeIf { window.isShowing && it in 20..480 }?.toDouble()
@@ -219,6 +221,7 @@ fun main(args: Array<String>) {
                         fullscreen.window = null
                         detachPerformance()
                         context.playbackDisplayRefreshHz = null
+                        context.playbackUsesTransparentWindow = false
                     }
                 }
                 val glassAppearance = remember(context) {
@@ -226,6 +229,7 @@ fun main(args: Array<String>) {
                 }
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
+                    LocalWindowsVideoOwner provides window,
                     LocalDesktopStorageLocation provides storageLocation,
                     LocalDesktopGlassAppearance provides glassAppearance.takeIf { liveGlass },
                     LocalDesktopLiveGlass provides liveGlass,
@@ -248,7 +252,8 @@ fun main(args: Array<String>) {
                                                 initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
                                             },
                                             launchIcon = appIcon,
-                                            onModelReady = { model = it; lastModel = it })
+                                            onModelReady = { model = it; lastModel = it },
+                                            localVideoPath = startup.localVideoPath.takeIf { initialWindow })
                                     }
                                 }
                             }
@@ -322,6 +327,11 @@ internal interface WindowsAnimationSettings : StdCallLibrary {
 }
 
 private class DesktopStartup(args: Array<String>) {
+    val localVideoPath = args.singleOrNull()?.takeUnless { it.startsWith('-') }?.let { path ->
+        runCatching { File(path).canonicalFile }.getOrNull()?.takeIf {
+            it.isFile && it.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4v")
+        }?.path
+    }
     val target = when {
         args.isEmpty() -> DesktopStartTarget.Launcher
         "--after-update" in args -> DesktopStartTarget.Resume

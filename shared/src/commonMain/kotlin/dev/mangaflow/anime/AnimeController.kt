@@ -18,6 +18,12 @@ import dev.mangaflow.anime.player.ANIME_ENHANCED_FRAME_FRESH_MS
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
 import dev.mangaflow.anime.player.AnimeLocalMedia
+import dev.mangaflow.anime.player.AnimeLocalMediaLease
+import dev.mangaflow.anime.player.AnimeLocalResource
+import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
+import dev.mangaflow.anime.downloads.sniffAnimeVideo
+import dev.mangaflow.platform.sha256
+import dev.mangaflow.storage.localDocumentFile
 import dev.mangaflow.anime.player.createAnimePlayer
 import dev.mangaflow.anime.player.isNearAnimeEpisodeEnd
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
@@ -129,6 +135,7 @@ private const val ANIME_SUSTAINED_PLAYBACK_MS = 60_000L
 private const val ANIME_SUSTAINED_STALL_MS = 6_000L
 private const val ANIME_STANDBY_LIFETIME_MS = 15_000L
 private const val ANIME_WATCH_CHECKPOINT_MS = 15_000L
+private const val LOCAL_VIDEO_SOURCE = "local-video"
 
 /** Application-owned data and playback. Screens keep only disclosure, drafts and scroll state. */
 class AnimeController(private val context: PlatformContext, private val scope: CoroutineScope,
@@ -6360,6 +6367,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         snapshot.ended && isNearAnimeEpisodeEnd(snapshot.positionMs, snapshot.durationMs, owner.episode.durationMs)
 
     private fun maySavePlaybackPosition(owner: ActivePlayback, snapshot: AnimePlayerState): Boolean {
+        // A file opened from the command line belongs to this playback session, without a managed download.
+        if (owner.asset.sourceId == LOCAL_VIDEO_SOURCE) return false
         val previous = owner.preservedTimeline ?: return true
         // seekTo publishes its requested playhead before native playback acknowledges it.
         return hasPlaybackOutput(snapshot) && !snapshot.isBuffering &&
@@ -7677,7 +7686,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             dev.mangaflow.anime.player.AnimeVideoEnhancementMode.MODEL -> effect.modelName
         }
         center.telemetry.recordVideo(key, model, snapshot.sourceFps,
-            policy.targetFps(snapshot.sourceFps, snapshot.displayRefreshHz),
+            policy.requestedTargetFps(snapshot.sourceFps),
             if (usingPrepared) preparedWindow?.outputWidth else if (snapshot.preEnhanced) snapshot.videoWidth else effect.outputWidth,
             if (usingPrepared) preparedWindow?.outputHeight else if (snapshot.preEnhanced) snapshot.videoHeight else effect.outputHeight,
             observation?.submittedFrames, observation?.submitThreadCpuNanos,
@@ -7746,6 +7755,43 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     fun resumeDownload(id: String) = mutate { downloads.resume(id) }
     fun removeDownload(id: String) = mutate { downloads.remove(id) }
 
+    private var openedLocalVideo: AnimeDownloadedPlayback? = null
+
+    /** A user-selected file is leased directly by the same native player as offline episodes. */
+    internal suspend fun playLocalVideo(path: String) {
+        try {
+            val offline = withContext(Dispatchers.IO) {
+                val file = localDocumentFile(path).canonicalFile
+                val size = file.length()
+                val modified = file.lastModified()
+                require(file.isFile && size > 0) { "本机视频文件不可读。" }
+                val mime = sniffAnimeVideo(file)
+                val fileId = sha256("${file.path}\n$size\n$modified".encodeToByteArray())
+                    .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+                val id = "$LOCAL_VIDEO_SOURCE-$fileId"
+                val title = file.name.substringBeforeLast('.').take(240).ifBlank { "本机视频" }
+                val subject = AnimeSubject(id, title)
+                val episode = AnimeEpisode("$id/1", id, title, 1.0)
+                val asset = AnimePlaybackAsset(id, LOCAL_VIDEO_SOURCE, episode.id, file.toURI(),
+                    DownloadRouteSnapshot(DownloadRouteMode.SYSTEM), episodeId = episode.id, title = title,
+                    mimeType = mime, subjectId = id, subjectTitle = title, episodeTitle = title)
+                val media = AnimeLocalMedia(fileId, asset.id, episode.id, asset.sourceId, asset.sourceEpisodeId,
+                    asset.sourceRevision, asset.sessionEpoch, asset.edition) {
+                    require(file.isFile && file.length() == size && file.lastModified() == modified) {
+                        "本机视频文件已变化，请重新打开。"
+                    }
+                    val entryName = if (mime == "video/x-matroska") "video.mkv" else "video.mp4"
+                    AnimeLocalMediaLease(entryName, mapOf(entryName to AnimeLocalResource(file, mime, size))) {}
+                }
+                AnimeDownloadedPlayback(subject, episode, asset, media)
+            }
+            openedLocalVideo = offline
+            restoreFullPlayback()
+            openDownload(offline.localMedia.downloadId, fallback = null, useOriginal = true)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (failure: Exception) { notice(failure.message ?: "本机视频无法打开。") }
+    }
+
     fun playDownload(id: String) {
         restoreFullPlayback()
         openDownload(id, fallback = null)
@@ -7769,12 +7815,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         resolveJob = scope.launch {
             try {
                 library.awaitLoaded()
-                val original = downloads.playback(id)
+                val openedFile = openedLocalVideo?.takeIf { it.localMedia.downloadId == id }
+                val original = openedFile ?: downloads.playback(id)
                 val continuationSession = continuation?.playback?.let { "anime:${it.asset.id}:${it.playerGeneration}" }
                 val viewingPolicy = if (continuationSession == null)
                     enhancementCenter.settings.policyForWork(EnhancementContent.ANIME, original.subject.id, "")
                 else enhancementCenter.settings.policy(EnhancementContent.ANIME, continuationSession)
-                val offline = if (useOriginal) original else try { enhancements.playback(original, versionId, viewingPolicy) }
+                val offline = if (useOriginal || openedFile != null) original else try { enhancements.playback(original, versionId, viewingPolicy) }
                     catch (cancel: CancellationException) { throw cancel }
                     catch (_: Exception) { original }
                 check(fallback == null || offline.subject.id == fallback.subject.id &&
@@ -7815,7 +7862,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     offline.subject.coverUrl, offline.subject.year)
                 val native = AnimeSourceEpisode(offline.asset.sourceEpisodeId, offline.episode.title, "",
                     offline.episode.number, offline.episode.kind, edition = offline.asset.edition)
-                val option = AnimeEpisodeOption(offline.asset.sourceId, "离线", catalog, native, confirmed = true)
+                val option = AnimeEpisodeOption(offline.asset.sourceId, if (openedFile != null) "本机视频" else "离线",
+                    catalog, native, confirmed = true)
                 val previous = library.progressFor(offline.subject.id, offline.episode.id)
                 val continuingSnapshot = if (continuation != null) playerInstance?.state?.value
                     ?.takeIf { belongsTo(continuation.playback, it) } else null
@@ -7847,6 +7895,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         notice("原离线文件不可用，已打开该集的关联来源。")
                     } else {
                         if (continuation != null && active === continuation.playback) playerInstance?.pause()
+                        if (openedLocalVideo?.localMedia?.downloadId == id)
+                            notice(failure.message ?: "本机视频未能打开。")
                         mutableState.update { it.copy(resolving = false,
                             sourceError = if (continuation != null) "未能切换观看效果，已暂停播放。${failure.message ?: "请检查原始下载文件。"}"
                                 else failure.message ?: "离线文件未能打开，请检查下载列表。") }

@@ -142,6 +142,9 @@ kotlin {
 
     applyDefaultHierarchyTemplate()
     sourceSets {
+        commonTest.dependencies {
+            implementation(kotlin("test"))
+        }
         commonMain.get().kotlin.srcDir(mangaTrackingConfiguration)
         val nonAndroidMain = create("nonAndroidMain") { dependsOn(commonMain.get()) }
         val desktopMain = getByName("desktopMain")
@@ -287,9 +290,11 @@ inferenceRuntimeAars.dependencies.add(dependencies.create("com.google.ai.edge.li
 inferenceRuntimeAars.dependencies.add(dependencies.create("com.microsoft.onnxruntime:onnxruntime-android:1.31.1@aar"))
 inferenceRuntimeAars.dependencies.add(dependencies.create("io.github.dokar3:quickjs-kt-android:1.0.18@aar"))
 
-// This repository's delivery policy permits compilation/packaging, not executable tests.
+// Delivery tasks leave tests disabled. Explicit desktop regression runs opt in.
+val runDesktopTests = providers.gradleProperty("mangaRunDesktopTests").map { it.toBoolean() }.orElse(false)
 tasks.configureEach {
-    if (name.contains("test", ignoreCase = true) && !name.contains("lint", ignoreCase = true)) {
+    if (name.contains("test", ignoreCase = true) && !name.contains("lint", ignoreCase = true) &&
+        !(runDesktopTests.get() && name.contains("desktop", ignoreCase = true))) {
         enabled = false
     }
 }

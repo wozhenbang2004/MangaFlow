@@ -4,13 +4,35 @@
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <memory>
+#include <string_view>
 
 namespace rife {
 namespace {
 // ncnn's compact Vulkan headers omit VK_QUEUE_FAMILY_FOREIGN_EXT.
 constexpr uint32_t foreignFamily = ~2u;
+constexpr EGLTimeKHR glFenceBudgetNanos = 50'000'000;
+using Clock = std::chrono::steady_clock;
+
+int64_t elapsedNanos(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
+
+bool supportsEglFence(EGLDisplay display) {
+    const char* extensions = eglQueryString(display, EGL_EXTENSIONS);
+    if (!extensions) return false;
+    std::string_view tokens(extensions);
+    constexpr std::string_view fence = "EGL_KHR_fence_sync";
+    while (!tokens.empty()) {
+        const size_t space = tokens.find(' ');
+        if (tokens.substr(0, space) == fence) return true;
+        if (space == std::string_view::npos) break;
+        tokens.remove_prefix(space + 1);
+    }
+    return false;
+}
 
 template<class F>
 F extension(const char* name) {
@@ -114,6 +136,11 @@ bool Interop::configure(int width, int height, GLuint output) {
         return false;
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     es3 = version && std::strstr(version, "OpenGL ES 3.");
+    if (supportsEglFence(display)) {
+        createGlFence = extension<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        waitGlFence = extension<PFNEGLCLIENTWAITSYNCKHRPROC>("eglClientWaitSyncKHR");
+        destroyGlFence = extension<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+    }
     extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
     glGenTextures(1, &input);
     glGenFramebuffers(1, &readFbo);
@@ -150,8 +177,9 @@ bool Interop::configure(int width, int height, GLuint output) {
         ncnn::vkCreateFence(logical, &sync, nullptr, &fence) == VK_SUCCESS;
 }
 
-bool Interop::capture(GLuint source, ncnn::VkMat& packed, const Capture& pair) {
+bool Interop::capture(GLuint source, ncnn::VkMat& packed, const Capture& pair, HandoffTiming& timing) {
     if (eglGetCurrentContext() != context || !source) return false;
+    const auto copyStart = Clock::now();
     const GLenum target = es3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
     GLint oldFbo = 0, oldTexture = 0;
     glGetIntegerv(es3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &oldFbo);
@@ -166,11 +194,12 @@ bool Interop::capture(GLuint source, ncnn::VkMat& packed, const Capture& pair) {
     }
     glFramebufferTexture2D(target, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
     glBindFramebuffer(target, oldFbo);
-    return complete && glGetError() == GL_NO_ERROR && transfer(packed, &pair);
+    timing.submitNanos += elapsedNanos(copyStart);
+    return complete && glGetError() == GL_NO_ERROR && transfer(packed, &pair, timing);
 }
 
-bool Interop::publish(ncnn::VkMat& packed) {
-    return eglGetCurrentContext() == context && transfer(packed, nullptr);
+bool Interop::publish(ncnn::VkMat& packed, HandoffTiming& timing) {
+    return eglGetCurrentContext() == context && transfer(packed, nullptr, timing);
 }
 
 namespace {
@@ -240,11 +269,37 @@ void Interop::classify(ncnn::VkMat& packed, const Capture& pair) {
     transition(cmd, pair.decision, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
-bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair) {
-    // The GL producer (or prior consumer on output reuse) must be done before
-    // the foreign-family acquire. This waits for GPU work, never maps pixels.
+bool Interop::waitForGl(HandoffTiming& timing) {
+    if (createGlFence && waitGlFence && destroyGlFence) {
+        const EGLSyncKHR sync = createGlFence(display, EGL_SYNC_FENCE_KHR, nullptr);
+        if (sync != EGL_NO_SYNC_KHR) {
+            const EGLint result = waitGlFence(display, sync, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, glFenceBudgetNanos);
+            const EGLBoolean destroyed = destroyGlFence(display, sync);
+            if (destroyed != EGL_TRUE) return false;
+            // No Vulkan commands have been submitted on this path when GL is late.
+            if (result == EGL_TIMEOUT_EXPIRED_KHR) {
+                timing.glFenceTimedOut = true;
+                return false;
+            }
+            if (result == EGL_CONDITION_SATISFIED_KHR) return true;
+        }
+        // Preserve the synchronous path on drivers that cannot create/client-wait
+        // this fence despite advertising it. Try the extension only once there.
+        eglGetError();
+        createGlFence = nullptr;
+    }
     glFinish();
-    if (glGetError() != GL_NO_ERROR || ncnn::vkResetCommandPool(logical, pool, 0) != VK_SUCCESS ||
+    return true;
+}
+
+bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair, HandoffTiming& timing) {
+    // The GL producer or previous output consumer must finish before the
+    // foreign-family acquire. No video pixels are mapped to the CPU.
+    const auto glWaitStarted = Clock::now();
+    const bool glReady = waitForGl(timing);
+    timing.waitNanos += elapsedNanos(glWaitStarted);
+    const auto submitStarted = Clock::now();
+    if (!glReady || glGetError() != GL_NO_ERROR || ncnn::vkResetCommandPool(logical, pool, 0) != VK_SUCCESS ||
         ncnn::vkResetFences(logical, 1, &fence) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -293,6 +348,11 @@ bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair) {
     if (!queue) return false;
     const auto submitted = ncnn::vkQueueSubmit(queue, 1, &work, fence);
     device->reclaim_queue(family, queue);
-    return submitted == VK_SUCCESS && ncnn::vkWaitForFences(logical, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    timing.submitNanos += elapsedNanos(submitStarted);
+    if (submitted != VK_SUCCESS) return false;
+    const auto vkWaitStarted = Clock::now();
+    const auto result = ncnn::vkWaitForFences(logical, 1, &fence, VK_TRUE, UINT64_MAX);
+    timing.waitNanos += elapsedNanos(vkWaitStarted);
+    return result == VK_SUCCESS;
 }
 }

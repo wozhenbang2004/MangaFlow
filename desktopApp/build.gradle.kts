@@ -32,9 +32,6 @@ compose.desktop {
             // JavaFX's HTTP/2 loader captures the first CookieHandler for the life of its client.
             "-Dcom.sun.webkit.useHTTP2Loader=false",
         )
-        if (providers.gradleProperty("mangaWindowsCudaMpvDesktop").isPresent) {
-            jvmArgs += "-Dmangaflow.cudaRife=true"
-        }
         buildTypes.release.proguard {
             optimize.set(false)
             obfuscate.set(false)

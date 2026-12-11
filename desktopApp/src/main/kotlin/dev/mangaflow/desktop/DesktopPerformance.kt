@@ -544,6 +544,7 @@ internal class DesktopPerformance(private val context: PlatformContext) {
                     name = "$APP_DISPLAY_NAME Windows performance"
                     maxSize = 64L * 1024 * 1024
                     maxAge = Duration.ofSeconds(seconds + 5)
+                    enable("dev.mangaflow.AnimeVideoSample")
                     start()
                 } } catch (failure: Exception) { candidate.close(); throw failure }
             }.getOrNull()

@@ -841,7 +841,8 @@ private fun <T> StateFlow<T>.collectVisibleAsState(visible: Boolean): State<T> {
 }
 
 @Composable
-fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit, model: MangaViewModel = rememberMangaViewModel()) {
+fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
+    model: MangaViewModel = rememberMangaViewModel(), localVideoPath: String? = null) {
     // The window publishes every resize step. Keep the app's subscriptions and route owners
     // in a separate restart scope, with exact sizes read only where a surface needs them.
     val anime by model.services.initializedAnimeController.collectAsStateWithLifecycle()
@@ -849,7 +850,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
     AnimeMiniPlaybackHost(anime, reading != null) {
         MangaAdaptiveLayout {
             val window = rememberUpdatedState(LocalMangaWindow.current)
-            MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window, anime)
+            MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window, anime, localVideoPath)
         }
     }
 }
@@ -859,6 +860,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
 private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
     model: MangaViewModel, window: State<MangaWindowSize>, compactController: AnimeController?,
+    localVideoPath: String?,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
     val appVersion = remember(wallpaperContext) { platformVersion(wallpaperContext) }
@@ -1339,6 +1341,15 @@ private fun MangaFlowContent(
             model.closeDetail()
             changeSection(Section.DOWNLOADS)
         }
+    }
+    val currentVideoSection by rememberUpdatedState(section)
+    LaunchedEffect(localVideoPath) {
+        val path = localVideoPath ?: return@LaunchedEffect
+        if (currentVideoSection != Section.ANIME) {
+            changeSection(Section.ANIME)
+            snapshotFlow { currentVideoSection }.first { it == Section.ANIME }
+        }
+        model.services.anime.playLocalVideo(path)
     }
     // Loading, catalogue and review updates belong to this route, not its navigation target.
     val detailFrame = detail?.let { state ->

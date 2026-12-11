@@ -233,11 +233,19 @@ internal class DesktopAnimeVideoEnhancement(
                         val frames = playback.frameMetrics
                         val sampledAt = playback.nativeVideoStatistics?.sampledAtMillis
                         val drops = frames?.recentOutputDroppedFrames
-                        val outputOverBudget = (profile.enhanceAtNativeSize || profile.cascade) && flowing &&
+                        val outputOverBudget = flowing &&
                             frames != null && sampledAt != null && drops != null &&
                             frames.windowDurationMs >= 3_000L && now - sampledAt in 0L..1_800L &&
-                            sampledAt - settledAt >= frames.windowDurationMs &&
-                            drops * 1_000L >= frames.windowDurationMs * 4L
+                            sampledAt - settledAt >= frames.windowDurationMs && run {
+                                val motionTarget = playback.realtimeMotion?.targetFps
+                                    ?.takeIf { interpolatedFps != null }?.times(speed)
+                                val output = frames.outputFps
+                                val combinationOverBudget = motionTarget != null && output != null &&
+                                    output < motionTarget * 0.98 &&
+                                    drops > motionTarget * frames.windowDurationMs / 1_000.0 * 0.01
+                                combinationOverBudget || (profile.enhanceAtNativeSize || profile.cascade) &&
+                                    drops * 1_000L >= frames.windowDurationMs * 4L
+                            }
                         val frameTime = observed.videoPts
                         val sourceFps = observed.sourceFps
                         val shaderNanos = sample?.nanos

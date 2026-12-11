@@ -2,6 +2,7 @@
 // a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7, MIT.
 #include <jni.h>
 #include <algorithm>
+#include <chrono>
 
 #include <memory>
 #include <new>
@@ -26,6 +27,24 @@ namespace {
 // admitted 1080p envelope shared with AndroidLiveRifeVulkan.
 constexpr int kMaximumPixels = 1920 * 1080;
 constexpr int kMaximumSide = 1920;
+using Clock = std::chrono::steady_clock;
+
+int64_t elapsedNanos(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
+
+// These receipts belong to the GL caller that issued the last native operation.
+// Reading them is optional, so older Kotlin/native combinations keep playing.
+struct StageTiming {
+    enum class Stage : jlong { None = 0, Capture = 1, Output = 2 };
+    Stage stage = Stage::None;
+    rife::HandoffTiming handoff;
+    int64_t inferenceRecordNanos = -1;
+    int64_t inferenceSubmitWaitNanos = -1;
+    int64_t pairKind = -1;
+};
+
+thread_local StageTiming lastStage;
 
 class Warp final : public ncnn::Layer {
 public:
@@ -200,6 +219,8 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_configureTextures(
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_pushTexture(
     JNIEnv*, jobject, jlong handle, jint inputTexture, jint slot) {
+    lastStage = {};
+    lastStage.stage = StageTiming::Stage::Capture;
     if (!handle || !inputTexture || slot < 0 || slot > 1) return -1;
     auto& model = *reinterpret_cast<Model*>(handle);
     if (!model.frames) return -1;
@@ -207,21 +228,25 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_pushTexture(
     f.valid[slot] = false;
     const int other = 1 - slot;
     const rife::Capture pair{f.rgb[slot], f.rgb[other], f.stats, f.decision, f.samples, f.valid[other]};
-    if (!f.bridge.capture(inputTexture, f.packed, pair)) return -2;
+    if (!f.bridge.capture(inputTexture, f.packed, pair, lastStage.handoff)) return -2;
     f.valid[slot] = true;
     if (!pair.compare) return 0;
     // capture has completed the shader -> host dependency and waited its fence.
-    return *static_cast<const uint32_t*>(f.decision.mapped_ptr()) != 0u ? 1 : 0;
+    lastStage.pairKind = *static_cast<const uint32_t*>(f.decision.mapped_ptr());
+    return lastStage.pairKind != 0 ? 1 : 0;
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
     JNIEnv*, jobject, jlong handle, jint previousSlot, jfloat fraction) {
+    lastStage = {};
+    lastStage.stage = StageTiming::Stage::Output;
     if (!handle || previousSlot < 0 || previousSlot > 1 || !(fraction >= 0.f && fraction < 1.f)) return -1;
     auto& model = *reinterpret_cast<Model*>(handle);
     if (!model.frames) return -1;
     auto& f = *model.frames;
     if (!f.valid[previousSlot] || (fraction > 0.f && !f.valid[1 - previousSlot])) return -1;
+    const auto recordStarted = Clock::now();
     ncnn::VkMat output;
     ncnn::VkCompute commands(model.device);
     auto extractor = model.net.create_extractor();
@@ -250,8 +275,34 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
     shape[2].i = output.w;
     shape[3].i = output.cstep;
     commands.record_pipeline(&f.pack, std::vector<ncnn::VkMat>{output, f.packed}, shape, f.packed);
-    if (commands.submit_and_wait() != 0) return -3;
-    return f.bridge.publish(f.packed) ? 0 : -2;
+    const auto submitStarted = Clock::now();
+    const auto recordNanos = elapsedNanos(recordStarted);
+    const auto submitted = commands.submit_and_wait();
+    const auto submitWaitNanos = elapsedNanos(submitStarted);
+    if (fraction > 0.f) {
+        lastStage.inferenceRecordNanos = recordNanos;
+        lastStage.inferenceSubmitWaitNanos = submitWaitNanos;
+    } else {
+        lastStage.handoff.submitNanos = recordNanos;
+        lastStage.handoff.waitNanos = submitWaitNanos;
+    }
+    if (submitted != 0) return -3;
+    return f.bridge.publish(f.packed, lastStage.handoff) ? 0 : -2;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_mangaflow_anime_player_AndroidLiveRifeStageJni_readStageTiming(
+    JNIEnv* env, jobject, jlongArray values) {
+    constexpr jsize size = 8;
+    if (!values || env->GetArrayLength(values) != size || lastStage.stage == StageTiming::Stage::None) return JNI_FALSE;
+    const jlong timing[size] = {
+        1, static_cast<jlong>(lastStage.stage), lastStage.handoff.submitNanos, lastStage.handoff.waitNanos,
+        lastStage.inferenceRecordNanos, lastStage.inferenceSubmitWaitNanos, lastStage.pairKind,
+        lastStage.handoff.glFenceTimedOut ? 1 : 0
+    };
+    env->SetLongArrayRegion(values, 0, size, timing);
+    lastStage = {};
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
