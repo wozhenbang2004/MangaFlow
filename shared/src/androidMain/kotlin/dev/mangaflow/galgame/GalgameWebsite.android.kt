@@ -355,10 +355,10 @@ private class AndroidGalWebsiteSession(
             web.setDownloadListener(null)
         }
         web.destroy()
-        if (quarkProfile != null) {
+        quarkProfile?.let { profileName ->
             quarkLoginCookies?.removeAllCookies(null)
             quarkLoginCookies = null
-            runCatching { ProfileStore.getInstance().deleteProfile(quarkProfile) }
+            runCatching { ProfileStore.getInstance().deleteProfile(profileName) }
         }
     }
 }
