@@ -43,11 +43,12 @@ internal fun AccountWorkspace(
     content: @Composable () -> Unit,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
-    BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
+    BoxWithConstraints(modifier, contentAlignment = if (desktop) Alignment.TopStart else Alignment.TopCenter) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inset = if (desktop) MangaLayout.sidePadding(maxWidth) else sideInset
         val wide = desktop && allowSplit && constraints.hasBoundedHeight &&
-            maxWidth >= 768.dp * scale
-        val width = if (wide) 1024.dp * scale else if (desktop) 624.dp * scale else mobileWidth
+            maxWidth - inset * 2 >= 728.dp * scale
+        val width = if (wide) maxWidth else if (desktop) 624.dp * scale else mobileWidth
         val rule = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .44f)
         val scroll = key(if (desktop) detailKey else null) { rememberScrollState() }
         val overviewScroll = rememberScrollState()
@@ -55,20 +56,21 @@ internal fun AccountWorkspace(
         Box(Modifier.widthIn(max = width).fillMaxSize()) {
             val layoutBounds = if (wide) Modifier.fillMaxSize() else Modifier.fillMaxWidth().verticalScroll(scroll)
             Layout(modifier = layoutBounds.padding(
-                start = sideInset, end = sideInset, top = if (wide) top + 12.dp else top, bottom = bottom),
+                start = inset, end = inset, top = if (wide) top + 12.dp else top, bottom = bottom),
                 content = {
                     AccountLane(wide, overviewScroll) {
                         Box(if (wide) Modifier.fillMaxWidth().drawBehind {
                             val x = if (layoutDirection == LayoutDirection.Ltr) size.width - .5.dp.toPx() else .5.dp.toPx()
                             drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-                        }.padding(end = 20.dp, top = 4.dp, bottom = 8.dp) else Modifier) { overview(wide) }
+                        }.padding(end = 8.dp, top = 4.dp, bottom = 8.dp) else Modifier) { overview(wide) }
                     }
                     AccountLane(wide, detailScroll, content)
                 }) { slots, bounds ->
-                val gap = if (wide) 26.dp.roundToPx() else 0
+                val gap = if (wide) 18.dp.roundToPx() else 0
                 val overviewWidth = if (wide) ((bounds.maxWidth - gap) / 3).coerceAtMost((292.dp * scale).roundToPx())
                     else bounds.maxWidth
-                val detailWidth = if (wide) bounds.maxWidth - gap - overviewWidth else bounds.maxWidth
+                val detailWidth = if (wide) (bounds.maxWidth - gap - overviewWidth).coerceAtMost((760.dp * scale).roundToPx())
+                    else bounds.maxWidth
                 val first = slots[0].measure(bounds.copy(minWidth = overviewWidth, maxWidth = overviewWidth, minHeight = 0))
                 val second = slots[1].measure(bounds.copy(minWidth = detailWidth, maxWidth = detailWidth, minHeight = 0))
                 layout(bounds.maxWidth, if (wide) bounds.maxHeight else first.height + second.height) {

@@ -188,6 +188,22 @@ internal fun GalgameWorkspace(
         onExitToParent = {}, onNestedBackChange = {})
 }
 
+@Deprecated("Use the workspace overload that accepts desktop profile navigation", level = DeprecationLevel.HIDDEN)
+@Composable
+internal fun GalgameWorkspace(
+    library: GalGameLibrary,
+    onNavigate: () -> Unit,
+    searchRequest: Int,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    homeGameId: String? = null,
+    onHomeGameConsumed: () -> Unit = {},
+    onExitToParent: () -> Unit = {},
+    onNestedBackChange: (Boolean) -> Unit = {},
+    onBrowseRoutesVisible: (Boolean) -> Unit = {},
+) = GalgameWorkspace(library, onNavigate, searchRequest, active, modifier, homeGameId, onHomeGameConsumed,
+    onExitToParent, onNestedBackChange, onBrowseRoutesVisible, desktopProfileNavigation = null)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun GalgameWorkspace(
@@ -201,6 +217,7 @@ internal fun GalgameWorkspace(
     onExitToParent: () -> Unit = {},
     onNestedBackChange: (Boolean) -> Unit = {},
     onBrowseRoutesVisible: (Boolean) -> Unit = {},
+    desktopProfileNavigation: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
@@ -752,6 +769,7 @@ internal fun GalgameWorkspace(
             } } }, modifier = Modifier.fillMaxSize().then(if (visit == null) routeArrival else Modifier),
             active = acceptsStageInput, searchRequest = searchRequest, loadingLibrary = !discover && !library.loaded,
             discoverySource = source?.name,
+            desktopProfileNavigation = desktopProfileNavigation,
             onStageBackChange = { stageBack = it },
             onControllerBack = { if (previousViews.isEmpty()) onExitToParent() else previousView() },
             onClearFilters = if (filtersHideResults && library.loaded && !library.unreadable)

@@ -85,6 +85,8 @@ internal fun CompactGlassPopover(
     sizeToContent: Boolean = false,
     onPopupShortcut: ((KeyEvent) -> Boolean)? = null,
     focusable: Boolean = true,
+    panelModifier: Modifier = Modifier,
+    glassRole: GlassSurfaceRole = GlassSurfaceRole.POPOVER,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -173,7 +175,7 @@ internal fun CompactGlassPopover(
         val limit = (LocalMangaWindow.current.width - sideRoom).coerceAtLeast(1.dp).coerceAtMost(maximumWidth)
         val width = if (sizeToContent) Modifier.widthIn(min = minOf(164.dp, limit), max = limit).width(IntrinsicSize.Max)
             else Modifier.width(limit)
-        val surface = width.motionInputGate(visible).anchoredMenuReveal(reveal, 18.dp) { origin }
+        val surface = width.motionInputGate(visible).then(panelModifier).anchoredMenuReveal(reveal, 18.dp) { origin }
         val body: @Composable () -> Unit = {
             val windowHeight = (LocalMangaWindow.current.height - 64.dp).coerceAtLeast(1.dp)
             val height = if (scrollContent) minOf(windowHeight, maximumHeight, with(density) { anchorRoom.toDp() })
@@ -183,7 +185,7 @@ internal fun CompactGlassPopover(
                 content = content)
         }
         if (backdrop != null) {
-            LiquidGlassSurface(backdrop, surface, cornerRadius = 18.dp, role = GlassSurfaceRole.POPOVER,
+            LiquidGlassSurface(backdrop, surface, cornerRadius = 18.dp, role = glassRole,
                 softCard = true, preferSource = true, materialExpansion = { reveal.value }) { body() }
         } else {
             Surface(modifier = surface, shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,

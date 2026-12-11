@@ -157,6 +157,7 @@ private fun AnimeWorkspaceContent(
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
+    val desktopSectionNavigation = platformKind == PlatformKind.DESKTOP && !navigationVisible
     val playbackPhase by controller.playbackPhase.collectAsStateWithLifecycle()
     val playbackPresentation by controller.playbackPresentation.collectAsStateWithLifecycle()
     val restoringPlayback by controller.restorePlaybackView.collectAsStateWithLifecycle()
@@ -899,13 +900,14 @@ private fun AnimeWorkspaceContent(
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val fromBroadcast = baseDestination == AnimeWorkspaceDestination.CALENDAR
                             val rankingPage = shown.depth == 0 && baseDestination == AnimeWorkspaceDestination.RANKING
-                            val workspaceTabs = shown.depth == 0 &&
+                            val workspaceTabs = !desktopSectionNavigation && shown.depth == 0 &&
                                 (baseDestination == AnimeWorkspaceDestination.HOME || fromBroadcast)
                             val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                            val actionsWidth = 88.dp // Recent watching and the overlaid search trigger.
+                            val showSearchSlot = !desktopSectionNavigation || searchExpanded || searchPresent
+                            val actionsWidth = if (showSearchSlot) 88.dp else 44.dp
                             val headerRoom = maxWidth - 16.dp - actionsWidth - if (navigationVisible) 56.dp else 6.dp
                             val tabsWidth = headerRoom.coerceIn(112.dp * fontScale, 184.dp * fontScale)
-                            val artPage = shownDetail != null || shown.depth == 0 &&
+                            val artPage = shownDetail != null || !desktopSectionNavigation && shown.depth == 0 &&
                                 baseDestination == AnimeWorkspaceDestination.HOME && !directoryDetailOpen
                             val artworkHeader = artPage && maxWidth >= 600.dp * fontScale.coerceAtMost(1.5f) &&
                                 maxHeight >= 230.dp * fontScale.coerceAtMost(1.5f)
@@ -943,7 +945,12 @@ private fun AnimeWorkspaceContent(
                             Column {
                                 AnimeWorkspaceHeader(root = shown.depth == 0 && !directoryDetailOpen && !rankingPage,
                                     title = if (shown.depth == 0) (if (directoryDetailOpen) sourceBrowseState.selectedTitle?.title.orEmpty()
-                                        else if (desktopBar) (if (workspaceTabs) "番剧" else baseDestination.label)
+                                        else if (desktopBar) when {
+                                            workspaceTabs -> "番剧"
+                                            desktopSectionNavigation && baseDestination == AnimeWorkspaceDestination.HOME -> "发现番剧"
+                                            desktopSectionNavigation && fromBroadcast -> "放送日历"
+                                            else -> baseDestination.label
+                                        }
                                         else "番剧 · ${baseDestination.label}") else
                                         shownDetail?.subject?.title ?: openingSubject?.title ?: "番剧详情",
                                     backdrop = backdrop, navigationVisible = navigationVisible, artworkHeader = artworkHeader,
@@ -976,8 +983,7 @@ private fun AnimeWorkspaceContent(
                                                 HistoryActionIcon(active = recentWatchingOpen, description = "最近观看",
                                                     modifier = Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurface)
                                             }
-                                            // The rightmost slot matches ExpandingSearchBar's overlaid trigger.
-                                            Spacer(Modifier.size(44.dp))
+                                            if (showSearchSlot) Spacer(Modifier.size(44.dp))
                                         }
                                     }))
                                 if (stackDesktopTabs && desktopBar) Box(Modifier.fillMaxWidth()
@@ -1060,7 +1066,8 @@ private fun AnimeWorkspaceContent(
                 tagDraft = ""
                 tagChoicesOpen = false
             }
-            if (!playing && (route.depth == 0 && !directoryDetailOpen || searchExpanded || searchPresent)) ExpandingSearchBar(
+            if (!playing && (route.depth == 0 && !directoryDetailOpen && !desktopSectionNavigation ||
+                    searchExpanded || searchPresent)) ExpandingSearchBar(
                 expanded = searchExpanded, query = if (tagSearch) tagDraft else query,
                 active = active && searchRouteActive && (!directoryDetailOpen || searchExpanded || searchPresent) &&
                     !overlayVisible, backdrop = backdrop,

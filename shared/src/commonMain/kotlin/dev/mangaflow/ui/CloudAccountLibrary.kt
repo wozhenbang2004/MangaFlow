@@ -88,6 +88,7 @@ internal fun CloudAccountHeader(
     onRefresh: () -> Unit,
     onRetrySync: () -> Unit,
     onLogout: () -> Unit,
+    onGoShelf: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenSync: (() -> Unit)? = null,
 ) {
@@ -145,6 +146,9 @@ internal fun CloudAccountHeader(
     if (desktop) {
         DesktopManagementToolbar(title, modifier, navigation, minimumToolsWidth = if (profile == null) 270.dp else 416.dp) {
             Spacer(Modifier.weight(1f))
+            if (profile == null) MotionTextButton(onClick = onGoShelf, enabled = active) {
+                Text("返回书架")
+            }
             if (onSearch != null) MotionIconButton(onClick = onSearch, enabled = active,
                 modifier = Modifier.size(44.dp), tooltip = "搜索 · Ctrl+K") {
                 Icon(Icons.Outlined.Search, "搜索", Modifier.size(20.dp))

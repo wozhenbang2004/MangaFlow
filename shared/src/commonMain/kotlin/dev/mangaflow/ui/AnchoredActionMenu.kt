@@ -76,6 +76,8 @@ internal fun AnchoredActionMenu(
     visible: Boolean, actions: List<ActionMenuEntry>, onDismiss: () -> Unit,
     backdrop: HazeState? = null, pointerAnchor: IntOffset? = null, alignToStart: Boolean = false,
     maximumWidth: Dp = 264.dp, onPresenceChange: (Boolean) -> Unit = {},
+    takeFocus: Boolean = true, panelModifier: Modifier = Modifier,
+    glassRole: GlassSurfaceRole = GlassSurfaceRole.POPOVER,
 ) {
     var mounted by remember { mutableStateOf(false) }
     val open = visible && actions.isNotEmpty()
@@ -91,7 +93,8 @@ internal fun AnchoredActionMenu(
             onPresenceChange(present)
         }
     }, alignToStart = alignToStart, maximumWidth = maximumWidth * LocalDensity.current.fontScale.coerceIn(1f, 1.5f),
-        pointerAnchor = pointerAnchor, sizeToContent = true) {
+        pointerAnchor = pointerAnchor, sizeToContent = true, focusable = takeFocus, panelModifier = panelModifier,
+        glassRole = glassRole) {
         val (destructive, ordinary) = shown.partition { it.destructive }
         val entries = if (destructive.isEmpty()) shown else ordinary + destructive
         val enabled = entries.indices.filter { entries[it].enabled }
@@ -99,8 +102,8 @@ internal fun AnchoredActionMenu(
         var focused by remember { mutableIntStateOf(-1) }
         var showFocus by remember(open) { mutableStateOf(pointerAnchor == null && keyboard()) }
         var activated by remember(open) { mutableStateOf(false) }
-        LaunchedEffect(open, enabled, requesters, access.touchExploration) {
-            if (!open || enabled.isEmpty() || access.touchExploration) return@LaunchedEffect
+        LaunchedEffect(open, takeFocus, enabled, requesters, access.touchExploration) {
+            if (!open || !takeFocus || enabled.isEmpty() || access.touchExploration) return@LaunchedEffect
             withFrameNanos { }
             if (focused !in enabled) {
                 val first = enabled.firstOrNull { entries[it].selected == true } ?: enabled.first()

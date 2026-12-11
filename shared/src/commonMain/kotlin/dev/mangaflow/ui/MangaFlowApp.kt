@@ -1253,6 +1253,7 @@ private fun MangaFlowContent(
     val keyboard = LocalSoftwareKeyboardController.current
     val motion = LocalMotionEnabled.current
     val feedback = rememberFeelFeedback()
+    val desktop = platformKind == PlatformKind.DESKTOP
 
     LaunchedEffect(drawerAction, motion) {
         val action = drawerAction
@@ -1269,9 +1270,15 @@ private fun MangaFlowContent(
                 ContentProfile.ANIME -> animeSection
                 ContentProfile.GALGAME -> galSection
             }
-            val destinationSection = (destination ?: Section.entries.firstOrNull {
+            val rememberedSection = Section.entries.firstOrNull {
                 it.name == destinationState.value
-            })?.takeIf { it.availableIn(destinationProfile) }
+            }
+            val restoredSection = if (desktop && action.startBranch) when (rememberedSection) {
+                Section.ACCOUNT -> Section.LIBRARY
+                Section.SETTINGS, Section.NOVEL -> destinationProfile.homeSection()
+                else -> rememberedSection
+            } else rememberedSection
+            val destinationSection = (destination ?: restoredSection)?.takeIf { it.availableIn(destinationProfile) }
                 ?: destinationProfile.homeSection()
             val changesRoot = (destinationProfile != contentProfile || destinationSection != section) &&
                 reading == null && detail == null
@@ -1371,7 +1378,6 @@ private fun MangaFlowContent(
     LaunchedEffect(frame.key) {
         if (desktopFindOwner != frame.key) desktopFindOwner = null
     }
-    val desktop = platformKind == PlatformKind.DESKTOP
     val landscapeWindow by remember(window) { derivedStateOf {
         val viewport = window.value
         viewport.width > viewport.height * 1.10f
@@ -1404,7 +1410,10 @@ private fun MangaFlowContent(
         }
         compact
     } else false
-    val desktopNavigationVisible = desktop && reading == null && canDock &&
+    val exteriorNavigationHost = LocalDesktopExteriorNavigationHost.current.takeIf {
+        desktop && reading == null && !(section == Section.ANIME && animeImmersive)
+    }
+    val desktopNavigationVisible = desktop && reading == null && (canDock || exteriorNavigationHost != null) &&
         section != Section.GALGAME &&
         !(section == Section.ANIME && animeImmersive)
     val desktopWorkspaceBackdrop = if (desktop) rememberHazeState() else drawerBackdrop
@@ -1454,11 +1463,14 @@ private fun MangaFlowContent(
         animeMode -> animeSidebarHeadings
         else -> mangaSidebarHeadings
     }
-    val desktopSections = remember(desktop, profileSections, contentProfile, galgameNavigation) {
+    val desktopSections = remember(desktop, profileSections, contentProfile, galgameNavigation, owningModule) {
+        val localSections = profileSections.filterNot { it.section == Section.NOVEL }
         when {
-            !desktop || galgameNavigation -> emptyList()
-            contentProfile == ContentProfile.ORDINARY -> profileSections + SidebarDestination(Section.ACCOUNT)
-            else -> profileSections
+            !desktop -> emptyList()
+            galgameNavigation || owningModule == ContentModule.NOVEL ->
+                listOf(SidebarDestination(Section.SETTINGS, experience = true), SidebarDestination(Section.SETTINGS))
+            contentProfile == ContentProfile.ORDINARY -> localSections + SidebarDestination(Section.ACCOUNT)
+            else -> localSections
         }
     }
     val desktopAccountName = if (desktop && contentProfile == ContentProfile.ORDINARY)
@@ -1546,6 +1558,20 @@ private fun MangaFlowContent(
         }
     }
     val requestProfile: (ContentProfile) -> Unit = commitProfile
+    val desktopZones = if (desktop) listOf(ContentModule.MANGA, ContentModule.ANIME, ContentModule.GALGAME,
+        ContentModule.NOVEL, ContentModule.ADULT)
+        .filter { it != ContentModule.GALGAME || galPlatformAvailable }
+        .map { module ->
+            val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
+            DesktopZone(label, module.icon, module == rootPage.module) {
+                when {
+                    module == rootPage.module && section == Section.ACCOUNT -> changeSection(Section.LIBRARY)
+                    module == rootPage.module -> Unit
+                    module == ContentModule.NOVEL || module.profile == contentProfile -> openContentModule(module)
+                    else -> requestProfile(module.profile)
+                }
+            }
+        } else emptyList()
     val manageProfileSources: () -> Unit = {
         when (contentProfile) {
             ContentProfile.ANIME -> navigateAnime(AnimeWorkspaceDestination.SOURCES)
@@ -1850,33 +1876,39 @@ private fun MangaFlowContent(
         else -> windowHistoryBack ?: desktopBackAction
     }
     val desktopForwardAction = desktopForward.takeIf { desktopShortcutsActive && canAdvanceDesktop }
+    val navigateDesktop: (Int, Boolean) -> Unit = navigate@{ index, floating ->
+        val destination = desktopSections[index]
+        if (destination == pendingSidebarDestination) return@navigate
+        if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack && !novelOwnsBack) {
+            if (section == Section.DISCOVER && searchExpanded) desktopBack()
+            if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
+            return@navigate
+        }
+        rootTrail.cancelReplay()
+        if (destination.experience) {
+            if (floating) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
+            else experienceOpen = true
+        } else {
+            copyExploreOpen = false
+            copyExploreReturnManga = null
+            model.closeDetail()
+            tagSearchVisible = false
+            recentReadingOpen = false
+            if (destination.anime != null) navigateAnime(destination.anime)
+            else {
+                if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browse.isSearch
+                changeSection(destination.section)
+            }
+        }
+    }
+    val openDesktopSettings: () -> Unit = {
+        val index = desktopSections.indexOfFirst { it.section == Section.SETTINGS && !it.experience }
+        if (index >= 0) navigateDesktop(index, false) else changeSection(Section.SETTINGS)
+    }
     val desktopNavigation: @Composable (State<Float>, Boolean) -> Unit = { labels, floating ->
         DesktopNavigationPane(labels, contentProfile, desktopDestinations, desktopSections.indexOf(desktopSelection),
-            onSelectProfile = requestProfile, onNavigate = navigate@{ index ->
-                val destination = desktopSections[index]
-                if (destination == pendingSidebarDestination) return@navigate
-                if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack && !novelOwnsBack) {
-                    if (section == Section.DISCOVER && searchExpanded) desktopBack()
-                    if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
-                    return@navigate
-                }
-                rootTrail.cancelReplay()
-                if (destination.experience) {
-                    if (floating) drawerAction = DrawerAction(DrawerValue.Closed, openExperience = true)
-                    else experienceOpen = true
-                } else {
-                    copyExploreOpen = false
-                    copyExploreReturnManga = null
-                    model.closeDetail()
-                    tagSearchVisible = false
-                    recentReadingOpen = false
-                    if (destination.anime != null) navigateAnime(destination.anime)
-                    else {
-                        if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browse.isSearch
-                        changeSection(destination.section)
-                    }
-                }
-            }, onManageSources = if (galMode) null else ({
+            onSelectProfile = requestProfile, onNavigate = { navigateDesktop(it, floating) },
+            onManageSources = if (galMode) null else ({
                 if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
                 manageProfileSources()
             }),
@@ -1893,6 +1925,25 @@ private fun MangaFlowContent(
                 else desktopNavigationMode = if (desktopNavigationWide) 2 else 1 },
             floating = floating, enabled = !floating || drawerCanSelect)
     }
+    val exteriorNavigation: (@Composable () -> Unit)? = exteriorNavigationHost?.let { host ->
+        @Composable {
+            host(desktopShortcutsActive) { open, toggle, dismiss ->
+                DesktopExteriorNavigation(desktopZones, onOpenSettings = openDesktopSettings, open = open,
+                    toggle = toggle, dismiss = dismiss)
+            }
+        }
+    }
+    val sharedZoneNavigation = owningModule == ContentModule.MANGA || owningModule == ContentModule.ADULT ||
+        owningModule == ContentModule.ANIME
+    val localDesktopNavigation: (@Composable () -> Unit)? =
+        if (desktopNavigationVisible && sharedZoneNavigation && frame is Frame.Root &&
+            section != Section.SETTINGS && section != Section.ACCOUNT && !animeOwnsBack) {
+            @Composable {
+                DesktopLocalNavigation(desktopDestinations, desktopSections.indexOf(desktopSelection),
+                    enabled = desktopShortcutsActive, reserveCaption = exteriorNavigation != null,
+                    onNavigate = { navigateDesktop(it, false) }, onSearch = openWorkspaceSearch)
+            }
+        } else null
     DesktopNavigationWorkspace(
         visible = desktopNavigationVisible, expanded = desktopNavigationWide, sidebarWidth = desktopNavigationWidth,
         backdrop = drawerBackdrop, workspaceBackdrop = desktopWorkspaceBackdrop,
@@ -1900,6 +1951,11 @@ private fun MangaFlowContent(
             if (desktopRoot && hasWallpaper) AppWallpaper(wallpaperStore, Modifier.fillMaxSize(),
                 active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
         }, navigation = { desktopNavigation(it, false) },
+        exteriorNavigation = exteriorNavigation,
+        localNavigation = localDesktopNavigation,
+        topNavigation = {
+            DesktopEditorialNavigation(desktopZones, onOpenSettings = openDesktopSettings, backdrop = desktopWorkspaceBackdrop)
+        },
         modifier = Modifier.desktopHistoryButtons(desktopHistoryBack, desktopForwardAction).then(if (!preferHighRefresh) Modifier else
             Modifier.preferredFrameRate(FrameRateCategory.High)).pointerInput(experience) {
             awaitPointerEventScope {
@@ -2442,7 +2498,7 @@ private fun MangaFlowContent(
                         val searchVisible = !animeMode && !galMode &&
                             (if (desktop) searchExpanded else searchExpanded || searchPresent)
                         val imeVisible = platformKind == PlatformKind.ANDROID && WindowInsets.ime.getBottom(LocalDensity.current) > 0
-                        val showDirectRoutes = current.section == Section.GALGAME &&
+                        val showDirectRoutes = !desktop && current.section == Section.GALGAME &&
                             landscapeLauncher && !imeVisible && browseRoutesVisible
                         val edgePlacement = cutoutPlacement.takeIf { showDirectRoutes }
                         val routes = if (showDirectRoutes) galgameLandscapeRoutes(
@@ -2536,9 +2592,8 @@ private fun MangaFlowContent(
                             }
                         }
                         val contentBounds = when {
-                            playerOwnsScreen || current.section == Section.GALGAME -> Modifier
-                            desktop && current.section == Section.DISCOVER -> Modifier.desktopBrowseWidth(window)
-                            desktop || current.section == Section.ANIME ->
+                            playerOwnsScreen || current.section == Section.GALGAME || desktop -> Modifier
+                            current.section == Section.ANIME ->
                                 Modifier.widthIn(max = MangaLayout.DesktopWorkspaceWidth)
                             else -> Modifier.widthIn(max = when (current.section) {
                                 Section.SETTINGS -> MangaLayout.SettingsWidth
@@ -2572,7 +2627,7 @@ private fun MangaFlowContent(
                             } else with(chromeDensity) { chromeHeightPx.toDp() }) + HeaderContentGap
                             val hasUpdate = update.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)
                             val navigation: @Composable () -> Unit = {
-                                if (!desktopNavigationVisible) Box {
+                                if (!desktopNavigationVisible && exteriorNavigationHost == null) Box {
                                     val showUpdate = hasUpdate && current.section == Section.DISCOVER
                                     val description = if (showUpdate) "打开导航，有新版本" else "打开导航"
                                     MotionIconButton(modifier = Modifier.size(44.dp).focusRequester(toolsFocus),
@@ -2717,6 +2772,9 @@ private fun MangaFlowContent(
                                         onExitToParent = { revisitRoot(-1) },
                                         onNestedBackChange = { galNestedBack = it },
                                         onBrowseRoutesVisible = { browseRoutesVisible = it },
+                                        desktopProfileNavigation = if (desktop) ({
+                                            DesktopProfileNavigation(desktopZones, backdrop = drawerBackdrop)
+                                        }) else null,
                                     )
                                     Section.ANIME -> AnimeWorkspace(
                                         controller = model.services.anime,
@@ -2977,6 +3035,7 @@ private fun MangaFlowContent(
                                         }
                                     }, onEnterSearch = { editSearch(); desktopSearchRequest++ },
                                     onLeaveSearch = closeSearch, navigation = navigation,
+                                    searchInTopBar = localDesktopNavigation != null,
                                     input = { inputModifier ->
                                         DesktopSearchField(
                                             query = browse.query, target = browse.searchTarget,

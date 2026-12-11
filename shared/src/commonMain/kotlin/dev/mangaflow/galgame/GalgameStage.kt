@@ -166,6 +166,7 @@ import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
+import dev.mangaflow.ui.LocalDesktopExteriorNavigationActive
 import dev.mangaflow.ui.coverDecodeSize
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.platform.formatInstantMillis
@@ -286,6 +287,7 @@ internal fun GalgameStage(
     discoverySource: String? = null,
     onStageBackChange: (Boolean) -> Unit = {},
     onControllerBack: () -> Unit = {},
+    desktopProfileNavigation: (@Composable () -> Unit)? = null,
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -528,6 +530,9 @@ internal fun GalgameStage(
         }
 
         Column(Modifier.fillMaxSize()) {
+            if (platformKind == PlatformKind.DESKTOP && !LocalDesktopExteriorNavigationActive.current) {
+                desktopProfileNavigation?.invoke()
+            }
             GalStageHeader(
                 view = view,
                 query = query,

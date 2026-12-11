@@ -104,7 +104,8 @@ fun DesktopResourceSatellite(owner: Window) {
         dispose = ComposeDialog::dispose,
         update = { dialog -> if (dialog.bounds != position) dialog.setBounds(position) },
     ) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxSize().desktopWindowDragAnywhere(owner,
+            enabled = true, maximized = false, onRestore = {}), contentAlignment = Alignment.Center) {
             DesktopAppResourcePill()
         }
     }

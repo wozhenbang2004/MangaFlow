@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -93,6 +94,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -112,6 +114,7 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionSwap
@@ -123,6 +126,10 @@ import kotlinx.coroutines.delay
 internal data class DesktopDestination(
     val title: String, val icon: ImageVector, val groupHeading: String? = null, val utility: Boolean = false,
     val account: Boolean = false, val accountName: String? = null,
+)
+
+internal data class DesktopZone(
+    val title: String, val icon: ImageVector, val selected: Boolean, val onOpen: () -> Unit,
 )
 
 internal val DesktopNavigationRailWidth = 64.dp
@@ -294,6 +301,9 @@ internal fun DesktopNavigationWorkspace(
     visible: Boolean, expanded: Boolean, sidebarWidth: Dp,
     backdrop: HazeState, workspaceBackdrop: HazeState,
     wallpaper: @Composable () -> Unit, modifier: Modifier = Modifier,
+    topNavigation: (@Composable () -> Unit)? = null,
+    exteriorNavigation: (@Composable () -> Unit)? = null,
+    localNavigation: (@Composable () -> Unit)? = null,
     navigation: @Composable (State<Float>) -> Unit, content: @Composable () -> Unit,
 ) {
     Box(modifier.fillMaxSize().then(if (visible) Modifier.mangaHazeSource(backdrop) else Modifier)) {
@@ -307,17 +317,170 @@ internal fun DesktopNavigationWorkspace(
             val wideRail = desktopNavigationLabelWidth(LocalDensity.current.fontScale.coerceAtLeast(1f))
             if (visible) Box(Modifier.matchParentSize().mangaHazeSource(workspaceBackdrop, zIndex = -1f)
                 .background(MaterialTheme.colorScheme.background)) { wallpaper() }
-            // The gallery is measured at its destination width only once. The rail animates over it.
-            Box(Modifier.fillMaxSize().padding(start = if (visible) sidebarWidth else 0.dp).clipToBounds()) {
-                val searchFocus = remember { DesktopSearchFocus() }
-                CompositionLocalProvider(LocalDesktopSearchFocus provides searchFocus) { MangaAdaptiveLayout(content) }
+            val searchFocus = remember { DesktopSearchFocus() }
+            val showRail = visible && exteriorNavigation == null && topNavigation == null
+            // Changing the available navigation must keep the active workspace and video surface mounted.
+            CompositionLocalProvider(LocalDesktopSearchFocus provides searchFocus,
+                LocalDesktopExteriorNavigationActive provides (exteriorNavigation != null)) {
+                Column(Modifier.fillMaxSize().padding(start = if (showRail) sidebarWidth else 0.dp).clipToBounds()) {
+                    if (visible && exteriorNavigation == null) topNavigation?.invoke()
+                    localNavigation?.invoke()
+                    Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) { MangaAdaptiveLayout(content) }
+                }
             }
-            if (visible) Box(Modifier.align(Alignment.CenterStart).layout { measurable, bounds ->
+            exteriorNavigation?.invoke()
+            if (showRail) Box(Modifier.align(Alignment.CenterStart).layout { measurable, bounds ->
                 val live = DesktopNavigationRailWidth + (wideRail - DesktopNavigationRailWidth) * labels.value.coerceIn(0f, 1f)
                 val width = live.roundToPx().coerceIn(bounds.minWidth, bounds.maxWidth)
                 val rail = measurable.measure(bounds.copy(minWidth = width, maxWidth = width))
                 layout(width, rail.height) { rail.placeRelative(0, 0) }
             }.fillMaxHeight().clipToBounds().pointerInput(Unit) {}) { navigation(labels) }
+        }
+    }
+}
+
+
+/** Hover can disclose the popup without taking focus from the work beneath it. */
+@Composable
+private fun DesktopHoverDisclosure(
+    trigger: @Composable (Modifier, Boolean, () -> Unit) -> Unit,
+    panel: @Composable (Boolean, Boolean, Modifier, () -> Unit) -> Unit,
+    dismissRequest: Int = 0,
+) {
+    val triggerSource = remember { MutableInteractionSource() }
+    val panelSource = remember { MutableInteractionSource() }
+    val overTrigger by triggerSource.collectIsHoveredAsState()
+    val overPanel by panelSource.collectIsHoveredAsState()
+    var locked by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(false) }
+    var dismissedWhileHovered by remember { mutableStateOf(false) }
+    val dismiss: () -> Unit = {
+        locked = false
+        visible = false
+        dismissedWhileHovered = overTrigger || overPanel
+    }
+    LaunchedEffect(dismissRequest) {
+        if (visible) dismiss()
+    }
+    LaunchedEffect(overTrigger, overPanel, locked) {
+        if (locked) return@LaunchedEffect
+        if (!overTrigger && !overPanel) {
+            dismissedWhileHovered = false
+            if (visible) {
+                delay(190)
+                visible = false
+            }
+        } else if (!visible && !dismissedWhileHovered) {
+            delay(95)
+            visible = true
+        }
+    }
+    Box {
+        trigger(Modifier.hoverable(triggerSource), visible) {
+            if (locked) dismiss() else {
+                dismissedWhileHovered = false
+                locked = true
+                visible = true
+            }
+        }
+        panel(visible, locked, Modifier.hoverable(panelSource), dismiss)
+    }
+}
+
+@Composable
+private fun DesktopKayoNavigationTrigger(modifier: Modifier, open: Boolean, toggle: () -> Unit,
+    compactLabel: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    MotionTextButton(onClick = toggle, modifier = modifier.heightIn(min = 42.dp).semantics {
+        contentDescription = "Kayo，切换专区"
+        stateDescription = if (open) "已展开" else "已收起"
+    }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+        Text(if (compactLabel) "K" else "Kayo", style = MaterialTheme.typography.titleLarge.copy(letterSpacing = (-.7f).sp),
+            fontWeight = FontWeight.Bold, color = colors.onSurface, maxLines = 1)
+        Icon(Icons.Outlined.ExpandMore, null, Modifier.padding(start = 3.dp).size(15.dp),
+            tint = colors.onSurfaceVariant)
+    }
+}
+
+/** The editorial desk and Galgame keep the same section selector and pointer behavior. */
+@Composable
+internal fun DesktopProfileNavigation(
+    zones: List<DesktopZone>,
+    backdrop: HazeState? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    val destinations = zones.map { zone ->
+        DesktopMenuAction(zone.title, icon = zone.icon, selected = zone.selected, onClick = zone.onOpen)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+        DesktopHoverDisclosure(
+            trigger = { hover, open, toggle -> DesktopKayoNavigationTrigger(hover, open, toggle) },
+            panel = { open, locked, hover, dismiss ->
+                AnchoredActionMenu(open, destinations, dismiss, backdrop = backdrop, alignToStart = true,
+                    takeFocus = locked, panelModifier = hover, glassRole = GlassSurfaceRole.NAVIGATION)
+            },
+        )
+        val currentZone = zones.firstOrNull { it.selected }
+        if (currentZone != null && (!LocalDesktopWindowControlsPresent.current || LocalMangaWindow.current.width >= 420.dp)) {
+            Text(currentZone.title, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/** The in-window fallback shares the exterior rail's global zones and Settings. */
+@Composable
+internal fun DesktopEditorialNavigation(
+    zones: List<DesktopZone>,
+    onOpenSettings: () -> Unit,
+    backdrop: HazeState,
+) {
+    val colors = MaterialTheme.colorScheme
+    val accessibility = LocalPlatformAccessibilityPreferences.current
+    val glass = LocalDesktopLiveGlass.current && !accessibility.increaseContrast && !accessibility.reduceTransparency
+    val paper = if (glass) Color.Transparent else colors.background
+    val zoneTitles = zones.map { it.title }
+    val currentZone = zones.indexOfFirst { it.selected }
+    val zoneWidth = desktopTabContentWidth(zoneTitles)
+    var dismissZones by remember { mutableIntStateOf(0) }
+    val windowControlsPresent = LocalDesktopWindowControlsPresent.current
+    BoxWithConstraints(Modifier.fillMaxWidth().background(paper).semantics { paneTitle = "工作区导航" }) {
+        val inset = MangaLayout.sidePadding(maxWidth)
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val rightInset = if (windowControlsPresent) maxOf(inset, 122.dp) else inset
+        val usableWidth = maxWidth - inset - rightInset
+        val actionSize = if (usableWidth < 230.dp) 32.dp else 36.dp
+        Row(Modifier.fillMaxWidth().heightIn(min = 53.dp).padding(start = inset, end = rightInset),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (usableWidth < 230.dp) 3.dp else 6.dp)) {
+            DesktopHoverDisclosure(
+                dismissRequest = dismissZones,
+                trigger = { hover, open, toggle ->
+                    DesktopKayoNavigationTrigger(hover, open, toggle, compactLabel = usableWidth < 190.dp * fontScale)
+                },
+                panel = { open, locked, hover, close ->
+                    CompactGlassPopover(open, backdrop, close,
+                        alignToStart = true, maximumWidth = 488.dp, focusable = locked,
+                        panelModifier = hover, glassRole = GlassSurfaceRole.NAVIGATION) {
+                        SectionTabViewport(currentZone, zoneTitles.size, zoneWidth,
+                            Modifier.fillMaxWidth().semantics { paneTitle = "五大专区" }) { width ->
+                            MotionTabs(currentZone.coerceAtLeast(0), zoneTitles, { index ->
+                                close()
+                                zones[index].onOpen()
+                            }, Modifier.width(width), fullWidthIndicator = true, selectionVisible = currentZone >= 0,
+                                treatment = MotionTabTreatment.Soft, controlHeight = 42.dp,
+                                indicator = colors.onSurface.copy(alpha = if (accessibility.increaseContrast) .26f else .16f))
+                        }
+                    }
+                },
+            )
+            DesktopWindowDragArea(Modifier.weight(1f).height(41.dp))
+            MotionIconButton(onClick = {
+                dismissZones++
+                onOpenSettings()
+            }, modifier = Modifier.size(actionSize), tooltip = "设置") {
+                Icon(Icons.Outlined.Settings, "设置", Modifier.size(19.dp))
+            }
         }
     }
 }
@@ -741,7 +904,7 @@ internal fun DesktopPageHeading(title: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun desktopTabContentWidth(labels: List<String>): Dp {
+internal fun desktopTabContentWidth(labels: List<String>): Dp {
     val style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -763,8 +926,8 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
         MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
             fullWidthIndicator = true, controlHeight = 36.dp, fontSize = 14.sp,
-            track = if (glass) Color.Transparent else colors.surfaceContainerLow,
-            foreground = if (glass || contrast) colors.onSurface else colors.primary,
+            track = Color.Transparent,
+            foreground = colors.onSurface,
             indicator = if (contrast) colors.primaryContainer else if (glass) colors.onSurface.copy(alpha = .12f)
                 else colors.surfaceContainerHighest,
             selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
@@ -805,6 +968,7 @@ internal fun DesktopDiscoveryHeader(
     title: String, searching: Boolean, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
     onEnterSearch: () -> Unit, onLeaveSearch: () -> Unit, navigation: @Composable () -> Unit, input: @Composable (Modifier) -> Unit,
     recent: @Composable () -> Unit, ranking: @Composable () -> Unit, modifier: Modifier = Modifier,
+    searchInTopBar: Boolean = false,
 ) {
     val motion = LocalMotionEnabled.current
     val inputContent = rememberUpdatedState(input)
@@ -814,13 +978,33 @@ internal fun DesktopDiscoveryHeader(
     val tabContentWidth = desktopTabContentWidth(tabLabels)
     val access = LocalPlatformAccessibilityPreferences.current
     val glass = LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast
-    val paper = MaterialTheme.colorScheme.surface
-    BoxWithConstraints(modifier.fillMaxWidth().background(if (glass) paper.copy(alpha = .20f) else paper).pointerInput(Unit) {}) {
+    val colors = MaterialTheme.colorScheme
+    val barSurface = when {
+        searchInTopBar && glass -> Color.Transparent
+        searchInTopBar -> colors.background
+        glass -> colors.surface.copy(alpha = .20f)
+        else -> colors.surface
+    }
+    BoxWithConstraints(modifier.fillMaxWidth().background(barSurface).pointerInput(Unit) {}) {
         val window = LocalMangaWindow.current
         val scale = window.fontScale.coerceAtLeast(1f)
         val inset = MangaLayout.sidePadding(maxWidth)
         val available = (maxWidth - inset * 2).coerceAtLeast(1.dp)
         val tabWidth = (tabContentWidth + 8.dp).coerceAtMost(available)
+        if (searchInTopBar && !searching && !editingSearch) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 4.dp)
+                .semantics { paneTitle = displayed }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
+                        Modifier.width(tabWidth.coerceAtMost((available - 40.dp).coerceAtLeast(1.dp))),
+                        minimumWidth = tabContentWidth)
+                    Spacer(Modifier.weight(1f))
+                    recent()
+                }
+                ranking()
+            }
+            return@BoxWithConstraints
+        }
         val titleBudget = 132.dp * scale + 78.dp
         val compact = available < titleBudget + 240.dp * scale
         val compactEditor = compact && editingSearch
@@ -828,7 +1012,7 @@ internal fun DesktopDiscoveryHeader(
         val inlineTabs = available >= titleBudget + tabWidth + if (compact) 44.dp else 290.dp * scale
         var returnToSearchButton by remember(compact) { mutableStateOf(false) }
         val leaveSearch = {
-            returnToSearchButton = compact
+            returnToSearchButton = compact && !searchInTopBar
             onLeaveSearch()
         }
         var escapePressed by remember(editingSearch) { mutableStateOf(false) }
@@ -857,12 +1041,20 @@ internal fun DesktopDiscoveryHeader(
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
                 } else navigation()
                 if (compactEditor) field(Modifier.weight(1f)) else {
-                    DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp)) {
+                    if (inlineTabs && !hideBrowseTools) {
+                        DesktopWindowDragArea(Modifier.heightIn(min = 36.dp).widthIn(max = 180.dp * scale)) {
+                            Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
+                                DesktopPageHeading(displayed)
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        tabs()
+                        DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp))
+                    } else DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp)) {
                         Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
                             DesktopPageHeading(displayed)
                         }
                     }
-                    if (inlineTabs && !hideBrowseTools) tabs()
                     if (compact) {
                         val trigger = remember { FocusRequester() }
                         MotionIconButton(onClick = onEnterSearch, modifier = Modifier.size(36.dp).focusRequester(trigger),

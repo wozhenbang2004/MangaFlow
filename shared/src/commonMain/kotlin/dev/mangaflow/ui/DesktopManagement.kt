@@ -1,8 +1,8 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -38,7 +38,6 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +45,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -63,7 +61,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.semantics
@@ -78,7 +75,6 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionNavigationColumn
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -141,7 +137,8 @@ internal fun DesktopSettingsLayout(
     val colors = MaterialTheme.colorScheme
     var query by remember { mutableStateOf("") }
     val words = query.trim().split(' ').filter { it.isNotEmpty() }
-    val matches = if (words.isEmpty()) emptyList() else links.filter { link ->
+    val finding = words.isNotEmpty()
+    val matches = if (!finding) emptyList() else links.filter { link ->
         words.all { (labels[link.category] + " " + link.title + " " + link.terms).contains(it, ignoreCase = true) }
     }
     var resultIndex by remember(query) { mutableIntStateOf(0) }
@@ -162,6 +159,12 @@ internal fun DesktopSettingsLayout(
     }
     val inputInteraction = remember { MutableInteractionSource() }
     val focused by inputInteraction.collectIsFocusedAsState()
+    val motion = LocalMotionEnabled.current
+    val finderPaper = animateColorAsState(
+        if (focused) colors.primary.copy(alpha = .10f) else colors.onSurface.copy(alpha = .045f),
+        if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+        label = "settings-finder-focus",
+    )
     val finder: @Composable () -> Unit = {
         LaunchedEffect(findRequest) {
             if (findRequest > handledFind) {
@@ -171,8 +174,8 @@ internal fun DesktopSettingsLayout(
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 42.dp)
-            .background(if (focused) colors.primary.copy(alpha = .13f) else colors.onSurface.copy(alpha = .06f),
-                RoundedCornerShape(12.dp))
+            .background(finderPaper.value, RoundedCornerShape(11.dp))
+            .desktopFieldFocusLine(focused, colors.primary)
             .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             BasicTextField(query, { query = it }, Modifier.weight(1f).focusRequester(searchFocus)
@@ -196,27 +199,28 @@ internal fun DesktopSettingsLayout(
                     if (query.isEmpty()) Text("查找设置", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     input()
                 } })
-            if (query.isNotEmpty()) MotionIconButton(onClick = { query = "" }, modifier = Modifier.size(30.dp), tooltip = "清空") {
-                Icon(Icons.Outlined.Close, "清空查找", Modifier.size(14.dp))
+            if (query.isNotEmpty()) DesktopFieldClear(true, true, "清空查找", 32.dp) {
+                query = ""
+                searchFocus.requestFocus()
             } else if (!focused) DesktopShortcutHint("Ctrl+F", Modifier.padding(end = 6.dp))
         }
     }
     val results: @Composable (Modifier) -> Unit = { modifier ->
       Box(modifier) {
-        if (matches.isEmpty()) Text("没有匹配的设置", Modifier.padding(10.dp),
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (matches.isEmpty()) Text("没有匹配的设置", Modifier.padding(horizontal = 10.dp, vertical = 13.dp),
+            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         else LazyColumn(Modifier.fillMaxWidth().padding(end = 10.dp), state = resultList) {
           itemsIndexed(matches, key = { _, link -> link.title }) { index, link ->
             val chosen = focused && activeResult == index
             MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().semantics { this.selected = chosen },
                 shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.textButtonColors(containerColor = if (chosen) colors.secondaryContainer
-                    else Color.Transparent),
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = if (chosen) colors.primary.copy(alpha = .12f) else Color.Transparent),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text(link.title, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface)
-                    Text(labels[link.category], style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                }
+                Text(link.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurface, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
+                Text(labels[link.category], Modifier.padding(start = 10.dp),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
           }
         }
@@ -228,55 +232,62 @@ internal fun DesktopSettingsLayout(
     val retainedPane = remember { movableContentOf { inset: Dp -> latestContent(inset) } }
     val latestFinder by rememberUpdatedState(finder)
     val retainedFinder = remember { movableContentOf { latestFinder() } }
-    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding), contentAlignment = Alignment.TopCenter) {
-        if (maxWidth >= 700.dp * fontScale) {
-            val rail = (maxWidth * .21f).coerceIn(168.dp * fontScale, 216.dp * fontScale)
-            Row(Modifier.widthIn(max = 1250.dp * fontScale).fillMaxSize().padding(start = 20.dp, end = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                Column(Modifier.width(rail).fillMaxHeight().padding(top = 22.dp)) {
-                    retainedFinder()
-                    if (query.isNotBlank()) results(Modifier.fillMaxWidth().weight(1f))
-                    else Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
-                        MotionNavigationColumn(selected, labels.size,
-                            Modifier.fillMaxWidth().padding(top = 16.dp)) { index, itemModifier ->
-                            val chosen = index == selected
-                            MotionTextButton(onClick = { onSelected(index) },
-                                modifier = itemModifier.fillMaxWidth().semantics { this.selected = chosen },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = if (chosen) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                                Icon(pages[index].second, null, Modifier.size(18.dp))
-                                Text(labels[index], Modifier.weight(1f).padding(start = 12.dp),
-                                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
-                            }
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topPadding)) {
+        val inset = MangaLayout.sidePadding(maxWidth)
+        if (maxWidth - inset * 2 >= 660.dp * fontScale) {
+            val rail = (maxWidth * .17f).coerceIn(142.dp * fontScale, 186.dp * fontScale)
+            Row(Modifier.fillMaxSize().padding(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                Column(Modifier.width(rail).fillMaxHeight().padding(top = 15.dp).verticalScroll(rememberScrollState())) {
+                    MotionNavigationColumn(selected, labels.size, Modifier.fillMaxWidth()) { index, itemModifier ->
+                        val chosen = index == selected
+                        MotionTextButton(onClick = {
+                            query = ""
+                            onSelected(index)
+                        },
+                            modifier = itemModifier.fillMaxWidth().semantics { this.selected = chosen },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = if (chosen) MaterialTheme.colorScheme.primary
+                                    else colors.onSurface),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)) {
+                            Icon(pages[index].second, null, Modifier.size(18.dp))
+                            Text(labels[index], Modifier.weight(1f).padding(start = 12.dp),
+                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal)
                         }
-                        Text("常用", Modifier.padding(start = 14.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-                            style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
-                        links.forEach { link ->
-                            link.shortcutIcon?.let { icon ->
-                                MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
-                                    shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 5.dp)) {
-                                    Icon(icon, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-                                    Text(link.title, Modifier.weight(1f).padding(start = 12.dp),
-                                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurface)
-                                }
+                    }
+                    Text("常用", Modifier.padding(start = 8.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+                        style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+                    links.forEach { link ->
+                        link.shortcutIcon?.let { icon ->
+                            MotionTextButton(onClick = { open(link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                                shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp)) {
+                                Icon(icon, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                                Text(link.title, Modifier.weight(1f).padding(start = 12.dp),
+                                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurface)
                             }
                         }
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.TopStart) {
-                    Box(Modifier.widthIn(max = 820.dp * fontScale).fillMaxSize()) { retainedPane(16.dp) }
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    Column(Modifier.widthIn(max = 480.dp * fontScale).fillMaxWidth().padding(horizontal = 10.dp)) {
+                        retainedFinder()
+                        if (finding) results(Modifier.fillMaxWidth().heightIn(max = 192.dp))
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopStart) {
+                        Box(Modifier.widthIn(max = 720.dp * fontScale).fillMaxSize()) { retainedPane(10.dp) }
+                    }
                 }
             }
         } else {
-            Column(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 5.dp)) {
+            Column(Modifier.fillMaxSize().padding(horizontal = inset)) {
+                Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                     retainedFinder()
-                    if (query.isBlank()) MotionTabs(selected, labels, onSelected, modifier = Modifier.fillMaxWidth(),
-                        treatment = MotionTabTreatment.Soft, controlHeight = 40.dp)
-                    else results(Modifier.fillMaxWidth().heightIn(max = 154.dp))
+                    if (finding) results(Modifier.fillMaxWidth().heightIn(max = 142.dp))
+                    MotionTabs(selected, labels, { index ->
+                        query = ""
+                        onSelected(index)
+                    },
+                        modifier = Modifier.fillMaxWidth(), treatment = MotionTabTreatment.Soft, controlHeight = 42.dp)
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) { retainedPane(4.dp) }
             }
@@ -293,24 +304,21 @@ internal fun RetainedSettingsCategory(index: Int, selected: Int?, content: @Comp
     }
     val visible = index == selected
     val motion = LocalMotionEnabled.current
-    val opacity = animateFloatAsState(if (visible) 1f else 0f,
-        if (motion) tween(if (visible) MangaMotion.Content else MangaMotion.Quick) else snap(), label = "settings-category")
-    val position = animateFloatAsState(index.compareTo(selected).toFloat(),
-        if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
-        label = "settings-category-position")
-    val stillPainting = remember { derivedStateOf { opacity.value > .001f } }
-    Box(Modifier.fillMaxWidth().zIndex(if (visible) 1f else 0f).motionInputGate(visible)
-        .layout { measurable, bounds ->
-            if (!visible && !stillPainting.value) {
+    val arrival = animateFloatAsState(if (visible) 1f else 0f,
+        if (motion && visible) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+        label = "active-settings-arrival")
+    Box(Modifier.fillMaxWidth().motionInputGate(visible).layout { measurable, bounds ->
+            if (!visible) {
                 layout(bounds.minWidth, 0) {}
             } else {
                 val body = measurable.measure(bounds.copy(minHeight = 0))
-                // Only the selected category owns scroll height; the outgoing page can finish
-                // painting at the same origin while retaining its import and editing state.
-                layout(body.width, if (visible) body.height else 0) {
+                // Only the selected category paints; its previous neighbour keeps its state
+                // without drawing text underneath the incoming settings.
+                layout(body.width, body.height) {
                     body.placeRelativeWithLayer(0, 0) {
-                        alpha = opacity.value
-                        translationY = 12.dp.toPx() * position.value
+                        val progress = if (motion) arrival.value else 1f
+                        alpha = .87f + .13f * progress
+                        translationY = 4.dp.toPx() * (1f - progress)
                         compositingStrategy = CompositingStrategy.ModulateAlpha
                     }
                 }

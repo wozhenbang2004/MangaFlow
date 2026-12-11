@@ -1060,10 +1060,17 @@ private fun DiscoveryPane(
         showRefreshingIndicator = false,
     ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
+    val editorial = desktop && recommended && !adultProfile
     val sidePadding = MangaLayout.sidePadding(maxWidth)
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val indexed = fitsDesktopIndex(maxWidth)
-    val gap = if (desktop && indexed) 20.dp else if (desktop) 14.dp else if (columns == 4) 8.dp else 10.dp
+    val gap = when {
+        editorial && indexed -> 24.dp
+        desktop && indexed -> 20.dp
+        desktop -> 14.dp
+        columns == 4 -> 8.dp
+        else -> 10.dp
+    }
     // A saved count is a maximum. Desktop artwork keeps a readable target size,
     // and sparse/list modes get their own line width instead of enlarging posters.
     val visibleColumns = when {
@@ -1130,15 +1137,22 @@ private fun DiscoveryPane(
             state.mode == DiscoveryMode.LATEST -> "最近更新"
             adultProfile && !aggregateAdult -> "作品"
             adultProfile && showFeatured -> "继续发现"
+            editorial && showFeatured -> "继续浏览"
             else -> "为你发现"
         }
         val provider = state.items.firstOrNull()?.takeIf { aggregateAdult && !mixedSources }
         if (indexed) {
-            Row(Modifier.fillMaxWidth().padding(top = if (showFeatured) 23.dp else 7.dp, bottom = 9.dp),
+            val headingTop = when {
+                !showFeatured -> 7.dp
+                editorial -> 18.dp
+                else -> 23.dp
+            }
+            Row(Modifier.fillMaxWidth().padding(top = headingTop, bottom = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, Modifier.alignByBaseline().semantics { heading() }, style = browseTitleStyle(25.sp, 32.sp),
+                    Text(title, Modifier.alignByBaseline().semantics { heading() },
+                        style = if (editorial) browseTitleStyle(27.sp, 34.sp) else browseTitleStyle(25.sp, 32.sp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (provider != null) MangaBrowseSource(provider, foreground = browseNoteColor())
                 }

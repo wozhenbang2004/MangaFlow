@@ -1,6 +1,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -43,8 +44,10 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowScope
 import dev.mangaflow.ui.motion.MotionIconButton
+import java.awt.Frame
 import java.awt.MouseInfo
-import kotlin.math.abs
+import java.awt.Window
+import kotlin.math.roundToInt
 
 @Composable
 fun WindowScope.DesktopGlassChrome(
@@ -56,36 +59,18 @@ fun WindowScope.DesktopGlassChrome(
     content: @Composable () -> Unit,
 ) {
     val host = window
-    val restore = rememberUpdatedState(onToggleMaximized)
+    val toggleMaximized = rememberUpdatedState(onToggleMaximized)
     val dragArea: (@Composable (Modifier, @Composable () -> Unit) -> Unit)? = if (enabled) {
         { modifier, body ->
-            if (maximized) Box(modifier.pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = { restore.value() })
-            }) { body() }
-            else Box(modifier.pointerHoverIcon(PointerIcon.Hand).pointerInput(host) {
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
-                    val pointerStart = MouseInfo.getPointerInfo()?.location ?: return@awaitEachGesture
-                    val windowStart = host.location
-                    var moving = false
-                    while (true) {
-                        val pointer = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                        if (!pointer.pressed) break
-                        val point = MouseInfo.getPointerInfo()?.location ?: break
-                        val dx = point.x - pointerStart.x
-                        val dy = point.y - pointerStart.y
-                        moving = moving || abs(dx) + abs(dy) >= 4
-                        if (moving) {
-                            pointer.consume()
-                            host.setLocation(windowStart.x + dx, windowStart.y + dy)
-                        }
-                    }
-                }
+            Box(modifier.pointerHoverIcon(PointerIcon.Hand).pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { toggleMaximized.value() })
             }) { body() }
         }
     } else null
     var revealed by remember { mutableStateOf(false) }
+    val controlsVisibility = remember { MutableTransitionState(false) }
+    controlsVisibility.targetState = enabled && revealed
+    val controlsPresent = controlsVisibility.currentState || controlsVisibility.targetState || !controlsVisibility.isIdle
     val mouseReveal = if (!enabled) Modifier else Modifier.pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
@@ -102,15 +87,24 @@ fun WindowScope.DesktopGlassChrome(
             }
         }
     }
-    Box(Modifier.fillMaxSize().then(mouseReveal)) {
-        CompositionLocalProvider(LocalDesktopWindowDragArea provides dragArea, content = content)
+    Box(Modifier.fillMaxSize().then(mouseReveal)
+        .desktopWindowDragAnywhere(host, enabled, maximized, onRestore = { if (maximized) onToggleMaximized() })) {
+        CompositionLocalProvider(
+            LocalDesktopWindowDragArea provides dragArea,
+            LocalDesktopWindowControlsPresent provides controlsPresent,
+            content = content,
+        )
         if (dragArea != null) {
             dragArea(Modifier.align(Alignment.TopCenter).fillMaxWidth(.56f).height(10.dp)) {
                 Box(Modifier.fillMaxSize())
             }
         }
-        AnimatedVisibility(enabled && revealed, Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 6.dp),
-            enter = fadeIn(), exit = fadeOut()) {
+        AnimatedVisibility(
+            visibleState = controlsVisibility,
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 6.dp),
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
             val color = MaterialTheme.colorScheme.onSurface
             Row(
                 Modifier.background(Color(0xF0101115), RoundedCornerShape(10.dp)).padding(horizontal = 2.dp),
@@ -127,6 +121,72 @@ fun WindowScope.DesktopGlassChrome(
                 MotionIconButton(onClose, modifier = Modifier.size(34.dp), tooltip = "关闭") {
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(18.dp), tint = color)
                 }
+            }
+        }
+    }
+}
+
+
+/**
+ * Only take mouse motion the content has left unclaimed, after it has seen the same event.
+ * A click may consume the down event, so ownership is decided by movement rather than down.
+ */
+@Composable
+fun Modifier.desktopWindowDragAnywhere(
+    owner: Window,
+    enabled: Boolean,
+    maximized: Boolean,
+    onRestore: () -> Unit,
+): Modifier {
+    if (!enabled) return this
+    val windowMaximized by rememberUpdatedState(maximized)
+    val restore by rememberUpdatedState(onRestore)
+    val frame = owner as? Frame
+    return pointerInput(owner) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+            if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+
+            val screenDown = MouseInfo.getPointerInfo()?.location ?: return@awaitEachGesture
+            val startingBounds = owner.bounds
+            var grabX = screenDown.x - startingBounds.x
+            var grabY = screenDown.y - startingBounds.y
+            var draggingWindow = false
+            var needsRestoredOffset = false
+
+            while (true) {
+                // Once captured, keep the release from being interpreted as a click by descendants.
+                val event = awaitPointerEvent(if (draggingWindow) PointerEventPass.Initial else PointerEventPass.Final)
+                val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                val held = pointer.pressed && event.buttons.isPrimaryPressed
+                if (!draggingWindow) {
+                    if (!held || pointer.isConsumed && pointer.position != pointer.previousPosition) break
+                    if ((pointer.position - down.position).getDistance() <= viewConfiguration.touchSlop) continue
+
+                    draggingWindow = true
+                    needsRestoredOffset = windowMaximized ||
+                        ((frame?.extendedState ?: Frame.NORMAL) and Frame.MAXIMIZED_BOTH) != 0
+                    if (needsRestoredOffset) restore()
+                }
+                pointer.consume()
+
+                if (needsRestoredOffset) {
+                    // Compose updates placement first; wait until the restored AWT bounds are live.
+                    val nativeMaximized = ((frame?.extendedState ?: Frame.NORMAL) and Frame.MAXIMIZED_BOTH) != 0
+                    if (windowMaximized || nativeMaximized) {
+                        if (!held) break
+                        continue
+                    }
+                    // Keep the grab under the mouse even when dragging a maximized window from its body.
+                    grabX = (owner.width * (grabX.toDouble() / startingBounds.width.coerceAtLeast(1)).coerceIn(0.0, 1.0)).roundToInt()
+                    grabY = (owner.height * (grabY.toDouble() / startingBounds.height.coerceAtLeast(1)).coerceIn(0.0, 1.0)).roundToInt()
+                    needsRestoredOffset = false
+                }
+                val screen = MouseInfo.getPointerInfo()?.location ?: break
+                val x = screen.x - grabX
+                val y = screen.y - grabY
+                if (x != owner.x || y != owner.y) owner.setLocation(x, y)
+                if (!held) break
             }
         }
     }

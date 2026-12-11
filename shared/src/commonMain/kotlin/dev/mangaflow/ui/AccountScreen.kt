@@ -176,11 +176,13 @@ fun AccountScreen(
         onLogout = { clearInputs(); onLogout() },
         modifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top)),
         onOpenSync = onOpenSync,
+        onGoShelf = onGoShelf,
     )
     CopyShelfArrival(profile?.username, active) {
     if (websiteLoginVisible) {
+        val inset = if (desktop) MangaLayout.sidePadding(LocalMangaWindow.current.width) else 24.dp
         Column(Modifier.fillMaxSize().mangaHazeSource(backdrop)
-            .padding(start = 24.dp, end = 24.dp, top = contentTopPadding + 12.dp, bottom = 16.dp + bottomInset),
+            .padding(start = inset, end = inset, top = contentTopPadding + 12.dp, bottom = 16.dp + bottomInset),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("拷贝官网登录与注册", modifier = Modifier.weight(1f),

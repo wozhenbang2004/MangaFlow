@@ -11,6 +11,8 @@ import dev.mangaflow.anime.ui.ProvideWindowsVideoDock
 import dev.mangaflow.anime.ui.DesktopAnimePictureInPicture
 import dev.mangaflow.ui.DesktopGlassChrome
 import dev.mangaflow.ui.DesktopResourceSatellite
+import dev.mangaflow.ui.ProvideDesktopExteriorNavigation
+import dev.mangaflow.ui.desktopWindowDragAnywhere
 import dev.mangaflow.ui.glass.DesktopGlassAppearance
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.DesktopGlassWorkspace
@@ -241,7 +243,11 @@ fun main(args: Array<String>) {
                         if (!liveGlass) DesktopWindowChrome(window, MaterialTheme.colorScheme.background,
                             MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible)
                         val workspace: @Composable () -> Unit = {
-                            Box(Modifier.fillMaxSize()) {
+                            val clientDrag = if (liveGlass) Modifier else Modifier.desktopWindowDragAnywhere(window,
+                                enabled = !closing && !fullscreen.active,
+                                maximized = windowState.placement == WindowPlacement.Maximized,
+                                onRestore = { windowState.placement = WindowPlacement.Floating })
+                            Box(clientDrag.fillMaxSize()) {
                                 ProvideDesktopReaderKeyboard(context) {
                                     ProvideWindowsVideoDock(supportsLiveVideo) {
                                         val initialWindow = remember(window) { startup.claimWindow() }
@@ -273,7 +279,13 @@ fun main(args: Array<String>) {
                                         windowState.placement = if (maximized) WindowPlacement.Floating
                                             else WindowPlacement.Maximized
                                     },
-                                    onClose = requestClose, content = workspace,
+                                    onClose = requestClose,
+                                    content = {
+                                        ProvideDesktopExteriorNavigation(window,
+                                            enabled = !closing && !windowState.isMinimized && !maximized &&
+                                                !fullscreen.active && !fullscreen.animePlaybackVisible && !readingManga,
+                                            content = workspace)
+                                    },
                                 )
                             }
                             if (!closing && !windowState.isMinimized && !maximized && !fullscreen.active &&
