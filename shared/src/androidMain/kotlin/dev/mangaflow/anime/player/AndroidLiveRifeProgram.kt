@@ -11,6 +11,7 @@ import androidx.media3.effect.GlShaderProgram
 import dev.mangaflow.enhancement.engine.AndroidLiveRifeVulkan
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.IntBuffer
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -21,6 +22,7 @@ internal class AndroidLiveRifeProgram(
     private val targetFps: Double?,
     private val automatic: Boolean = false,
     private val seekGeneration: () -> Long,
+    private val playbackSpeed: () -> Float,
     private val onSynthesizedFrame: (generation: Long, pts: Long) -> Unit,
     private val onReset: (generation: Long) -> Unit,
     private val onRelease: () -> Unit,
@@ -33,9 +35,15 @@ internal class AndroidLiveRifeProgram(
     private val readFbo = IntArray(1)
     private val lastFbo = IntArray(1)
     private var output: GlTextureInfo? = null
+    // Keep the decoder/effect texture until the last consumer releases this pair.
+    // Original frames can then flow straight to the next GL stage with their own PTS.
+    private var sourceTexture: GlTextureInfo? = null
+    private var outstanding: GlTextureInfo? = null
     private var width = 0
     private var height = 0
-    private var pixelBytes: ByteBuffer? = null
+    private lateinit var pixelBytes: ByteBuffer
+    private lateinit var packed: IntBuffer
+    private lateinit var uploadRow: IntArray
     private var previous = IntArray(0)
     private var current = IntArray(0)
     private var generated = IntArray(0)
@@ -47,8 +55,7 @@ internal class AndroidLiveRifeProgram(
     private var originPts = NONE
     private var gridIndex = 0L
     private var pairPending = false
-    private var cut = false
-    private var inFlight = false
+    private val inFlight get() = outstanding != null
     private var endRequested = false
     private var ended = false
     private var failed = false
@@ -59,6 +66,8 @@ internal class AndroidLiveRifeProgram(
     private var sampledSynthesized = 0L
     private var sampleWallTime = 0L
     private var slowPairs = 0
+    private var speed = 1f
+    private var displayLimited = false
     private var pairWorkNanos = 0L
     private var pairBudgetNanos = 0L
     private val inputIntervals = LongArray(8)
@@ -103,6 +112,8 @@ internal class AndroidLiveRifeProgram(
             current = IntArray(count)
             generated = IntArray(count)
             pixelBytes = ByteBuffer.allocateDirect(count * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN)
+            packed = pixelBytes.asIntBuffer()
+            uploadRow = IntArray(width)
             val texture = GlUtil.createTexture(width, height, false)
             output = try { provider.createBuffersForTexture(texture, width, height) }
                 catch (failure: Exception) { GlUtil.deleteTexture(texture); throw failure }
@@ -129,6 +140,13 @@ internal class AndroidLiveRifeProgram(
             inputListener.onReadyToAcceptInputFrame()
             return@guard
         }
+        val currentSpeed = playbackSpeed()
+        if (currentSpeed != speed) {
+            speed = currentSpeed
+            slowPairs = 0
+            pairBudgetNanos = 0L
+            if (automatic) resetCadence()
+        }
         // Account for one whole input interval, including all inserted frames. Waiting
         // for downstream release is excluded; later enhancement has its own budget.
         if (!sourceOnly && pairBudgetNanos > 0L) {
@@ -138,14 +156,20 @@ internal class AndroidLiveRifeProgram(
                 detachReason = "补帧读回、推理与回传超过实时预算，已恢复源帧率"
             }
         }
+        sourceTexture = input
+        currentPts = presentationTimeUs
+        if (sourceOnly) {
+            fallback(checkNotNull(detachReason))
+            return@guard
+        }
+        val wasLimited = displayLimited
         val readStart = System.nanoTime()
-        read(input, current)
+        if (!wasLimited) read(input, current)
         pairWorkNanos = System.nanoTime() - readStart
         pairBudgetNanos = 0L
-        inputListener.onInputFrameProcessed(input)
-        currentPts = presentationTimeUs
         if (previousPts == NONE || currentPts - previousPts !in 1L..MAX_INTERVAL_US) {
             resetCadence()
+            if (wasLimited) read(input, current)
             originPts = currentPts
             gridIndex = 1
             commitInput()
@@ -153,10 +177,17 @@ internal class AndroidLiveRifeProgram(
             return@guard
         }
         val interval = currentPts - previousPts
-        pairBudgetNanos = (interval * 850L)
+        pairBudgetNanos = (interval * 850.0 / speed).toLong()
         observeInputInterval(interval)
         if (sourceOnly) {
             fallback(checkNotNull(detachReason))
+            return@guard
+        }
+        if (wasLimited && !displayLimited) {
+            // This frame starts a fresh RIFE pair after a display-limited stretch.
+            read(input, current)
+            commitInput()
+            emit(previousPts, previous, false)
             return@guard
         }
         if (automatic && resolvedTargetFps == null) {
@@ -165,16 +196,25 @@ internal class AndroidLiveRifeProgram(
             emit(previousPts, previous, false)
             return@guard
         }
-        pairPending = true
         val cutStart = System.nanoTime()
-        cut = isCutOrHeld()
+        val preserveSource = isCutOrHeld()
         pairWorkNanos += System.nanoTime() - cutStart
+        if (preserveSource) {
+            // Do not resubmit a held drawing at each target tick or show the new
+            // shot before its actual PTS. Restart the output grid at this frame.
+            originPts = currentPts
+            gridIndex = 1L
+            commitInput()
+            emit(previousPts, previous, false)
+            return@guard
+        }
+        pairPending = true
         drain()
     }
 
     override fun releaseOutputFrame(outputTexture: GlTextureInfo) = guard {
-        if (outputTexture !== output || !inFlight) return@guard
-        inFlight = false
+        if (outputTexture !== outstanding) return@guard
+        outstanding = null
         if (inputGeneration != seekGeneration()) pairPending = false
         drain()
     }
@@ -187,7 +227,8 @@ internal class AndroidLiveRifeProgram(
 
     override fun flush() {
         if (failed) return
-        inFlight = false
+        outstanding = null
+        sourceTexture = null
         endRequested = false
         ended = false
         previousTimelinePts = NONE
@@ -235,10 +276,19 @@ internal class AndroidLiveRifeProgram(
         if (inFlight || ended || failed) return
         if (pairPending) {
             val target = resolvedTargetFps
+            val pairDuration = currentPts - previousPts
+            // In AUTO 2x, use the true pair midpoint. A grid derived from rounded
+            // 23.976/29.97 PTS can otherwise ask RIFE to synthesize the source itself.
+            val doubleRate = automatic && target != null && observedInputFps?.let {
+                abs(target - 2 * it) < .001
+            } == true
             val nextStamp = when {
                 sourceOnly -> currentPts
-                target == null -> if (lastPts <= previousPts) previousPts + (currentPts - previousPts) / 2 else currentPts
-                else -> originPts + (gridIndex * (1_000_000.0 / target)).roundToLong()
+                target == null || doubleRate -> if (lastPts <= previousPts) previousPts + pairDuration / 2 else currentPts
+                else -> {
+                    val tick = originPts + (gridIndex * (1_000_000.0 / target)).roundToLong()
+                    if (abs(tick - currentPts) <= minOf(500L, pairDuration / 64L)) currentPts else tick
+                }
             }
             if (nextStamp <= lastPts || nextStamp < previousPts) {
                 // A timestamp discontinuity invalidates the previous pair rather than generating across it.
@@ -260,9 +310,8 @@ internal class AndroidLiveRifeProgram(
                 if (nextStamp == currentPts) {
                     commitInput()
                     emit(previousPts, previous, false)
-                } else if (cut || nextStamp == previousPts) {
-                    val nearest = if (nextStamp - previousPts <= currentPts - nextStamp) previous else current
-                    emit(nextStamp, nearest, false)
+                } else if (nextStamp == previousPts) {
+                    emit(nextStamp, previous, false)
                 } else {
                     val nanos = System.nanoTime()
                     try {
@@ -291,11 +340,19 @@ internal class AndroidLiveRifeProgram(
                 emit(previousPts, previous, false)
             else {
                 ended = true
+                releaseSource()
                 outputListener.onCurrentOutputStreamEnded()
             }
         } else {
+            releaseSource()
             inputListener.onReadyToAcceptInputFrame()
         }
+    }
+
+    private fun releaseSource() {
+        val texture = sourceTexture ?: return
+        sourceTexture = null
+        inputListener.onInputFrameProcessed(texture)
     }
 
     private fun fallback(reason: String) {
@@ -314,22 +371,10 @@ internal class AndroidLiveRifeProgram(
     }
 
     private fun emit(pts: Long, frame: IntArray, interpolated: Boolean) {
-        val uploadStart = System.nanoTime()
-        val texture = checkNotNull(output)
-        val bytes = checkNotNull(pixelBytes)
-        val packed = bytes.asIntBuffer()
-        for (y in 0 until height) {
-            val a = y * width
-            val b = (height - y - 1) * width
-            for (x in 0 until width) packed.put(b + x, swap(frame[a + x]))
-        }
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.texId)
-        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height, GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE, bytes)
-        GlUtil.checkGlError()
-        pairWorkNanos += System.nanoTime() - uploadStart
+        val original = sourceTexture.takeIf { !interpolated && pts == currentPts }
+        val texture = original ?: upload(frame)
         lastPts = pts
-        inFlight = true
+        outstanding = texture
         val now = System.nanoTime()
         if (sampleStart == NONE) {
             sampleStart = pts
@@ -345,7 +390,8 @@ internal class AndroidLiveRifeProgram(
             val wall = now - sampleWallTime
             report(RifeSample(inputGeneration, synthesized, if (span > 0 && sampleFrames >= 2) (sampleFrames - 1) * 1_000_000.0 / span else null,
                 if (wall > 0L) (synthesized - sampledSynthesized) * 1_000_000_000.0 / wall else null,
-                lastInferenceNanos, detachReason, width, height,
+                lastInferenceNanos.takeIf { synthesized > sampledSynthesized }, detachReason, width, height,
+                displayLimited,
                 if (automatic) resolvedTargetFps else targetFps ?: observedInputFps?.times(2.0), observedInputFps))
             sampleStart = pts
             sampleFrames = 1
@@ -355,10 +401,29 @@ internal class AndroidLiveRifeProgram(
         outputListener.onOutputFrameAvailable(texture, pts)
     }
 
+    private fun upload(frame: IntArray): GlTextureInfo {
+        val start = System.nanoTime()
+        val texture = checkNotNull(output)
+        val row = uploadRow
+        packed.clear()
+        for (y in height - 1 downTo 0) {
+            val offset = y * width
+            for (x in 0 until width) row[x] = swap(frame[offset + x])
+            packed.put(row, 0, width)
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.texId)
+        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height, GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE, pixelBytes)
+        GlUtil.checkGlError()
+        pairWorkNanos += System.nanoTime() - start
+        return texture
+    }
+
     private fun resetCadence() {
         intervalCount = 0
         intervalIndex = 0
         observedInputFps = null
+        displayLimited = false
         resolvedTargetFps = if (automatic) null else targetFps
     }
 
@@ -377,10 +442,12 @@ internal class AndroidLiveRifeProgram(
             return
         }
         if (!automatic) return
-        val limit = checkNotNull(targetFps)
-        if (sourceRate >= limit * 0.99) {
-            sourceOnly = true
-            detachReason = "实际输入已达到显示屏帧率，无需补帧"
+        val limit = minOf(120.0, checkNotNull(targetFps) / speed)
+        // A temporary speed change is not a model failure. Continue sampling PTS
+        // without readbacks until a source/display budget becomes available again.
+        displayLimited = sourceRate >= limit * 0.99
+        if (displayLimited) {
+            resolvedTargetFps = null
             return
         }
         val nextTarget = minOf(sourceRate * 2.0, limit)
@@ -394,8 +461,8 @@ internal class AndroidLiveRifeProgram(
     }
 
     private fun read(texture: GlTextureInfo, frame: IntArray) {
-        val bytes = checkNotNull(pixelBytes)
-        val packed = bytes.asIntBuffer()
+        val bytes = pixelBytes
+        packed.clear()
         GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, lastFbo, 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, readFbo[0])
         try {
@@ -403,11 +470,9 @@ internal class AndroidLiveRifeProgram(
             check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
             GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
             GlUtil.checkGlError()
-            for (y in 0 until height) {
-                val a = y * width
-                val b = (height - y - 1) * width
-                for (x in 0 until width) frame[a + x] = swap(packed.get(b + x)) or (255 shl 24)
-            }
+            // One direct-buffer transfer per row instead of an indexed NIO call per pixel.
+            for (y in height - 1 downTo 0) packed.get(frame, y * width, width)
+            for (i in frame.indices) frame[i] = swap(frame[i]) or (255 shl 24)
         } finally {
             GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, 0, 0)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, lastFbo[0])
@@ -444,7 +509,7 @@ internal class AndroidLiveRifeProgram(
 
     data class RifeSample(val generation: Long, val synthesized: Long, val graphFps: Double?, val generationFps: Double?,
         val inferenceNanos: Long?, val failure: String?, val inputWidth: Int, val inputHeight: Int,
-        val targetFps: Double?, val inputFps: Double?)
+        val displayLimited: Boolean, val targetFps: Double?, val inputFps: Double?)
 
     companion object {
         private const val MAX_INTERVAL_US = 150_000L

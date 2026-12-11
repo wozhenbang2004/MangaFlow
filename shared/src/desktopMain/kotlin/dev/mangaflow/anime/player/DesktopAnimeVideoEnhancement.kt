@@ -159,6 +159,8 @@ internal class DesktopAnimeVideoEnhancement(
                 var configured = false
                 var configuredAt = 0L
                 var timeline = playbackState.value.timelineGeneration
+                var speed = playbackState.value.speed
+                var postInterpolation = false
                 var lastSampleTime: Double? = null
                 var budgetOverruns = 0
                 var fallbackReason: String? = null
@@ -169,9 +171,16 @@ internal class DesktopAnimeVideoEnhancement(
                     }
                     if (!current()) return@launch
                     val playback = playbackState.value
-                    val timelineChanged = timeline != playback.timelineGeneration
-                    if (timelineChanged) {
+                    val interpolatedFps = playback.realtimeMotion?.takeIf {
+                        it.phase == AnimeVideoEnhancementPhase.ACTIVE
+                    }?.graphFps?.takeIf { it.isFinite() && it > 0.0 }
+                    val timelineChanged = timeline != playback.timelineGeneration ||
+                        playback.speed != speed || postInterpolation != (interpolatedFps != null)
+                    val flowing = renderingActive.value && playback.isPlaying && !playback.playbackSuppressed
+                    if (timelineChanged || !flowing) {
                         timeline = playback.timelineGeneration
+                        speed = playback.speed
+                        postInterpolation = interpolatedFps != null
                         configuredAt = monotonicTimeMillis()
                         lastSampleTime = null
                         budgetOverruns = 0
@@ -205,7 +214,7 @@ internal class DesktopAnimeVideoEnhancement(
                         update(generation, state(mode, unavailable.first, unavailable.second, width, height))
                     } else {
                         // The pre-swap observation can belong to the previous graph.
-                        val sample = observed.shaderPasses.takeIf { configured && !timelineChanged && renderingActive.value }
+                        val sample = observed.shaderPasses.takeIf { configured && !timelineChanged && flowing }
                         if (!configured) {
                             val argument = paths.joinToString(separator) { it.replace(separator, "\\$separator") }
                             val replaced = withContext(Dispatchers.IO) { owner.replace(ticket, argument, expectedList) }
@@ -224,7 +233,7 @@ internal class DesktopAnimeVideoEnhancement(
                         val frames = playback.frameMetrics
                         val sampledAt = playback.nativeVideoStatistics?.sampledAtMillis
                         val drops = frames?.recentOutputDroppedFrames
-                        val outputOverBudget = (profile.enhanceAtNativeSize || profile.cascade) && renderingActive.value &&
+                        val outputOverBudget = (profile.enhanceAtNativeSize || profile.cascade) && flowing &&
                             frames != null && sampledAt != null && drops != null &&
                             frames.windowDurationMs >= 3_000L && now - sampledAt in 0L..1_800L &&
                             sampledAt - settledAt >= frames.windowDurationMs &&
@@ -232,7 +241,11 @@ internal class DesktopAnimeVideoEnhancement(
                         val frameTime = observed.videoPts
                         val sourceFps = observed.sourceFps
                         val shaderNanos = sample?.nanos
-                        val frameBudgetNanos = sourceFps?.let { 1_000_000_000.0 / it * .85 }
+                        // libmpv runs these GLSL passes *after* the video filter. A 24 Hz
+                        // source filtered at 60 Hz no longer has 41 ms for each shader.
+                        // Use observed graph output, never the requested synthesis rate.
+                        val shaderFps = interpolatedFps ?: sourceFps
+                        val frameBudgetNanos = shaderFps?.let { 1_000_000_000.0 / (it * speed) * .85 }
                         if (shaderNanos == null) budgetOverruns = 0
                         else if (now >= settledAt && frameTime != null && frameTime != lastSampleTime &&
                             frameBudgetNanos != null) {

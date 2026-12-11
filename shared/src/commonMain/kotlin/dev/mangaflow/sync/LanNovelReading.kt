@@ -1,13 +1,10 @@
 package dev.mangaflow.sync
 
-import dev.mangaflow.json.JSONArray
-import dev.mangaflow.json.JSONObject
 import dev.mangaflow.novel.NovelBook
 import dev.mangaflow.novel.NovelBookmark
 import dev.mangaflow.novel.NovelChapter
 import dev.mangaflow.novel.NovelCheckpoint
 import dev.mangaflow.novel.NovelLibraryState
-import dev.mangaflow.platform.sha256
 
 internal val supportedNovelLanSources = setOf(
     "copy", "lightnovel", "wenku8", "linovel", "sfacg", "esjzone", "bilinovel", "novelia",
@@ -123,48 +120,4 @@ internal fun projectNovelReading(
 
     return state.copy(saved = nextSaved, following = following, progress = progress, chapterProgress = chapters,
         bookmarks = bookmarks)
-}
-
-private const val NOVEL_LAN_FIELD = "novelReading"
-private const val NOVEL_LAN_VERSION = 1
-private val digestPattern = Regex("[a-f0-9]{64}")
-private val roundPattern = Regex("[a-fA-F0-9-]{36}")
-private val sourcePattern = Regex("[A-Za-z0-9_-]{1,64}")
-
-/** A request announces support and a digest. Only a reply to a compatible peer carries a ledger. */
-internal data class LanNovelFrame(
-    val reply: Boolean, val round: String, val sources: Set<String>,
-    val digest: String, val acknowledged: String?, val ledger: String? = null,
-)
-
-internal fun lanNovelDigest(payload: String): String =
-    sha256(payload.encodeToByteArray()).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-
-internal fun attachNovelReading(payload: String, frame: LanNovelFrame?): String = if (frame == null) payload else
-    JSONObject(payload).put(NOVEL_LAN_FIELD, JSONObject().put("version", NOVEL_LAN_VERSION)
-        .put("reply", frame.reply).put("round", frame.round)
-        .put("sources", JSONArray(frame.sources.sorted()))
-        .put("digest", frame.digest).put("acknowledged", frame.acknowledged)
-        .apply { frame.ledger?.let { put("ledger", JSONObject(it)) } })
-        .toString().also { require(it.encodeToByteArray().size <= LanReadingCodec.MAX_BYTES) {
-            "漫画与轻小说的同步记录合计超过 8 MiB。"
-        } }
-
-internal fun readNovelFrame(payload: String): LanNovelFrame? {
-    val value = JSONObject(payload).optJSONObject(NOVEL_LAN_FIELD) ?: return null
-    if (value.optInt("version") != NOVEL_LAN_VERSION) return null
-    val reply = value.getBoolean("reply")
-    val round = value.getString("round")
-    val rawSources = value.getJSONArray("sources")
-    require(rawSources.length() <= 64 && roundPattern.matches(round)) { "轻小说同步协商无效。" }
-    val sources = (0 until rawSources.length()).map(rawSources::getString).toSet()
-    require(sources.size == rawSources.length() && sources.all(sourcePattern::matches)) { "轻小说来源列表无效。" }
-    val digest = value.getString("digest")
-    val acknowledged = value.optString("acknowledged").takeIf { it.isNotEmpty() }
-    val ledger = value.optJSONObject("ledger")?.toString()
-    require(digestPattern.matches(digest) && (acknowledged == null || digestPattern.matches(acknowledged)) &&
-        (if (reply) ledger != null && lanNovelDigest(ledger) == digest else !value.has("ledger"))) {
-        "轻小说同步回执或内容摘要无效。"
-    }
-    return LanNovelFrame(reply, round, sources, digest, acknowledged, ledger)
 }

@@ -276,6 +276,8 @@ fun SettingsScreen(
     val wallpaperStore = remember(context.applicationContext) { WallpaperStore.get(context.applicationContext) }
     val wallpaper by wallpaperStore.state.collectAsStateWithLifecycle()
     var showWebDav by remember { mutableStateOf(false) }
+    val driveMedia = animeController?.cloud
+    var showDrives by remember { mutableStateOf(false) }
     var webDavPresent by remember { mutableStateOf(false) }
     var webDavConnectionOnly by remember { mutableStateOf(false) }
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
@@ -622,6 +624,8 @@ fun SettingsScreen(
                             onOpenMangaTracking?.let { open ->
                                 SettingsLinkRow("漫画账号同步", "Bangumi · AniList", Icons.Outlined.CloudSync, onClick = open)
                             }
+                            if (driveMedia != null) SettingsLinkRow("番剧网盘账号", "WebDAV · OpenList · 搜索偏好",
+                                Icons.Outlined.CloudSync, onClick = { showDrives = true })
                             SettingsLinkRow("导出阅读备份",
                                 when (backupBusy) {
                                     "export" -> "正在准备备份…"
@@ -779,6 +783,8 @@ fun SettingsScreen(
             onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 配对 书签", open = it)) }
             onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
             if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
+            if (driveMedia != null) add(DesktopSettingsLink(2, "番剧网盘账号", "WebDAV OpenList 网盘 片源 PanSou",
+                Icons.Outlined.CloudSync) { showDrives = true })
             if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
             add(DesktopSettingsLink(3, "体验策略", "画质 补帧 缓冲 预读") { showExperience = true })
             add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
@@ -852,6 +858,8 @@ fun SettingsScreen(
             } else backupNotice = BackupNotice("已有备份操作，请稍后再恢复。", PreferenceNoticeKind.ERROR)
         },
     )
+    if (screenActive && showDrives && driveMedia != null)
+        dev.mangaflow.anime.ui.CloudAccountDialog(driveMedia) { showDrives = false }
     WebDavBackupDialog(
         visible = showWebDav && screenActive,
         backdrop = sourceBackdrop,

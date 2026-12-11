@@ -26,7 +26,9 @@ internal class AnimeLocalStreamBridge private constructor(
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val token = randomUuid().replace("-", "") + randomUuid().replace("-", "")
     private lateinit var server: AnimeLoopbackServer
-    val mediaUrl: String get() = "http://127.0.0.1:${server.port}/$token/${lease.entryName}"
+    private val baseUrl get() = "http://127.0.0.1:${server.port}/$token/"
+    val mediaUrl: String get() = baseUrl + lease.entryName
+    val subtitles by lazy { lease.subtitles { name, _ -> baseUrl + name } }
 
     fun close() {
         if (::server.isInitialized) server.close()

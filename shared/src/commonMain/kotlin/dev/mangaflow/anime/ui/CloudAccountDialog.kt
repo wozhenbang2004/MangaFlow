@@ -1,0 +1,449 @@
+package dev.mangaflow.anime.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.mangaflow.enhancement.ui.mediaSettingsPage
+import io.github.alexzhirkevich.qrose.rememberQrCodePainter
+import kotlinx.coroutines.Job
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import dev.mangaflow.anime.cloud.*
+import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.PreferenceHeading
+import dev.mangaflow.ui.SettingsToggle
+import dev.mangaflow.ui.SettingsLinkRow
+import dev.mangaflow.ui.motion.*
+import dev.mangaflow.ui.settingsInputColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+internal enum class DrivePage { HOME, ACCOUNT, INDEX, PREFERENCES }
+
+internal class DriveSettingsNavigation {
+    var page by mutableStateOf(DrivePage.HOME)
+    var editing by mutableStateOf<CloudAccount?>(null)
+    var pending by mutableStateOf(false)
+    var scan by mutableStateOf<Job?>(null)
+    var error by mutableStateOf<String?>(null)
+    var note by mutableStateOf<String?>(null)
+
+    fun show(next: DrivePage, account: CloudAccount? = null) {
+        error = null
+        note = null
+        editing = account
+        page = next
+    }
+    fun back(): Boolean {
+        if (pending) {
+            scan?.cancel()
+            return true
+        }
+        if (page == DrivePage.HOME) return false
+        show(DrivePage.HOME)
+        return true
+    }
+}
+
+@Composable
+internal fun CloudAccountDialog(media: CloudMedia, onDismiss: () -> Unit) {
+    var visible by remember { mutableStateOf(true) }
+    val navigation = remember { DriveSettingsNavigation() }
+    fun back() { if (!navigation.back()) visible = false }
+    MotionDialog(visible, ::back, properties = animePanelDialogProperties, maximumWidth = 540.dp, onClosed = onDismiss) {
+        Surface(Modifier.padding(horizontal = 12.dp).imePadding().fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.heightIn(max = minOf(LocalMangaWindow.current.height * .88f, 730.dp))) {
+                DriveSettingsPane(media, navigation, visible, embedded = false, back = ::back, close = { visible = false })
+            }
+        }
+    }
+}
+
+/** Settings and the source picker share a single page. Do not stack a second dialog over the player. */
+@Composable
+internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveSettingsNavigation, visible: Boolean,
+    embedded: Boolean, back: () -> Unit, close: () -> Unit) {
+    val accounts by media.accounts.accounts.collectAsStateWithLifecycle()
+    val preference by media.discovery.preference.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val page = navigation.page
+    val editing = navigation.editing
+    val defaultId = accounts.firstOrNull { it.enabled }?.id
+    val enabled = visible && !navigation.pending
+    val colors = MaterialTheme.colorScheme
+    fun show(next: DrivePage, account: CloudAccount? = null) = navigation.show(next, account)
+    fun perform(action: suspend () -> Unit) {
+        if (!enabled || navigation.pending) return
+        navigation.pending = true
+        navigation.error = null
+        navigation.note = null
+        scope.launch {
+            try { action() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) { navigation.error = failure.driveMessage() }
+            finally { navigation.pending = false }
+        }
+    }
+    val homeScroll = rememberScrollState()
+    Column(Modifier.fillMaxWidth().weight(1f, fill = embedded).padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (embedded || page != DrivePage.HOME) MotionIconButton(back, Modifier.size(44.dp), enabled, "返回上一级") {
+                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
+            }
+            PreferenceHeading(when (page) {
+                DrivePage.HOME -> "网盘账号"
+                DrivePage.ACCOUNT -> if (editing == null) "添加网盘" else "账号与授权"
+                DrivePage.INDEX -> "资源索引"
+                DrivePage.PREFERENCES -> "片源偏好"
+            }, Modifier.weight(1f))
+            if (navigation.pending) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+            MotionIconButton({ navigation.scan?.cancel(); close() }, Modifier.size(44.dp),
+                enabled || navigation.scan != null, "关闭") {
+                Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
+            }
+        }
+        val message = navigation.error ?: navigation.note
+        if (message != null) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = if (navigation.error != null) colors.error else colors.primary, style = MaterialTheme.typography.bodySmall)
+        val bodyMotion = Modifier.mediaSettingsPage(page, true)
+        key(page, editing?.id) {
+            val scroll = if (page == DrivePage.HOME) homeScroll else rememberScrollState()
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(bodyMotion).verticalScroll(scroll)
+                .padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (page) {
+                    DrivePage.HOME -> {
+                        if (accounts.isEmpty()) DriveHint("添加网盘后，打开番剧就会自动查找授权目录中的视频。每台设备单独登录。")
+                        accounts.forEach { account ->
+                            val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认" else "已启用"
+                            SettingsLinkRow(account.label, "$status · ${account.kind.label} · ${account.root}",
+                                Icons.Outlined.CloudSync, compact = true, enabled = enabled) {
+                                show(DrivePage.ACCOUNT, account)
+                            }
+                        }
+                        MotionButton({ show(DrivePage.ACCOUNT) }, Modifier.fillMaxWidth(), enabled) { Text("添加网盘") }
+                        SettingsLinkRow("片源偏好", if (preference.fast) "优先小文件" else "优先高清片源",
+                            Icons.Outlined.Tune, compact = true, enabled = enabled) {
+                            show(DrivePage.PREFERENCES)
+                        }
+                        SettingsLinkRow("资源索引", if (media.index.endpoint.isBlank()) "可选 · PanSou" else "已配置 PanSou",
+                            Icons.Outlined.Search, compact = true, enabled = enabled) {
+                            show(DrivePage.INDEX)
+                        }
+                    }
+                    DrivePage.ACCOUNT -> DriveForm(
+                        media, editing, editing?.id == defaultId, enabled, ::perform,
+                        cancelScan = { navigation.scan?.cancel() }, registerScan = { navigation.scan = it },
+                        onSaved = { show(DrivePage.HOME); navigation.note = it },
+                    )
+                    DrivePage.INDEX -> IndexForm(media.index.endpoint, enabled) { address, token ->
+                        perform {
+                            media.index.configure(address, token)
+                            show(DrivePage.HOME)
+                            navigation.note = if (address.isBlank()) "已停用索引" else "已保存索引设置"
+                        }
+                    }
+                    DrivePage.PREFERENCES -> PreferenceForm(preference, accounts.filter { it.enabled }) {
+                        media.discovery.setPreference(it)
+                        show(DrivePage.HOME)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DriveForm(
+    media: CloudMedia, account: CloudAccount?, isDefault: Boolean, active: Boolean,
+    perform: (suspend () -> Unit) -> Unit, cancelScan: () -> Unit, registerScan: (Job?) -> Unit,
+    onSaved: (String) -> Unit,
+) {
+    val original = account ?: CloudAccount("", CloudKind.WEBDAV, "", "", "")
+    var draft by remember { mutableStateOf(original) }
+    var password by remember { mutableStateOf("") }
+    var quota by remember { mutableStateOf<String?>(null) }
+    var removing by remember { mutableStateOf(false) }
+    var advanced by remember { mutableStateOf(original.root != "/" || original.importDir.isNotBlank()) }
+    var scanning by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf<String?>(null) }
+    var userCode by remember { mutableStateOf("") }
+    var picking by remember { mutableStateOf(account == null) }
+    val native = draft.kind.nativeApi
+    val allowCopy = !native || draft.kind == CloudKind.PAN115
+    val deviceCode = draft.kind == CloudKind.ALIPAN || draft.kind == CloudKind.BAIDU
+    val scan = draft.kind == CloudKind.PAN115 || deviceCode
+    fun startScan() {
+        if (scanning || !active) return
+        val requested = draft
+        perform {
+            scanning = true
+            registerScan(kotlinx.coroutines.currentCoroutineContext()[Job])
+            try {
+                if (deviceCode) {
+                    media.accounts.authorizeWithCode(requested, password) { url, pin ->
+                        userCode = pin
+                        code = url
+                    }
+                } else media.accounts.authorize115(requested) { code = it }
+                password = ""
+                onSaved(requested.kind.label + " 授权已保存")
+            } finally {
+                registerScan(null)
+                code = null
+                userCode = ""
+                scanning = false
+            }
+        }
+    }
+    if (scanning) {
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val data = code
+            if (data == null) DriveHint("正在获取授权二维码")
+            else {
+                DriveHint(when {
+                    userCode.isNotBlank() -> "扫码前往官方授权页，输入下方设备码并确认授权。"
+                    deviceCode -> "扫码前往官方授权页，确认授权。"
+                    else -> "请用 115 客户端扫码，在手机上确认授权。"
+                })
+                if (userCode.isNotBlank()) SelectionContainer {
+                    Text(userCode, style = MaterialTheme.typography.titleLarge)
+                }
+                Image(rememberQrCodePainter(data), draft.kind.label + " 授权二维码", Modifier.size(224.dp)
+                    .background(Color.White, RoundedCornerShape(12.dp)).padding(18.dp))
+                if (deviceCode && data.startsWith("https://")) {
+                    val opener = androidx.compose.ui.platform.LocalUriHandler.current
+                    var unavailable by remember(data) { mutableStateOf(false) }
+                    MotionTextButton({
+                        unavailable = runCatching { opener.openUri(data) }.isFailure
+                    }) { Text("在本机打开官方授权页") }
+                    if (unavailable) DriveHint("无法打开授权页，请使用其他设备扫码。")
+                }
+            }
+            MotionTextButton(cancelScan) { Text("取消扫码") }
+        }
+        return
+    }
+    if (removing && account != null) {
+        DriveHint("从这台设备移除「${account.label}」并清除登录凭据？网盘文件和已下载的视频都会保留。")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            MotionTextButton({ removing = false }, enabled = active) { Text("取消") }
+            MotionButton({
+                perform {
+                    media.accounts.remove(account.id)
+                    val preference = media.discovery.preference.value
+                    if (preference.accountId == account.id) media.discovery.setPreference(preference.copy(accountId = ""))
+                    onSaved("已移除本机账号")
+                }
+            }, enabled = active, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                Text("确认移除")
+            }
+        }
+        return
+    }
+    if (account == null) {
+        if (picking) {
+            DriveHint("选择网盘服务。每台设备单独授权。")
+            CloudKind.entries.forEach { kind ->
+                SettingsLinkRow(kind.label, when (kind) {
+                    CloudKind.WEBDAV -> "已有的 HTTPS 文件目录"
+                    CloudKind.OPENLIST -> "夸克等已授权挂载的网盘"
+                    CloudKind.PAN123 -> "开放平台应用授权"
+                    CloudKind.PAN115 -> "App ID · 扫码授权"
+                    else -> "开放平台应用 · 扫码授权"
+                }, Icons.Outlined.CloudSync, compact = true, enabled = active) {
+                    if (draft.kind != kind) {
+                        password = ""
+                        draft = original.copy(kind = kind)
+                        advanced = false
+                    }
+                    picking = false
+                }
+            }
+            return
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(draft.kind.label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            MotionTextButton({ picking = true }, enabled = active) { Text("切换服务") }
+        }
+        DriveHint(when (draft.kind) {
+            CloudKind.PAN115 -> "填写获批应用的 App ID，随后用 115 客户端扫码。"
+            CloudKind.PAN123 -> "使用本人 123 云盘开放平台应用的凭据授权。"
+            CloudKind.ALIPAN, CloudKind.BAIDU -> "填写本人获批应用的凭据，随后在官方页面确认授权。"
+            CloudKind.OPENLIST -> "填写 OpenList 站点地址。可直接浏览已授权挂载的夸克等目录。"
+            else -> "填写公网可访问的 HTTPS 地址。匿名目录可留空用户名和密码。"
+        })
+        if (!native) AnimeTextField(draft.endpoint, { draft = draft.copy(endpoint = it) },
+            if (draft.kind == CloudKind.OPENLIST) "OpenList 站点地址" else "WebDAV 地址",
+            enabled = active, emptyHint = "https://")
+        AnimeTextField(draft.username, { draft = draft.copy(username = it) },
+            when (draft.kind) {
+                CloudKind.PAN115 -> "已获批的应用 App ID"
+                CloudKind.PAN123, CloudKind.ALIPAN -> "Client ID"
+                CloudKind.BAIDU -> "API Key"
+                else -> "用户名"
+            }, enabled = active)
+    } else {
+        val features = remember(account) { runCatching { media.accounts.provider(account.id).capabilities }.getOrDefault(emptySet()) }
+        Text(account.label, style = MaterialTheme.typography.titleMedium)
+        DriveHint(listOfNotNull(account.kind.label, account.ownerId.takeIf { it.isNotBlank() },
+            account.endpoint.takeUnless { native }).joinToString(" · "))
+        DriveHint(buildList {
+            if (CloudCapability.LIST in features) add("目录")
+            if (CloudCapability.ORIGINAL in features) add("原文件")
+            if (CloudCapability.DOWNLOAD in features) add("下载")
+            if (CloudCapability.SUBTITLE in features) add("外挂字幕")
+            if (CloudCapability.TRANSCODE in features) add("网盘转码")
+            if (CloudCapability.COPY in features) add("转存")
+        }.joinToString(" · ").ifBlank { "当前账号不可用" })
+        if (account.enabled) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MotionTextButton({
+                    quota = null
+                    perform {
+                        val info = media.accounts.provider(account.id).list(account.root)
+                        quota = buildList {
+                            add("当前目录可访问")
+                            info.available?.let { add("可用 ${animeBytes(it)}") }
+                            info.used?.let { add("已用 ${animeBytes(it)}") }
+                            if (info.available == null && info.used == null) add("服务器未返回容量")
+                        }.joinToString(" · ")
+                    }
+                }, enabled = active) { Text("检查授权和容量") }
+                if (!isDefault) MotionTextButton({
+                    perform { media.accounts.prefer(account.id); onSaved("已设为默认网盘") }
+                }, enabled = active) { Text("设为默认") }
+            }
+            quota?.let { DriveHint(it) }
+        }
+        SettingsToggle("启用此账号", draft.enabled, Icons.Outlined.CloudSync, active) { draft = draft.copy(enabled = it) }
+    }
+    if (draft.enabled) {
+        if (draft.kind != CloudKind.PAN115 && (account == null || account.username.isNotBlank())) {
+            val secretName = when {
+                draft.kind == CloudKind.BAIDU -> "Secret Key"
+                native -> "Client Secret"
+                else -> "密码或应用专用密码"
+            }
+            CloudSecretInput(password, if (account == null || deviceCode) secretName else "$secretName · 留空保留原授权", active) {
+                password = it
+            }
+        }
+        if (account != null && draft.kind == CloudKind.PAN115) {
+            MotionTextButton(::startScan, enabled = active) { Text("重新扫码授权") }
+        } else if (account != null && deviceCode && password.isBlank()) {
+            DriveHint("重新授权时填写应用密钥，再扫码确认。只改目录可留空。")
+        }
+        AnimeTextField(draft.label, { draft = draft.copy(label = it) }, "显示名称（可选）", enabled = active,
+            emptyHint = if (native) draft.kind.label else "默认使用站点域名")
+        MotionTextButton({ advanced = !advanced }, enabled = active) {
+            Text(if (advanced) "收起目录设置" else if (allowCopy) "搜索与转存目录" else "搜索目录 · /")
+        }
+        if (advanced) {
+            AnimeTextField(draft.root, { draft = draft.copy(root = it) }, "自动搜索目录", enabled = active, emptyHint = "/")
+            if (allowCopy) {
+                AnimeTextField(draft.importDir, {
+                    draft = draft.copy(importDir = it, autoImport = draft.autoImport && it.isNotBlank())
+                }, "转存到已有目录（可选）", enabled = active, emptyHint = "使用搜索目录下的完整路径")
+                if (draft.importDir.isNotBlank()) {
+                    SettingsToggle("允许播放前自动转存", draft.autoImport, Icons.Outlined.FolderOpen, active) {
+                        draft = draft.copy(autoImport = it)
+                    }
+                    DriveHint("仅在同一网盘内复制。保留原文件及已有同名文件。")
+                }
+            }
+        }
+    } else DriveHint("停用后不再搜索或读取该账号，保留本机授权，随时可以重新启用。")
+    val needsScan = scan && draft.enabled && (account == null || deviceCode && password.isNotBlank())
+    val ready = if (native) draft.username.isNotBlank() &&
+        (draft.kind == CloudKind.PAN115 || account != null || password.isNotBlank())
+        else draft.endpoint.isNotBlank()
+    MotionButton({
+        if (needsScan) startScan() else perform {
+            if (account != null && !draft.enabled) media.accounts.save(account.copy(enabled = false), "")
+            else media.accounts.save(draft, password)
+            password = ""
+            onSaved(if (draft.enabled) "已连接并保存网盘" else "已停用网盘")
+        }
+    }, Modifier.fillMaxWidth(), active && ready) {
+        Text(if (needsScan) "扫码授权并保存" else if (!draft.enabled) "保存停用设置" else if (account == null) "连接并保存" else "验证并保存")
+    }
+    if (account != null) MotionTextButton({ removing = true }, enabled = active) {
+        Text("移除本机账号", color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun IndexForm(current: String, enabled: Boolean, onSave: (String, String) -> Unit) {
+    var address by remember { mutableStateOf(current) }
+    var token by remember { mutableStateOf("") }
+    DriveHint("启用后，漫流会把番剧标题和原名发送到你指定的 PanSou 服务。不会发送网盘账号或登录凭据。")
+    AnimeTextField(address, { address = it }, "PanSou 服务地址", enabled = enabled, emptyHint = "https://")
+    CloudSecretInput(token, "索引专用令牌 · 可选", enabled) { token = it }
+    DriveHint("保存时留空令牌会清除原令牌。请勿填写网盘密码。")
+    MotionButton({ onSave(address.trim(), token) }, Modifier.fillMaxWidth(), enabled && address.isNotBlank()) {
+        Text("保存索引")
+    }
+    if (current.isNotBlank()) MotionTextButton({ onSave("", "") }, enabled = enabled) { Text("停用索引并清除令牌") }
+}
+
+@Composable
+private fun PreferenceForm(current: CloudPreference, accounts: List<CloudAccount>, onSave: (CloudPreference) -> Unit) {
+    var value by remember(current) { mutableStateOf(current) }
+    DriveHint("以下设置只影响排序。默认读取原文件，转码需要手动选择。")
+    AnimeChoiceStrip(listOf("清晰度优先", "小文件优先"), if (value.fast) 1 else 0, {
+        value = value.copy(fast = it == 1)
+    })
+    PreferenceStrip("字幕语言", listOf("简中", "繁中", "日文", "英文"), value.subtitle) { value = value.copy(subtitle = it) }
+    PreferenceStrip("视频编码", listOf("AVC", "HEVC", "AV1"), value.codec) { value = value.copy(codec = it) }
+    PreferenceStrip("发行版本", listOf("BD", "WEB"), value.release) { value = value.copy(release = it) }
+    if (accounts.size > 1) {
+        AnimeQuietLabel("优先网盘")
+        val ids = listOf("") + accounts.map { it.id }
+        AnimeChoiceStrip(listOf("跟随默认") + accounts.map { it.label }, ids.indexOf(value.accountId).coerceAtLeast(0),
+            { value = value.copy(accountId = ids[it]) })
+    }
+    MotionButton({ onSave(value) }, Modifier.fillMaxWidth()) { Text("保存偏好") }
+}
+
+@Composable
+private fun PreferenceStrip(label: String, options: List<String>, value: String, select: (String) -> Unit) {
+    AnimeQuietLabel(label)
+    AnimeChoiceStrip(listOf("不限") + options, options.indexOf(value) + 1, { select(options.getOrNull(it - 1).orEmpty()) })
+}
+
+@Composable
+private fun DriveHint(text: String) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+internal fun CloudSecretInput(value: String, label: String, enabled: Boolean, change: (String) -> Unit) {
+    OutlinedTextField(value, change, Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+        label = { Text(label) }, visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        shape = RoundedCornerShape(14.dp), colors = settingsInputColors())
+}

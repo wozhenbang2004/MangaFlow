@@ -666,14 +666,14 @@ private fun AnimeWorkspaceContent(
         sourcesOverVideo = playing
         sourcesVisible = true
     }
-    fun requestPlayback(episode: AnimeEpisode, option: AnimeEpisodeOption?) {
+    fun requestPlayback(episode: AnimeEpisode, option: AnimeEpisodeOption?, onlineOnly: Boolean = false) {
         if (option == null && controller.episodeAvailability(episode.id) == AnimeEpisodeAvailability.UPCOMING) {
             showSources(episode)
             return
         }
         controller.dismissNotice()
         controller.restoreFullPlayback()
-        controller.play(episode.id, option)
+        if (onlineOnly) controller.playAutomaticOnline(episode) else controller.play(episode.id, option)
     }
     fun openDirectory(sourceId: String? = null) {
         controller.sourceBrowse.activate(sourceId)
@@ -1290,7 +1290,7 @@ private fun AnimeWorkspaceContent(
         onDismiss = ::dismissSources, onAutomaticPlay = { shown ->
             currentPickerEpisode(shown.id)?.takeIf { it.subjectId == shown.subjectId }?.let { episode ->
                 dismissSources()
-                requestPlayback(episode, null)
+                requestPlayback(episode, null, onlineOnly = true)
             }
         }, onPlaySource = { episodeId, sourceId ->
             currentPickerEpisode(episodeId)?.let { episode ->

@@ -46,6 +46,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Util
+import dev.mangaflow.anime.cloud.acceptsRange
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.FileDataSource
@@ -71,6 +72,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.ui.SubtitleView
 import androidx.media3.ui.compose.ContentFrame
 import dev.mangaflow.anime.AnimePlaybackAsset
+import dev.mangaflow.anime.AnimeSubtitle
 import dev.mangaflow.anime.sources.animeMediaUrl
 import dev.mangaflow.enhancement.engine.AndroidRealtimeVideoModel
 import dev.mangaflow.enhancement.engine.AndroidLiveRifeVulkan
@@ -721,27 +723,8 @@ internal class AndroidAnimePlayer(
                 val cached = owner.playbackDataSource(asset, nativeUpstream)
                 DataSource.Factory { gated(cached.createDataSource()) }
             } ?: upstream
-            val subtitleParser = DefaultSubtitleParserFactory()
-            val subtitles = mutableListOf<() -> MediaSource>()
-            var unsupportedSubtitle = false
-            asset.subtitles.forEach { subtitle ->
-                checkedMediaUrl(subtitle.url)
-                val mime = subtitle.mimeType ?: subtitleMime(subtitle.url)
-                val format = Format.Builder().setId(subtitle.id).setLabel(subtitle.label)
-                    .setLanguage(subtitle.language).setSampleMimeType(mime)
-                    .setSelectionFlags(if (subtitles.isEmpty()) C.SELECTION_FLAG_DEFAULT else 0).build()
-                if (mime == null || !subtitleParser.supportsFormat(format)) {
-                    unsupportedSubtitle = true
-                    return@forEach
-                }
-                // Media3's enableLazyLoadingWithSingleTrack is package-private; subtitle
-                // extraction is supported through its public progressive factory.
-                subtitles += {
-                    val extractors = ExtractorsFactory { arrayOf(SubtitleExtractor(subtitleParser.create(format), format)) }
-                    ProgressiveMediaSource.Factory(upstream, extractors).setLoadOnlySelectedTracks(true)
-                        .createMediaSource(MediaItem.fromUri(subtitle.url))
-                }
-            }
+            asset.subtitles.forEach { checkedMediaUrl(it.url) }
+            val subtitles = SubtitleSources(asset.subtitles, upstream)
             val contentType = inferAnimeMediaContentType(Uri.parse(asset.url), asset.mimeType)
             val plan = RemoteMediaPlan(contentType, cacheOwner != null) { type, bypassProgressiveCache ->
                 val mime = when (type) {
@@ -765,9 +748,9 @@ internal class AndroidAnimePlayer(
                         if (bypassProgressiveCache) upstream else cacheFactory).createMediaSource(item)
                     else -> throw IOException("这条线路的媒体协议暂不支持，请选择 HLS、DASH 或视频文件线路")
                 }
-                if (subtitles.isEmpty()) media else MergingMediaSource(*(listOf(media) + subtitles.map { it() }).toTypedArray())
+                subtitles.merge(media)
             }
-            val remote = RemoteMediaResources(plan, client, mediaBytes, pendingLease, unsupportedSubtitle, cacheNotice)
+            val remote = RemoteMediaResources(plan, client, mediaBytes, pendingLease, subtitles.unsupported, cacheNotice)
             pendingLease = null
             pendingClient = null
             return remote
@@ -776,6 +759,37 @@ internal class AndroidAnimePlayer(
             // Cancellation can occur after IO acquired the lease, before delivering it to Main.
             pendingLease?.invoke()
         }
+    }
+
+    /** Both transports use the same Media3 extractors and selection defaults. */
+    private class SubtitleSources(tracks: List<AnimeSubtitle>, upstream: DataSource.Factory) {
+        private val subtitles = mutableListOf<() -> MediaSource>()
+        var unsupported = false
+            private set
+
+        init {
+            val subtitleParser = DefaultSubtitleParserFactory()
+            tracks.forEach { subtitle ->
+                val mime = subtitle.mimeType ?: subtitleMime(subtitle.url)
+                val format = Format.Builder().setId(subtitle.id).setLabel(subtitle.label)
+                    .setLanguage(subtitle.language).setSampleMimeType(mime)
+                    .setSelectionFlags(if (subtitles.isEmpty()) C.SELECTION_FLAG_DEFAULT else 0).build()
+                if (mime == null || !subtitleParser.supportsFormat(format)) {
+                    unsupported = true
+                    return@forEach
+                }
+                // Media3's enableLazyLoadingWithSingleTrack is package-private; subtitle
+                // extraction is supported through its public progressive factory.
+                subtitles += {
+                    val extractors = ExtractorsFactory { arrayOf(SubtitleExtractor(subtitleParser.create(format), format)) }
+                    ProgressiveMediaSource.Factory(upstream, extractors).setLoadOnlySelectedTracks(true)
+                        .createMediaSource(MediaItem.fromUri(subtitle.url))
+                }
+            }
+        }
+
+        fun merge(media: MediaSource): MediaSource = if (subtitles.isEmpty()) media
+            else MergingMediaSource(*(listOf(media) + subtitles.map { it() }).toTypedArray())
     }
 
     private suspend fun openLocal(request: AnimePlayerRequest, generation: Long) {
@@ -815,7 +829,8 @@ internal class AndroidAnimePlayer(
             receivedBytes = AtomicLong(0L)
             lastSampleBytes = 0L
             lastSampleAt = SystemClock.elapsedRealtime()
-            prepareMedia(generation, media)
+            val subtitles = SubtitleSources(lease.subtitles { _, resource -> resource.file.toURI() }, factory)
+            prepareMedia(generation, subtitles.merge(media), subtitles.unsupported)
         } finally { pending?.close() }
     }
 
@@ -1153,7 +1168,12 @@ internal class AndroidAnimePlayer(
     }
 
     private fun updateVideoEffects(exo: ExoPlayer) {
-        val effects = listOfNotNull(motionEffect) + baseVideoEffects
+        // Restore-only models process each decoded input once. Upscaling before
+        // interpolation would multiply the RIFE working set and exceed its input limit.
+        val restoreFirst = options.preparedVideoModel == null && options.enhancementScale == 1 &&
+            (enhancementEffect != null || realtimeModel != null && options.enhancementModel?.nativeScale == 1)
+        val motion = listOfNotNull(motionEffect)
+        val effects = if (restoreFirst) baseVideoEffects + motion else motion + baseVideoEffects
         // Clearing the list does not guarantee that Media3 retired the old graph.
         if (engine.value === exo && effects.isNotEmpty()) submittedVideoEffects = true
         exo.setVideoEffects(effects)
@@ -1258,7 +1278,7 @@ internal class AndroidAnimePlayer(
                 } else null
                 // AUTO obtains 2x cadence from real input timestamps inside the RIFE program.
                 // Format.frameRate may remain unset for HLS/TS and must not block processing.
-                val target = if (wanted.automatic) minOf(checkNotNull(displayRate), 120.0) else wanted.targetFps
+                val target = if (wanted.automatic) checkNotNull(displayRate) else wanted.targetFps
                 // A previous close may still own its GPU reservation after a quick settings change.
                 // Wait for that exact retirement, never repeatedly reopen an overloaded renderer.
                 previousPictureRetirement?.join()
@@ -1290,6 +1310,7 @@ internal class AndroidAnimePlayer(
                         androidx.media3.effect.PassthroughShaderProgram()
                     } else AndroidLiveRifeProgram(active, target, automatic = wanted.automatic,
                         seekGeneration = { motionOutputs.seekGeneration },
+                        playbackSpeed = { state.value.speed },
                         onSynthesizedFrame = { epoch, pts -> motionOutputs.queue(outputToken, epoch, pts) },
                         onReset = { epoch -> motionOutputs.reset(outputToken, epoch) },
                         onRelease = { motionOutputs.retire(outputToken) }) report@{ sample ->
@@ -1306,7 +1327,10 @@ internal class AndroidAnimePlayer(
                             motionObservedEpoch = output.epoch
                             if (sample.failure != null) {
                                 rejectMotion(sample.failure, sample, output.frames)
-                            } else if (sample.synthesized > 0) {
+                            } else if (sample.displayLimited) {
+                                publishMotion(AnimeVideoEnhancementPhase.CONFIGURED,
+                                    "当前倍速已达到屏幕刷新率，暂停插帧", sample, output.frames)
+                            } else if (sample.inferenceNanos != null) {
                                 publishMotion(AnimeVideoEnhancementPhase.ACTIVE, "Vulkan 已生成补帧画面", sample, output.frames)
                             } else if (sample.graphFps?.let { it.isFinite() && it > 0.0 } == true) {
                                 publishMotion(AnimeVideoEnhancementPhase.ACTIVE, "静止画面或切换镜头时保留原帧", sample, output.frames)
@@ -1373,8 +1397,9 @@ internal class AndroidAnimePlayer(
                 realtimeModel = active
                 opening = null
                 val fps = video.sourceFps?.takeIf { it.isFinite() && it > 0 } ?: 30.0
-                val motionTarget = options.realtimeFrames?.let { it.targetFps ?: fps * 2 } ?: fps
-                val frameBudget = 1_000_000_000.0 / motionTarget * .85
+                val restoreFirst = model.nativeScale == 1 && options.enhancementScale == 1
+                val motionTarget = if (restoreFirst) fps else options.realtimeFrames?.let { it.targetFps ?: fps * 2 } ?: fps
+                val frameBudget = 1_000_000_000.0 / (motionTarget * video.speed) * .85
                 baseVideoEffects = listOf(active.effect(frameBudget) { frame ->
                     playerScope.launch(Dispatchers.Main.immediate) {
                         if (!current() || realtimeModel !== active || !active.ownsFrame(frame) ||
@@ -2324,6 +2349,17 @@ internal fun animeMediaHttpClient(asset: AnimePlaybackAsset, forPrefetch: Boolea
                         response.close()
                         throw IOException("来源未按请求提供分段范围")
                     }
+                    val driveFile = asset.driveFile
+                    if (!asset.driveTranscoded && driveFile != null && headerOrigin == checkedMediaUrl(asset.url).toString()) {
+                        val range = original.header("Range")
+                        if (range != null && response.isSuccessful && !driveFile.acceptsRange(range, response.code,
+                                response.header("Content-Range"), response.header("Content-Length"))) {
+                            response.close()
+                            throw IOException("原文件区间或长度已变，请刷新网盘目录")
+                        }
+                        // Keep CDN tickets out of Media3's persisted redirected-URI metadata.
+                        return@addInterceptor response.newBuilder().request(chain.request()).build()
+                    }
                     return@addInterceptor response
                 }
                 val location = response.header("Location")
@@ -2356,6 +2392,7 @@ internal fun animeCacheDataSource(asset: AnimePlaybackAsset, cacheOwner: Android
         }
 
 internal fun animeCacheKey(asset: AnimePlaybackAsset, uri: Uri): String {
+    if (asset.driveFile != null && uri.toString() == asset.url) return asset.playbackIdentity()
     val identity = asset.playbackIdentity() + "\n" + uri + "\n" +
         headersFor(asset, checkedMediaUrl(uri.toString())).entries
             .sortedBy { it.key.lowercase() }.joinToString("\n") { "${it.key.lowercase()}:${it.value}" }

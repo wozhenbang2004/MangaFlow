@@ -203,6 +203,13 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         SettingsToggle("自动同步阅读数据", state.enabled, Icons.Outlined.Link,
                             enabled = state.supported, onCheckedChange = controller::setEnabled)
+                        if (state.enabled) {
+                            SettingsToggle("同步番剧与网盘选片偏好", state.animeEnabled, Icons.Outlined.Link,
+                                enabled = state.supported, onCheckedChange = controller::setAnimeEnabled)
+                            if (state.animeEnabled) Text(
+                                "仅与同样开启此项的配对设备同步豆瓣和 Bangumi 的追番、已看、续播位置及已确认的文件标识。网盘需分别登录。",
+                                fontSize = 11.sp, color = colors.onSurfaceVariant)
+                        }
                         LanBackgroundReceiveSetting(controller, state)
                         if (desktop && state.enabled) MotionTextButton(onClick = { showScope = !showScope },
                             modifier = Modifier.semantics { selected = showScope }) {
@@ -213,7 +220,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                         if (!desktop || !state.enabled || showScope) {
                             Text("同步在线漫画收藏、阅读位置、页码书签和图片收藏，以及支持的轻小说书架和进度。两端需要在同一局域网，Android 可开启后台接收。",
                                 fontSize = 12.sp, color = colors.onSurfaceVariant)
-                            Text("本地导入和离线文件仍由各设备保存。阅读布局由每台设备单独设置。",
+                            Text("单向推送不含番剧。账号、播放地址、缓存、离线文件与画质设置只在本机保留。",
                                 fontSize = 11.sp, color = colors.onSurfaceVariant)
                         }
                         Text(when {
@@ -261,6 +268,11 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                     in state.novelSyncedDevices -> "轻小说数据已同步"
                                     in state.novelCapableDevices -> "等待轻小说互认"
                                     else -> "轻小说能力待确认"
+                                }, fontSize = 11.sp, color = colors.onSurfaceVariant)
+                                if (device.online && state.animeEnabled) Text(when (device.id) {
+                                    in state.animeSyncedDevices -> "番剧进度已同步"
+                                    in state.animeCapableDevices -> "正在合并番剧记录"
+                                    else -> "等待对端开启番剧同步"
                                 }, fontSize = 11.sp, color = colors.onSurfaceVariant)
                             }
                             MotionTextButton(onClick = { removing = if (removing == device.id) null else device.id }) {

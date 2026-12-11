@@ -145,6 +145,11 @@ data class AnimePlaybackAsset(
     val episodeTitle: String = "",
     /** Session-only preference for native video track selection when the source supplies a master manifest. */
     val preferredAdaptiveHeight: Int = 0,
+    val driveFile: dev.mangaflow.anime.cloud.CloudFile? = null,
+    val driveSubtitles: List<dev.mangaflow.anime.cloud.CloudFile> = emptyList(),
+    val driveSeriesFolderKey: String? = null,
+    val driveTranscoded: Boolean = false,
+    val driveCanTranscode: Boolean = false,
 )
 
 enum class AnimeWatchStatus { WISH, WATCHING, COMPLETED, ON_HOLD, DROPPED }
@@ -444,6 +449,9 @@ data class AnimeScreenState(
     val playbackFirstFrameMs: Long? = null,
     val playbackIntentFirstFrameMs: Long? = null,
     val playbackRouteMode: DownloadRouteMode? = null,
+    val driveCacheRequested: Boolean = true,
+    val driveTranscoded: Boolean = false,
+    val driveCanTranscode: Boolean = false,
     val resolving: Boolean = false,
     val playbackTarget: AnimePlaybackTarget? = null,
     val autoMatching: Boolean = false,

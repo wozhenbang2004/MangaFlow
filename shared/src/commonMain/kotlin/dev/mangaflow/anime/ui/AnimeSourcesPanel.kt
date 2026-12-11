@@ -242,10 +242,18 @@ internal fun AnimeSourcesPanel(
                 it.catalog.referenceKey() == draft.catalogKey && it.episode == draft.episode && it.confirmed
             }) mapping = null
     }
-    AnimeLinePanel(visible, overVideo, backdrop, onDismiss = { if (previewing) closePreview() else onDismiss() },
+    var cloudPage by remember(subjectId, focusEpisode?.id) { mutableStateOf<CloudNavigation?>(null) }
+    fun goBack() {
+        val page = cloudPage
+        if (page != null) {
+            if (!page.back()) cloudPage = null
+        } else if (previewing) closePreview() else onDismiss()
+    }
+    AnimeLinePanel(visible, overVideo, backdrop, onDismiss = ::goBack,
         onClosed = {
             val requested = pendingSourceWork
             val owner = presentedOwner
+            cloudPage = null
             pendingSourceWork = null
             presentedOwner = null
             mapping = null
@@ -265,6 +273,15 @@ internal fun AnimeSourcesPanel(
             }
         }) {
             val window = LocalMangaWindow.current
+            val page = cloudPage
+            if (page != null && state.detail != null && controller.cloud != null) {
+                Column(Modifier.fillMaxWidth().imePadding().height(if (overVideo) window.height else minOf(620.dp, window.panelHeight))
+                    .motionInputGate(visible)) {
+                    CloudSourceBrowser(controller, state.detail, focusEpisode, controller.cloud, page, visible,
+                        back = ::goBack, returnToSources = { cloudPage = null }, dismiss = onDismiss)
+                }
+                return@AnimeLinePanel
+            }
             Column(Modifier.fillMaxWidth().then(if (overVideo) Modifier.height(window.height)
                 else Modifier.heightIn(max = window.panelHeight))) {
                 Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 8.dp),
@@ -287,7 +304,7 @@ internal fun AnimeSourcesPanel(
                             maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (!previewing && subjectId != null) MotionIconButton(
-                        onClick = controller::retrySourceAggregation, enabled = visible,
+                        onClick = { controller.retrySourceAggregation(); controller.refreshDrives() }, enabled = visible,
                         modifier = Modifier.size(44.dp), tooltip = "刷新来源",
                     ) { Icon(Icons.Outlined.Refresh, "刷新来源", Modifier.size(20.dp)) }
                     if (!previewing && subjectId != null && (focusEpisode == null || episodeLines.isNotEmpty() || aggregationExpanded)) {
@@ -408,6 +425,11 @@ internal fun AnimeSourcesPanel(
                         state.sourceAggregationTotal > 0 || state.sourceError != null || state.detailFirstConfirmedLineMs != null
                     val entries: LazyListScope.(Boolean) -> Unit = { wide ->
                         val overview = !wide || tools == null
+                        if (overview && visible && controller.cloud != null) state.detail?.let { detail ->
+                            item(key = "cloud-" + detail.subject.id) {
+                                CloudSourceSection(controller, detail, focusEpisode, onDismiss) { cloudPage = it }
+                            }
+                        }
                         if (overview && fixedSourceLabel != null) item(key = "fixed-playback-source") {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically) {

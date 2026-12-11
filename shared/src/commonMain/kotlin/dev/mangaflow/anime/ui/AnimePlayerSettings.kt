@@ -308,6 +308,8 @@ internal fun AnimePlayerSettings(
                             }, onMore = { show(AnimePlayerPanel.SPEED) }) }
                             if (episode != null) item {
                                 val sourceLabel = when {
+                                    currentMedia != null && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE ->
+                                        state.selectedPlaybackOption.sourceName + " · " + state.selectedPlaybackOption.episode.edition
                                     currentMedia != null -> state.selectedPlaybackOption?.sourceName ?: "离线播放"
                                     state.resolving -> target?.sourceName?.let { "正在连接 $it" }
                                     else -> null
@@ -317,6 +319,27 @@ internal fun AnimePlayerSettings(
                                     onDismiss()
                                 }
                             }
+                            if (currentMedia != null && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE)
+                                item(key = "drive-mode") {
+                                    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                                        val modes = if (state.driveCanTranscode) listOf("原文件", "边下边播", "网盘转码")
+                                            else listOf("原文件", "边下边播")
+                                        val mode = when {
+                                            state.driveTranscoded -> 2
+                                            state.driveCacheRequested -> 1
+                                            else -> 0
+                                        }
+                                        AnimeChoiceStrip(modes, mode,
+                                            { controller.setDriveMode(cache = it == 1, transcode = it == 2) },
+                                            active = visible && !state.resolving)
+                                        AnimeQuietLabel(when {
+                                            state.resolving -> "正在切换，保留当前播放位置"
+                                            state.driveTranscoded -> "当前播放网盘转码版本，离线下载仍使用原文件"
+                                            state.driveCacheRequested -> "按需缓存原文件，离线观看需另选下载"
+                                            else -> "直接读取原文件，不写入视频缓存"
+                                        })
+                                    }
+                                }
                             if (protection != null) item(key = "active-enhancement-protection") {
                                 AnimePlayerSettingLink(protection.symbol, protection.actionLabel, protection.reasonLabel) {
                                     show(AnimePlayerPanel.VIDEO)
@@ -406,7 +429,7 @@ internal fun AnimePlayerSettings(
                                 navigateEnhancement(EnhancementPage.DISPLAY)
                             } }
                             item { AnimePlayerSettingsSection("离线") }
-                            item { CompactMenuAction(Icons.Outlined.Download, "下载当前集",
+                            item { CompactMenuAction(Icons.Outlined.Download, if (state.driveTranscoded && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE) "下载本集原文件" else "下载当前集",
                                 enabled = !state.resolving && state.selectedEpisodeId != null &&
                                     playback.phase in setOf(AnimePlayerPhase.READY, AnimePlayerPhase.ENDED),
                                 onClick = { controller.downloadCurrent(); show(AnimePlayerPanel.DOWNLOADS) }) }

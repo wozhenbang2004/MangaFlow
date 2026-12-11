@@ -5,6 +5,7 @@ import dev.mangaflow.anime.limitAnimeHlsMaster
 import dev.mangaflow.anime.AnimeSubtitle
 import dev.mangaflow.anime.downloads.parseAnimeHlsDownload
 import dev.mangaflow.anime.sources.animeMediaUrl
+import dev.mangaflow.anime.cloud.acceptsRange
 import dev.mangaflow.net.HttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.NetworkClient
@@ -297,6 +298,18 @@ internal class AnimeStreamBridge private constructor(
                                     }
                                 }
                                 output.error(received.code, "Upstream rejected this resource")
+                                false
+                            }
+                            request.method == "GET" && range != null && resource.kind != Kind.SUBTITLE &&
+                                !asset.driveTranscoded && asset.driveFile?.acceptsRange(range, received.code, received.header("Content-Range"),
+                                    received.header("Content-Length")) == false -> {
+                                synchronized(lock) {
+                                    if (ownedAttempt === attempt) {
+                                        failure = "原文件区间或长度已变，请刷新网盘目录"
+                                        failureRetryable = false
+                                    }
+                                }
+                                output.error(502, "Unexpected media range")
                                 false
                             }
                             request.method == "HEAD" -> {

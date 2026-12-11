@@ -1,6 +1,7 @@
 package dev.mangaflow.sync
 
 import dev.mangaflow.APP_DISPLAY_NAME
+import dev.mangaflow.anime.AnimeEpisode
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.json.JSONArray
@@ -13,11 +14,14 @@ internal data class LanReadingBook(
     val id: String, val title: String, val sourceId: String, val sourceMangaId: String,
     val sourceName: String = "",
     val novelId: String? = null,
+    val anime: Boolean = false,
+    val animeEpisodes: List<AnimeEpisode> = emptyList(),
 ) {
     fun manga() = Manga(id, title, "", sourceId = sourceId, sourceMangaId = sourceMangaId, sourceName = sourceName)
     fun novelKey() = NovelBookKey(sourceId, requireNotNull(novelId))
     fun novel() = novelKey().let { NovelBook(it.sourceId, it.id, title) }
     fun allowed(sources: Set<String>): Boolean = runCatching {
+        if (anime) return sourceId in sources && validAnimeBook(this)
         novelId?.let { native ->
             return sourceId in sources && sourceId in supportedNovelLanSources && validNovelNativeId(native) &&
                 id == novelLanWorkId(sourceId, native)
@@ -37,10 +41,13 @@ internal data class LanReadingBook(
 }
 
 internal enum class LanReadingKind {
-    FAVORITE, CHAPTER, RECENT, BOOKMARK, PICTURE, NOVEL_SAVED, NOVEL_CHAPTER, NOVEL_RECENT, NOVEL_BOOKMARK;
+    FAVORITE, CHAPTER, RECENT, BOOKMARK, PICTURE, NOVEL_SAVED, NOVEL_CHAPTER, NOVEL_RECENT, NOVEL_BOOKMARK,
+    ANIME_LIBRARY, ANIME_POSITION, ANIME_WATCHED, ANIME_RECENT, ANIME_MAPPING, ANIME_PREFERENCE;
+
+    val anime: Boolean get() = name.startsWith("ANIME_")
 
     val novel: Boolean get() = name.startsWith("NOVEL_")
-    val recent: Boolean get() = this == RECENT || this == NOVEL_RECENT
+    val recent: Boolean get() = this == RECENT || this == NOVEL_RECENT || this == ANIME_RECENT
 }
 
 /** A source-relative text location. Reader page sizes, signed links and content stay on the device. */
@@ -63,6 +70,7 @@ internal data class LanReadingItem(
     val at: Long = 0L,
     val novelPosition: LanNovelPosition? = null,
     val novelFollowed: Boolean = false,
+    val animeValue: LanAnimeValue? = null,
 ) {
     val workId get() = mangaId
     val key: String get() {
@@ -79,7 +87,8 @@ internal data class LanReadingItem(
 
     fun allowed(books: Map<String, LanReadingBook>, sources: Set<String>): Boolean = runCatching {
         val book = books[mangaId] ?: return false
-        if (!book.allowed(sources) || (book.novelId != null) != kind.novel) return false
+        if (!book.allowed(sources) || (book.novelId != null) != kind.novel || book.anime != kind.anime) return false
+        if (kind.anime) return validAnimeItem(this)
         if (kind.novel) {
             if (kind == LanReadingKind.NOVEL_SAVED) return chapterId.isEmpty() && novelPosition == null
             val position = novelPosition ?: return false
@@ -241,17 +250,21 @@ internal object LanReadingCodec {
     const val MAX_BYTES = 8 * 1024 * 1024
     private const val FORMAT = "mangaflow-lan-reading-v2"
     private const val LEGACY_LOCAL_FORMAT = "mangaflow-lan-reading-v1"
+    private const val ANIME_FORMAT = "mangaflow-lan-anime-v1"
     private const val NOVEL_FORMAT = "mangaflow-lan-novel-reading-v1"
     private val actorPattern = Regex("[a-f0-9]{64}")
 
-    fun encode(ledger: LanReadingLedger, local: Boolean, sources: Set<String>? = null, novel: Boolean = false): String {
+    fun encode(ledger: LanReadingLedger, local: Boolean, sources: Set<String>? = null, novel: Boolean = false, anime: Boolean = false): String {
         val records = ledger.records.values.filter { sources == null || it.allowed(ledger.books, sources) }
         val workIds = records.mapTo(mutableSetOf()) { it.identity.mangaId }
-        val json = JSONObject().put("format", if (novel) NOVEL_FORMAT else FORMAT)
+        val json = JSONObject().put("format", if (anime) ANIME_FORMAT else if (novel) NOVEL_FORMAT else FORMAT)
             .put("books", JSONArray(ledger.books.values.filter { it.id in workIds }.sortedBy { it.id }.map { book ->
                 JSONObject().put("id", book.id).put("title", book.title).put("source", book.sourceId)
                     .put("native", if (novel) requireNotNull(book.novelId) else book.sourceMangaId)
-                    .apply { if (!novel) put("sourceName", book.sourceName) }
+                    .apply {
+                        if (!novel) put("sourceName", book.sourceName)
+                        if (anime && book.animeEpisodes.isNotEmpty()) put("episodes", animeEpisodesJson(book.animeEpisodes))
+                    }
             }))
             .put("records", JSONArray(records.sortedBy { it.key }.map { record ->
                 JSONObject().put("identity", itemJson(record.identity)).put("pendingChoice", record.conflicting())
@@ -267,14 +280,14 @@ internal object LanReadingCodec {
         return json.toString().also { require(it.encodeToByteArray().size <= MAX_BYTES) { "阅读同步记录超过 8 MiB，请减少待处理的旧记录后重试。" } }
     }
 
-    fun decode(payload: String, localActor: String, local: Boolean, novel: Boolean = false): LanReadingLedger {
+    fun decode(payload: String, localActor: String, local: Boolean, novel: Boolean = false, anime: Boolean = false): LanReadingLedger {
         require(payload.encodeToByteArray().size <= MAX_BYTES) { "阅读同步记录过大。" }
         require(actorPattern.matches(localActor)) { "设备身份无效。" }
         val json = JSONObject(payload)
         val format = json.getString("format")
         // v1 peers may treat ordinary reading as confirmation and discard competing versions.
         // Migrate only our durable v1 journal; never downgrade the new wire semantics.
-        require(if (novel) format == NOVEL_FORMAT else format == FORMAT || local && format == LEGACY_LOCAL_FORMAT) {
+        require(if (anime) format == ANIME_FORMAT else if (novel) format == NOVEL_FORMAT else format == FORMAT || local && format == LEGACY_LOCAL_FORMAT) {
             "两台设备的 $APP_DISPLAY_NAME 阅读同步版本不兼容，请将两端更新到支持保留待确认进度的版本。"
         }
         if (local) require(json.getString("localActor") == localActor) { "同步身份已变化，请先移除旧设备配对。" }
@@ -284,7 +297,9 @@ internal object LanReadingCodec {
             val row = bookRows.getJSONObject(index)
             val native = row.getString("native")
             val book = LanReadingBook(row.getString("id"), row.getString("title"), row.getString("source"),
-                if (novel) "" else native, row.optString("sourceName"), if (novel) native else null)
+                if (novel) "" else native, row.optString("sourceName"), if (novel) native else null, anime = anime,
+                animeEpisodes = if (anime) readAnimeEpisodes(row) else emptyList())
+            if (anime) require(validAnimeBook(book)) { "番剧同步作品身份无效。" }
             require(book.id.length in 1..16384 && book.title.length <= 256 && book.sourceName.length <= 80 &&
                 book.sourceMangaId.length <= 4096 && book.id !in books) { "作品身份无效。" }
             books[book.id] = book
@@ -293,7 +308,7 @@ internal object LanReadingCodec {
         val rows = json.getJSONArray("records")
         for (index in 0 until rows.length()) {
             val row = rows.getJSONObject(index)
-            val identity = readItem(row.getJSONObject("identity"), novel)
+            val identity = readItem(row.getJSONObject("identity"), novel, anime)
             require(identity.mangaId in books && identity.key !in records) { "阅读记录缺少作品或存在重复。" }
             val versions = row.getJSONArray("versions")
             require(versions.length() in 1..64) { "阅读版本数量无效。" }
@@ -306,7 +321,7 @@ internal object LanReadingCodec {
                 require(actorPattern.matches(actor) && counter > 0L && context.size <= 64 &&
                     context.all { actorPattern.matches(it.key) && it.value > 0L } &&
                     (context[actor] ?: 0L) < counter) { "阅读版本时钟无效。" }
-                val item = if (value.getBoolean("deleted")) null else readItem(value.getJSONObject("item"), novel)
+                val item = if (value.getBoolean("deleted")) null else readItem(value.getJSONObject("item"), novel, anime)
                 require(item == null || item.key == identity.key) { "阅读版本身份无效。" }
                 val time = value.getLong("time")
                 require(time >= 0L)
@@ -321,7 +336,7 @@ internal object LanReadingCodec {
         if (local) {
             val values = json.getJSONArray("baseline")
             for (index in 0 until values.length()) {
-                val item = readItem(values.getJSONObject(index), novel)
+                val item = readItem(values.getJSONObject(index), novel, anime)
                 require(item.key !in baseline && item.mangaId in books)
                 baseline[item.key] = item
             }
@@ -333,6 +348,7 @@ internal object LanReadingCodec {
     }
 
     private fun itemJson(value: LanReadingItem): JSONObject {
+        if (value.kind.anime) return animeItemJson(value)
         if (value.kind.novel) return JSONObject().put("kind", value.kind.name)
             .put("book", value.workId).put("chapter", value.chapterId).put("title", value.chapterTitle)
             .put("followed", value.novelFollowed).put("at", value.at)
@@ -349,10 +365,11 @@ internal object LanReadingCodec {
             .apply { value.longImage?.let { put("longImage", it.toDouble()) } }
     }
 
-    private fun readItem(row: JSONObject, novel: Boolean): LanReadingItem {
+    private fun readItem(row: JSONObject, novel: Boolean, anime: Boolean): LanReadingItem {
         val kind = LanReadingKind.entries.singleOrNull { it.name == row.getString("kind") }
             ?: error("阅读记录类型不受支持。")
-        require(kind.novel == novel) { "阅读记录所属作品类型无效。" }
+        require(kind.novel == novel && kind.anime == anime) { "阅读记录所属作品类型无效。" }
+        if (anime) return readAnimeItem(row, kind)
         if (novel) {
             val position = if (kind == LanReadingKind.NOVEL_SAVED) null else row.getJSONObject("position").let {
                 LanNovelPosition(it.getString("volume"), it.getString("locator"), it.getInt("block"))

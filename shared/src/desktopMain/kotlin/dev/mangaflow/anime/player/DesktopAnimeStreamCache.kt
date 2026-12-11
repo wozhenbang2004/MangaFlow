@@ -70,7 +70,7 @@ internal class DesktopAnimeStreamCache private constructor(context: PlatformCont
         load()
         if (asset.expiresAt?.let { it <= wallTimeMillis() } == true) return null
         val key = identity(asset)
-        val resource = digest(url)
+        val resource = if (asset.driveFile != null && !asset.driveTranscoded && asset.url == url) key else digest(url)
         val now = wallTimeMillis()
         val candidates = spans.values.filter { it.asset == key && it.resource == resource &&
             it.expiresAt?.let { deadline -> deadline > now } != false && it.file.length() == it.bytes }
@@ -128,7 +128,7 @@ internal class DesktopAnimeStreamCache private constructor(context: PlatformCont
             values
         } else listOf(0L, length - 1L, length)
         val key = identity(asset)
-        val resource = digest(url)
+        val resource = if (asset.driveFile != null && !asset.driveTranscoded && asset.url == url) key else digest(url)
         val maximum = minOf(length, budget)
         if (maximum <= 0L) return null
         val end = interval[0] + maximum - 1L
@@ -324,7 +324,8 @@ internal class DesktopAnimeStreamCache private constructor(context: PlatformCont
                 DesktopAnimeStreamCache(context).also { StorageCacheStore.get(context).attachAnimeCache(it) }
             }
         }
-        private fun identity(asset: AnimePlaybackAsset): String = digest(buildString {
+        private fun identity(asset: AnimePlaybackAsset): String =
+            if (asset.driveFile != null) asset.playbackIdentity() else digest(buildString {
             listOf(asset.playbackIdentity(), asset.episodeId, asset.url,
                 asset.headers.entries.sortedBy { it.key.lowercase() }.joinToString("|") { "${it.key.length}:${it.key}${it.value.length}:${it.value}" })
                 .forEach { append(it.length).append(':').append(it) }

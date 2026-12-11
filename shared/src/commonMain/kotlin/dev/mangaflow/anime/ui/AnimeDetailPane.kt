@@ -286,6 +286,11 @@ internal fun AnimeDetailPane(
     val savedLineEpisode = savedProgress?.let { controller.savedResumeEpisode(detail, it) }
     val first = stockFirst ?: savedLineEpisode
     val offeredSavedLine = savedLineEpisode != null && savedLineEpisode.id == first?.id
+    val driveState by controller.driveResults.collectAsStateWithLifecycle()
+    val driveSearch = driveState?.takeIf { it.first == subject.id }?.second
+    val driveCount = remember(first?.id, driveSearch?.items) {
+        driveSearch?.items?.count { first == null || it.episodeId == first.id } ?: 0
+    }
     val firstAvailability = first?.let { controller.episodeAvailability(it.id, state) }
     val bindings = remember(state.sourceBindings, subject.id) { state.sourceBindings.filter { it.subjectId == subject.id } }
     val firstLines = first?.let { controller.confirmedPlaybackLines(it.id, state) }.orEmpty()
@@ -799,6 +804,7 @@ internal fun AnimeDetailPane(
                                 AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
                                     compact = landscapeStage || compactHero,
+                                    cloudCount = driveCount, cloudSearching = !driveSearch?.running.isNullOrEmpty(),
                                     onOpen = { onSources(first) }, onManage = { onSources(null) })
                                 Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = horizontal)
                                     .motionInputGate(paneActive),
@@ -1307,20 +1313,27 @@ private fun AnimeDetailSourceRow(
     active: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    cloudCount: Int,
+    cloudSearching: Boolean,
     onOpen: () -> Unit,
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val caption = when (availability) {
-        AnimeEpisodeAvailability.MATCHED -> "$sourceCount 个来源 · 自动选择"
-        AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
-        AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
-        AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
-        AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"
-        null -> when {
-            looking -> "正在查找播放来源"
-            hasIssues -> "部分来源暂不可用"
-            else -> "查看作品来源"
+    val caption = when {
+        cloudCount > 0 && sourceCount == 0 -> "网盘 $cloudCount 个候选"
+        cloudCount > 0 -> "在线 $sourceCount · 网盘 $cloudCount"
+        cloudSearching && sourceCount == 0 -> "正在查找网盘片源"
+        else -> when (availability) {
+            AnimeEpisodeAvailability.MATCHED -> "$sourceCount 个来源 · 自动选择"
+            AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
+            AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
+            AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
+            AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"
+            null -> when {
+                looking -> "正在查找播放来源"
+                hasIssues -> "部分来源暂不可用"
+                else -> "查看作品来源"
+            }
         }
     }
     val interaction = remember { MutableInteractionSource() }
@@ -1335,7 +1348,7 @@ private fun AnimeDetailSourceRow(
             .semantics(mergeDescendants = true) {
                 if (lastSource != null) stateDescription = "上次使用 ${lastSource.second}"
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            if (availability == AnimeEpisodeAvailability.CHECKING || (availability == null && looking)) {
+            if (cloudSearching || availability == AnimeEpisodeAvailability.CHECKING || (availability == null && looking)) {
                 MotionBusyIndicator(Modifier.size(16.dp), color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
             } else if (availability == AnimeEpisodeAvailability.MATCHED && lastSource != null) {
                 AnimeSourceMark(lastSource.first, lastSource.second, size = 17.dp)

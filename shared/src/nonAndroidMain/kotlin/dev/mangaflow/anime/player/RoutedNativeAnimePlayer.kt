@@ -547,7 +547,7 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                 audio.volume.collect { volume -> publish(generation) { it.copy(volume = volume.coerceIn(0f, 1f)) } }
             }
         }
-        if (!externalSubtitles && request.asset.subtitles.isNotEmpty()) publish(generation) {
+        if (!externalSubtitles && (request.asset.subtitles.isNotEmpty() || !localBridge?.subtitles.isNullOrEmpty())) publish(generation) {
             it.copy(notice = "iOS 使用系统播放器；当前支持 HLS 内嵌字幕，外挂 ASS / SRT 需要切换为内嵌字幕线路")
         }
         if (!isCurrent(generation) || engine.value !== native || state.value.phase == AnimePlayerPhase.ERROR) return
@@ -561,9 +561,15 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
     }
 
     private fun subtitleFiles(asset: AnimePlaybackAsset, transport: AnimeStreamBridge?): List<Subtitle> =
-        if (externalSubtitles && transport != null) asset.subtitles.map {
-            Subtitle(transport.subtitleUrl(it), it.mimeType, it.language, it.label)
-        } else emptyList()
+        when {
+            !externalSubtitles -> emptyList()
+            transport != null -> asset.subtitles.map {
+                Subtitle(transport.subtitleUrl(it), it.mimeType, it.language, it.label)
+            }
+            else -> localBridge?.subtitles.orEmpty().map {
+                Subtitle(it.url, it.mimeType, it.language, it.label)
+            }
+        }
 
     private fun loadedPosition(native: MediampPlayer): Long? {
         // MediaMP clears mediaData and resets the clock before publishing Error. Ready alone can still be stale here.

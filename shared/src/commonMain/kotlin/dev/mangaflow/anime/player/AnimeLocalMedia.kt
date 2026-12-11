@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.player
 
 import dev.mangaflow.anime.AnimePlaybackAsset
+import dev.mangaflow.anime.AnimeSubtitle
 import dev.mangaflow.platform.storage.StorageFile
 import dev.mangaflow.platform.storage.StorageLock
 import kotlinx.atomicfu.locks.synchronized
@@ -28,7 +29,11 @@ class AnimeLocalMedia internal constructor(
     }
 }
 
-internal data class AnimeLocalResource(val file: StorageFile, val mimeType: String, val size: Long)
+internal data class AnimeLocalResource(
+    val file: StorageFile, val mimeType: String, val size: Long, val label: String? = null,
+)
+
+private val offlineSubtitleName = Regex("""subtitle[0-9]{3}\.(?:srt|ass|ssa|vtt)""")
 
 /** The lease keeps these exact completed files alive until the native player releases them. */
 internal class AnimeLocalMediaLease(
@@ -37,6 +42,15 @@ internal class AnimeLocalMediaLease(
     private val release: () -> Unit,
 ) : AutoCloseable {
     val entry: AnimeLocalResource get() = checkNotNull(resources[entryName])
+
+    // Only store-issued local names are addressable. A display label never becomes a file path.
+    fun subtitles(location: (String, AnimeLocalResource) -> String): List<AnimeSubtitle> =
+        resources.keys.filter(offlineSubtitleName::matches).sorted().map { name ->
+            val resource = resources.getValue(name)
+            AnimeSubtitle(name, location(name, resource), resource.label?.takeIf(String::isNotBlank) ?: name,
+                mimeType = resource.mimeType)
+        }
+
     private val lock = StorageLock()
     private var closed = false
     override fun close() {

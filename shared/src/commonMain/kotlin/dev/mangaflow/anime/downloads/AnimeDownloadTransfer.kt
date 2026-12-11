@@ -23,7 +23,7 @@ internal data class AnimeResourcePlan(
     val mimeType: String? = null,
     val audioRendition: Boolean = false,
 )
-internal data class AnimeSavedResource(val name: String, val mimeType: String, val bytes: Long)
+internal data class AnimeSavedResource(val name: String, val mimeType: String, val bytes: Long, val label: String? = null)
 internal class AnimeHlsDetected : IOException("该线路返回 HLS 清单")
 private class InvalidAnimeRange(message: String) : IOException(message)
 private data class Resume(val identity: String, val target: String, val etag: String, val total: Long?)
@@ -53,7 +53,9 @@ internal fun downloadHeaders(asset: AnimePlaybackAsset, target: HttpUrl): Map<St
 }
 
 internal fun requestIdentity(asset: AnimePlaybackAsset, url: String): String = animeDigest(buildString {
-    append(asset.playbackIdentity()).append('\n').append(url).append('\n')
+    append(asset.playbackIdentity()).append('\n')
+    if (asset.driveFile != null) return@buildString
+    append(url).append('\n')
     asset.headers.entries.sortedBy { it.key.lowercase() }.forEach { (key, value) ->
         append(key.length).append(':').append(key.lowercase()).append(value.length).append(':').append(value)
     }
@@ -65,6 +67,8 @@ internal fun writeAnimeJson(file: StorageFile, value: JSONObject) {
     try { stream.write(value.toString().encodeToByteArray()); atomic.finishWrite(stream) }
     catch (failure: Throwable) { atomic.failWrite(stream); throw failure }
 }
+
+internal class DriveLinkExpired : IllegalStateException("网盘下载地址已失效，请刷新授权后继续")
 
 /** No request URL or request header enters the resume record; appending requires a strong validator. */
 internal suspend fun downloadAnimeResource(
@@ -105,7 +109,9 @@ internal suspend fun downloadAnimeResource(
     var restarted = false
     while (true) {
         currentCoroutineContext().ensureActive(); guard()
-        val saved = resume?.takeIf { it.target == animeDigest(target.toString()) }
+        // Redirect tokens may rotate. A partial DAV file still needs the same strong ETag
+        // and an exact Content-Range below before any bytes can be appended.
+        val saved = resume?.takeIf { asset.driveFile != null || it.target == animeDigest(target.toString()) }
         val offset = if (saved != null) partial.length() else 0L
         var received = 0L
         var retained = offset
@@ -217,6 +223,7 @@ internal suspend fun downloadAnimeResource(
             continue
         }
         if (response.code == 416 && !restarted) { discard(); resume = null; restarted = true; continue }
+        if (asset.driveFile != null && (response.code == 401 || response.code == 403)) throw DriveLinkExpired()
         require(response.code == 200 || response.code == 206) { when (response.code) {
             401, 403 -> "来源授权或下载地址已失效（HTTP ${response.code}），请重新打开线路后下载"
             404, 410 -> "来源已移除这个媒体资源（HTTP ${response.code}），请更换线路"
@@ -225,6 +232,11 @@ internal suspend fun downloadAnimeResource(
         } }
         check(expectedBytes == null || expectedBytes == received) { "媒体尚未传输完整，可继续下载；来源不支持续传时会重新下载" }
         check(partial.length() > 0) { "来源返回了空媒体文件" }
+        val originalSize = asset.driveFile?.size
+        if (originalSize != null && (total ?: partial.length()) != originalSize) {
+            discard()
+            error("网盘文件长度已变化，请刷新目录后重试")
+        }
         if (total != null && partial.length() < total!! && resume != null) continue
         check(total == null || partial.length() == total) { "媒体大小不匹配，请继续下载或重新解析同一来源" }
         val detectedMime = sniffAnimeVideo(partial, fragment = !validateVideo)
@@ -300,4 +312,42 @@ private fun sniffAnimeBytes(bytes: ByteArray, fragment: Boolean): String {
         else -> error(if (fragment) "HLS 分段不是当前支持的 TS 或 fMP4 媒体，请更换线路"
             else "下载内容不是当前支持的 MP4、MKV、WebM 或 TS 视频，请更换线路")
     }
+}
+
+/** Fetch a small text sidecar with its own authorization. Never inherit a credential on a CDN redirect. */
+internal suspend fun saveDriveSubtitle(ticket: dev.mangaflow.anime.cloud.MediaAccessSession,
+    index: Int, client: NetworkClient, folder: StorageFile, guard: () -> Unit): AnimeSavedResource {
+    val file = ticket.file
+    require(file.isSubtitle && index in 1..999)
+    val origin = checkedAnimeDownloadUrl(ticket.url)
+    var target = origin
+    val ext = file.name.substringAfterLast('.').lowercase()
+    val name = "subtitle" + index.toString().padStart(3, '0') + "." + ext
+    repeat(6) {
+        guard()
+        val builder = Request.Builder().url(target).header("Accept-Encoding", "identity")
+        if (target.scheme == origin.scheme && target.host == origin.host && target.port == origin.port) {
+            ticket.headers.forEach { (k, v) -> builder.header(k, v) }
+        }
+        val response = client.execute(builder.build(), 8L * 1024 * 1024)
+        if (response.code in setOf(301, 302, 303, 307, 308)) {
+            target = checkedDownloadRedirect(target, response.header("Location"))
+            return@repeat
+        }
+        require(response.code == 200 && response.bytes.isNotEmpty() &&
+            (file.size == null || file.size == response.bytes.size.toLong()) &&
+            response.header("Content-Type")?.contains("html", true) != true)
+        guard()
+        val atomic = StorageAtomicFile(StorageFile(folder, name))
+        val output = atomic.startWrite()
+        try {
+            output.write(response.bytes)
+            atomic.finishWrite(output)
+        } catch (failure: Throwable) {
+            atomic.failWrite(output)
+            throw failure
+        }
+        return AnimeSavedResource(name, file.subtitleMime, response.bytes.size.toLong(), file.name)
+    }
+    error("字幕跳转次数过多")
 }

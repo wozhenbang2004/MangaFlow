@@ -3,6 +3,14 @@ package dev.mangaflow.anime
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.anime.player.AnimeVideoEnhancementMode
+import dev.mangaflow.anime.cloud.CloudPreference
+import dev.mangaflow.sync.LanLibrarySnapshot
+import dev.mangaflow.sync.LanReadingBook
+import dev.mangaflow.sync.LanReadingItem
+import dev.mangaflow.sync.captureAnimeReading
+import dev.mangaflow.sync.decodeCloudPreference
+import dev.mangaflow.sync.encodeCloudPreference
+import dev.mangaflow.sync.projectAnimeReading
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.StorageAtomicFile
@@ -51,6 +59,8 @@ internal data class AnimeLibraryState(
     val restoreEpoch: Long = 0L,
     /** No persisted records are known; entries/bindings are session-only playback associations. */
     val readUnavailable: Boolean = false,
+    val confirmedCloudMappings: Map<String, Map<String, String>> = emptyMap(),
+    val cloudPreference: CloudPreference = CloudPreference(),
 ) {
     // Derived from this immutable snapshot only; never serialize it as an episode checkpoint.
     val legacyResumeOffsets: Map<String, AnimeWatchProgress> by lazy {
@@ -78,6 +88,10 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     private var readFailure: Throwable? = null
     private val mutableState = MutableStateFlow(AnimeLibraryState())
     val state = mutableState.asStateFlow()
+    private var lanLedger: String? = null
+    private var lanRevision = 0L
+    private val mutableLanRevision = MutableStateFlow(0L)
+    val lanReadingRevision = mutableLanRevision.asStateFlow()
 
     init {
         scope.launch {
@@ -85,7 +99,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                 mutableState.value = withContext(Dispatchers.IO) {
                     if (!file.baseFile.exists() && !StorageFile(file.baseFile.path + ".bak").exists())
                         AnimeLibraryState()
-                    else decode(file.openRead().use { it.bufferedReader().readText() })
+                    else decode(file.openRead().use { it.bufferedReader().readText() }, loadLedger = true)
                 }
             } catch (failure: Exception) {
                 // A damaged file is retained. No mutation may overwrite it with an empty library.
@@ -234,6 +248,36 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         return before.legacyResumeOffsets[episodeId]?.takeIf { it.subjectId == subjectId }
     }
 
+    suspend fun setCloudPreference(value: CloudPreference) = update { it.copy(cloudPreference = value) }
+
+    suspend fun confirmCloudMapping(subject: AnimeSubject, episodeId: String, portableKey: String) = update { before ->
+        require(episodeId.isNotBlank() && portableKey.matches(Regex("[a-f0-9]{64}")))
+        if (subject.canonicalDoubanId() != null) require(catalogueEpisodeKey(subject, episodeId))
+        val old = before.confirmedCloudMappings[subject.id].orEmpty()
+        val corrected = old.filterValues { it != portableKey } + (episodeId to portableKey)
+        val entries = if (subject.id in before.entries) before.entries else
+            before.entries + (subject.id to AnimeLibraryEntry(subject))
+        before.copy(entries = entries, confirmedCloudMappings = before.confirmedCloudMappings + (subject.id to corrected))
+    }
+
+    suspend fun captureLanReading(): LanLibrarySnapshot {
+        awaitReady()
+        return writer.withLock { captureAnimeReading(mutableState.value, lanRevision, lanLedger) }
+    }
+
+    suspend fun applyLanReading(snapshot: LanLibrarySnapshot, books: Map<String, LanReadingBook>,
+        projection: Map<String, LanReadingItem>, ledger: String, current: () -> Boolean): Boolean {
+        awaitReady()
+        return writer.withLock {
+            if (lanRevision != snapshot.revision) return@withLock false
+            val before = mutableState.value
+            val after = projectAnimeReading(before, snapshot, books, projection)
+            check(current()) { "同步范围或设备授权已改变。" }
+            if (before != after || lanLedger != ledger) persist(after, ledger, notifyLan = false)
+            true
+        }
+    }
+
     suspend fun updateSettings(change: (AnimePlaybackSettings) -> AnimePlaybackSettings) =
         update { it.copy(settings = change(it.settings).validate()) }
 
@@ -270,6 +314,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             trackingTargets = if (removeEntry) before.trackingTargets.filterKeys {
                 JSONObject(it).optString("subject") != subjectId
             } else before.trackingTargets,
+            confirmedCloudMappings = if (removeEntry) before.confirmedCloudMappings - subjectId else before.confirmedCloudMappings,
             dismissedResume = before.dismissedResume - subjectId,
             clearedHistoryAt = before.clearedHistoryAt + (subjectId to clearedAt),
             undo = before.undo?.takeUnless { it.subjectId == subjectId })
@@ -277,7 +322,10 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun exportBackup(): JSONObject {
         awaitReady()
-        return writer.withLock { JSONObject(encode(mutableState.value.copy(undo = null))) }
+        return writer.withLock {
+            val state = mutableState.value
+            JSONObject(encode(state.copy(undo = null, cloudPreference = state.cloudPreference.copy(accountId = ""))))
+        }
     }
 
     fun validateBackup(document: JSONObject): Int = decode(document.toString()).entries.size
@@ -288,7 +336,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         writer.withLock {
             // Publication and clearing the read fault are one commit even if the caller leaves.
             withContext(NonCancellable) {
-                persist(validated.copy(undo = null, restoreEpoch = mutableState.value.restoreEpoch + 1))
+                persist(validated.copy(undo = null, restoreEpoch = mutableState.value.restoreEpoch + 1,
+                    cloudPreference = validated.cloudPreference.copy(accountId = mutableState.value.cloudPreference.accountId)))
                 readFailure = null
             }
         }
@@ -323,8 +372,11 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     }
 
     /** Once publication begins it must finish before another writer can observe the new revision. */
-    private suspend fun persist(next: AnimeLibraryState) = withContext(NonCancellable + Dispatchers.IO) {
-        val bytes = encode(next).encodeToByteArray()
+    private suspend fun persist(
+        next: AnimeLibraryState, ledger: String? = lanLedger, notifyLan: Boolean = true,
+    ) = withContext(NonCancellable + Dispatchers.IO) {
+        val before = mutableState.value
+        val bytes = encode(next, ledger).encodeToByteArray()
         val output = file.startWrite()
         try {
             output.write(bytes)
@@ -333,10 +385,24 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             file.failWrite(output)
             throw IllegalStateException("追番记录未能保存，旧记录仍然保留。请检查存储空间后重试。", failure)
         }
+        lanLedger = ledger
+        lanRevision++
         mutableState.value = next
+        if (notifyLan && (before.progress !== next.progress || before.confirmedCloudMappings !== next.confirmedCloudMappings ||
+            before.cloudPreference != next.cloudPreference || before.entries !== next.entries &&
+            (before.entries.keys != next.entries.keys || next.entries.any { (id, item) ->
+                val old = before.entries[id]
+                old == null || item.followed != old.followed || item.status != old.status ||
+                    item.completedEpisodeIds != old.completedEpisodeIds || item.resume != old.resume
+            }))) mutableLanRevision.value = lanRevision
     }
 
-    private fun encode(state: AnimeLibraryState): String = JSONObject()
+    private fun encode(state: AnimeLibraryState, ledger: String? = null): String = JSONObject()
+        .put("cloudPreference", encodeCloudPreference(state.cloudPreference).put("account", state.cloudPreference.accountId))
+        .put("cloudMappings", JSONObject().apply {
+            state.confirmedCloudMappings.forEach { (work, mappings) -> put(work, JSONObject(mappings)) }
+        })
+        .apply { ledger?.let { put("lanLedger", it) } }
         .put("format", 1)
         .put("entries", JSONArray(state.entries.values.map(::encodeEntry)))
         .put("bindings", JSONArray(state.bindings.map(::encodeBinding)))
@@ -355,7 +421,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             }
         }.toString()
 
-    private fun decode(text: String): AnimeLibraryState {
+    private fun decode(text: String, loadLedger: Boolean = false): AnimeLibraryState {
         val json = JSONObject(text)
         check(json.getInt("format") == 1) { "追番记录版本无法识别。" }
         val entryRows = objects(json.getJSONArray("entries")).map(::decodeEntry)
@@ -403,6 +469,9 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
         }
         val dismissed = json.optJSONObject("dismissedResume") ?: JSONObject()
         val cleared = json.optJSONObject("clearedHistoryAt") ?: JSONObject()
+        val cloud = json.optJSONObject("cloudPreference")
+        val mappings = json.optJSONObject("cloudMappings") ?: JSONObject()
+        if (loadLedger) lanLedger = json.optString("lanLedger", null)
         return AnimeLibraryState(entries, bindings, progress,
             targets.keys().asSequence().associateWith { key ->
                 val target = JSONObject(key)
@@ -410,6 +479,14 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
                     target.getString("owner").isNotBlank())
                 targets.getString(key)
             }, undo,
+            cloudPreference = cloud?.let { decodeCloudPreference(it).copy(accountId = it.optString("account")) }
+                ?: CloudPreference(),
+            confirmedCloudMappings = mappings.keys().asSequence().filter { it in entries }.associateWith { work ->
+                val mapping = mappings.getJSONObject(work)
+                mapping.keys().asSequence().associateWith { episode ->
+                    mapping.getString(episode).also { require(it.matches(Regex("[a-f0-9]{64}"))) }
+                }
+            },
             settings = json.optJSONObject("settings")?.let(::decodeSettings) ?: AnimePlaybackSettings(),
             searchHistory = strings(json.optJSONArray("searchHistory") ?: JSONArray()).filter { it.isNotBlank() }.distinct(),
             dismissedResume = dismissed.keys().asSequence().associateWith { dismissed.getLong(it) },

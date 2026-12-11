@@ -1,5 +1,8 @@
 package dev.mangaflow.anime.downloads
 
+import dev.mangaflow.anime.cloud.CloudFile
+import dev.mangaflow.anime.cloud.CLOUD_SOURCE
+import dev.mangaflow.anime.cloud.driveAccounts
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeDocumentCodec
 import dev.mangaflow.anime.AnimeEpisode
@@ -321,7 +324,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                     }
                     readers[id] = (readers[id] ?: 0) + 1
                     AnimeLocalMediaLease(checkNotNull(current.entryName), current.resources.associate { resource ->
-                        resource.name to AnimeLocalResource(StorageFile(directory(id), resource.name), resource.mimeType, resource.bytes)
+                        resource.name to AnimeLocalResource(StorageFile(directory(id), resource.name), resource.mimeType,
+                            resource.bytes, label = resource.label)
                     }) {
                         // Native release runs on Main; never wait there for a disk/keychain operation.
                         scope.launch { synchronized(lock) {
@@ -408,9 +412,14 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         var client: NetworkClient? = null
         var lastPublished = 0L
         var lastSaved = 0L
+        val drive = if (initial.entry.sourceId == CLOUD_SOURCE) driveAccounts(context) else null
+        var grant: dev.mangaflow.anime.cloud.CloudAccount? = null
         fun guard() = synchronized(lock) {
             if (records[id]?.let { it.generation == generation && it.desired && !it.removed } != true)
                 throw CancellationException("Offline task replaced")
+            grant?.let { account ->
+                check(drive?.accounts?.value?.contains(account) == true) { "网盘授权已变化，请重新授权后继续" }
+            }
             if (!executionAllowed() || playbackBusy.value) {
                 deferActiveIfNeeded()
                 throw CancellationException("Current playback has priority")
@@ -429,7 +438,23 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         try {
             guard()
             val encoded = readSecret(context, secretKey(id)) ?: error("下载凭据已失效，请重新解析同一来源的这集后下载")
-            val asset = decodeAsset(JSONObject(encoded))
+            val stored = decodeAsset(JSONObject(encoded))
+            // Reacquire the account at execution time. A queued task cannot outlive a revoked grant.
+            suspend fun reacquire(): AnimePlaybackAsset {
+                if (stored.sourceId != CLOUD_SOURCE) return stored
+                val file = requireNotNull(stored.driveFile) { "下载缺少网盘文件记录，请重新添加" }
+                val accounts = requireNotNull(drive) { "当前平台不支持网盘下载" }
+                grant = accounts.accounts.value.singleOrNull { it.id == file.accountId && it.enabled }
+                    ?: error("请重新授权网盘后继续下载")
+                val fresh = accounts.provider(file.accountId).open(file)
+                guard()
+                check(fresh.assetId == stored.id ||
+                    !fresh.versioned && stored.id.startsWith("unversioned-")) {
+                    "网盘文件已更新，请重新添加下载"
+                }
+                return stored.copy(url = fresh.url, headers = fresh.headers)
+            }
+            val asset = reacquire()
             check(asset.episodeId == initial.entry.episode.id && asset.id == initial.entry.assetId &&
                 asset.sourceEpisodeId == initial.entry.sourceEpisodeId && asset.edition == initial.entry.edition &&
                 asset.sourceId == initial.entry.sourceId && asset.sourceRevision == initial.entry.sourceRevision &&
@@ -438,25 +463,50 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             }
             check(asset.expiresAt?.let { it > wallTimeMillis() } != false) { "下载地址已过期，请重新解析同一来源的这集后下载" }
             val folder = directory(id)
-            if (initial.resetRequired) {
+            if (initial.resetRequired || asset.driveFile != null && asset.id.startsWith("unversioned-")) {
                 clearMediaFiles(folder, ::guard)
                 synchronized(lock) {
                     guard(); val next = records.getValue(id).copy(resetRequired = false, resources = emptyList(), entryName = null)
                     save(next); records[id] = next
                 }
             }
+            guard()
             val transport = NetworkClient(route = asset.route, acceptCompression = false, publicMediaOnly = true)
             client = transport
             val hls = initial.entryName == "media.m3u8" || asset.mimeType?.contains("mpegurl", true) == true ||
                 asset.url.substringBefore('?').endsWith(".m3u8", true)
+            suspend fun original(input: AnimePlaybackAsset) = downloadAnimeResource(input,
+                AnimeResourcePlan("media.bin", input.url, input.mimeType), folder, transport, ::guard,
+                { bytes, total -> progress(bytes, total, 0, 1) }, validateVideo = true)
             val resources = if (hls) null else try {
-                listOf(downloadAnimeResource(asset, AnimeResourcePlan("media.bin", asset.url, asset.mimeType), folder,
-                    transport, ::guard, { bytes, total -> progress(bytes, total, 0, 1) }, validateVideo = true))
+                val file = try { original(asset) }
+                catch (expired: DriveLinkExpired) {
+                    guard()
+                    if (asset.id.startsWith("unversioned-")) throw expired
+                    original(reacquire())
+                }
+                listOf(file)
             } catch (_: AnimeHlsDetected) { null }
             val saved: List<AnimeSavedResource>
             val entryName: String
-            if (resources != null) { saved = resources; entryName = resources.single().name }
-            else {
+            if (resources != null) {
+                entryName = resources.single().name
+                val subtitles = mutableListOf<AnimeSavedResource>()
+                val account = asset.driveFile?.accountId
+                if (account != null && asset.driveSubtitles.isNotEmpty()) {
+                    val provider = drive?.provider(account)
+                    asset.driveSubtitles.forEachIndexed { index, file ->
+                        if (provider == null || file.accountId != account || !file.isSubtitle) return@forEachIndexed
+                        guard()
+                        try {
+                            subtitles += saveDriveSubtitle(provider.subtitle(file), index + 1, transport, folder, ::guard)
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { /* Keep the complete video and report missing tracks below. */ }
+                    }
+                }
+                saved = resources + subtitles
+            } else {
+                check(asset.driveFile == null) { "网盘未返回原始视频文件" }
                 val plan = loadAnimeHlsDownload(asset, transport, ::guard)
                 guard()
                 val previousPlan = synchronized(lock) { records.getValue(id).planIdentity }
@@ -491,7 +541,10 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 val bytes = saved.sumOf { it.bytes }
                 val complete = old.copy(desired = false, entryName = entryName, resources = saved,
                     entry = old.entry.copy(status = AnimeDownloadStatus.COMPLETED, downloadedBytes = bytes,
-                        totalBytes = bytes, completedFiles = saved.size, totalFiles = saved.size, error = null,
+                        totalBytes = bytes, completedFiles = saved.size, totalFiles = saved.size,
+                        error = "部分外挂字幕未能保存，视频可离线播放".takeIf {
+                            asset.driveSubtitles.size > saved.count { it.label != null }
+                        },
                         updatedAt = wallTimeMillis()))
                 check(filesValid(complete)) { "离线文件尚未完整保存" }
                 save(complete); records[id] = complete; publish()
@@ -579,7 +632,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             .put("generation", record.generation).put("request", record.requestIdentity)
             .put("desired", record.desired).put("removed", record.removed)
             .put("reset", record.resetRequired).put("entry", record.entryName).put("plan", record.planIdentity)
-            .put("resources", JSONArray(record.resources.map { JSONObject().put("name", it.name).put("mime", it.mimeType).put("bytes", it.bytes) }))
+            .put("resources", JSONArray(record.resources.map { JSONObject().put("name", it.name).put("mime", it.mimeType)
+                .put("bytes", it.bytes).put("label", it.label) }))
     }
 
     private fun decode(json: JSONObject): Record {
@@ -600,13 +654,21 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             resetRequired = json.optBoolean("reset"), entryName = json.optString("entry", null),
             planIdentity = json.optString("plan", null), resources = (0 until resources.length()).map { index ->
                 val item = resources.getJSONObject(index)
-                AnimeSavedResource(item.getString("name"), item.getString("mime"), item.getLong("bytes"))
+                AnimeSavedResource(item.getString("name"), item.getString("mime"), item.getLong("bytes"), item.optString("label", null))
             })
     }
 
     private fun encodeAsset(asset: AnimePlaybackAsset): JSONObject = JSONObject().put("id", asset.id).put("source", asset.sourceId)
-        .put("sourceEpisode", asset.sourceEpisodeId).put("episode", asset.episodeId).put("url", asset.url).put("title", asset.title)
-        .put("headers", JSONObject(asset.headers)).put("mime", asset.mimeType).put("edition", asset.edition)
+        .put("sourceEpisode", asset.sourceEpisodeId).put("episode", asset.episodeId).put("url", if (asset.driveFile == null) asset.url else "").put("title", asset.title)
+        .put("headers", if (asset.driveFile == null) JSONObject(asset.headers) else JSONObject())
+        .put("sidecars", JSONArray(asset.driveSubtitles.map { file ->
+            JSONObject().put("account", file.accountId).put("path", file.path).put("version", file.version)
+                .put("size", file.size ?: -1L)
+        }))
+        .put("drive", asset.driveFile?.let { file ->
+            JSONObject().put("account", file.accountId).put("path", file.path)
+                .put("version", file.version).put("size", file.size ?: -1L)
+        }).put("mime", asset.mimeType).put("edition", asset.edition)
         .put("expires", asset.expiresAt).put("revision", asset.sourceRevision).put("epoch", asset.sessionEpoch)
         .put("route", asset.route.writeRelayBinding(JSONObject().put("mode", asset.route.mode.name).apply {
             asset.route.proxy?.let { put("proxy", JSONObject().put("host", it.host).put("port", it.port).put("type", it.type.name)) }
@@ -623,12 +685,21 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             episodeId = json.getString("episode"), title = json.optString("title"),
             headers = headers.keys().asSequence().associateWith { headers.getString(it) }, mimeType = json.optString("mime", null),
             edition = json.optString("edition"), expiresAt = if (json.isNull("expires")) null else json.getLong("expires"),
-            sourceRevision = json.getString("revision"), sessionEpoch = json.getLong("epoch"))
+            sourceRevision = json.getString("revision"), sessionEpoch = json.getLong("epoch"),
+            driveFile = json.optJSONObject("drive")?.let(::driveFile),
+            driveSubtitles = json.optJSONArray("sidecars")?.let { rows ->
+                (0 until rows.length()).map { driveFile(rows.getJSONObject(it)) }
+            }.orEmpty())
+    }
+
+    private fun driveFile(file: JSONObject): CloudFile {
+        return CloudFile(file.getString("account"), file.getString("path"),
+            size = file.getLong("size").takeIf { it >= 0 }, version = file.getString("version"))
     }
 
     private companion object {
         val ID = Regex("[a-f0-9]{64}")
-        val FILE_NAME = Regex("(?:media\\.bin|(?:media|video|audio)\\.m3u8|(?:segment|init)-[0-9]+\\.bin)")
+        val FILE_NAME = Regex("(?:subtitle[0-9]{3}\\.(?:srt|ass|ssa|vtt)|media\\.bin|(?:media|video|audio)\\.m3u8|(?:segment|init)-[0-9]+\\.bin)")
         val PENDING_STATUSES = setOf(AnimeDownloadStatus.QUEUED, AnimeDownloadStatus.DOWNLOADING, AnimeDownloadStatus.WAITING)
         const val BACKGROUND_SCHEDULE_ERROR = "Android 暂未接收后台下载任务，留在应用内可继续下载"
         const val RETIRED_SOURCE_DOWNLOAD = "原来源已下架，此下载不能续传；已保存的文件仍保留。"

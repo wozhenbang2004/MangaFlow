@@ -101,6 +101,7 @@ private class DesktopAnimePlayer(
     private val animeJaNai = DesktopAnimeJaNai(File(context.dataRoot, "enhancement/engines"))
     private val nativeEnhancement = DesktopAnimeJaNaiEnhancement(
         runtime = animeJaNai,
+        playbackState = state,
         scope = playerScope,
         renderingActive = videoRenderingActive,
         refreshHz = { context.playbackDisplayRefreshHz?.invoke() },
