@@ -66,6 +66,7 @@ internal suspend fun NetworkClient.videoSample(url: HttpUrl, extension: String, 
 
 internal fun NetworkResponse.videoSample(extension: String): Pair<Long, String> {
     val sample = this
+    val length = sample.header("Content-Length")?.toLongOrNull()
     val size = when (sample.code) {
         200 -> length
         206 -> partial.matchEntire(sample.header("Content-Range").orEmpty())?.groupValues
