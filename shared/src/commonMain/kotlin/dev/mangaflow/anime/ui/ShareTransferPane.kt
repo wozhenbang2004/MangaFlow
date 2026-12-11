@@ -30,7 +30,7 @@ internal fun ColumnScope.ShareTransferPane(
     val quark = route == ShareRoute.QUARK
     if (quark && !quarkShareAvailable) {
         AnimeMessage("当前设备无法转存夸克分享", "需要 Windows 的 WSL、已授权的官方夸克工具和对应挂载。已有文件可以直接从目录播放。",
-            action = "浏览目录", onAction = { navigation.transfer = null; navigation.tab = 1 })
+            action = "浏览目录", onAction = navigation::browseDrive)
         return
     }
     val choices = accounts.filter {
@@ -117,10 +117,9 @@ internal fun ColumnScope.ShareTransferPane(
             }
         }
         fun browse() {
-            navigation.transfer = null
+            navigation.browseDrive()
             navigation.accountId = account.id
             navigation.folder = DriveFolder(account, target?.destination ?: address)
-            navigation.tab = 1
         }
         val result = status as? TransferState.Ready
         val files = result?.files.orEmpty()

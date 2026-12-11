@@ -275,7 +275,12 @@ internal fun AnimeSourcesPanel(
             val window = LocalMangaWindow.current
             val page = cloudPage
             if (page != null && state.detail != null && controller.cloud != null) {
-                Column(Modifier.fillMaxWidth().imePadding().height(if (overVideo) window.height else minOf(620.dp, window.panelHeight))
+                val cloudHeight = when {
+                    overVideo -> window.height
+                    page.document != null -> window.panelHeight
+                    else -> minOf(620.dp, window.panelHeight)
+                }
+                Column(Modifier.fillMaxWidth().imePadding().height(cloudHeight)
                     .motionInputGate(visible)) {
                     CloudSourceBrowser(controller, state.detail, focusEpisode, controller.cloud, page, visible,
                         back = ::goBack, returnToSources = { cloudPage = null }, dismiss = onDismiss)

@@ -65,6 +65,21 @@ internal class CloudNavigation(private val shortcut: MediaAsset? = null, private
     var code by mutableStateOf("")
     var transfer by mutableStateOf<ShareHint?>(null)
     var expandedLink by mutableStateOf<String?>(null)
+    var document by mutableStateOf<DocumentNavigation?>(null)
+
+    fun openDocument(source: DocumentSource) {
+        document = DocumentNavigation(source)
+        address = ""
+        code = ""
+        importing = false
+        tab = 2
+    }
+
+    fun browseDrive() {
+        transfer = null
+        document = null
+        tab = 1
+    }
 
     fun back(): Boolean {
         val current = settings
@@ -77,6 +92,7 @@ internal class CloudNavigation(private val shortcut: MediaAsset? = null, private
             }
             selected != null && shortcut == null -> selected = null
             transfer != null -> transfer = null
+            document != null -> if (document?.back() != true) document = null
             tab == 1 && parent != null -> folder = parent
             else -> return false
         }
@@ -117,7 +133,11 @@ internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail
     val relevant = remember(snapshot.items, focus?.id, enabled) {
         snapshot.items.filter { row -> (focus == null || row.episodeId == focus.id) && enabled.any { it.id == row.file.accountId } }
     }
-    val shares = if (index.busy) " · 检索分享中" else if (index.hits.isNotEmpty()) " · ${index.hits.size} 条分享" else ""
+    val shares = when {
+        index.rows.isNotEmpty() -> " · ${index.rows.size} 条分享"
+        index.busy -> " · 检索分享中"
+        else -> ""
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         if (local != null) AnimePaneChoice("播放已下载文件", false,
             { dismiss(); controller.playDownload(local.id) }, Icons.Outlined.DownloadDone, detail = local.sourceName)
@@ -157,16 +177,28 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     val tab = navigation.tab
     fun manage() { navigation.settings = DriveSettingsNavigation() }
     fun select(file: MediaAsset) { navigation.selected = file }
-    fun showMatches() { navigation.transfer = null; navigation.all = true; navigation.tab = 0 }
+    fun showMatches() {
+        navigation.transfer = null
+        navigation.document = null
+        navigation.all = true
+        navigation.tab = 0
+    }
+    val document = navigation.document
+    val reading = document != null && selected == null && navigation.transfer == null
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         MotionIconButton(back, Modifier.size(44.dp), tooltip = "返回上一级") {
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(if (selected != null) "确认播放" else if (navigation.transfer != null) "转存到网盘" else "网盘片源", style = MaterialTheme.typography.titleMedium)
+            Text(when {
+                selected != null -> "确认播放"
+                navigation.transfer != null -> "转存到网盘"
+                document != null -> document.source.title
+                else -> "网盘片源"
+            }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             AnimeQuietLabel(listOfNotNull(focus?.let { animeEpisodeLabel(it) }, detail.subject.title).joinToString(" · "))
         }
-        if (selected == null) MotionTextButton(::manage) { Text("账号") }
+        if (selected == null && !reading) MotionTextButton(::manage) { Text("账号") }
         MotionIconButton(dismiss, Modifier.size(44.dp), tooltip = "关闭来源面板") {
             Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
         }
@@ -190,6 +222,10 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     dismiss()
                     controller.playDrive(episode, file)
                 })
+            return@Column
+        }
+        if (document != null) {
+            key(document) { DocumentPane(document, media.index, navigation, index, detail.subject) }
             return@Column
         }
         AnimeChoiceStrip(listOf("匹配", "目录", "分享与导入"), tab, { navigation.tab = it })
@@ -219,7 +255,17 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                             }
                         }
                     }
-                    if (files.isEmpty() && !busy) item {
+                    if (index.fromDocuments.isNotEmpty()) item(key = "document-matches") {
+                        AnimePaneChoice("文档中有 ${index.fromDocuments.size} 条相关分享", false, {
+                            navigation.tab = 2
+                            val first = index.fromDocuments.first().url
+                            navigation.expandedLink = first
+                            val documents = media.index.documents.catalog.value.sources.size
+                            val headerSize = if (documents == 0) 2 else 3 + documents
+                            navigation.shares.requestScrollToItem(headerSize + index.rows.indexOfFirst { it.url == first })
+                        }, Icons.Outlined.Description, detail = index.fromDocuments.first().label)
+                    }
+                    if (files.isEmpty() && !busy && index.fromDocuments.isEmpty()) item {
                         if (enabled.isEmpty()) AnimeMessage("还没有启用网盘", "可添加本机授权账号，或从分享页导入链接。",
                             action = "管理账号", icon = Icons.Outlined.Cloud, onAction = ::manage)
                         else AnimeMessage("未找到匹配文件", "可在目录中选择视频，再指定对应集数。",
@@ -480,43 +526,65 @@ private fun ColumnScope.SharePicker(media: CloudMedia, detail: AnimeDetail, resu
     }
     val manual = remember(input, code) { manualShare(detail.subject.title, input, code) }
     val saved = results.saved.mapTo(mutableSetOf()) { it.url }
-    val rows = (results.saved + results.hits).distinctBy { it.url }
+    val rows = results.rows
+    val catalog by media.index.documents.catalog.collectAsStateWithLifecycle()
+    val isDocument = remember(manual) { isDocumentPage(manual.url) }
+    fun openDocument(url: String) {
+        navigation.openDocument(catalog.sources.firstOrNull { it.url == url } ?: DocumentSource(url))
+    }
     AnimeScrollableList(Modifier.weight(1f), state = navigation.shares, contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         item(key = "share-header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MotionTextButton({ navigation.importing = !navigation.importing }) {
-                    Text(if (navigation.importing) "收起导入" else "导入链接或目录")
+                    Text(if (navigation.importing) "收起导入" else "导入链接、目录或文档")
                 }
                 if (running || results.busy) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
             }
             if (navigation.importing) {
-                AnimeQuietLabel("支持已挂载的目录、OneDrive 分享和视频直链。" + if (quarkShareAvailable) "夸克分享需授权官方工具。" else "其他链接可保存到本机。")
-                AnimeTextField(input, { navigation.address = it }, "分享内容或 HTTPS 地址", enabled = !running)
-                if (manual.url != input.trim() && manual.host.isNotEmpty())
-                    AnimeQuietLabel("已识别 " + manual.host + if (manual.code.isNotBlank()) " 和提取码" else "")
-                CloudSecretInput(code, "提取码（可选）", !running) { navigation.code = it }
-                if (input.isNotBlank() && manual.route() == null)
-                    AnimeQuietLabel("此地址未识别出可用的转存方式。已授权的目录仍可匹配。")
-                Row {
-                    if (manual.route() != null) MotionTextButton({ navigation.transfer = manual }, enabled = !running) {
-                        Text("转存")
+                AnimeTextField(input, { navigation.address = it }, "分享内容或 HTTPS 地址", enabled = !running,
+                    emptyHint = "粘贴金山文档、网盘分享或目录链接")
+                if (isDocument) {
+                    AnimeQuietLabel("金山文档 · 打开后可收录到本机，自动匹配其他番剧")
+                    MotionButton({ openDocument(manual.url) }, Modifier.fillMaxWidth(), enabled = !running) { Text("打开文档") }
+                } else if (input.isNotBlank()) {
+                    if (manual.url != input.trim() && manual.host.isNotEmpty())
+                        AnimeQuietLabel("已识别 " + manual.host + if (manual.code.isNotBlank()) " 和提取码" else "")
+                    CloudSecretInput(code, "提取码（可选）", !running) { navigation.code = it }
+                    if (manual.route() == null)
+                        AnimeQuietLabel("此地址未识别出可用的转存方式。已授权的目录仍可匹配。")
+                    Row {
+                        if (manual.route() != null) MotionTextButton({ navigation.transfer = manual }, enabled = !running) {
+                            Text("转存")
+                        }
+                        MotionTextButton(onClick = { link(manual.url) }, enabled = !running) { Text("匹配挂载") }
+                        MotionTextButton(onClick = { submit {
+                            media.index.bookmark(detail.subject.id, manual)
+                            navigation.address = ""
+                            navigation.code = ""
+                            navigation.importing = false
+                            message = "已保存到本机"
+                        } }, enabled = !running) { Text("保存链接") }
                     }
-                    MotionTextButton(onClick = { link(manual.url) }, enabled = input.isNotBlank() && !running) { Text("匹配挂载") }
-                    MotionTextButton(onClick = { submit {
-                        media.index.bookmark(detail.subject.id, manual)
-                        navigation.address = ""
-                        navigation.code = ""
-                        navigation.importing = false
-                        message = "已保存到本机"
-                    } }, enabled = input.isNotBlank() && !running) { Text("保存链接") }
-                }
+                } else AnimeQuietLabel("支持金山文档、已挂载目录、OneDrive 分享和视频直链。" +
+                    if (quarkShareAvailable) "夸克分享需授权官方工具。" else "其他链接可保存到本机。")
             }
+            if (catalog.unavailable) AnimeQuietLabel("无法读取文档索引，请解锁系统凭据后重启漫流")
             message?.let { AnimeQuietLabel(it) }
+        }
+        if (catalog.sources.isNotEmpty()) {
+            item(key = "document-heading") { AnimeSectionTitle("我的文档", "仅本机 · 打开原文可更新已加载的内容") }
+            items(catalog.sources, key = { "doc-" + dev.mangaflow.anime.sources.animeHash(it.url) }) { source ->
+                AnimePaneChoice(source.title, false, { navigation.openDocument(source) }, Icons.Outlined.Description,
+                    count = "${source.links.size} 条")
+            }
+        }
+        item(key = "share-results") {
             AnimeSectionTitle("分享线索", when {
                 results.busy -> "正在搜索"
                 results.error != null -> results.error
-                media.index.endpoint.isBlank() -> "可在网盘账号中添加自己的 PanSou 服务"
+                results.fromDocuments.isNotEmpty() -> "文档中找到 ${results.fromDocuments.size} 条相关分享，请核对作品和季度"
+                media.index.endpoint.isBlank() -> if (rows.isNotEmpty()) "已保存到本机" else "可导入金山文档，也可在网盘账号中添加 PanSou 服务"
                 else -> "${results.hits.size} 条索引结果"
             }) {
                 if (media.index.endpoint.isNotBlank())
@@ -526,19 +594,26 @@ private fun ColumnScope.SharePicker(media: CloudMedia, detail: AnimeDetail, resu
         items(rows, key = { dev.mangaflow.anime.sources.animeHash(it.url) }) { hit ->
             val expanded = navigation.expandedLink == hit.url
             val bookmarked = hit.url in saved
+            val fromDocument = results.fromDocuments.any { it.url == hit.url }
+            val document = isDocumentPage(hit.url)
             Column {
                 AnimePaneChoice(hit.label.ifBlank { hit.host }, expanded, { navigation.expandedLink = if (expanded) null else hit.url },
-                    detail = listOfNotNull(hit.type, hit.host, "已保存".takeIf { bookmarked }).joinToString(" · "))
+                    detail = listOfNotNull("文档".takeIf { fromDocument }, hit.type, hit.host,
+                        "已保存".takeIf { bookmarked }).joinToString(" · "))
                 if (expanded) {
                     SelectionContainer {
                         Text(hit.url + if (hit.code.isBlank()) "" else "\n提取码 " + hit.code, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (hit.route() == null) AnimeQuietLabel("该分享未接入自动转存，可匹配已有挂载。")
+                    val route = hit.route()
+                    val supported = route != null && (route != ShareRoute.QUARK || quarkShareAvailable)
+                    if (!document && !supported) AnimeQuietLabel("本机暂不支持该分享转存，已有文件可从网盘目录播放。")
                     Row {
-                        if (hit.route() != null) MotionTextButton({ navigation.transfer = hit }, enabled = !running) {
+                        if (document) MotionTextButton({ openDocument(hit.url) }, enabled = !running) { Text("打开文档") }
+                        else if (supported) MotionTextButton({ navigation.transfer = hit }, enabled = !running) {
                             Text("转存")
                         }
-                        MotionTextButton(onClick = { link(hit.url) }, enabled = !running) { Text("匹配挂载") }
+                        if (fromDocument) MotionTextButton(navigation::browseDrive, enabled = !running) { Text("网盘目录") }
+                        else if (!document) MotionTextButton(onClick = { link(hit.url) }, enabled = !running) { Text("匹配挂载") }
                         MotionTextButton(onClick = { submit {
                             media.index.bookmark(detail.subject.id, hit, remove = bookmarked)
                         } }, enabled = !running) { Text(if (bookmarked) "移除收藏" else "保存链接") }

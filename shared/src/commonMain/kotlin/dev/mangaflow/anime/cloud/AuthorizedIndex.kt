@@ -21,7 +21,9 @@ internal class ShareHint(val type: String, val label: String, val url: String, v
 }
 
 internal data class IndexState(val saved: List<ShareHint> = emptyList(), val hits: List<ShareHint> = emptyList(),
-    val busy: Boolean = false, val error: String? = null)
+    val busy: Boolean = false, val error: String? = null, val fromDocuments: List<ShareHint> = emptyList()) {
+    val rows = (saved + fromDocuments + hits).distinctBy { it.url }
+}
 
 internal fun interface SearchProvider {
     suspend fun find(query: String, refresh: Boolean): List<ShareHint>
@@ -71,6 +73,15 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
     private val serviceKey get() = "anime.index." + animeHash(endpoint)
     private val guard = StorageLock()
     private val jobs = dev.mangaflow.background.ApplicationOperations.get(context).scope
+    val documents = DocumentIndex(context, jobs)
+
+    // Adding a local document must not issue another PanSou query or replace its in-flight results.
+    fun watch(detail: AnimeDetail, refresh: Boolean = false): Flow<IndexState> {
+        val matches = documents.catalog.map { it.forSubject(detail.subject) }.flowOn(Dispatchers.Default)
+            .onStart { emit(emptyList()) }
+        return combine(search(detail, refresh), matches) { remote, local -> remote.copy(fromDocuments = local) }
+    }
+
     private class Lookup(val state: MutableStateFlow<IndexState> = MutableStateFlow(IndexState()), var job: Job? = null)
     private val recent = linkedMapOf<String, Lookup>()
 
@@ -98,7 +109,7 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         }
     }
 
-    fun watch(detail: AnimeDetail, refresh: Boolean = false): StateFlow<IndexState> = synchronized(guard) {
+    private fun search(detail: AnimeDetail, refresh: Boolean): StateFlow<IndexState> = synchronized(guard) {
         val id = detail.subject.id
         val row = recent.remove(id) ?: Lookup()
         recent[id] = row
