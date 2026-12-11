@@ -5,9 +5,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # The upstream android-vulkan release builds for API 21. ncnn compiles the
 # device extension for importing AHardwareBuffer only at API 26 and higher.
-if(NOT ANDROID OR CMAKE_SYSTEM_VERSION LESS 26)
-    message(FATAL_ERROR "The shared Vulkan runtime requires Android API 26 or later")
-endif()
+# The NDK toolchain can report a CMake system version distinct from the
+# target API. Check the compiler's __ANDROID_API__ in the bridge instead.
 include(FetchContent)
 set(NCNN_VERSION 20261020 CACHE STRING "" FORCE)
 set(NCNN_VULKAN ON CACHE BOOL "" FORCE)

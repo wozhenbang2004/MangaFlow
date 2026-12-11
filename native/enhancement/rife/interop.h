@@ -1,5 +1,9 @@
 #pragma once
 
+#if !defined(__ANDROID__) || __ANDROID_API__ < 26
+#error "Shared RIFE textures require an Android target of API 26 or later"
+#endif
+
 #include <gpu.h>
 #include <pipeline.h>
 #include <EGL/egl.h>
