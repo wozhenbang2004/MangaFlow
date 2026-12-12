@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Dp
 import dev.mangaflow.typography.MangaFontScene
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -49,7 +50,11 @@ fun mangaMetricValueStyle(size: TextUnit = 12.sp, lineHeight: TextUnit = 16.sp):
 /** Measure a stable slot for a changing value. Observe resolved fonts and density,
  * never use the live progress text as a layout key. */
 @Composable
-internal fun metricSlotWidth(pattern: String, style: TextStyle): Dp {
+internal fun metricSlotWidth(pattern: String, style: TextStyle): Dp =
+    metricSlotWidth(remember(pattern) { AnnotatedString(pattern) }, style)
+
+@Composable
+internal fun metricSlotWidth(pattern: AnnotatedString, style: TextStyle): Dp {
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
     return remember(pattern, style, density, measurer) {
