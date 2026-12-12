@@ -1,0 +1,156 @@
+package dev.mangaflow.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.data.Manga
+import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.normalizeNfkc
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.rememberDelayedBusy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+private val readingTermBreak = Regex("\\s+")
+
+internal fun readingTerms(query: String): List<String> =
+    normalizeNfkc(query).lowercase().split(readingTermBreak).filter(String::isNotBlank)
+
+internal fun Manga.readingSearchText(chapter: String): String = buildString {
+    appendLine(title)
+    for (alias in alternativeTitles) appendLine(alias)
+    for (name in authors) appendLine(name)
+    for (alias in authorAliases) appendLine(alias)
+    appendLine(sourceName.ifBlank { sourceDisplayName(sourceId) })
+    append(chapter)
+}
+
+/** The index belongs to one immutable, already scoped list. Never pair old offsets with new books. */
+@Composable
+internal fun <T> rememberReadingMatches(
+    records: List<T>, terms: List<String>, vararg indexKeys: Any?, text: (T) -> String,
+): List<T>? {
+    if (records.isEmpty()) return records
+    val index = remember(records, *indexKeys) { mutableStateOf<List<String>?>(null) }
+    LaunchedEffect(index) {
+        index.value = withContext(Dispatchers.Default) {
+            records.map { item ->
+                ensureActive()
+                normalizeNfkc(text(item)).lowercase()
+            }
+        }
+    }
+    if (terms.isEmpty()) return records
+    val entries = index.value ?: return null
+    return remember(index, terms) {
+        records.filterIndexed { i, _ -> terms.all { it in entries[i] } }
+    }
+}
+
+/** Shared with the recent-reading sheet. Keep the same input mounted across width changes. */
+@Composable
+internal fun ReadingQueryField(
+    query: String, onQuery: (String) -> Unit, hint: String,
+    requester: FocusRequester, modifier: Modifier, active: Boolean = true,
+) {
+    val colors = MaterialTheme.colorScheme
+    val keyboard = LocalSoftwareKeyboardController.current
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        BasicTextField(query, onValueChange = onQuery, singleLine = true, enabled = active,
+            modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = hint },
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { keyboard?.hide() }),
+            decorationBox = { input ->
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    input()
+                }
+            })
+        if (query.isNotEmpty()) MotionIconButton(onClick = { onQuery(""); requester.requestFocus() },
+            enabled = active, modifier = Modifier.size(44.dp), tooltip = "清除搜索") {
+            Icon(Icons.Outlined.Close, "清除搜索", Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+internal fun LibraryFindToolbar(
+    scope: String, history: Boolean, query: String, onQuery: (String) -> Unit,
+    selected: Int, onSelect: (Int) -> Unit, count: Int?, partial: Boolean,
+    active: Boolean, requestFocus: Boolean, onFocused: () -> Unit, onClose: () -> Unit,
+    backdrop: HazeState, modifier: Modifier,
+) {
+    val requester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val desktop = platformKind == PlatformKind.DESKTOP
+    BoxWithConstraints(modifier.widthIn(max = 920.dp).fillMaxWidth().semantics { paneTitle = "查找$scope" }) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inline = maxWidth >= 640.dp * scale
+        val countWidth = maxWidth * if (inline) .22f else .32f
+        val options = if (history) listOf("全部", "本机收藏") else listOf("全部", "可续读", "从头读")
+        val filters: @Composable (Modifier) -> Unit = { placement ->
+            MotionTabs(selected, options, onSelect, modifier = placement,
+                treatment = MotionTabTreatment.Soft, controlHeight = if (desktop) 36.dp else 44.dp,
+                enabled = active, role = Role.RadioButton)
+        }
+        LiquidGlassSurface(backdrop, role = GlassSurfaceRole.SEARCH, materialExpansion = { 1f }) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    MotionIconButton(onClick = onClose, enabled = active, modifier = Modifier.size(44.dp),
+                        tooltip = "返回$scope") {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回$scope", Modifier.size(20.dp))
+                    }
+                    ReadingQueryField(query, onQuery, "查找$scope · 书名、作者或章节", requester, Modifier.weight(1f), active)
+                    LaunchedEffect(requestFocus, active) {
+                        if (requestFocus && active) {
+                            requester.requestFocus()
+                            if (!desktop) keyboard?.show()
+                            onFocused()
+                        }
+                    }
+                    if (count != null) Text(mangaNumberText("$count 部" + if (partial) " · 已载入" else ""),
+                        Modifier.padding(start = 4.dp, end = 12.dp).widthIn(max = countWidth)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    else if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.padding(end = 12.dp).size(14.dp), strokeWidth = 1.5.dp)
+                    if (inline) filters(Modifier.width((options.size * 88).dp * scale))
+                }
+                if (!inline) filters(Modifier.fillMaxWidth().padding(bottom = 4.dp))
+            }
+        }
+    }
+}

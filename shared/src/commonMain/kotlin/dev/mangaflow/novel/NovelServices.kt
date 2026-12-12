@@ -83,8 +83,12 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
     fun download(book: NovelBook, volumeId: String, chapter: NovelChapter) =
         downloadVolume(book, volumeId, listOf(chapter))
 
-    fun downloadVolume(book: NovelBook, volumeId: String, chapters: List<NovelChapter>) =
-        downloadQueue.enqueue(book, volumeId, chapters)
+    fun downloadVolume(
+        book: NovelBook, volumeId: String, chapters: List<NovelChapter>,
+        volumeIndex: Int = -1, directory: NovelVolume? = null,
+    ) = downloadQueue.enqueue(book, volumeId, chapters, volumeIndex, directory)
+
+    fun retryFailedDownloads(failures: List<NovelDownloadJob>) = downloadQueue.retryFailed(failures)
 
     fun pauseDownload(key: NovelChapterKey) = downloadQueue.pause(key)
 

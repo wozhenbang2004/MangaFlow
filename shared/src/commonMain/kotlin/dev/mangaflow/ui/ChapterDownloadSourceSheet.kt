@@ -25,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,10 +73,14 @@ import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteMode
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.ChapterPreparationPhase
 import dev.mangaflow.storage.ChapterPreparationState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** The exact available variants fan out at the chapter, with one-tap queue semantics. */
 @Composable
@@ -177,7 +182,7 @@ private fun chapterDownloadAvailable(entry: DownloadEntry?, preparation: Chapter
         else -> true
     }
 
-private fun chapterDownloadLabel(entry: DownloadEntry?, preparation: ChapterPreparationState?): String =
+internal fun chapterDownloadLabel(entry: DownloadEntry?, preparation: ChapterPreparationState?): String =
     when (preparation?.phase) {
         ChapterPreparationPhase.WAITING -> "等待准备"
         ChapterPreparationPhase.PREPARING -> "准备中"
@@ -194,7 +199,12 @@ private fun chapterDownloadLabel(entry: DownloadEntry?, preparation: ChapterPrep
         }
     }
 
-private data class ChapterDownloadChoice(val chapter: Chapter, val variants: List<ChapterVariant>, val current: ChapterVariant?)
+private class ChapterDownloadChoice(val chapter: Chapter, val variants: List<ChapterVariant>) {
+    // Some storage keys encode both native IDs. Build them once, not for every queue progress event.
+    val byId = variants.associateBy { it.storageId }
+    private val defaultId = chapter.id.takeIf { it in byId } ?: byId.keys.singleOrNull()
+    fun currentId(chosen: Map<String, String>): String? = chosen[chapter.id]?.takeIf { it in byId } ?: defaultId
+}
 
 @Composable
 internal fun ChapterBatchDownloadSheet(
@@ -204,25 +214,50 @@ internal fun ChapterBatchDownloadSheet(
     val colors = MaterialTheme.colorScheme
     var route by remember(manga.id) { mutableStateOf<DownloadRouteMode?>(null) }
     var chosenVariants by remember(manga.id) { mutableStateOf(mapOf<String, String>()) }
-    var selected by remember(manga.id) { mutableStateOf(setOf<String>()) }
+    var selected by remember(manga.id) { mutableStateOf(mapOf<String, String>()) }
     var submitted by remember(manga.id) { mutableStateOf(false) }
     val list = rememberLazyListState()
-    val options = remember(manga.id, manga.sourceName, chapters) { chapters.map { it to downloadSourceVariants(manga, it) } }
-    val choices = remember(options, chosenVariants) {
-        options.map { (chapter, variants) ->
-            val preferred = chosenVariants[chapter.id]
-            val exact = if (preferred != null) variants.firstOrNull { it.storageId == preferred }
-                else variants.firstOrNull { it.storageId == chapter.id } ?: variants.singleOrNull()
-            ChapterDownloadChoice(chapter, variants, exact)
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val actionSize = if (desktop) 36.dp else 48.dp
+    var options by remember(manga.id, manga.sourceName, chapters) {
+        mutableStateOf<List<ChapterDownloadChoice>?>(null)
+    }
+    LaunchedEffect(manga.id, manga.sourceName, chapters) {
+        options = withContext(Dispatchers.Default) {
+            chapters.map { ChapterDownloadChoice(it, downloadSourceVariants(manga, it)) }
         }
     }
-    val eligible = remember(choices, entries, preparations) {
-        choices.mapNotNull { row -> row.current?.takeIf {
-            chapterDownloadAvailable(entries[it.storageId], preparations[it.storageId])
-        }?.let { row.chapter to it } }.distinctBy { it.second.storageId }
+    val choices = options.orEmpty()
+    val showGroups = remember(chapters) {
+        val firstGroup = chapters.firstOrNull()?.group
+        chapters.any { it.group != firstGroup }
     }
-    val picked = remember(eligible, selected) { eligible.filter { it.second.storageId in selected } }
-    val allIds = remember(eligible) { eligible.mapTo(linkedSetOf()) { it.second.storageId } }
+    // Page counts can change many times while the sheet is open. They update visible progress
+    // labels without rebuilding the whole selectable catalogue for every downloaded page.
+    val unavailable = remember(entries, preparations) {
+        buildSet {
+            for ((id, entry) in entries) if (!chapterDownloadAvailable(entry, null)) add(id)
+            for ((id, state) in preparations) if (!chapterDownloadAvailable(null, state)) add(id)
+        }
+    }
+    val eligible = remember(choices, chosenVariants, unavailable) {
+        val seen = mutableSetOf<String>()
+        val byChapter = mutableMapOf<String, String>()
+        for (row in choices) {
+            val id = row.currentId(chosenVariants) ?: continue
+            if (id !in unavailable && seen.add(id)) {
+                byChapter[row.chapter.id] = id
+            }
+        }
+        byChapter
+    }
+    val picked = remember(choices, eligible, selected) {
+        choices.mapNotNull { row ->
+            val id = selected[row.chapter.id] ?: return@mapNotNull null
+            if (eligible[row.chapter.id] != id) return@mapNotNull null
+            row.byId[id]?.let { row.chapter to it }
+        }
+    }
     MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 704.dp, backdrop = backdrop,
         containerColor = colors.surface, contentColor = colors.onSurface) { dismiss ->
         Column(Modifier.fillMaxWidth().heightIn(max = 674.dp).padding(horizontal = 16.dp, vertical = 9.dp)) {
@@ -232,17 +267,17 @@ internal fun ChapterBatchDownloadSheet(
                     Text(manga.title, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                MotionIconButton(onClick = dismiss, modifier = Modifier.size(36.dp), tooltip = "关闭多选下载") {
+                MotionIconButton(onClick = dismiss, modifier = Modifier.size(actionSize), tooltip = "关闭多选下载") {
                     Icon(Icons.Outlined.Close, "关闭多选下载", Modifier.size(18.dp))
                 }
             }
             Box(Modifier.weight(1f, fill = false).fillMaxWidth().onPreviewKeyEvent { event ->
-                if (!submitted && event.type == KeyEventType.KeyDown && event.key == Key.A && event.isCtrlPressed) {
-                    selected = allIds
+                if (!submitted && eligible.isNotEmpty() && event.type == KeyEventType.KeyDown && event.key == Key.A && event.isCtrlPressed) {
+                    selected = eligible
                     true
                 } else false
             }) {
-                LazyColumn(state = list, contentPadding = PaddingValues(top = 6.dp, end = 14.dp, bottom = 6.dp),
+                LazyColumn(state = list, contentPadding = PaddingValues(top = 6.dp, end = if (desktop) 14.dp else 0.dp, bottom = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     item("route") {
                         TaskDownloadRouteControl(DownloadCategory.CHAPTERS, route, { route = it },
@@ -250,33 +285,39 @@ internal fun ChapterBatchDownloadSheet(
                     }
                     item("scope") {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("目录中 ${choices.size} 章", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                            Text(when {
+                                options == null -> "正在整理章节"
+                                choices.isEmpty() -> "目录已变化，请返回重新选择"
+                                else -> "共 ${choices.size} 章 · 当前可选 ${eligible.size}"
+                            }, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                                 color = colors.onSurfaceVariant)
-                            val allChosen = picked.isNotEmpty() && picked.size == allIds.size
-                            MotionTextButton(onClick = { selected = if (allChosen) emptySet() else allIds },
+                            val allChosen = picked.isNotEmpty() && picked.size == eligible.size
+                            MotionTextButton(onClick = { selected = if (allChosen) emptyMap() else eligible },
                                 enabled = !submitted && eligible.isNotEmpty()) {
-                                Text(if (allChosen) "清除选择" else "全选可下载章节")
+                                Text(if (allChosen) "清除选择" else "全选")
                             }
                         }
                     }
                     items(choices, key = { it.chapter.id }) { row ->
-                        val variant = row.current
-                        val id = variant?.storageId
-                        val checked = id != null && id in selected && id in allIds
-                        val available = !submitted && id != null && id in allIds
+                        val chapterId = row.chapter.id
+                        val id = row.currentId(chosenVariants)
+                        val variant = id?.let { row.byId[it] }
+                        val checked = id != null && selected[chapterId] == id && eligible[chapterId] == id
+                        val available = !submitted && id != null && eligible[chapterId] == id
                         val interaction = remember(row.chapter.id) { MutableInteractionSource() }
                         val source = variant?.let { it.sourceName.ifBlank { sourceDisplayName(it.sourceId) } }
                         val edition = variant?.let { item -> chapterVariantDistinction(item, row.variants.filter { it.sourceId == item.sourceId }) }
                         val status = if (id == null) "" else chapterDownloadLabel(entries[id], preparations[id])
-                        val message = listOfNotNull(source, edition?.takeIf(String::isNotBlank), status.takeIf(String::isNotBlank))
+                        val detail = listOfNotNull(source, edition?.takeIf(String::isNotBlank), status.takeIf(String::isNotBlank))
                             .joinToString(" · ").ifBlank { if (row.variants.isEmpty()) "暂无来源" else "请选择具体版本" }
+                        val message = if (showGroups) "${chapterGroupLabel(row.chapter.group)} · $detail" else detail
                         val fill = animateColorAsState(if (checked) colors.primary.copy(alpha = .095f) else colors.onSurface.copy(alpha = .028f),
                             if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "chapter-batch-selection")
                         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).drawBehind { drawRect(fill.value) }.padding(end = 3.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Row(Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).toggleable(value = checked, enabled = available,
                                 interactionSource = interaction, indication = null, role = Role.Checkbox, onValueChange = { on ->
-                                    if (id != null) selected = if (on) selected + id else selected - id
+                                    if (id != null) selected = if (on) selected + (chapterId to id) else selected - chapterId
                                 }).motionPress(interaction, enabled = available, pressedScale = .995f)
                                 .heightIn(min = 52.dp).padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -290,20 +331,19 @@ internal fun ChapterBatchDownloadSheet(
                             }
                             if (row.variants.size > 1) {
                                 var open by remember(row.chapter.id) { mutableStateOf(false) }
-                                val actions = row.variants.map { candidate ->
-                                    val other = candidate.storageId
+                                val actions = if (!open) emptyList() else row.byId.map { (other, candidate) ->
                                     val qualified = chapterVariantDistinction(candidate, row.variants.filter { it.sourceId == candidate.sourceId })
                                     val info = chapterDownloadLabel(entries[other], preparations[other])
                                     val label = listOf(candidate.sourceName.ifBlank { sourceDisplayName(candidate.sourceId) }, qualified, info)
                                         .filter(String::isNotBlank).joinToString(" · ")
                                     DesktopMenuAction(label, enabled = !submitted && chapterDownloadAvailable(entries[other], preparations[other]),
                                         selected = other == id) {
-                                        chosenVariants = chosenVariants + (row.chapter.id to other)
-                                        if (checked && id != null) selected = selected - id + other
+                                        chosenVariants = chosenVariants + (chapterId to other)
+                                        selected = if (checked) selected + (chapterId to other) else selected - chapterId
                                     }
                                 }
                                 Box {
-                                    MotionIconButton(onClick = { open = true }, enabled = !submitted, modifier = Modifier.size(36.dp),
+                                    MotionIconButton(onClick = { open = true }, enabled = !submitted, modifier = Modifier.size(actionSize),
                                         tooltip = "为${row.chapter.title}选择来源版本") {
                                         Icon(Icons.Outlined.KeyboardArrowDown, "选择来源版本", Modifier.size(18.dp))
                                     }

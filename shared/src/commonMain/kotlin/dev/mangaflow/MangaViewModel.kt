@@ -172,11 +172,13 @@ data class BrowseState(
     val alignedTagSources: Map<String, List<Manga>> = emptyMap(),
 ) {
     val isSearch: Boolean get() = searchTarget != SearchTarget.TITLE || query.isNotBlank() || selectedTags.isNotEmpty()
-    val isFederatedSearch: Boolean get() = searchTarget != SearchTarget.TRANSLATION_GROUP &&
-        (query.isNotBlank() || selectedTags.isNotEmpty())
+    // An empty author/group field and the TAG directory filter are not source queries.
+    val hasSearchInput: Boolean get() = selectedTags.isNotEmpty() || searchTarget != SearchTarget.TAG && query.isNotBlank()
+    val searchKeyword: String get() = if (searchTarget == SearchTarget.TAG) "" else query.trim()
+    val isFederatedSearch: Boolean get() = searchTarget != SearchTarget.TRANSLATION_GROUP && hasSearchInput
     val cacheKey: String get() = when {
         isSearch -> {
-            val keyword = if (searchTarget == SearchTarget.TAG) "" else query.trim()
+            val keyword = searchKeyword
             val prefix = when {
                 isFederatedSearch -> "search-v12-fields:$sourceScope"
                 searchTarget == SearchTarget.TRANSLATION_GROUP -> "copy-translation-v1:$sourceScope"
@@ -428,6 +430,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private val messages = Channel<String>(Channel.BUFFERED)
     val events = messages.receiveAsFlow()
     private var browseJob: Job? = null
+    private var typingDelay: CompletableDeferred<Unit>? = null
     private class PreparedDiscoveryPage(val result: Deferred<MangaPage>, val matches: () -> Boolean,
         val sameSource: () -> Boolean)
     private var preparedDiscoveryPage: PreparedDiscoveryPage? = null
@@ -607,11 +610,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         if (previous.searchTarget == SearchTarget.TRANSLATION_GROUP && previous.query.isNotBlank()) {
             confirmedCopyGroupKey = previous.cacheKey
             rememberConfirmedCopyGroupResult(previous, previous.error == null && previous.items.any { it.sourceId == "copy" })
-            refresh()
+            if (typingDelay?.complete(Unit) != true) refreshBrowse()
             return
         }
         if (previous.searchTarget != SearchTarget.TAG || previous.query.isBlank()) {
-            refresh()
+            if (previous.hasSearchInput && typingDelay?.complete(Unit) != true) refreshBrowse()
             return
         }
         // Unknown labels are still useful to native TAG endpoints such as JM.
@@ -620,8 +623,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val tag = searchTagForName(label) ?: MangaTag(label, "label:" + normalizedBodySourceTitle(label))
         if (tag.name.isBlank() || tag.name.length > 120) return
         cancelTagLookup()
-        showBrowse(previous.copy(query = "", selectedTags = (previous.selectedTags + tag).distinctBy(MangaTag::path),
-            items = emptyList(), page = 0, error = null, tagsError = null, tagsLoading = false))
+        showBrowse(BrowseState(searchTarget = SearchTarget.TAG, mode = previous.mode,
+            period = previous.period, audience = previous.audience,
+            selectedTags = (previous.selectedTags + tag).distinctBy(MangaTag::path)))
     }
 
     internal fun chooseRecentCopyGroupTerm(term: String) {
@@ -931,9 +935,20 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             alignedTagSources = emptyMap()).withSearchTagDirectory().withCurrentTagBindings()
         // Carry confirmation through this one selection only; live typing/search-mode changes retire it.
         confirmedCopyGroupKey = configured.cacheKey.takeIf { confirmCopyGroupTerm }
-        val memory = browseCache.cached(configured.cacheKey)
-        _browse.value = memory?.restore(configured) ?: configured
+        typingDelay = null
+        val awaitingInput = configured.isSearch && !configured.hasSearchInput
+        val memory = if (awaitingInput) null else browseCache.cached(configured.cacheKey)
+        _browse.value = when {
+            awaitingInput -> configured.copy(loading = false, refreshing = false, loadingMore = false,
+                items = emptyList(), sourceMatches = emptyMap(), sourceChoiceIds = emptySet(),
+                searchSources = emptyMap(), sourceNextPages = emptyMap(), hasMore = false, error = null, failedPage = null)
+            memory != null -> memory.restore(configured)
+            else -> configured
+        }
         if (configured.searchTarget == SearchTarget.TAG) loadSearchTagDirectories()
+        if (awaitingInput) return
+        val submit = if (debounce) CompletableDeferred<Unit>() else null
+        typingDelay = submit
         browseJob = viewModelScope.launch {
             val snapshot = memory ?: browseCache.read(configured.cacheKey, generation)
             if (requestId != browseRequestId) return@launch
@@ -952,10 +967,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 }
                 if (confirmCopyGroupTerm) rememberConfirmedCopyGroupResult(configured, snapshot.items.any { it.sourceId == "copy" })
                 if (configured.isSearch && isFreshSearch(snapshot.updatedAt) &&
-                    snapshot.searchSources.values.none { it.error != null }) return@launch
+                    snapshot.searchSources.values.none { it.error != null }) {
+                    typingDelay = null
+                    return@launch
+                }
             }
-            if (debounce) delay(450)
+            // IME Search/Enter releases this selection immediately without starting a second lookup.
+            if (submit != null) withTimeoutOrNull(320L) { submit.await() }
             if (requestId != browseRequestId) return@launch
+            typingDelay = null
             _browse.update { it.copy(loading = snapshot == null, refreshing = snapshot != null) }
             loadBrowse(_browse.value, 0, requestId, generation)
         }
@@ -1006,7 +1026,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     fun refresh() {
-        reloadRetainedMetrics(forceRefresh = true)
+        val state = _browse.value
+        if (state.isSearch && !state.hasSearchInput || state.loading || state.loadingMore || state.refreshing) return
+        if (!state.isSearch) reloadRetainedMetrics(forceRefresh = true)
         refreshBrowse()
     }
 
@@ -1015,7 +1037,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     private fun refreshBrowse() {
-        if (browseJob?.isActive == true && (_browse.value.loading || _browse.value.refreshing)) return
+        if (browseJob?.isActive == true && (_browse.value.loading || _browse.value.refreshing || _browse.value.loadingMore)) return
         browseJob?.cancel()
         val requestId = ++browseRequestId
         val state = _browse.value
@@ -1104,7 +1126,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             }
             return
         }
-        if (state.isFederatedSearch && state.failedPage != 0 && state.searchSources.values.any { it.error != null }) {
+        if (state.isFederatedSearch && state.searchSources.values.any { it.error != null }) {
             val pages = state.searchSources.values.filter { it.error != null }
                 .associate { it.sourceId to (it.failedPage ?: 0) }
             val requestId = ++browseRequestId
@@ -1187,16 +1209,19 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     private fun BrowseSnapshot.restore(selection: BrowseState): BrowseState {
-        val incomplete = selection.isFederatedSearch && items.isEmpty() && searchSources.values.any { it.error != null }
+        val incomplete = selection.isFederatedSearch && items.isEmpty() && !hasMore && searchSources.values.any { it.error != null }
         return selection.copy(
             items = items, page = page, hasMore = hasMore, updatedAt = updatedAt, fromCache = true,
             loading = false, loadingMore = false, refreshing = false,
-            error = if (incomplete) "部分来源暂时不可用，可重试；其他来源没有返回匹配作品。" else null,
+            error = if (incomplete) "部分来源暂时不可用，重试后再查看结果。" else null,
             failedPage = page.takeIf { incomplete },
             sourceMatches = sourceMatches, sourceNextPages = sourceNextPages, sourceChoiceIds = sourceChoiceIds,
             searchSources = searchSources,
         )
     }
+
+    private fun BrowseState.searchVersions(): List<Manga> =
+        items.flatMap { manga -> sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) } }
 
     /** Revalidate a restored deep result as one range; never splice fresh page zero into old pages. */
     private suspend fun refreshFederatedRange(state: BrowseState, requestId: Long, generation: Long,
@@ -1212,7 +1237,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             var loadedRound = 0
             for (round in 0..state.page) {
                 if (!current()) throw CancellationException("Superseded browse")
-                val result = repository.searchAll(state.query.trim(), requested, forceRefresh = forceRefresh,
+                val result = repository.searchAll(state.searchKeyword, requested, forceRefresh = forceRefresh,
                     target = state.searchTarget, selectedTags = state.selectedTags)
                 if (!current()) throw CancellationException("Superseded browse")
                 queried += result.sources.keys
@@ -1224,33 +1249,32 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     .associate { it.sourceId to it.nextPage!! }
                 if (requested.isEmpty()) break
             }
-            val oldHits = state.sourceMatches.values.flatten().ifEmpty { state.items }
-            val retained = oldHits.filter {
-                val source = dev.mangaflow.data.federatedMangaIdentity(it).first
-                source in failed || source !in queried
-            }
-            // A failed source keeps its previous complete range. Healthy sources replace
-            // their own whole ranges, so one unavailable site cannot freeze every other site.
-            val replacements = hits.values.filter {
-                val source = dev.mangaflow.data.federatedMangaIdentity(it).first
-                source !in failed || retained.none { old -> dev.mangaflow.data.federatedMangaIdentity(old).first == source }
-            }
-            val groups = withContext(Dispatchers.Default) {
-                FederatedSearchGrouper(state.query, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
-                    .group((retained + replacements).distinctBy(::federatedMangaIdentity), state.sourceMatches)
+            // A failed source keeps its complete previous range. Unaffected sources keep
+            // their own cursors. Index retained sources once instead of scanning for every hit.
+            val (groups, keptFailedRange) = withContext(Dispatchers.Default) {
+                val retained = state.searchVersions().filter {
+                    val source = federatedMangaIdentity(it).first
+                    source in failed || source !in queried
+                }
+                val held = retained.mapTo(mutableSetOf()) { federatedMangaIdentity(it).first }
+                val replacements = hits.filterKeys { it.first !in held }.values
+                val sorted = FederatedSearchGrouper(state.searchKeyword, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
+                    .group(retained + replacements, state.sourceMatches)
+                sorted to held.any { it in failed }
             }
             if (!current()) return
             val next = sources.values.filter { it.error == null && it.hasMore && it.nextPage != null }
                 .associate { it.sourceId to it.nextPage!! }
+            val unavailable = groups.isEmpty() && next.isEmpty() && failed.isNotEmpty()
             val refreshed = _browse.value.copy(items = groups.map { it.manga },
                 sourceMatches = groups.associate { it.manga.id to it.matches },
                 sourceChoiceIds = groups.filter { it.needsChoice }.map { it.manga.id }.toSet(),
                 searchSources = sources.toMap(), sourceNextPages = next, hasMore = next.isNotEmpty(),
-                page = if (onlySources == null) loadedRound else maxOf(state.page, loadedRound),
+                page = if (onlySources == null && !keptFailedRange) loadedRound else maxOf(state.page, loadedRound),
                 loading = false, refreshing = false, loadingMore = false,
-                error = if (failed.isEmpty()) null else "部分来源更新失败，保留这些来源的旧列表：" +
-                    sources.values.filter { it.sourceId in failed }.joinToString("；") { it.sourceName + "：" + it.error },
-                failedPage = if (failed.isEmpty()) null else 0, updatedAt = wallTimeMillis(), fromCache = retained.isNotEmpty())
+                error = if (unavailable) "部分来源未能更新，已返回的来源没有匹配作品。" else null,
+                failedPage = if (unavailable) 0 else null,
+                updatedAt = if (keptFailedRange) state.updatedAt else wallTimeMillis(), fromCache = keptFailedRange)
             _browse.value = refreshed
             val snapshot = BrowseSnapshot(refreshed.cacheKey, refreshed.items, refreshed.page, refreshed.hasMore,
                 refreshed.updatedAt, refreshed.sourceMatches, refreshed.sourceNextPages,
@@ -1268,19 +1292,38 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private suspend fun loadFederatedBrowse(state: BrowseState, page: Int, requestId: Long, generation: Long,
         requestedPages: Map<String, Int>? = if (page == 0) null else state.sourceNextPages,
         retain: Boolean = page > 0, forceRefresh: Boolean = false) {
-        val previousHits = if (retain) state.sourceMatches.values.flatten().ifEmpty { state.items } else emptyList()
-        val grouper = withContext(Dispatchers.Default) {
-            FederatedSearchGrouper(state.query, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
+        val (previousHits, grouper) = withContext(Dispatchers.Default) {
+            val hits = state.searchVersions()
+            hits.groupBy { federatedMangaIdentity(it).first } to
+                FederatedSearchGrouper(state.searchKeyword, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
         }
         var groupedHits: List<Manga>? = null
         var groups: List<FederatedSearchGroup> = emptyList()
         try {
-            repository.searchAll(state.query.trim(), requestedPages, forceRefresh = forceRefresh,
+            repository.searchAll(state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
                 target = state.searchTarget, selectedTags = state.selectedTags) { partial ->
                 if (requestId != browseRequestId || generation != browseCache.generation) return@searchAll
-                val hits = (previousHits + partial.hits).distinctBy(::federatedMangaIdentity)
-                // Source callbacks are serialized by the repository. Keep the mutable derivation
-                // cache outside StateFlow.update, whose CAS lambda may be evaluated again.
+                val statuses = (if (retain) state.searchSources else emptyMap()) + partial.sources
+                val pending = partial.sources.values.any { it.loading }
+                // Page zero replaces only sources that actually answered. Keep results for
+                // slow or failed sources visible, including while retrying just that source.
+                val held = previousHits.filterKeys { id ->
+                    val lane = partial.sources[id]
+                    when {
+                        lane == null -> retain
+                        lane.loading || lane.error != null -> true
+                        else -> (requestedPages?.get(id) ?: page) > 0
+                    }
+                }
+                val stale = held.keys.any { id ->
+                    val lane = statuses[id]
+                    // Appending a failed page does not make the preceding pages stale.
+                    val replacing = (requestedPages?.get(id) ?: page) == 0
+                    lane?.error != null && (state.fromCache || lane.failedPage == 0) ||
+                        lane?.loading == true && replacing
+                }
+                val hits = held.values.flatten() + partial.hits
+                // Source callbacks are serialized on IO. Never regroup inside StateFlow.update.
                 if (hits != groupedHits) {
                     groups = grouper.group(hits, _browse.value.sourceMatches)
                     groupedHits = hits
@@ -1289,28 +1332,23 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 val groupedMatches = groups.associate { it.manga.id to it.matches }
                 val choiceIds = groups.filter { it.needsChoice }.map { it.manga.id }.toSet()
                 val noHits = groupedItems.isEmpty()
-                val statuses = (if (retain) state.searchSources else emptyMap()) + partial.sources
-                val pending = statuses.values.any { it.loading }
                 val next = statuses.values.filter { it.error == null && it.hasMore && it.nextPage != null }
                     .associate { it.sourceId to it.nextPage!! }
-                val failedEmpty = !pending && noHits && statuses.values.any { it.error != null }
-                val keepExisting = pending && noHits
-                val updatedAt = if (!pending) wallTimeMillis() else null
+                val failedEmpty = !pending && noHits && next.isEmpty() && statuses.values.any { it.error != null }
+                val updatedAt = if (!pending && !stale) wallTimeMillis() else state.updatedAt
                 _browse.update { current ->
                     if (current.cacheKey != state.cacheKey || requestId != browseRequestId ||
                         generation != browseCache.generation) current else {
-                        current.copy(items = if (keepExisting) current.items else groupedItems,
-                            sourceMatches = if (keepExisting) current.sourceMatches else groupedMatches,
-                            sourceChoiceIds = if (keepExisting) current.sourceChoiceIds else choiceIds,
+                        current.copy(items = groupedItems, sourceMatches = groupedMatches, sourceChoiceIds = choiceIds,
                             searchSources = statuses, sourceNextPages = next, hasMore = next.isNotEmpty(),
-                            loading = pending && noHits && current.items.isEmpty(),
-                            refreshing = pending && page == 0 && current.items.isNotEmpty(),
-                            loadingMore = pending && retain, page = page,
-                            fromCache = if (keepExisting) current.fromCache else false,
+                            loading = pending && noHits,
+                            refreshing = pending && !noHits && page == 0,
+                            loadingMore = pending && page > 0, page = page,
+                            fromCache = stale,
                             error = if (failedEmpty)
-                                "部分来源暂时不可用，可重试；其他来源没有返回匹配作品。" else null,
+                                "部分来源暂时不可用，重试后再查看结果。" else null,
                             failedPage = if (failedEmpty) page else null,
-                            updatedAt = updatedAt ?: current.updatedAt)
+                            updatedAt = updatedAt)
                     }
                 }
             }
@@ -1338,6 +1376,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     suspend fun clearBrowseCache() {
         browseJob?.cancel()
         browseRequestId++
+        typingDelay = null
         invalidateCopySearchDirectory()
         _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
             error = null, failedPage = null, updatedAt = 0) }
@@ -4227,6 +4266,26 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         enqueueChapterDownload(manga, resolveChapter(chapter, variant), route)
     }
 
+    fun downloadChapterBatch(manga: Manga, targets: List<Pair<Chapter, ChapterVariant>>, route: DownloadRouteMode?) {
+        if (_detail.value?.manga?.id != manga.id || targets.isEmpty()) return
+        val valid = targets.filter { (chapter, variant) ->
+            if (chapter.variants.isEmpty()) variant.storageId == chapter.id else variant in chapter.variants
+        }
+        if (valid.isEmpty()) {
+            messages.trySend("所选版本已变化，请重新选择章节")
+            return
+        }
+        services.preparations.enqueueBatch(manga, valid, route) { queued, skipped, failed ->
+            val changed = targets.size - valid.size
+            messages.trySend(buildList {
+                if (queued > 0) add("${queued} 章已加入准备队列")
+                if (skipped > 0) add("${skipped} 章已有任务或已下载")
+                if (changed > 0) add("${changed} 章版本已变化，请重新选择")
+                if (failed > 0) add("${failed} 章未能加入，请在下载页查看")
+            }.joinToString("，"))
+        }
+    }
+
     fun cancelChapterPreparation(id: String, generation: Long) = services.preparations.cancel(id, generation)
 
     fun retryChapterPreparation(id: String, generation: Long) =
@@ -4244,7 +4303,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         receipt: CompletableDeferred<DownloadCommandResult>? = null,
     ) {
         services.preparations.enqueue(manga, chapter, routeMode, refreshingEntry, frozenRoute, receipt)
-        if (receipt == null) messages.trySend("已加入章节准备队列，可在下载页查看或取消")
+        if (receipt == null) messages.trySend("正在准备下载，可在下载页查看或取消")
     }
 
     private fun preparationError(failure: Exception): String = when {

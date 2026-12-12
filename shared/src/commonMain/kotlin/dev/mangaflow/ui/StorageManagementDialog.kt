@@ -34,6 +34,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.SingletonImageLoader
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.MangaApplicationServices
+import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaDetail
 import dev.mangaflow.experience.ExperiencePolicyStore
@@ -59,7 +60,15 @@ import kotlinx.coroutines.withContext
 private data class StorageClearPlan(val items: List<StoredCacheItem>, val legacy: Boolean, val legacyBytes: Long,
     val protectedCount: Int, val protectedBytes: Long, val estimatedBytes: Long, val label: String,
     val legacyRevision: Long?, val legacyStamp: String?)
-private data class StoragePane(val area: CacheArea?, val book: String?, val source: String?, val review: StorageClearPlan?, val snapshot: StorageCacheSnapshot?)
+private data class StoragePane(val area: CacheArea?, val book: String?, val source: String?, val review: StorageClearPlan?,
+    val snapshot: StorageCacheSnapshot?, val items: List<StoredCacheItem>)
+
+private class StorageGroup(val key: String, val value: List<StoredCacheItem>) {
+    val bytes = value.sumOf { it.bytes }
+}
+
+private fun List<StoredCacheItem>.bySize(key: (StoredCacheItem) -> String) =
+    groupBy(key).map { (id, items) -> StorageGroup(id, items) }.sortedByDescending { it.bytes }
 
 /** One retained panel; overview, drill-down and review share the same header and scroll owner. */
 @Composable
@@ -75,9 +84,23 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
     val experience = remember(context) { ExperiencePolicyStore.get(context) }
     val scope = rememberCoroutineScope()
     val downloads = remember(context) { DownloadStore.get(context) }
-    val entries by downloads.entries.collectAsStateWithLifecycle()
+    // Byte samples cannot change library titles or invalidate the size of a finished download.
+    val queue = downloads.queue.collectAsStateWithLifecycle()
+    val entries by remember(queue) { derivedStateOf(referentialEqualityPolicy()) { queue.value.directory } }
     val animeDownloads = remember(context) { MangaApplicationServices.get(context).animeDownloads }
-    val animeDownloadState by animeDownloads.state.collectAsStateWithLifecycle()
+    val animeQueue = animeDownloads.state.collectAsStateWithLifecycle()
+    val animeLoading by remember(animeQueue) { derivedStateOf(structuralEqualityPolicy()) { animeQueue.value.loading } }
+    val animeStatuses by remember(animeQueue) {
+        derivedStateOf(structuralEqualityPolicy()) { animeQueue.value.entries.map { it.id to it.status } }
+    }
+    val animeSources by remember(animeQueue) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            buildMap<String, String> {
+                for (task in animeQueue.value.entries) if (task.sourceId !in this) put(task.sourceId, task.sourceName)
+            }
+        }
+    }
+    val statuses = remember(entries) { entries.map { it.id to it.status } }
     val models = remember(context) { PanelModelStore.get(context) }
     val runtimes = remember(context) { PanelRuntimeStore.get(context) }
     val modelStates by models.states.collectAsStateWithLifecycle()
@@ -109,21 +132,28 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
         (details.values.map { it.manga } + history.map { it.manga } + entries.map { it.manga } + favorites)
             .associateBy { it.id }
     }
-    LaunchedEffect(visible, active, revision, clearOperation?.id, clearOperation?.phase, animeDownloadState.loading) {
+    LaunchedEffect(visible, active, revision, clearOperation?.id, clearOperation?.phase, animeLoading) {
         if (!visible || !active || busy) return@LaunchedEffect
         loading = true
         try {
             val observed = store.snapshot()
-            val ids = observed.items.map { it.resource.mangaId }.filter { it.isNotBlank() }.distinct()
-            details = buildMap { for (id in ids) ReaderCatalogStore(context).read(id)?.let { put(id, it) } }
+            details = withContext(Dispatchers.IO) {
+                val catalogs = ReaderCatalogStore(context)
+                val ids = observed.items.asSequence().map { it.resource.mangaId }.filter { it.isNotBlank() }.distinct()
+                buildMap<String, MangaDetail> {
+                    for (id in ids) {
+                        currentCoroutineContext().ensureActive()
+                        catalogs.read(id)?.let { put(id, it) }
+                    }
+                }
+            }
             // Title reads can restore owner memory; issue the review after those reads settle.
             snapshot = store.snapshot()
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { notice = ManagementNotice("用量读取未完成，点按刷新重试", ManagementSignal.ATTENTION) }
         finally { loading = false }
     }
-    LaunchedEffect(visible, active, revision, entries.map { it.id to it.status },
-        animeDownloadState.entries.map { it.id to it.status }, animeDownloadState.loading) {
+    LaunchedEffect(visible, active, revision, statuses, animeStatuses, animeLoading) {
         if (!visible || !active) return@LaunchedEffect
         try { offlineBytes = withContext(Dispatchers.IO) { downloads.storageBytes() } }
         catch (cancel: CancellationException) { throw cancel }
@@ -141,20 +171,24 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
             else -> onDismiss()
         }
     }
-    val scoped = snapshot?.items.orEmpty().filter { item ->
-        (area == null || item.resource.area == area) && (book == null || item.storageBookId() == book) &&
-            (source == null || item.resource.sourceId == source)
+    val scoped = remember(snapshot, area, book, source) {
+        val all = snapshot?.items.orEmpty()
+        if (area == null && book == null && source == null) all else all.filter { item ->
+            (area == null || item.resource.area == area) && (book == null || item.storageBookId() == book) &&
+                (source == null || item.resource.sourceId == source)
+        }
     }
-    val selectedInScope = scoped.filter { it.resource.id in selected }
-    val chosen = if (selectedInScope.isEmpty()) scoped else selectedInScope
-    val reclaimable = chosen.filterNot { it.protected }
+    val selectedInScope = remember(scoped, selected) {
+        if (selected.isEmpty()) emptyList() else scoped.filter { it.resource.id in selected }
+    }
+    val chosen = selectedInScope.ifEmpty { scoped }
+    val reclaimable = remember(chosen) { chosen.filterNot { it.protected } }
     val includeLegacy = area == null && book == null && selected.isEmpty() && snapshot?.legacyReclaimable == true
     val scopeBytes = reclaimable.sumOf { it.bytes } +
         (if (includeLegacy) snapshot?.coilUnclassifiedBytes ?: 0L else 0L)
     val hasSelection = selectedInScope.isNotEmpty()
     val bookTitle = book?.let { storageBookTitle(it, area, scoped, known) }
-    val sourceTitle = source?.let { id -> animeDownloadState.entries.firstOrNull { it.sourceId == id }
-        ?.sourceName?.takeIf { it.isNotBlank() } ?: id.ifBlank { "未归类来源" } }
+    val sourceTitle = source?.let { id -> animeSources[id]?.takeIf { it.isNotBlank() } ?: id.ifBlank { "未归类来源" } }
     val scopeLabel = if (hasSelection) "已选 ${selectedInScope.size} 项"
         else if (sourceTitle != null) "$bookTitle · $sourceTitle" else bookTitle ?: area?.label ?: "全部缓存"
     val scopedArea = area
@@ -366,7 +400,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                         }
                     }
                     if (review == null && !short) usage()
-                    MotionTabContent(StoragePane(area, book, source, plan, snapshot),
+                    MotionTabContent(StoragePane(area, book, source, plan, snapshot, scoped),
                         modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
                         contentKey = { listOf(it.area, it.book, it.source, it.review != null) },
                         order = { if (it.review != null) 4 else if (it.source != null) 3 else if (it.book != null) 2 else if (it.area != null) 1 else 0 },
@@ -376,10 +410,29 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                     val paneSource = shown.source
                     val paneReview = shown.review
                     val paneSnapshot = shown.snapshot
-                    val paneItems = paneSnapshot?.items.orEmpty().filter { item ->
-                        (paneArea == null || item.resource.area == paneArea) &&
-                            (paneBook == null || item.storageBookId() == paneBook) &&
-                            (paneSource == null || item.resource.sourceId == paneSource)
+                    // A selection changes checkmarks and totals, never chapter order or the rows in the outgoing pane.
+                    val paneItems = shown.items
+                    val listing = paneReview == null && paneArea != null && paneArea != CacheArea.DATA
+                    val books = remember(paneItems, listing, paneBook) {
+                        if (listing && paneBook == null) paneItems.bySize { it.storageBookId() } else emptyList()
+                    }
+                    val sourcesBySize = remember(paneItems, listing, paneBook, paneSource) {
+                        if (listing && paneBook != null && paneSource == null && paneItems.any { it.isAnimeStorage() })
+                            paneItems.bySize { it.resource.sourceId } else emptyList()
+                    }
+                    val directory = if (listing && paneBook != null) details[paneBook]?.chapters else null
+                    val chaptersById = remember(directory) {
+                        buildMap<String, Chapter> {
+                            for (chapter in directory.orEmpty()) {
+                                if (chapter.id !in this) put(chapter.id, chapter)
+                                for (variant in chapter.variants) if (variant.storageId !in this) put(variant.storageId, chapter)
+                            }
+                        }
+                    }
+                    val parts = remember(paneItems, listing, paneBook, sourcesBySize, chaptersById) {
+                        if (!listing || paneBook == null || sourcesBySize.size > 1) emptyList() else
+                            paneItems.groupBy { it.storagePartId() to it.resource.sourceId }.entries
+                                .sortedBy { chaptersById[it.key.first]?.index ?: Int.MAX_VALUE }
                     }
                     val list = rememberLazyListState()
                     Box(Modifier.fillMaxWidth()) {
@@ -508,9 +561,8 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                         } else if (paneArea == CacheArea.DATA) {
                             item("data") { StorageLine("资料与列表", "离线目录受保护", paneSnapshot?.let { storageBytes(it.areaBytes(CacheArea.DATA)) } ?: "—") }
                         } else if (paneBook == null) {
-                            val groups = paneItems.groupBy { it.storageBookId() }.entries.sortedByDescending { it.value.sumOf { row -> row.bytes } }
-                            if (groups.isEmpty()) item("empty") { StorageEmpty(loading) }
-                            items(groups, key = { it.key }) { group ->
+                            if (books.isEmpty()) item("empty") { StorageEmpty(loading) }
+                            items(books, key = { it.key }) { group ->
                                 val anime = group.value.any { it.isAnimeStorage() }
                                 val manga = if (anime) null else known[group.key]
                                 val chapters = group.value.map { it.storagePartId() }.filter { it.isNotBlank() }.distinct().size
@@ -525,24 +577,20 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                 val held = group.value.filter { it.protected }.sumOf { it.bytes }
                                 StorageBookRow(manga, repository, storageBookTitle(group.key, paneArea, group.value, known),
                                     detail + if (held > 0L) " · 保留 ${storageBytes(held)}" else "",
-                                    storageBytes(group.value.sumOf { it.bytes }), group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
+                                    storageBytes(group.bytes), group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
                                     group.value.all { it.protected }, onSelect = {
                                         val ids = group.value.filterNot { it.protected }.map { it.resource.id }.toSet()
                                         selected = if (ids.all { it in selected }) selected - ids else selected + ids
                                     }, onOpen = { book = group.key; source = null })
                             }
-                        } else if (paneSource == null && paneItems.any { it.isAnimeStorage() } &&
-                            paneItems.map { it.resource.sourceId }.distinct().size > 1) {
-                            val groups = paneItems.groupBy { it.resource.sourceId }.entries
-                                .sortedByDescending { it.value.sumOf { row -> row.bytes } }
-                            items(groups, key = { it.key }) { group ->
-                                val title = animeDownloadState.entries.firstOrNull { it.sourceId == group.key }
-                                    ?.sourceName?.takeIf { it.isNotBlank() } ?: group.key.ifBlank { "未归类来源" }
+                        } else if (sourcesBySize.size > 1) {
+                            items(sourcesBySize, key = { it.key }) { group ->
+                                val title = animeSources[group.key]?.takeIf { it.isNotBlank() } ?: group.key.ifBlank { "未归类来源" }
                                 val episodes = group.value.map { it.storagePartId() }.filter { it.isNotBlank() }.distinct().size
                                 val held = group.value.filter { it.protected }.sumOf { it.bytes }
                                 val detail = (if (episodes > 0) "$episodes 集" else "未归类片段") +
                                     if (held > 0L) " · 保留 ${storageBytes(held)}" else ""
-                                StorageBookRow(null, null, title, detail, storageBytes(group.value.sumOf { it.bytes }),
+                                StorageBookRow(null, null, title, detail, storageBytes(group.bytes),
                                     group.value.filterNot { it.protected }.let { rows -> rows.isNotEmpty() && rows.all { it.resource.id in selected } },
                                     group.value.all { it.protected }, onSelect = {
                                         val ids = group.value.filterNot { it.protected }.map { it.resource.id }.toSet()
@@ -550,10 +598,8 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     }, onOpen = { source = group.key })
                             }
                         } else {
-                            val groups = paneItems.groupBy { it.storagePartId() to it.resource.sourceId }.entries
-                                .sortedBy { details[paneBook]?.chapters?.firstOrNull { ch -> ch.id == it.key.first }?.index ?: Int.MAX_VALUE }
-                            items(groups, key = { it.key.first + "\u0000" + it.key.second }) { group ->
-                                val chapter = details[paneBook]?.chapters?.firstOrNull { it.id == group.key.first || it.variants.any { variant -> variant.storageId == group.key.first } }
+                            items(parts, key = { it.key.first + "\u0000" + it.key.second }) { group ->
+                                val chapter = chaptersById[group.key.first]
                                 val anime = group.value.any { it.isAnimeStorage() }
                                 val title = if (anime) {
                                     group.value.firstNotNullOfOrNull { row ->
@@ -564,7 +610,7 @@ internal fun StorageManagementDialog(visible: Boolean, backdrop: HazeState, libr
                                     chapter?.title ?: if (paneArea == CacheArea.ENHANCEMENT) "增强与处理文件"
                                         else if (group.key.first.isBlank()) "未归类图片" else "缓存章节"
                                 }
-                                val source = (if (anime) animeDownloadState.entries.firstOrNull { it.sourceId == group.key.second }?.sourceName
+                                val source = (if (anime) animeSources[group.key.second]
                                     else repository?.sources?.firstOrNull { it.id == group.key.second }?.name)
                                     ?.takeIf { it.isNotBlank() } ?: group.key.second.ifBlank { "未归类来源" }
                                 val temporary = group.value.filter { it.auxiliaryEntry?.temporary == true }.sumOf { it.bytes }

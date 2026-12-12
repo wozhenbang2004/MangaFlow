@@ -38,10 +38,23 @@ internal class FederatedSearchGrouper(
     private val exactTitleFirst: Boolean = true,
 ) {
     private data class AuthorSignature(val names: Set<String>)
+    private data class RankedGroup(
+        val group: FederatedSearchGroup,
+        val exact: Boolean,
+        val hasCopy: Boolean,
+        val popularity: Long,
+        val score: Int,
+        val order: Int,
+    )
+    private val encodedIds = LinkedHashMap<String, Pair<String, String>>()
     private val titles = LinkedHashMap<String, String>()
     private val authors = LinkedHashMap<List<String>, AuthorSignature>()
     private val relevances = LinkedHashMap<String, Int>()
     private val normalizedQuery = normalizedBodySourceTitle(query)
+
+    private fun identity(manga: Manga): Pair<String, String> =
+        if (SourceKeys.isEncoded(manga.id)) derive(encodedIds, manga.id) { federatedMangaIdentity(manga) }
+        else federatedMangaIdentity(manga)
 
     private fun normalizedTitle(title: String): String = derive(titles, title) { normalizedBodySourceTitle(title) }
 
@@ -67,10 +80,11 @@ internal class FederatedSearchGrouper(
     /** Visual grouping never persists a work association or merges chapter identities. */
     fun group(hits: List<Manga>, previous: Map<String, List<Manga>> = emptyMap()): List<FederatedSearchGroup> {
         val previousOrder = previous.keys.withIndex().associate { it.value to it.index }
-        val sourceOrder = hits.withIndex().associate { federatedMangaIdentity(it.value) to it.index }
-        val titleBuckets = hits.distinctBy(::federatedMangaIdentity).groupBy { manga ->
+        val sourceOrder = mutableMapOf<Pair<String, String>, Int>()
+        val unique = hits.filterIndexed { index, manga -> sourceOrder.put(identity(manga), index) == null }
+        val titleBuckets = unique.groupBy { manga ->
             // Keep sequel symbols, numbers and edition words in the complete title.
-            normalizedTitle(manga.title).ifBlank { "identity:${federatedMangaIdentity(manga)}" }
+            normalizedTitle(manga.title).ifBlank { "identity:${identity(manga)}" }
         }.values
         val buckets = if (!adult) titleBuckets else titleBuckets.flatMap { matches ->
             // A verified conflict still gives that result its own card. Missing author
@@ -91,35 +105,41 @@ internal class FederatedSearchGrouper(
             val ordered = matches.sortedWith(compareByDescending<Manga> { isCopy(it) }
                 .thenBy { previousOrder[it.id] ?: Int.MAX_VALUE })
             val retained = ordered.firstOrNull { it.id in previousOrder }
-            val canonical = ordered.firstOrNull(::isCopy) ?: retained ?: ordered.first()
-            val signatures = ordered.map(::authorSignature)
-            // Equal titles are only a candidate group. Missing or different-script authors
-            // do not prove a conflict, but also cannot establish that the entries are one work.
-            val unverifiedAuthors = signatures.indices.any { left ->
-                (left + 1 until signatures.size).any { right ->
-                    signatures[left].names.intersect(signatures[right].names).isEmpty()
-                }
-            }
-            val needsChoice = ordered.size > 1 && (
-                adult || ordered.groupBy { federatedMangaIdentity(it).first }.any { it.value.size > 1 } || unverifiedAuthors
-                )
-            FederatedSearchGroup(canonical, ordered, needsChoice)
-        }.sortedWith(compareByDescending<FederatedSearchGroup> { group ->
-            !adult && exactTitleFirst && group.matches.any {
-                relevance(it.title) == 3 || it.alternativeTitles.any { alias -> relevance(alias) == 3 }
-            }
-        }.thenByDescending { group -> group.matches.any(::isCopy) }
-            // Keep Copy's popularity order within each exact-match tier.
-            .thenByDescending { group -> group.matches.firstOrNull(::isCopy)
-                ?.let { it.totalPopularity ?: it.popularity ?: -1L } ?: -1L }
-            .thenByDescending { group -> if (group.matches.any(::isCopy)) 0
-                else group.matches.maxOf { relevance(it.title) } }
-            .thenBy { group -> group.matches.firstOrNull(::isCopy)?.let {
-                sourceOrder[federatedMangaIdentity(it)]
-            } ?: group.matches.mapNotNull { previousOrder[it.id] }.minOrNull() ?: Int.MAX_VALUE })
+            val copyMatch = ordered.firstOrNull(::isCopy)
+            val canonical = copyMatch ?: retained ?: ordered.first()
+            val needsChoice = ordered.size > 1 && (adult ||
+                ordered.distinctBy { identity(it).first }.size < ordered.size || unverifiedAuthors(ordered))
+            // Compute the ranking once per card. The sort comparator must not decode IDs,
+            // normalize aliases or walk every source version on every comparison.
+            RankedGroup(
+                group = FederatedSearchGroup(canonical, ordered, needsChoice),
+                exact = !adult && exactTitleFirst && ordered.any {
+                    relevance(it.title) == 3 || it.alternativeTitles.any { alias -> relevance(alias) == 3 }
+                },
+                hasCopy = copyMatch != null,
+                popularity = copyMatch?.totalPopularity ?: copyMatch?.popularity ?: -1L,
+                score = if (copyMatch != null) 0 else ordered.maxOf { relevance(it.title) },
+                order = copyMatch?.let { sourceOrder[identity(it)] }
+                    ?: ordered.mapNotNull { previousOrder[it.id] }.minOrNull() ?: Int.MAX_VALUE,
+            )
+        }.sortedWith(compareByDescending<RankedGroup> { it.exact }
+            .thenByDescending { it.hasCopy }
+            .thenByDescending { it.popularity }
+            .thenByDescending { it.score }
+            .thenBy { it.order }).map { it.group }
     }
 
-    private fun isCopy(manga: Manga): Boolean = federatedMangaIdentity(manga).first == "copy"
+    private fun isCopy(manga: Manga): Boolean = identity(manga).first == "copy"
+
+    // Missing or different-script authors cannot establish that equal titles are one work.
+    private fun unverifiedAuthors(matches: List<Manga>): Boolean {
+        val signatures = matches.map(::authorSignature)
+        return signatures.indices.any { left ->
+            (left + 1 until signatures.size).any { right ->
+                signatures[left].names.none { it in signatures[right].names }
+            }
+        }
+    }
 
     private fun <K, V : Any> derive(cache: LinkedHashMap<K, V>, key: K, calculate: () -> V): V {
         cache[key]?.let { return it }

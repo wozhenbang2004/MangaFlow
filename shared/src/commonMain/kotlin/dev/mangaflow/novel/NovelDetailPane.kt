@@ -165,6 +165,8 @@ internal fun NovelDetailPane(
     onOpenComments: (() -> Unit)? = null,
     onOpenTracking: (() -> Unit)? = null,
     findRequest: Int = 0,
+    offlineDirectory: Boolean = false,
+    onRetryDirectory: (() -> Unit)? = null,
 ) {
     val book = detail.book
     val sourceName = sourceLabel(book.sourceId)
@@ -381,6 +383,13 @@ internal fun NovelDetailPane(
                 }
                 item("catalogue") {
                     HorizontalDivider(Modifier.padding(top = 15.dp, bottom = 4.dp), color = DetailLine)
+                    if (offlineDirectory) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (onRetryDirectory == null) "已显示离线章节，正在更新目录" else "仅显示已下载的章节",
+                                Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
+                            if (onRetryDirectory != null) MotionTextButton(onClick = onRetryDirectory) { Text("重试完整目录") }
+                        }
+                    }
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 44.dp),
                         verticalAlignment = Alignment.CenterVertically,

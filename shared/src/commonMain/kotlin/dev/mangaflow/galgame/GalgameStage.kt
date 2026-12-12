@@ -288,6 +288,9 @@ internal fun GalgameStage(
     onStageBackChange: (Boolean) -> Unit = {},
     onControllerBack: () -> Unit = {},
     desktopProfileNavigation: (@Composable () -> Unit)? = null,
+    installedRelease: GalGame? = null,
+    onPlayInstalled: (GalGame) -> Unit = {},
+    onExpandSearch: (() -> Unit)? = null,
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var handledSearch by rememberSaveable { mutableStateOf(0) }
@@ -572,7 +575,7 @@ internal fun GalgameStage(
 
             if (current == null) {
                 GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage, compactLandscape,
-                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters,
+                    onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters, onExpandSearch,
                     Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(safeBottom).padding(horizontal = side))
                 return@Column
             }
@@ -600,6 +603,8 @@ internal fun GalgameStage(
                     discover = discover,
                     primaryLabel = primaryLabel(current),
                     onPlay = { selectedAction(stagePrimary) },
+                    installedRelease = installedRelease,
+                    onPlayInstalled = { local -> selectedAction { onPlayInstalled(local) } },
                     onDetails = if (!discover && (desktopLibrary || current.hasGalLaunchTarget() || current.browserPlayable ||
                         current.hidden && current.storedGalOnlineGame() != null)) ({ selectedAction(onDetails) }) else null,
                     onToggleFavorite = { selectedAction(onToggleFavorite) },
@@ -1122,6 +1127,8 @@ private fun GalStageTitle(
     discover: Boolean,
     primaryLabel: String,
     onPlay: () -> Unit,
+    installedRelease: GalGame?,
+    onPlayInstalled: (GalGame) -> Unit,
     onDetails: (() -> Unit)?,
     onToggleFavorite: () -> Unit,
     modifier: Modifier,
@@ -1140,7 +1147,9 @@ private fun GalStageTitle(
             }.copy(shadow = GalTitleShadow)
             Text(game.title, Modifier.semantics { heading() }, color = GalInk, style = style, fontWeight = FontWeight.Bold,
                 maxLines = titleLines, overflow = TextOverflow.Ellipsis)
-            val metadata = if (discover) game.onlineSource?.title else listOfNotNull(
+            val metadata = if (discover) listOfNotNull(
+                game.onlineSource?.title, "已入库".takeIf { installedRelease != null },
+            ).joinToString(" · ").takeIf(String::isNotBlank) else listOfNotNull(
                 game.playStatus.takeUnless { it == GalPlayStatus.UNMARKED }?.title,
                 galLibraryLocationLabel(game),
             ).joinToString(" · ").takeIf(String::isNotBlank)
@@ -1181,6 +1190,12 @@ private fun GalStageTitle(
                 Text(primaryLabel, fontWeight = FontWeight.Bold,
                     style = if (compactLandscape) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (discover && installedRelease != null) {
+                val label = installedRelease.playLabel()
+                GalStageIcon(label, { onPlayInstalled(installedRelease) }, enabled = !busy) {
+                    Icon(Icons.Outlined.PlayArrow, label, Modifier.size(actionGlyph), tint = GalInk)
+                }
             }
             if (onDetails != null) {
                 val hasOnlineDetail = remember(game) { !game.hidden && game.storedGalOnlineGame() != null }
@@ -1662,6 +1677,7 @@ private fun GalStageEmpty(
     onOpenLibrary: () -> Unit,
     onRetry: (() -> Unit)?,
     onClearFilters: (() -> Unit)?,
+    onExpandSearch: (() -> Unit)?,
     modifier: Modifier,
 ) {
     val hasQuery = query.isNotBlank()
@@ -1674,6 +1690,7 @@ private fun GalStageEmpty(
         else -> "添加你的第一部 Galgame"
     }
     val action = when {
+        onExpandSearch != null -> "搜索全部已启用来源"
         onRetry != null -> "重试来源"
         onClearFilters != null -> "清除筛选"
         hasQuery -> "清除搜索"
@@ -1682,6 +1699,7 @@ private fun GalStageEmpty(
         else -> "添加游戏"
     }
     val onClick = when {
+        onExpandSearch != null -> onExpandSearch
         onRetry != null -> onRetry
         onClearFilters != null -> onClearFilters
         hasQuery -> onClearQuery
@@ -1701,6 +1719,9 @@ private fun GalStageEmpty(
             if (!loadingLibrary && action != null) MotionButton(onClick = onClick, enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = GalAccent, contentColor = GalOnAccent)) {
                 Text(action)
+            }
+            if (onExpandSearch != null && onRetry != null) {
+                MotionTextButton(onClick = onRetry, enabled = !busy) { Text("重试当前来源", color = GalInk) }
             }
         }
     }

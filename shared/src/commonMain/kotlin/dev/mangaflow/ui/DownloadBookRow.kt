@@ -80,6 +80,7 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.enhancement.EnhancementTaskPhase
+import dev.mangaflow.enhancement.EnhancementContent
 import dev.mangaflow.enhancement.ReaderChapterEnhancementTask
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -109,7 +110,7 @@ internal fun DownloadBookRow(
     inspectMode: Boolean = false,
     active: Boolean = true,
     onInspect: ((DownloadEntry) -> Unit)? = null,
-    enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
+    enhancementTasks: DownloadEnhancements = emptyMap(),
     onFind: (() -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -222,7 +223,7 @@ internal fun DownloadChapterRow(
     onRemove: (() -> Unit)? = null,
     active: Boolean = true,
     onInspect: ((DownloadEntry) -> Unit)? = null,
-    enhancementTasks: List<ReaderChapterEnhancementTask> = emptyList(),
+    enhancementTasks: DownloadEnhancements = emptyMap(),
     alignedStatus: Boolean = false,
     statusFocus: FocusRequester? = null,
 ) {
@@ -293,9 +294,20 @@ internal fun DownloadChapterRow(
     }
 }
 
-internal fun chapterEnhancementFor(entry: DownloadEntry, tasks: List<ReaderChapterEnhancementTask>) =
-    tasks.firstOrNull { it.mangaId == entry.manga.id && it.chapterId == entry.chapter.id &&
-        it.downloadCreatedAt == entry.createdAt }
+internal typealias DownloadEnhancements = Map<Triple<String, String, Long>, ReaderChapterEnhancementTask>
+
+// Preserve the first (most recent) matching task. A replacement download owns a different creation time.
+internal fun indexDownloadEnhancements(tasks: List<ReaderChapterEnhancementTask>, content: EnhancementContent): DownloadEnhancements =
+    buildMap {
+        for (task in tasks) {
+            if (task.content != content) continue
+            val id = Triple(task.mangaId, task.chapterId, task.downloadCreatedAt)
+            if (id !in this) put(id, task)
+        }
+    }
+
+internal fun chapterEnhancementFor(entry: DownloadEntry, tasks: DownloadEnhancements) =
+    tasks[Triple(entry.manga.id, entry.chapter.id, entry.createdAt)]
 
 internal fun chapterEnhancementPhase(phase: EnhancementTaskPhase): String = when (phase) {
     EnhancementTaskPhase.QUEUED -> "排队中"
@@ -309,8 +321,9 @@ internal fun chapterEnhancementPhase(phase: EnhancementTaskPhase): String = when
 
 /** Enhancement has its own page progress; original download bytes never imply AI completion. */
 @Composable
-private fun DownloadEnhancementSummary(entries: List<DownloadEntry>, tasks: List<ReaderChapterEnhancementTask>,
+private fun DownloadEnhancementSummary(entries: List<DownloadEntry>, tasks: DownloadEnhancements,
     onInspect: ((DownloadEntry) -> Unit)?) {
+    if (tasks.isEmpty()) return
     val pairs = entries.mapNotNull { entry -> chapterEnhancementFor(entry, tasks)?.let { entry to it } }
     if (pairs.isEmpty()) return
     val observed = pairs.firstOrNull { it.second.phase in setOf(EnhancementTaskPhase.RUNNING,
@@ -468,9 +481,13 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
     onPause: (List<DownloadEntry>) -> Unit, onRetry: (List<DownloadEntry>) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val finished = entries.all { it.status == DownloadStatus.COMPLETED }
-    val pausable = entries.filter { it.status in setOf(DownloadStatus.RUNNING, DownloadStatus.QUEUED, DownloadStatus.WAITING) && !it.needsSourceRefresh }
-    val retryable = entries.filter { it.status != DownloadStatus.COMPLETED && it.manga.sourceUrl != LOCAL_SOURCE_URL }
-    val busy = entries.any { it.id in refreshingIds }
+    val pausable = entries.filter { !it.needsSourceRefresh && (it.status == DownloadStatus.RUNNING ||
+        it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.WAITING) }
+    // A mixed work can contain deliberately paused chapters. Retrying a failure must leave those paused.
+    val recoverable = entries.filter { it.status != DownloadStatus.COMPLETED && it.manga.sourceUrl != LOCAL_SOURCE_URL }
+    val failed = recoverable.filter { it.status == DownloadStatus.FAILED || it.needsSourceRefresh && it.status != DownloadStatus.PAUSED }
+    val retryable = failed.ifEmpty { recoverable }
+    val busy = (if (pausable.isNotEmpty()) pausable else retryable).any { it.id in refreshingIds }
     val state = when {
         finished -> CompactDownloadState.COMPLETE
         pausable.any { it.status == DownloadStatus.RUNNING } -> CompactDownloadState.DOWNLOADING

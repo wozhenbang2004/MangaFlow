@@ -90,8 +90,8 @@ internal class DocumentSource(val url: String, val title: String = "金山文档
 }
 
 internal class DocumentCatalog(val sources: List<DocumentSource> = emptyList(), val unavailable: Boolean = false) {
-    fun matching(matching: CloudShareMatching): List<ShareHint> =
-        mergeCloudShares(matching.order(sources.flatMap { it.links })).take(80)
+    fun matching(matching: CloudShareMatching, scores: MutableMap<String, Int> = mutableMapOf()): List<ShareHint> =
+        mergeCloudShares(matching.order(sources.flatMap { it.links }, scores)).take(80)
 }
 
 /** One read of the bundled catalogue, shared across work changes. */

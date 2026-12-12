@@ -49,11 +49,18 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionIconButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val chapterSearchNumbers = Regex("""\d+(?:\.\d+)?""")
 private val chapterSearchOrdinal = Regex("""(?:第\s*)?(\d+(?:\.\d+)?)\s*([话章回卷册集期])""")
 private val chapterSearchSpaces = Regex("""\s+""")
-private data class SearchableChapter(val chapter: Chapter, val title: String, val group: String, val numbers: Set<String>)
+private val chapterSearchRange = Regex("""([0-9]+)\s*[-~至–—]\s*([0-9]+)""")
+private val leadingChapterNumber = Regex(
+    """^(?:第\s*|(?:vol(?:ume)?|ch(?:apter)?|ep(?:isode)?)\.?\s*|#)?([0-9]+(?:\.[0-9]+)?)(?=$|[话章回卷册集期\s:·、(])""",
+)
+private class SearchableChapter(val chapter: Chapter, val title: String, val group: String,
+    val numbers: Set<String>, val ordinal: Double?)
 
 private fun String.chapterNumberKey(): String {
     val integer = substringBefore('.').trimStart('0').ifEmpty { "0" }
@@ -68,23 +75,57 @@ private fun chapterSearchLabel(text: String): String {
     }
 }
 
-@Composable
-internal fun rememberMatchingChapters(chapters: List<Chapter>, query: String): List<Chapter> {
-    if (query.isBlank()) return emptyList()
-    val index = remember(chapters) {
-        chapters.map { chapter ->
-            val title = chapterSearchLabel(chapter.title)
-            SearchableChapter(chapter, title, chapterSearchLabel(chapterGroupLabel(chapter.group)),
-                chapterSearchNumbers.findAll(title).map { it.value.chapterNumberKey() }.toSet())
+private class ChapterSearchIndex(chapters: List<Chapter>, private val allowRange: Boolean = false) {
+    private val rows = chapters.run {
+        val labels = mutableMapOf<String, String>()
+        map { chapter ->
+            val title = chapterSearchLabel(chapter.title).trim()
+            val group = labels.getOrPut(chapter.group) { chapterSearchLabel(chapterGroupLabel(chapter.group)) }
+            val ordinal = if (allowRange) leadingChapterNumber.find(title)?.groupValues?.get(1)?.toDoubleOrNull() else null
+            SearchableChapter(chapter, title, group, chapterSearchNumbers.findAll(title)
+                .map { it.value.chapterNumberKey() }.toSet(), ordinal)
         }
     }
-    return remember(index, query) {
-        val terms = chapterSearchLabel(query).split(chapterSearchSpaces).filter(String::isNotBlank)
+
+    fun find(query: String): List<Chapter> {
+        val normalized = chapterSearchLabel(query).trim()
+        if (allowRange) chapterSearchRange.matchEntire(normalized)?.let { match ->
+            val start = match.groupValues[1].toIntOrNull()
+            val end = match.groupValues[2].toIntOrNull()
+            if (start != null && end != null && start <= end) {
+                // A range refers to the displayed leading ordinal, never a row index or a number
+                // buried in the subtitle. Preserve source order, groups and fractional chapters.
+                return rows.mapNotNull { row ->
+                    val number = row.ordinal
+                    if (row.title == normalized || number != null && number >= start && number <= end) row.chapter else null
+                }
+            }
+        }
+        val terms = normalized.split(chapterSearchSpaces).filter(String::isNotBlank)
         val numbers = terms.filter(chapterSearchNumbers::matches).map { it.chapterNumberKey() }
         val words = terms.filterNot(chapterSearchNumbers::matches)
-        index.filter { entry -> entry.numbers.containsAll(numbers) && words.all { it in entry.title || it in entry.group } }
-            .map(SearchableChapter::chapter)
+        return rows.mapNotNull { entry ->
+            entry.chapter.takeIf { entry.numbers.containsAll(numbers) && words.all { it in entry.title || it in entry.group } }
+        }
     }
+}
+
+@Composable
+internal fun rememberMatchingChapters(chapters: List<Chapter>, query: String): List<Chapter> {
+    val index = remember(chapters) { lazy { ChapterSearchIndex(chapters) } }
+    if (query.isBlank()) return emptyList()
+    return remember(index, query) { index.value.find(query) }
+}
+
+/** A replacement catalogue cannot expose the preceding catalogue's results to Enter or downloads. */
+@Composable
+internal fun rememberDetailMatches(chapters: List<Chapter>, query: String): List<Chapter>? {
+    var index by remember(chapters) { mutableStateOf<ChapterSearchIndex?>(null) }
+    if (query.isBlank() || chapters.isEmpty()) return emptyList()
+    if (index == null) LaunchedEffect(chapters) {
+        index = withContext(Dispatchers.Default) { ChapterSearchIndex(chapters, allowRange = true) }
+    }
+    return remember(index, query) { index?.find(query) }
 }
 
 @Composable
@@ -97,6 +138,7 @@ internal fun ChapterSearchField(
     onOpenMatch: (() -> Unit)? = null,
     showKeyboardOnOpen: Boolean = false,
     showFindShortcut: Boolean = false,
+    placeholder: String = if (showKeyboardOnOpen) "输入卷号、话号或标题" else "查找章节",
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
@@ -141,8 +183,7 @@ internal fun ChapterSearchField(
                 .semantics { contentDescription = if (showFindShortcut) "查找章节，Ctrl+F" else "查找章节" },
             decorationBox = { input ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text(
-                        if (showKeyboardOnOpen) "输入卷号、话号或标题" else "查找章节",
+                    if (query.isEmpty()) Text(placeholder,
                         color = colors.onSurfaceVariant, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     input()
                 }

@@ -19,6 +19,7 @@ import kotlinx.serialization.json.*
 
 internal class ShareHint(val type: String, val label: String, val url: String, val code: String = "") {
     val host get() = url.toHttpUrlOrNull()?.host.orEmpty()
+    val website by lazy { resolveWebsite() }
     override fun toString() = "ShareHint($host)"
 }
 
@@ -105,11 +106,24 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
     fun watch(detail: AnimeDetail, refresh: Boolean = false): Flow<IndexState> {
         documents.refreshBuiltIn(force = refresh)
         val matching = CloudShareMatching(detail)
-        val matches = documents.catalog.map { it.matching(matching) }.flowOn(Dispatchers.Default)
-            .onStart { emit(emptyList()) }
-        return combine(search(detail, matching, refresh), matches, documents.builtInRead) { remote, local, scan ->
-            remote.copy(hits = mergeCloudShares(matching.order(remote.hits + local)).take(80),
-                busy = remote.busy || scan != null)
+        // WPS publishes overlapping snapshots as it mounts each block. Keep scores for
+        // this work and this collection only, independently of URL and access-code edits.
+        val matches = flow {
+            val scores = mutableMapOf<String, Int>()
+            emit(emptyList<ShareHint>() to false)
+            documents.catalog.collect { catalog ->
+                emit(catalog.matching(matching, scores) to catalog.unavailable)
+            }
+        }.distinctUntilChanged()
+        val remote = search(detail, matching, refresh)
+        return flow {
+            val scores = mutableMapOf<String, Int>()
+            combine(remote, matches, documents.builtInRead) { search, (local, unavailable), scan ->
+                // At equal relevance, a full remote result page should not displace the user's documents.
+                search.copy(hits = mergeCloudShares(matching.order(local + search.hits, scores)).take(80),
+                    error = search.error ?: "本地文档暂时无法读取".takeIf { unavailable },
+                    busy = search.busy || scan != null)
+            }.collect { emit(it) }
         }.flowOn(Dispatchers.Default)
     }
 
@@ -133,7 +147,7 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
             val edit = disk.edit()
             cachedKeys().forEach {
                 deleteSecret(context, it)
-                edit.remove("$it.time")
+                edit.remove("$it.time").remove("$it.partial")
             }
             edit.remove("recent").apply()
             synchronized(guard) {
@@ -158,12 +172,18 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
                     val providers = config.withLock {
                         if (server != endpoint) return@launch
                         val bookmarks = runCatching { saved(id) }.getOrDefault(emptyList())
-                        val cached = if (key in cachedKeys() && row.state.value.hits.isEmpty())
+                        val cachedKey = key in cachedKeys()
+                        val cached = if (cachedKey && row.state.value.hits.isEmpty())
                             runCatching { readHints(key) }.getOrNull() else null
                         row.state.update { it.copy(saved = bookmarks, hits = cached ?: it.hits) }
                         val age = wallTimeMillis() - (disk.getString("$key.time")?.toLongOrNull() ?: 0)
-                        val lifetime = if (row.state.value.hits.isEmpty()) EmptyFreshMs else ResultsFreshMs
-                        if (!refresh && key in cachedKeys() && age in 0L until lifetime) return@launch
+                        val incomplete = disk.getBoolean("$key.partial")
+                        val lifetime = if (incomplete || row.state.value.hits.isEmpty()) EmptyFreshMs else ResultsFreshMs
+                        val usable = cached != null || row.state.value.hits.isNotEmpty()
+                        if (!refresh && usable && cachedKey && age in 0L until lifetime) {
+                            if (incomplete) row.state.update { it.copy(error = "部分搜索来源未响应") }
+                            return@launch
+                        }
                         buildList<SearchProvider> {
                             add(PublicCloudSearch)
                             add(PanSou(BuiltInIndex, null))
@@ -195,21 +215,23 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
                         }.awaitAll()
                     }
                     check(results.any { it != null }) { "网盘搜索暂不可用" }
-                    val retained = if (results.any { it == null }) row.state.value.hits else emptyList()
+                    val partial = results.any { it == null }
+                    val retained = if (partial) row.state.value.hits else emptyList()
                     val hits = mergeCloudShares(matching.order(results.filterNotNull().flatten() + retained)).take(80)
                     config.withLock {
                         currentCoroutineContext().ensureActive()
                         if (server != endpoint) return@withLock
-                        row.state.update { it.copy(hits = hits) }
+                        row.state.update { it.copy(hits = hits, error = "部分搜索来源未响应".takeIf { partial }) }
                         val keys = listOf(key) + (cachedKeys() - key)
                         // On a locked device the UI can still use the live search and document data.
                         if (runCatching { writeHints(key, hits) }.isSuccess) {
                             val edit = disk.edit()
                             keys.drop(8).forEach {
                                 runCatching { deleteSecret(context, it) }
-                                edit.remove("$it.time")
+                                edit.remove("$it.time").remove("$it.partial")
                             }
-                            edit.putString("$key.time", wallTimeMillis().toString())
+                            // A partial search must not suppress another attempt for the full freshness window.
+                            edit.putString("$key.time", wallTimeMillis().toString()).putBoolean("$key.partial", partial)
                                 .putString("recent", keys.take(8).joinToString(",")).apply()
                         }
                     }
@@ -224,7 +246,7 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
 
     private fun saved(id: String): List<ShareHint> {
         if (!disk.getBoolean("anime.shares." + animeHash(id))) return emptyList()
-        return readHints("anime.shares." + animeHash(id))
+        return readHints("anime.shares." + animeHash(id)).orEmpty()
     }
 
     private fun cachedKeys() = disk.getString("recent").orEmpty().split(',').filter {
@@ -239,8 +261,9 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         }.toString())
     }
 
-    private fun readHints(key: String): List<ShareHint> {
-        val json = readSecret(context, key) ?: return emptyList()
+    // Missing protected data requires a new search. A stored [] is a legitimate negative cache.
+    private fun readHints(key: String): List<ShareHint>? {
+        val json = readSecret(context, key) ?: return null
         return Json.parseToJsonElement(json).jsonArray.map {
             val row = it.jsonArray
             ShareHint(row[0].jsonPrimitive.content, row[1].jsonPrimitive.content, row[2].jsonPrimitive.content, row[3].jsonPrimitive.content)

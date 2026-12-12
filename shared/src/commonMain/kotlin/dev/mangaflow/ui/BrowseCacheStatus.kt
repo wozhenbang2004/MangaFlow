@@ -43,7 +43,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.BrowseState
 import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.experience.ContentCacheKind
-import dev.mangaflow.experience.ContentCacheStorage
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.formatInstantMillis
@@ -78,7 +77,10 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
         expanded = false
         pendingSettingsKey = null
         settingsOpen = false
-        if (active) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+    }
+    // A closed control needs no recurring timer. Opening it always recomputes the displayed age.
+    LaunchedEffect(expanded, interactive, state.updatedAt) {
+        if (expanded && interactive) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 now = wallTimeMillis()
                 delay(30_000L)
@@ -109,12 +111,14 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
     val age = state.updatedAt.takeIf { it > 0L && it <= now }?.let { now - it }
     val stale = state.fromCache && age != null && (fresh == 0L || age >= fresh)
     val busy = state.loading || state.refreshing || state.loadingMore
+    val partial = state.searchSources.values.any { it.error != null }
     val actionLabel = if (onRefresh != null) "刷新与缓存" else heading
     val status = when {
         busy -> if (state.loadingMore) "正在追加结果" else "正在更新"
-        state.error != null -> "更新未完整完成"
-        state.fromCache -> if (stale) "缓存已过鲜活期" else "从缓存恢复"
-        state.updatedAt > 0L -> "最近请求已完成"
+        state.error != null -> "更新未完成"
+        partial -> "部分来源未返回"
+        state.fromCache -> if (stale) "正在显示较早的结果" else "已载入上次结果"
+        state.updatedAt > 0L -> "已更新"
         else -> "尚无列表"
     }
     val icon = when {
@@ -139,7 +143,11 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
             onDismiss = { expanded = false; pendingSettingsKey = null },
             onPresenceChange = { popupPresent = it }, maximumWidth = 288.dp) {
             if (onRefresh != null) CompactMenuAction(Icons.Outlined.Refresh,
-                if (state.mode == DiscoveryMode.RANKING) "刷新榜单" else "刷新列表",
+                when {
+                    state.isSearch -> "重新搜索"
+                    state.mode == DiscoveryMode.RANKING -> "刷新榜单"
+                    else -> "刷新列表"
+                },
                 enabled = interactive && !busy) {
                 expanded = false
                 onRefresh()
@@ -148,29 +156,15 @@ internal fun BrowseCacheStatus(state: BrowseState, backdrop: HazeState, active: 
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(heading, style = MaterialTheme.typography.titleSmall)
                 BrowseCacheValue("当前", status)
-                BrowseCacheValue("列表来源", if (state.fromCache) "含已保存列表" else if (state.updatedAt > 0L)
-                    "最近完成的请求" else "等待结果")
-                BrowseCacheValue("列表时间", if (state.updatedAt > 0L)
-                    formatInstantMillis(state.updatedAt, "MM-dd HH:mm") else "尚未生成")
-                if (state.updatedAt > 0L) BrowseCacheValue("列表年龄", age?.let {
-                    if (it < 60_000L) "不足 1 分钟" else cacheDuration(it)
-                } ?: "时间待校准")
-                BrowseCacheValue("鲜活期", when {
-                    !policy.enabled -> "不复用"
-                    policy.refreshOnOpen -> "每次打开更新"
-                    fresh == 0L -> "每次请求更新"
-                    else -> cacheDuration(fresh)
-                })
-                BrowseCacheValue("恢复保留", if (policy.enabled) cacheDuration(policy.retentionMillis) else "关闭复用")
-                BrowseCacheValue("保存策略", when (policy.storage) {
-                    ContentCacheStorage.MEMORY_AND_DISK -> "内存 + 磁盘"
-                    ContentCacheStorage.MEMORY_ONLY -> "仅内存"
-                    ContentCacheStorage.DISABLED -> "关闭"
+                if (state.updatedAt > 0L) BrowseCacheValue(if (partial) "上次记录" else "列表时间",
+                    formatInstantMillis(state.updatedAt, "MM-dd HH:mm"))
+                BrowseCacheValue("缓存策略", when {
+                    !policy.enabled -> "不保留缓存"
+                    policy.refreshOnOpen || !state.isSearch || fresh == 0L -> "打开时后台更新"
+                    else -> "${cacheDuration(fresh)}内复用"
                 })
                 if (state.error != null) Text(state.error, style = MaterialTheme.typography.bodySmall,
                     color = colors.error)
-                Text("列表时间是生成 / 保存时间；请求完成也可能命中来源缓存。",
-                    fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
                 if (!policy.enabled) Text("已有文件仍可在存储管理中清理。",
                     fontSize = 11.sp, lineHeight = 16.sp, color = colors.onSurfaceVariant)
             }

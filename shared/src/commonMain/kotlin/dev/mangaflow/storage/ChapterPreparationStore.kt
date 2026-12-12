@@ -4,6 +4,8 @@ import dev.mangaflow.net.writeRelayBinding
 import dev.mangaflow.net.readRelayBinding
 
 import dev.mangaflow.data.Chapter
+import dev.mangaflow.data.ChapterVariant
+import dev.mangaflow.data.resolveChapter
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.SourceException
@@ -144,58 +146,107 @@ class ChapterPreparationStore(
         refreshingEntry: DownloadEntry? = null, frozenRoute: DownloadRouteSnapshot? = null,
         receipt: CompletableDeferred<DownloadCommandResult>? = null,
     ) {
-        // Capture before waiting for disk, preparation capacity or a platform execution slot.
         val route = runCatching { frozenRoute?.checked() ?: DownloadRoutingStore.get(app).sourceSnapshot(
             SourceKeys.decodeChapter(chapterSourceMangaId(manga.id, chapter), chapter.id).sourceId,
             DownloadCategory.CHAPTERS, routeMode) }
         scope.launch(Dispatchers.IO) {
             initialized.await()
             downloads.awaitReady()
-            val id = ChapterPreparationState.key(manga.id, chapter.id)
-            var accepted: Preparation? = null
-            mutation.withLock {
-                val old = refreshingEntry ?: downloads.entryFor(manga.id, chapter.id)
-                if (synchronized(lock) { records[id]?.state?.phase?.let { it != ChapterPreparationPhase.FAILED } == true } ||
-                    old?.status in SETTLED_DOWNLOADS) {
-                    receipt?.complete(DownloadCommandResult.CHANGED)
-                    return@withLock
-                }
-                val current = old?.let { downloads.record(it.id) }
-                val changed = old != null && current?.entry !== old
-                val generation = synchronized(lock) { ++sequence }
-                val problem = when {
-                    changed -> "下载任务已变化，请重新选择准备操作。"
-                    route.isFailure -> preparationError(route.exceptionOrNull())
-                    else -> ""
-                }
-                val state = ChapterPreparationState(id, generation, manga, chapter, routeMode,
-                    route.getOrNull(), if (problem.isEmpty()) ChapterPreparationPhase.WAITING else ChapterPreparationPhase.FAILED,
-                    error = problem.ifBlank { if (scheduler.systemManaged) "等待系统网络调度" else "等待准备" },
-                    refreshingEntryId = current?.entry?.id)
-                val next = Preparation(state, randomUuid(), current?.let { Target(it.entry.id, it.generation, it.workId) }, receipt = receipt)
-                try {
-                    write(next)
-                    synchronized(lock) {
-                        records[id]?.let { cancelled.remove(it.workId) }
-                        records[id] = next
-                        publish()
-                    }
-                    if (state.phase != ChapterPreparationPhase.FAILED) accepted = next
-                    else receipt?.complete(if (changed) DownloadCommandResult.CHANGED else DownloadCommandResult.FAILED)
-                } catch (_: Exception) {
-                    mutableError.value = "章节准备尚未保存，请检查本机存储后重试。"
-                    synchronized(lock) {
-                        records[id] = next.copy(state = state.copy(phase = ChapterPreparationPhase.FAILED,
-                            error = "章节准备尚未保存，尚未开始网络请求。"))
-                        publish()
-                        receipt?.complete(DownloadCommandResult.FAILED)
-                    }
+            val accepted = mutation.withLock {
+                persistRequest(manga, chapter, routeMode, route, refreshingEntry, receipt).also {
+                    if (it != null) synchronized(lock) { publish() }
                 }
             }
             accepted?.let { schedule(it) }
         }.invokeOnCompletion { cause ->
             if (cause != null) receipt?.complete(if (cause is CancellationException) DownloadCommandResult.CANCELLED else DownloadCommandResult.FAILED)
         }
+    }
+
+    /** Confirm the whole selection once. Report journal admission, never transfer completion. */
+    internal fun enqueueBatch(
+        manga: Manga, targets: List<Pair<Chapter, ChapterVariant>>, routeMode: DownloadRouteMode?,
+        onSaved: (queued: Int, skipped: Int, failed: Int) -> Unit,
+    ) {
+        // Freeze a route per selected source at confirmation. Encoding chapter IDs and
+        // resolving the full catalogue can then run off the UI thread.
+        val routes = targets.mapTo(mutableSetOf()) { it.second.sourceId }.associateWith { source ->
+            runCatching { DownloadRoutingStore.get(app).sourceSnapshot(source, DownloadCategory.CHAPTERS, routeMode) }
+        }
+        scope.launch(Dispatchers.IO) {
+            initialized.await()
+            downloads.awaitReady()
+            val requests = targets.map { (original, variant) ->
+                val chapter = if (original.variants.isEmpty()) original else resolveChapter(original, variant)
+                chapter to routes.getValue(variant.sourceId)
+            }.distinctBy { it.first.id }
+            var queued = 0
+            var skipped = targets.size - requests.size
+            var failed = 0
+            // Limit lock hold time and share one publication across consecutive journal writes.
+            for (chunk in requests.chunked(16)) {
+                currentCoroutineContext().ensureActive()
+                val ready = mutableListOf<Preparation>()
+                mutation.withLock {
+                    for ((chapter, route) in chunk) {
+                        val task = persistRequest(manga, chapter, routeMode, route)
+                        when {
+                            task == null -> skipped++
+                            task.state.phase == ChapterPreparationPhase.FAILED -> failed++
+                            else -> ready += task
+                        }
+                    }
+                    synchronized(lock) { publish() }
+                }
+                ready.forEach(::schedule)
+                queued += ready.size
+            }
+            onSaved(queued, skipped, failed)
+        }
+    }
+
+    /** Called under mutation. A null result means a live task or a complete download already owns this chapter. */
+    private fun persistRequest(
+        manga: Manga, chapter: Chapter, routeMode: DownloadRouteMode?, route: Result<DownloadRouteSnapshot>,
+        refreshingEntry: DownloadEntry? = null, receipt: CompletableDeferred<DownloadCommandResult>? = null,
+    ): Preparation? {
+        val id = ChapterPreparationState.key(manga.id, chapter.id)
+        val old = refreshingEntry ?: downloads.entryFor(manga.id, chapter.id)
+        if (synchronized(lock) { records[id]?.state?.phase?.let { it != ChapterPreparationPhase.FAILED } == true } ||
+            old?.status in SETTLED_DOWNLOADS) {
+            receipt?.complete(DownloadCommandResult.CHANGED)
+            return null
+        }
+        val current = old?.let { downloads.record(it.id) }
+        val changed = old != null && current?.entry !== old
+        val generation = synchronized(lock) { ++sequence }
+        val problem = when {
+            changed -> "下载任务已变化，请重新选择准备操作。"
+            route.isFailure -> preparationError(route.exceptionOrNull())
+            else -> ""
+        }
+        val state = ChapterPreparationState(id, generation, manga, chapter, routeMode,
+            route.getOrNull(), if (problem.isEmpty()) ChapterPreparationPhase.WAITING else ChapterPreparationPhase.FAILED,
+            error = problem.ifBlank { if (scheduler.systemManaged) "等待系统网络调度" else "等待准备" },
+            refreshingEntryId = current?.entry?.id)
+        val next = Preparation(state, randomUuid(), current?.let { Target(it.entry.id, it.generation, it.workId) }, receipt = receipt)
+        try {
+            write(next)
+        } catch (_: Exception) {
+            mutableError.value = "章节准备尚未保存，请检查本机存储后重试。"
+            val failed = next.copy(state = state.copy(phase = ChapterPreparationPhase.FAILED,
+                error = "章节准备尚未保存，尚未开始网络请求。"))
+            synchronized(lock) { records[id] = failed }
+            receipt?.complete(DownloadCommandResult.FAILED)
+            return failed
+        }
+        synchronized(lock) {
+            records[id]?.let { cancelled.remove(it.workId) }
+            records[id] = next
+        }
+        if (state.phase == ChapterPreparationPhase.FAILED)
+            receipt?.complete(if (changed) DownloadCommandResult.CHANGED else DownloadCommandResult.FAILED)
+        return next
     }
 
     fun cancel(id: String, generation: Long) {

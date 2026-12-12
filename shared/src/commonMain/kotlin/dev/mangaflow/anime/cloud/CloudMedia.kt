@@ -94,7 +94,9 @@ internal data class MediaQuality(val height: Int? = null, val codec: String = ""
 internal data class MediaAsset(val file: CloudFile, val episodeId: String?, val confidence: Confidence,
     val quality: MediaQuality, val subtitles: List<CloudFile> = emptyList(), val confirmed: Boolean = false)
 internal data class SearchSnapshot(val items: List<MediaAsset> = emptyList(), val running: Set<String> = emptySet(),
-    val failures: Map<String,String> = emptyMap(), val cached: Boolean = false, val completed: Set<String> = emptySet())
+    val failures: Map<String,String> = emptyMap(), val cached: Boolean = false, val completed: Set<String> = emptySet()) {
+    val confirmedEpisodes: Set<String> = items.mapNotNullTo(mutableSetOf()) { if (it.confirmed) it.episodeId else null }
+}
 internal data class CloudPreference(val accountId: String = "", val codec: String = "", val subtitle: String = "",
     val release: String = "", val fast: Boolean = false)
 internal interface CloudDiscovery {

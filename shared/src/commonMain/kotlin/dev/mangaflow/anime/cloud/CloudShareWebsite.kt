@@ -79,20 +79,19 @@ private val shareProviders = mapOf(
     "yun.139.com" to "移动云盘",
 )
 
-internal val ShareHint.website: CloudShareWebsite?
-    get() {
-        val address = url.toHttpUrlOrNull() ?: return null
-        if (!address.isHttps || address.port != 443 || address.username.isNotEmpty() || address.password.isNotEmpty() ||
-            address.encodedPath == "/" || '@' in url.substringAfter("://").substringBefore('/')) return null
-        val provider = shareProviders[address.host] ?: return null
-        if (address.host in documentShareHosts && !isDocumentShare(url)) return null
-        val accessCode = code.ifBlank { address.queryParameter("pwd").orEmpty() }.takeIf { it.length in 1..32 && it.all { char -> char in '0'..'9' || char in 'A'..'Z' || char in 'a'..'z' } }
-            .orEmpty()
-        val link = if (accessCode.isNotEmpty() && address.host in setOf("pan.baidu.com", "pan.quark.cn") &&
-            address.queryParameter("pwd").isNullOrBlank()) address.newBuilder().setQueryParameter("pwd", accessCode).build()
-            else address
-        val identity = if (address.encodedPath.startsWith("/s/"))
-            "$provider/${address.encodedPath.trimEnd('/')}"
-        else address.newBuilder().removeAllQueryParameters("pwd").fragment(null).build().toString()
-        return CloudShareWebsite(provider, link.toString(), accessCode, identity)
-    }
+internal fun ShareHint.resolveWebsite(): CloudShareWebsite? {
+    val address = url.toHttpUrlOrNull() ?: return null
+    if (!address.isHttps || address.port != 443 || address.username.isNotEmpty() || address.password.isNotEmpty() ||
+        address.encodedPath == "/" || '@' in url.substringAfter("://").substringBefore('/')) return null
+    val provider = shareProviders[address.host] ?: return null
+    if (address.host in documentShareHosts && !isDocumentShare(url)) return null
+    val accessCode = code.ifBlank { address.queryParameter("pwd").orEmpty() }.takeIf { it.length in 1..32 && it.all { char -> char in '0'..'9' || char in 'A'..'Z' || char in 'a'..'z' } }
+        .orEmpty()
+    val link = if (accessCode.isNotEmpty() && address.host in setOf("pan.baidu.com", "pan.quark.cn") &&
+        address.queryParameter("pwd").isNullOrBlank()) address.newBuilder().setQueryParameter("pwd", accessCode).build()
+        else address
+    val identity = if (address.encodedPath.startsWith("/s/"))
+        "$provider/${address.encodedPath.trimEnd('/')}"
+    else address.newBuilder().removeAllQueryParameters("pwd").fragment(null).build().toString()
+    return CloudShareWebsite(provider, link.toString(), accessCode, identity)
+}

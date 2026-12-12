@@ -19,6 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -43,6 +45,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.BrowseState
 import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
@@ -246,6 +249,85 @@ internal fun SearchSourceSummary(
                     color = if (busy) colors.onSurfaceVariant else colors.primary)
             }
         }
+    }
+}
+
+/** Keep the status and recovery action reachable even when the sources outgrow the toolbar. */
+@Composable
+internal fun SearchSourceProgress(
+    search: BrowseState, backdrop: HazeState?, active: Boolean, onRetry: () -> Unit,
+    modifier: Modifier, wide: Boolean,
+) {
+    val sources = search.searchSources.values
+    val finished = sources.count { !it.loading }
+    val failed = sources.count { it.error != null }
+    val busy = search.loading || search.refreshing || search.loadingMore
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember(active) { mutableStateOf(false) }
+    val interaction = remember { MutableInteractionSource() }
+    val label = when {
+        busy && finished == sources.size -> if (search.loadingMore) "加载更多" else "正在更新"
+        busy -> "已返回 $finished/${sources.size}"
+        failed == sources.size -> "来源暂不可用"
+        failed > 0 -> "$failed 个来源失败"
+        else -> "${sources.size} 个来源"
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f, fill = false)) {
+            Row(Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(10.dp))
+                .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
+                    onClickLabel = "查看各来源查询结果", onClick = { expanded = !expanded })
+                .motionPress(interaction, enabled = active, pressedScale = .98f)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = "共 ${sources.size} 个来源，已结束 $finished 个，失败 $failed 个"
+                }.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                when {
+                    busy && finished < sources.size -> MotionBusyIndicator(
+                        progress = { finished.toFloat() / sources.size }, modifier = Modifier.size(14.dp),
+                        strokeWidth = 1.5.dp, trackColor = colors.onSurface.copy(alpha = .12f))
+                    busy -> MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                    failed > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(15.dp), tint = colors.error)
+                    else -> Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                }
+                Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                    color = if (!busy && failed > 0) colors.error else colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            }
+            CompactGlassPopover(visible = expanded && active, backdrop = backdrop, onDismiss = { expanded = false },
+                alignToStart = true, maximumWidth = 332.dp, maximumHeight = 408.dp) {
+                if (failed > 0) CompactMenuAction(Icons.Outlined.Refresh, "重试 $failed 个失败来源", enabled = !busy && active) {
+                    expanded = false
+                    onRetry()
+                }
+                if (search.fromCache && search.items.isNotEmpty() && (busy || failed > 0))
+                    Text("保留上次可用的结果。", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                sources.sortedByDescending { it.error != null }.forEach { lane ->
+                    key(lane.sourceId) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ChapterSourceLogo(lane.sourceId, lane.sourceName, Modifier.size(18.dp), muted = lane.loading)
+                            Column(Modifier.weight(1f)) {
+                                Text(lane.sourceName, style = MaterialTheme.typography.bodyMedium)
+                                lane.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
+                            }
+                            Text(when {
+                                lane.loading -> "查询中"
+                                lane.error != null -> "未完成"
+                                lane.hasMore -> "还有更多"
+                                else -> "已完成"
+                            }, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+        if (wide && failed > 0 && search.items.isNotEmpty())
+            dev.mangaflow.ui.motion.MotionTextButton(onClick = onRetry, enabled = active && !busy) {
+                Text("重试失败来源", style = MaterialTheme.typography.labelMedium)
+            }
     }
 }
 

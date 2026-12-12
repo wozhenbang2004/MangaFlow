@@ -130,6 +130,8 @@ import dev.mangaflow.data.Page
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
+import dev.mangaflow.storage.ChapterPreparationPhase
+import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -149,6 +151,25 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
+
+private class ChapterRun(val chapters: List<Chapter>, val volume: Boolean)
+
+/** Split once per catalogue change. Spans, content types and tiles all use the same classification. */
+private fun chapterRuns(chapters: List<Chapter>): List<ChapterRun> = buildList {
+    if (chapters.isEmpty()) return@buildList
+    var start = 0
+    var volume = isVolumeChapter(chapters.first())
+    for (index in 1 until chapters.size) {
+        val chapter = chapters[index]
+        val nextVolume = isVolumeChapter(chapter)
+        if (nextVolume != volume || chapter.group != chapters[start].group) {
+            add(ChapterRun(chapters.subList(start, index), volume))
+            start = index
+            volume = nextVolume
+        }
+    }
+    add(ChapterRun(chapters.subList(start, chapters.size), volume))
+}
 
 /**
  * Group panes share one fixed toolbar. Changing download mode never inserts a row
@@ -189,6 +210,8 @@ internal fun DetailCatalog(
     desktopFindRequest: Int = 0,
     onOpenMobileSearch: () -> Unit = {},
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
+    preferredChapterId: String? = null,
+    preparations: Map<String, ChapterPreparationState> = emptyMap(),
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
@@ -210,7 +233,9 @@ internal fun DetailCatalog(
     val locateFromKeyboard = remember(mangaId, locateRevision) { keyboardInput() }
     val search = chapterQuery.trim().takeIf { desktop || mobileSearch }.orEmpty()
     val searching = search.isNotEmpty()
-    val searchResults = rememberMatchingChapters(chapters, search)
+    val matches = rememberDetailMatches(chapters, search)
+    val searchResults = matches.orEmpty()
+    val searchHint = "标题、话号或 12-20"
     fun editSearch(value: String) {
         firstMatchFocus = null
         restoredFocus = null
@@ -238,13 +263,28 @@ internal fun DetailCatalog(
             returnFocus = null
         }
     }
-    val locatePending = locateRevision != appliedLocate && progress != null
-    LaunchedEffect(locateRevision) { if (locatePending && (searching || mobileSearch)) closeSearch() }
-    val locateChapter = remember(chapters, progress?.chapterId, locatePending) {
-        if (locatePending) chapters.firstOrNull { chapterContainsProgress(it, progress) } else null
+    // An explicitly adopted chapter can be a resume destination without any local read pages.
+    val resumeId = preferredChapterId ?: progress?.chapterId
+    val locateLabel = if (preferredChapterId != null) "续读章节" else "上次阅读"
+    val locatePending = locateRevision != appliedLocate && resumeId != null
+    LaunchedEffect(locateRevision, locatePending) { if (locatePending && (searching || mobileSearch)) closeSearch() }
+    val locateChapter = remember(chapters, resumeId, locatePending) {
+        if (locatePending && resumeId != null) chapters.firstOrNull { it.id == resumeId }
+            ?: chapters.firstOrNull { chapter -> chapter.variants.any { it.storageId == resumeId } }
+        else null
     }
     // A temporarily empty directory must not clear a restored group or its scroll position.
     val group = locateChapter?.group ?: chosenGroup?.takeIf { groups.isEmpty() || it in groups }
+    val scope = remember(chapters, group, searching, searchResults) {
+        if (searching) searchResults else if (group == null) chapters else chapters.filter { it.group == group }
+    }
+    val canBatch = downloadMode && onBatchDownload != null && (desktop || chapters.size > 1)
+    fun openBatch() {
+        if (!active || scope.isEmpty()) return
+        if (!desktop) keyboard?.hide()
+        focus.clearFocus()
+        onBatchDownload?.invoke(scope)
+    }
     var shownError by remember { mutableStateOf<String?>(null) }
     var selectedChapterId by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var selectedChapterAnchor by remember(mangaId) { mutableStateOf<Rect?>(null) }
@@ -287,45 +327,46 @@ internal fun DetailCatalog(
                                     true
                                 } else false
                             },
-                        onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy)
+                        onOpenMatch = single?.let { match -> { readChapter(match) } }, showFindShortcut = roomy,
+                        placeholder = searchHint)
                 }
-                if (searching) Text("${searchResults.size} 章", color = DetailMuted,
+                if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
-                if (progress != null) {
+                if (resumeId != null) {
                     if (roomy) TextButton(onClick = onLocate, enabled = active && !sourcePresent,
                         contentPadding = PaddingValues(horizontal = 8.dp)) {
                         Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("上次阅读", style = MaterialTheme.typography.labelMedium)
-                    } else DetailAction(Icons.Outlined.MyLocation, "定位上次阅读",
+                        Text(locateLabel, style = MaterialTheme.typography.labelMedium)
+                    } else DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel",
                         enabled = active && !sourcePresent, onClick = onLocate)
                 }
             }
         }
-        if (desktop && downloadMode && onBatchDownload != null) {
-            val scope = remember(chapters, group, search, searchResults) {
-                if (searching) searchResults else if (group == null) chapters else chapters.filter { it.group == group }
-            }
+        if (desktop && canBatch) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (searching) "搜索结果 · ${scope.size} 章" else "${group?.let(::chapterGroupLabel) ?: "全部章节"} · ${scope.size} 章",
-                    Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.labelMedium)
-                TextButton(onClick = { onBatchDownload(scope) }, enabled = active && !sourcePresent && scope.isNotEmpty()) {
+                Text(when {
+                    matches == null -> "正在查找"
+                    searching -> "搜索结果 · ${scope.size} 章"
+                    else -> "${group?.let(::chapterGroupLabel) ?: "全部章节"} · ${scope.size} 章"
+                }, Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                TextButton(onClick = ::openBatch, enabled = active && !sourcePresent && scope.isNotEmpty()) {
                     Text("多选下载", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
-        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || progress != null)) Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 16.dp),
+        if (groups.size > 1 && !searching || !desktop && (mobileSearch || chapters.size > 1 || resumeId != null)) Row(
+            Modifier.fillMaxWidth().heightIn(min = if (desktop) 44.dp else 48.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (!desktop && mobileSearch) {
                 ChapterSearchField(chapterQuery, ::editSearch, mobileFindRequest, active && !sourcePresent,
-                    Modifier.weight(1f), showKeyboardOnOpen = true)
-                if (searching) Text("${searchResults.size} 章", color = DetailMuted,
+                    Modifier.weight(1f), showKeyboardOnOpen = true, placeholder = searchHint)
+                if (searching && matches != null && !canBatch) Text("${searchResults.size} 章", color = DetailMuted,
                     style = MaterialTheme.typography.labelSmall)
-                DetailAction(Icons.Outlined.Close, "收起章节搜索", enabled = active && !sourcePresent, onClick = ::closeSearch)
             } else {
                 val openSearch: () -> Unit = {
                     onOpenMobileSearch()
@@ -342,26 +383,44 @@ internal fun DetailCatalog(
                     if (!desktop) DetailAction(Icons.Outlined.Search, "查找章节",
                         enabled = active && !sourcePresent, onClick = openSearch)
                 } else {
-                    if (!desktop && chapters.size > 1) TextButton(onClick = openSearch,
-                        enabled = active && !sourcePresent, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("查找章节", style = MaterialTheme.typography.labelMedium)
+                    if (!desktop && chapters.size > 1) {
+                        if (canBatch) DetailAction(Icons.Outlined.Search, "查找章节",
+                            enabled = active && !sourcePresent, onClick = openSearch)
+                        else TextButton(onClick = openSearch,
+                            enabled = active && !sourcePresent, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(Icons.Outlined.Search, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("查找章节", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                if (!desktop && progress != null) DetailAction(Icons.Outlined.MyLocation, "定位上次阅读",
+                if (!desktop && resumeId != null) DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel",
                     enabled = active && !sourcePresent, onClick = onLocate)
             }
+            if (!desktop && canBatch) {
+                val largeText = LocalDensity.current.fontScale > 1.3f
+                TextButton(onClick = ::openBatch, enabled = active && !sourcePresent && scope.isNotEmpty(),
+                    modifier = Modifier.semantics { contentDescription = "多选下载，共 ${scope.size} 章" },
+                    contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Text(when {
+                        largeText -> "多选"
+                        searching && matches != null -> "多选 · ${scope.size}"
+                        else -> "多选下载"
+                    }, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+            if (!desktop && mobileSearch) DetailAction(Icons.Outlined.Close, "收起章节搜索",
+                enabled = active && !sourcePresent, onClick = ::closeSearch)
         }
         if (locatePending && locateChapter == null && !loading && !sourceLoading) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("当前目录没有上次阅读的章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
+                Text("当前目录没有对应的续读章节", Modifier.weight(1f), color = DetailMuted, fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (!emptyCatalog) {
                     if (onLocateSources != null) DetailAction(Icons.Outlined.Public, "查看可用来源",
                         enabled = active, onClick = onLocateSources)
-                    DetailAction(Icons.Outlined.Refresh, "重查上次阅读章节", enabled = active, onClick = onRetry)
+                    DetailAction(Icons.Outlined.Refresh, "重查续读章节", enabled = active, onClick = onRetry)
                 }
                 DetailAction(Icons.Outlined.Close, "关闭定位提示", enabled = active,
                     onClick = { appliedLocate = locateRevision })
@@ -432,8 +491,9 @@ internal fun DetailCatalog(
             SideEffect {
                 if (paneActive) onScrollTarget(grid)
             }
-            val visibleChapters = remember(chapters, targetGroup, searching, searchResults) {
-                if (searching) searchResults else if (targetGroup == null) chapters else chapters.filter { it.group == targetGroup }
+            val visibleChapters = remember(chapters, targetGroup, group, searching, scope) {
+                if (targetGroup == group || searching) scope
+                else if (targetGroup == null) chapters else chapters.filter { it.group == targetGroup }
             }
             // Comments/reader restoration keeps this visit; even a quick A→B→A is a new visit.
             var appliedVisit by rememberSaveable(mangaId) { mutableIntStateOf(groupVisit) }
@@ -448,9 +508,15 @@ internal fun DetailCatalog(
                         Text(when {
                             loading && emptyCatalog -> "正在读取章节"
                             catalogFailure != null && emptyCatalog -> catalogFailure
-                            searching -> "没有符合条件的章节"
+                            matches == null -> "正在查找章节"
+                            searching && !emptyCatalog -> "没找到对应章节，可输入标题、话号或 12-20"
                             else -> "暂无章节"
                         }, color = DetailMuted, fontSize = 13.sp, textAlign = TextAlign.Center)
+                        if (searching && matches != null && !emptyCatalog) {
+                            TextButton(onClick = ::closeSearch, enabled = paneActive) {
+                                Text("返回原目录")
+                            }
+                        }
                         if (emptyCatalog && !loading) {
                             val enabled = paneActive && !sourceLoading
                             val colors = ButtonDefaults.textButtonColors(contentColor = DetailForeground,
@@ -470,24 +536,21 @@ internal fun DetailCatalog(
                 }
             } else {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val showGroup = (searching || targetGroup == null) && groups.size > 1
+                val showGroup = !searching && targetGroup == null && groups.size > 1
                 val tileHeight = ((if (desktop) 60f else 40f) * fontScale + 8f).dp
                 // Source groups are consecutive. Keep that exact order and give each run
                 // its own grid row so a book cover never stretches a normal chapter row.
-                val runs = remember(visibleChapters) {
-                    buildList<MutableList<Chapter>> {
-                        visibleChapters.forEach { chapter ->
-                            if (lastOrNull()?.lastOrNull()?.let { it.group == chapter.group &&
-                                    isVolumeChapter(it) == isVolumeChapter(chapter) } == true) last().add(chapter)
-                            else add(mutableListOf(chapter))
-                        }
-                    }
+                val runs = remember(visibleChapters, searching) {
+                    // Match the reader's searchable directory. No volume image requests while typing.
+                    if (searching) listOf(ChapterRun(visibleChapters, volume = false))
+                    else chapterRuns(visibleChapters)
                 }
                 val locateIndex = remember(runs, targetGroup, showGroup, locateChapter?.id) {
                     if (locateChapter == null || targetGroup != locateChapter.group) null else {
                         var itemIndex = 0
                         var found: Int? = null
-                        for ((runIndex, run) in runs.withIndex()) {
+                        for ((runIndex, block) in runs.withIndex()) {
+                            val run = block.chapters
                             if (runIndex > 0 || showGroup && !isDefaultChapterGroup(run.first().group)) itemIndex++
                             val index = run.indexOfFirst { it.id == locateChapter.id }
                             if (index >= 0) { found = itemIndex + index; break }
@@ -512,10 +575,10 @@ internal fun DetailCatalog(
                     // Phones retain their compact four-column layout. Desktop uses the
                     // remaining pane width, including the actual scrollbar gutter.
                     val gridWidth = (maxWidth - (if (desktop) 12.dp else 0.dp)).coerceAtLeast(1.dp)
-                    val chapterColumns = if (desktop)
+                    val chapterColumns = if (searching) 1 else if (desktop)
                         MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
                     else MangaLayout.columns(gridWidth, 4, 64.dp * fontScale, 6.dp, 16.dp)
-                    val volumeColumns = if (desktop)
+                    val volumeColumns = if (desktop && !searching)
                         MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, 16.dp, 16.dp)
                     else chapterColumns
                     // Separate book/text densities share one scroll state and full-width group breaks.
@@ -529,7 +592,8 @@ internal fun DetailCatalog(
                         // Reading and source marks share the compact secondary line.
                         verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {
-                        runs.forEachIndexed { runIndex, run ->
+                        runs.forEachIndexed { runIndex, block ->
+                            val run = block.chapters
                             if (showGroup && (runIndex > 0 || !isDefaultChapterGroup(run.first().group))) item(key = "group:$runIndex:${run.first().group}",
                                 span = { GridItemSpan(maxLineSpan) }, contentType = "group") {
                                 val heading = chapterGroupLabel(run.first().group)
@@ -537,7 +601,7 @@ internal fun DetailCatalog(
                                     bottom = 7.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(heading, Modifier.weight(1f, fill = false).alignByBaseline(), color = DetailForeground,
                                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                    Text(run.size.toString() + if (isVolumeChapter(run.first())) " 册" else " 章",
+                                    Text(run.size.toString() + if (block.volume) " 册" else " 章",
                                         Modifier.alignByBaseline(), style = mangaMetricValueStyle(12.sp, 16.sp), color = DetailMuted)
                                 } else Text(heading, color = DetailSecondary,
                                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
@@ -546,9 +610,8 @@ internal fun DetailCatalog(
                             if (!showGroup && runIndex > 0) item(key = "run-break:$runIndex",
                                 span = { GridItemSpan(maxLineSpan) }, contentType = "run-break") { Spacer(Modifier.height(4.dp)) }
                             items(run, key = { it.logicalId.ifBlank { it.id } },
-                                span = { chapter -> GridItemSpan(gridUnits /
-                                    (if (isVolumeChapter(chapter)) volumeColumns else chapterColumns)) },
-                                contentType = { if (isVolumeChapter(it)) "volume" else "chapter" }) { chapter ->
+                                span = { GridItemSpan(gridUnits / (if (block.volume) volumeColumns else chapterColumns)) },
+                                contentType = { if (block.volume) "volume" else if (searching) "result" else "chapter" }) { chapter ->
                                 val downloadAnchor = remember(chapter.logicalId, chapter.id) { PopupAnchor() }
                                 val rowKey = chapter.logicalId.ifBlank { chapter.id }
                                 val focusTarget = if (restoreKeyboardFocus) remember(chapter.id) { FocusRequester() } else null
@@ -573,7 +636,12 @@ internal fun DetailCatalog(
                                             size = Size(size.width, (size.height - inset * 2f).coerceAtLeast(0f)),
                                             cornerRadius = CornerRadius(10.dp.toPx()))
                                     })
-                                if (isVolumeChapter(chapter)) {
+                                val keys = remember(chapter) { ChapterKeys(chapter) }
+                                val current = if (preferredChapterId != null) chapter.id == preferredChapterId else keys.contains(progress)
+                                val saved = keys.progress(chapterPositions, progress)
+                                val entry = keys.download(downloaded)
+                                val preparation = keys.preparation(preparations, entry)
+                                if (block.volume) {
                                     val coverState = remember(mangaId, chapter.id) {
                                         val retained = volumeCovers.remove(chapter.id) ?: mutableStateOf(VolumeCoverState())
                                         volumeCovers[chapter.id] = retained
@@ -605,10 +673,10 @@ internal fun DetailCatalog(
                                         VolumeBookTile(
                                             mangaId = mangaId, chapter = chapter, cover = cover,
                                             imageHeaders = { volumeImageHeaders(chapter) },
-                                            entry = chapterDownload(chapter, downloaded),
-                                            progress = logicalChapterProgress(chapter, chapterPositions, progress),
+                                            entry = entry, preparation = preparation,
+                                            progress = saved,
                                             progressKnown = chapterPositions != null,
-                                            current = chapterContainsProgress(chapter, progress),
+                                            current = current,
                                             downloadMode = downloadMode,
                                             // A completed download may still have other source variants.
                                             enabled = paneActive,
@@ -642,9 +710,11 @@ internal fun DetailCatalog(
                                     }
                                 } else ChapterTile(
                                     chapter = chapter,
-                                    entry = chapterDownload(chapter, downloaded),
-                                    progress = logicalChapterProgress(chapter, chapterPositions, progress),
-                                    current = chapterContainsProgress(chapter, progress),
+                                    entry = entry, preparation = preparation,
+                                    progress = saved,
+                                    current = current,
+                                    searchResult = searching,
+                                    searchGroup = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null,
                                     progressKnown = chapterPositions != null,
                                     downloadMode = downloadMode,
                                     height = tileHeight,
@@ -703,8 +773,12 @@ internal fun DetailCatalog(
         onCancelSelection = onCancelSourceSelection,
         loading = sourceLoading, error = sourceError, onPresenceChange = { sourcePresent = it },
     )
-    (chapters.firstOrNull { it.logicalId.ifBlank { it.id } == selectedChapterId } ?: closingChapter)?.let { chapter ->
-        val entry = chapterDownload(chapter, downloaded)
+    val selectedChapter = remember(chapters, selectedChapterId) {
+        selectedChapterId?.let { id -> chapters.firstOrNull { it.logicalId.ifBlank { it.id } == id } }
+    }
+    (selectedChapter ?: closingChapter)?.let { chapter ->
+        val keys = remember(chapter) { ChapterKeys(chapter) }
+        val entry = keys.download(downloaded)
         MotionBottomSheet(
             onDismissRequest = {
                 selectedChapterId = null
@@ -729,7 +803,7 @@ internal fun DetailCatalog(
                 Text(chapter.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, lineHeight = 26.sp)
                 Text(
                     listOf(chapter.group.takeUnless(::isDefaultChapterGroup).orEmpty(), chapterStatus(entry,
-                        logicalChapterProgress(chapter, chapterPositions, progress)))
+                        keys.progress(chapterPositions, progress), keys.preparation(preparations, entry)))
                         .filter(String::isNotBlank).joinToString(" · "),
                     color = DetailMuted, fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 10.dp),
@@ -832,7 +906,10 @@ private fun ChapterGroups(
     }
     Row(modifier.fillMaxWidth().heightIn(min = 44.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp, max = 176.dp)
+        // Leave room for the scrollable choices alongside the download actions on narrow phones.
+        val selector = if (present && platformKind == PlatformKind.ANDROID) Modifier.weight(1f, fill = false)
+            else Modifier
+        Row(selector.heightIn(min = 44.dp).widthIn(min = 44.dp, max = 176.dp)
             .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
                 onClickLabel = if (expanded) "收起章节分组" else "展开章节分组",
@@ -923,8 +1000,11 @@ internal fun chapterGroupLabel(name: String): String = if (isDefaultChapterGroup
 private fun ChapterTile(
     chapter: Chapter,
     entry: DownloadEntry?,
+    preparation: ChapterPreparationState?,
     progress: ReadingProgress?,
     current: Boolean,
+    searchResult: Boolean,
+    searchGroup: String?,
     progressKnown: Boolean,
     downloadMode: Boolean,
     height: Dp,
@@ -946,10 +1026,10 @@ private fun ChapterTile(
     ) else emptyList()
     val complete = detailReadingFraction(progress) == 1f
     val readingColor = MaterialTheme.colorScheme.primary
-    val hasDownloadMark = downloadMode || entry != null
+    val hasDownloadMark = downloadMode || entry != null || preparation != null
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val markSize = 10.dp * fontScale
-    if (desktop) {
+    if (desktop || searchResult) {
         val hovered by interaction.collectIsHoveredAsState()
         val focused = motionFocusVisible(interaction.collectIsFocusedAsState().value)
         val colors = MaterialTheme.colorScheme
@@ -959,8 +1039,8 @@ private fun ChapterTile(
             else -> Color.Transparent
         }, if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "chapter-row")
         val reading = when {
-            current && complete -> "上次阅读 · 已读完"
-            current -> progress?.let(::detailReadingPage)?.let { "上次读至第 $it 页" } ?: "上次阅读"
+            current && complete -> "续读章节 · 已读完"
+            current -> progress?.let(::detailReadingPage)?.let { "上次读至第 $it 页" } ?: "续读章节"
             complete -> "已读完"
             progress != null -> detailReadingPercent(progress)?.let { "读至 $it%" } ?: "阅读中"
             else -> null
@@ -978,11 +1058,13 @@ private fun ChapterTile(
                 }
                 .combinedClickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button,
                     onClickLabel = if (downloadMode) "选择来源下载章节" else "阅读章节",
+                    onLongClickLabel = if (desktop) null else "章节详情和操作",
+                    onLongClick = if (desktop) null else onActions,
                     onClick = if (downloadMode) onDownload else onRead)
                 .motionPress(interaction, enabled, pressedScale = .99f).semantics {
                     contentDescription = chapter.title
-                    stateDescription = listOf(if (current) "当前阅读章节" else "",
-                        chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null))
+                    stateDescription = listOf(if (current) "续读章节" else "",
+                        chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation))
                         .filter(String::isNotBlank).joinToString("，")
                 }.padding(start = 12.dp, end = 3.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -994,6 +1076,9 @@ private fun ChapterTile(
                     }, style = MaterialTheme.typography.titleSmall.copy(fontWeight = if (current) FontWeight.SemiBold
                         else FontWeight.Medium), maxLines = 2, overflow = TextOverflow.Ellipsis)
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        if (searchGroup != null) Text(searchGroup, Modifier.align(Alignment.CenterVertically),
+                            color = DetailMuted, style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (reading != null) Row(Modifier.align(Alignment.CenterVertically),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             ChapterReadMark(progress, progressKnown, size = 11.dp)
@@ -1002,11 +1087,11 @@ private fun ChapterTile(
                         CatalogSourceEntry(chapter, Modifier.align(Alignment.CenterVertically), enabled = sourceEnabled,
                             onOpen = { anchor -> if (downloadMode) onDownload() else onSources(anchor) })
                         if (hasDownloadMark) Box(Modifier.align(Alignment.CenterVertically)) {
-                            ChapterDownloadMark(entry, downloadMode, size = 12.dp)
+                            ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation)
                         }
                     }
                 }
-                Box(Modifier.size(32.dp)) { DesktopMoreButton(desktopActions, label = chapter.title + "的操作") }
+                if (desktop) Box(Modifier.size(32.dp)) { DesktopMoreButton(desktopActions, label = chapter.title + "的操作") }
             }
         }
         return
@@ -1025,8 +1110,8 @@ private fun ChapterTile(
                     )
                     .semantics {
                         contentDescription = chapter.title
-                        stateDescription = listOf(if (current) "当前阅读章节" else "",
-                            chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null))
+                        stateDescription = listOf(if (current) "续读章节" else "",
+                            chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation))
                             .filter(String::isNotBlank).joinToString("，")
                     },
             ) {
@@ -1065,7 +1150,7 @@ private fun ChapterTile(
                                 if (progress != null) ChapterReadMark(progress, progressKnown, size = markSize)
                             }
                             Box(Modifier.size(markSize), contentAlignment = Alignment.Center) {
-                                if (hasDownloadMark) ChapterDownloadMark(entry, downloadMode, size = markSize)
+                                if (hasDownloadMark) ChapterDownloadMark(entry, downloadMode, size = markSize, preparation = preparation)
                             }
                         }
                         if (desktop) Box(Modifier.size(32.dp)) {
@@ -1123,28 +1208,63 @@ private fun CatalogSourceEntry(chapter: Chapter, modifier: Modifier = Modifier,
 
 }
 
-private fun chapterContainsProgress(chapter: Chapter, progress: ReadingProgress?): Boolean =
-    progress != null && (progress.chapterId == chapter.id || chapter.variants.any { it.storageId == progress.chapterId })
+/** Share encoded variant IDs between the visible row's reading, preparation and transfer states. */
+private class ChapterKeys(chapter: Chapter) {
+    private val primary = chapter.id
+    private val variants = chapter.variants.map { it.storageId }
 
-private fun logicalChapterProgress(
-    chapter: Chapter,
-    positions: Map<String, ReadingProgress>?,
-    latest: ReadingProgress?,
-): ReadingProgress? {
-    // Revisiting another source may yield a different page count from a previously finished edition.
-    if (latest != null && chapterContainsProgress(chapter, latest)) return latest
-    val records = (chapter.variants.mapNotNull { positions?.get(it.storageId) } + listOfNotNull(positions?.get(chapter.id)))
-        .distinctBy { it.chapterId }
-    return records.firstOrNull { detailReadingFraction(it) == 1f }
-        ?: records.firstOrNull { it.chapterId == chapter.id } ?: records.maxByOrNull { it.updatedAt }
+    fun contains(record: ReadingProgress?): Boolean =
+        record != null && (record.chapterId == primary || record.chapterId in variants)
+
+    fun progress(positions: Map<String, ReadingProgress>?, latest: ReadingProgress?): ReadingProgress? {
+        // The latest source may have a different page count from a previously finished edition.
+        if (contains(latest)) return latest
+        if (positions.isNullOrEmpty()) return null
+        var recent: ReadingProgress? = null
+        for (id in variants) {
+            val record = positions[id] ?: continue
+            if (detailReadingFraction(record) == 1f) return record
+            if (recent == null || record.updatedAt > recent.updatedAt) recent = record
+        }
+        return positions[primary] ?: recent
+    }
+
+    fun download(entries: Map<String, DownloadEntry>): DownloadEntry? {
+        entries[primary]?.let { return it }
+        var first: DownloadEntry? = null
+        for (id in variants) {
+            val entry = entries[id] ?: continue
+            if (entry.status == DownloadStatus.COMPLETED) return entry
+            if (first == null) first = entry
+        }
+        return first
+    }
+
+    fun preparation(records: Map<String, ChapterPreparationState>, entry: DownloadEntry?): ChapterPreparationState? {
+        if (records.isEmpty()) return null
+        // An active transfer owns its own progress. Only a retry of the same version may replace
+        // a paused or failed transfer's mark while its new manifest is being prepared.
+        return when (entry?.status) {
+            null -> records[primary] ?: variants.firstNotNullOfOrNull { records[it] }
+            DownloadStatus.FAILED, DownloadStatus.PAUSED -> records[entry.chapter.id]
+            else -> null
+        }
+    }
 }
 
-private fun chapterDownload(chapter: Chapter, entries: Map<String, DownloadEntry>): DownloadEntry? =
-    entries[chapter.id] ?: chapter.variants.mapNotNull { entries[it.storageId] }
-        .let { variants -> variants.firstOrNull { it.status == DownloadStatus.COMPLETED } ?: variants.firstOrNull() }
-
 @Composable
-internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, size: Dp = 14.dp) {
+internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, size: Dp = 14.dp,
+    preparation: ChapterPreparationState? = null) {
+    if (preparation != null) {
+        val failed = preparation.phase == ChapterPreparationPhase.FAILED
+        Icon(if (failed) Icons.Outlined.Refresh else Icons.Outlined.Schedule, chapterDownloadLabel(entry, preparation),
+            modifier = Modifier.size(size), tint = if (failed) MaterialTheme.colorScheme.error else DetailMuted)
+        return
+    }
+    if (entry == null && !showDownload) {
+        Spacer(Modifier.size(size))
+        return
+    }
     val fraction = entry?.takeIf { it.totalPages > 0 }?.let {
         (it.completedPages.toFloat() / it.totalPages).coerceIn(0f, 1f)
     }
@@ -1164,8 +1284,8 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
                 tint = DetailMuted, modifier = Modifier.size(size))
             DownloadStatus.COMPLETED -> Icon(Icons.Outlined.DownloadDone, "已下载",
                 tint = DetailForeground, modifier = Modifier.size(size))
-            DownloadStatus.PAUSED, DownloadStatus.WAITING -> Icon(Icons.Outlined.Pause,
-                "下载暂停", tint = DetailMuted, modifier = Modifier.size(size))
+            DownloadStatus.PAUSED -> Icon(Icons.Outlined.Pause, "下载暂停", tint = DetailMuted, modifier = Modifier.size(size))
+            DownloadStatus.WAITING -> Icon(Icons.Outlined.Schedule, "等待恢复下载", tint = DetailMuted, modifier = Modifier.size(size))
             DownloadStatus.FAILED -> Icon(Icons.Outlined.Refresh, "下载失败",
                 tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(size))
             else -> if (showDownload) Icon(Icons.Outlined.Download, "下载",
@@ -1174,10 +1294,11 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
     }
 }
 
-internal fun chapterStatus(entry: DownloadEntry?, progress: ReadingProgress?): String = listOfNotNull(
+internal fun chapterStatus(entry: DownloadEntry?, progress: ReadingProgress?,
+    preparation: ChapterPreparationState? = null): String = listOfNotNull(
     progress?.let { chapterReadingStatus(it) },
-    when (entry?.status) {
-        DownloadStatus.RUNNING -> "正在下载 " + entry.completedPages + "/" + entry.totalPages
+    if (preparation != null) chapterDownloadLabel(entry, preparation) else when (entry?.status) {
+        DownloadStatus.RUNNING -> if (entry.totalPages > 0) "正在下载 ${entry.completedPages}/${entry.totalPages}" else "正在下载"
         DownloadStatus.QUEUED -> "等待下载"
         DownloadStatus.WAITING -> "等待恢复下载"
         DownloadStatus.PAUSED -> "下载已暂停"

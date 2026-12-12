@@ -66,6 +66,7 @@ import dev.mangaflow.data.sources.materializeJmPage
 import dev.mangaflow.data.SourceKeys
 import kotlinx.coroutines.CancellationException
 import dev.mangaflow.storage.DownloadEntry
+import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -89,6 +90,7 @@ internal fun VolumeBookTile(
     cover: VolumeCoverState,
     imageHeaders: () -> Map<String, String>,
     entry: DownloadEntry?,
+    preparation: ChapterPreparationState?,
     progress: ReadingProgress?,
     progressKnown: Boolean,
     current: Boolean,
@@ -107,12 +109,12 @@ internal fun VolumeBookTile(
     val motion = LocalMotionEnabled.current
     val desktop = platformKind == PlatformKind.DESKTOP
     val quietLoading = platformKind == PlatformKind.ANDROID
-    val desktopActions = listOf(
+    val desktopActions = if (desktop) listOf(
         DesktopMenuAction("阅读这一卷", icon = Icons.Outlined.AutoStories, enabled = enabled, onClick = onRead),
         DesktopMenuAction("选择来源下载", icon = Icons.Outlined.Download, enabled = enabled, onClick = onDownload),
         DesktopMenuAction("选择章节来源", icon = Icons.Outlined.Tune, enabled = enabled && sourcesEnabled, onClick = onSources),
         DesktopMenuAction("章节信息", icon = Icons.Outlined.Info, enabled = enabled, onClick = onActions),
-    )
+    ) else emptyList()
     val interaction = remember(mangaId, chapter.id) { MutableInteractionSource() }
     val desktopPaper = if (desktop) {
         val hovered by interaction.collectIsHoveredAsState()
@@ -126,12 +128,15 @@ internal fun VolumeBookTile(
             else -> 0f
         }), shape).padding(6.dp)
     } else Modifier
-    val nativeJm = remember(mangaId, chapter.id) { SourceKeys.decodeChapter(mangaId, chapter.id).sourceId == "jmcomic" }
-    val scriptSource = remember(mangaId, chapter.id) { SourceKeys.decodeChapter(mangaId, chapter.id).sourceId.startsWith("js_") }
-    var resolvedCover by remember(mangaId, chapter.id, cover.page, cover.attempt) { mutableStateOf<Page?>(
+    val sourceId = remember(mangaId, chapter.id, chapter.sourceId, chapter.sourceMangaId) {
+        SourceKeys.decodeChapter(chapterSourceMangaId(mangaId, chapter), chapter.id).sourceId
+    }
+    val nativeJm = sourceId == "jmcomic"
+    val scriptSource = sourceId.startsWith("js_")
+    var resolvedCover by remember(mangaId, chapter.id, sourceId, cover.page, cover.attempt) { mutableStateOf<Page?>(
         cover.page?.takeIf { !nativeJm && !scriptSource && it.sourceImageToken.isEmpty() && it.transform.isEmpty() }) }
-    var resolvingCover by remember(mangaId, chapter.id, cover.page, cover.attempt) { mutableStateOf(false) }
-    LaunchedEffect(mangaId, chapter.id, cover.page, cover.attempt) {
+    var resolvingCover by remember(mangaId, chapter.id, sourceId, cover.page, cover.attempt) { mutableStateOf(false) }
+    LaunchedEffect(mangaId, chapter.id, sourceId, cover.page, cover.attempt) {
         val page = cover.page ?: return@LaunchedEffect
         if (!nativeJm && !scriptSource && page.sourceImageToken.isEmpty() && page.transform.isEmpty()) { resolvedCover = page; return@LaunchedEffect }
         resolvingCover = true
@@ -144,10 +149,10 @@ internal fun VolumeBookTile(
         catch (_: Exception) { onCoverError() }
         finally { resolvingCover = false }
     }
-    val request = remember(mangaId, chapter.id, resolvedCover, cover.attempt, motion) {
+    val request = remember(mangaId, chapter.id, sourceId, resolvedCover, cover.attempt, motion) {
         resolvedCover?.let { page ->
             ImageRequest.Builder(imagePlatformContext(context)).data(page.url)
-                .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeChapter(chapterSourceMangaId(mangaId, chapter), chapter.id).sourceId).apply {
+                .sourceNetwork(sourceId).apply {
                 if (!page.url.startsWith("file:")) httpHeaders(NetworkHeaders.Builder().apply {
                     imageHeaders().forEach { (name, value) -> set(name, value) }
                     page.headers.forEach { (name, value) -> set(name, value) }
@@ -171,9 +176,9 @@ internal fun VolumeBookTile(
                 ).motionPress(interaction, enabled = enabled).then(desktopPaper).semantics {
                     contentDescription = chapter.title + "，" + chapter.group
                     stateDescription = listOfNotNull(
-                        "上次阅读".takeIf { current },
+                        "续读章节".takeIf { current },
                         chapterReadingStatus(progress, progressKnown),
-                        chapterStatus(entry, null),
+                        chapterStatus(entry, null, preparation),
                         "封面加载中".takeIf { quietLoading && busy && cover.error == null },
                     ).filter(String::isNotBlank).joinToString("，")
                 },
@@ -205,7 +210,7 @@ internal fun VolumeBookTile(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { sourceMarks() }
                     ChapterReadMark(progress, progressKnown, size = 12.dp)
-                    ChapterDownloadMark(entry, downloadMode, size = 12.dp)
+                    ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation)
                     if (desktop) Box(Modifier.size(32.dp)) {
                         DesktopMoreButton(desktopActions, label = chapter.title + "的操作")
                     }

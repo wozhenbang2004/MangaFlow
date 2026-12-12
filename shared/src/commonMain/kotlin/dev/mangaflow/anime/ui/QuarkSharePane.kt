@@ -147,6 +147,26 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
         }
     }
 
+    // Keep a deliberate episode selection through provider sign-in and reuse the
+    // folder's background projection instead of matching again when a file opens.
+    var chosen by remember(file) { mutableStateOf<String?>(null) }
+    val rows = folder.entries
+    val episodes = detail.episodesById
+    val matcher = remember(detail) { lazy { DriveMatching(detail) } }
+    var episodeByFile by remember(folder, detail) { mutableStateOf(emptyMap<String, String?>()) }
+    LaunchedEffect(visible, folder, detail, rows) {
+        if (!visible || rows.isEmpty()) return@LaunchedEffect
+        val known = episodeByFile
+        val added = withContext(Dispatchers.Default) {
+            val pendingFiles = rows.filter { it.id !in known && it.video }.map { CloudFile(it.id, "/${it.name}") }
+            if (pendingFiles.isEmpty()) return@withContext emptyMap<String, String?>()
+            matcher.value.match(pendingFiles, emptySet()) { true }.associate { match ->
+                match.file.accountId to match.episodeId?.takeIf { match.confidence == Confidence.HIGH }
+            }
+        }
+        if (added.isNotEmpty()) episodeByFile = known + added
+    }
+
     if (signIn != null) {
         QuarkSignInPane(shares, website, visit, signIn, visible) {
             folder.loginRequired = false
@@ -156,21 +176,18 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     }
 
     if (file != null) {
-        val suggestedEpisode = remember(detail.episodes, file, focus?.id) {
-            val match = DriveMatching(detail).match(listOf(CloudFile("", "/${file.name}")), emptySet()) { true }
-                .singleOrNull()?.takeIf { it.confidence == Confidence.HIGH }?.episodeId
-            match ?: focus?.id ?: detail.episodes.singleOrNull()?.id
-        }
-        var chosen by remember(file) { mutableStateOf<String?>(null) }
-        val episode = detail.episodes.firstOrNull { it.id == (chosen ?: suggestedEpisode) }
+        val checking = file.id !in episodeByFile && chosen == null
+        val suggestedEpisode = episodeByFile[file.id] ?: focus?.id ?: detail.episodes.singleOrNull()?.id
+        val episode = (chosen ?: suggestedEpisode)?.let(episodes::get)
         fun start(download: Boolean) {
             if (episode != null && visit.pending == null) visit.pending = QuarkFileAction(file, episode, download)
         }
         AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
                 Text(file.name, style = MaterialTheme.typography.titleSmall)
-                CloudEpisodeChooser(detail, episode?.id, { chosen = it }, enabled = pending == null)
-                CloudVideoActions(episode != null && pending == null, { start(false) }, { start(true) },
+                if (checking) AnimeQuietLabel("正在匹配集数…")
+                else CloudEpisodeChooser(detail, episode?.id, { chosen = it }, enabled = pending == null)
+                CloudVideoActions(!checking && episode != null && pending == null, { start(false) }, { start(true) },
                     playLabel = "转存并播放", downloadLabel = "转存并下载")
                 AnimeQuietLabel(progress ?: actionError ?: "所选视频将保存到夸克网盘的漫流文件夹", Modifier.padding(top = 6.dp))
                 if (actionError != null) MotionTextButton({ openPlatformUrl(context, website.url) }) { Text("打开夸克网盘") }
@@ -179,18 +196,16 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
         return
     }
 
-    val rows = folder.entries
-    val episodeByFile = remember(detail.episodes, rows) {
-        DriveMatching(detail).match(rows.filter { it.video }.map { CloudFile(it.id, "/${it.name}") }, emptySet()) { true }
-            .filter { it.confidence == Confidence.HIGH }.associate { it.file.accountId to it.episodeId }
-    }
     val ordered = remember(rows, episodeByFile, focus?.id) {
-        if (focus == null) rows else rows.sortedBy { if (episodeByFile[it.id] == focus.id) 0 else 1 }
+        if (focus == null) rows else {
+            val (current, rest) = rows.partition { episodeByFile[it.id] == focus.id }
+            current + rest
+        }
     }
     AnimeScrollableList(Modifier.weight(1f, fill = false), state = folder.scroll, contentPadding = PaddingValues(bottom = 12.dp)) {
         folder.name?.let { name -> item { AnimeQuietLabel(name, Modifier.padding(vertical = 6.dp)) } }
         items(ordered, key = { it.id }) { entry ->
-            val label = detail.episodes.firstOrNull { it.id == episodeByFile[entry.id] }?.let(::animeEpisodeLabel)
+            val label = episodeByFile[entry.id]?.let(episodes::get)?.let(::animeEpisodeLabel)
             AnimePaneChoice(entry.name, false, {
                 if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
             }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label)

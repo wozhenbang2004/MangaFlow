@@ -25,6 +25,7 @@ import kotlinx.coroutines.*
 
 /** Selection and scroll state belong to this visit, including return from provider sign-in. */
 internal class CloudNavigation {
+    var provider by mutableStateOf<String?>(null)
     var selected by mutableStateOf<MediaAsset?>(null)
     var website by mutableStateOf<CloudShareWebsite?>(null)
     var hint by mutableStateOf<ShareHint?>(null)
@@ -71,13 +72,16 @@ internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail
     val downloads by controller.downloads.state.collectAsStateWithLifecycle()
     val local = downloads.entries.firstOrNull { it.status == AnimeDownloadStatus.COMPLETED &&
         it.subject.id == detail.subject.id && it.episode.id == focus?.id }
-    val cloudCount = snapshot.items.count { focus == null || it.episodeId == focus.id } +
-        index.rows.count { it.website != null }
-    val status = when {
-        cloudCount > 0 -> "$cloudCount 个资源"
-        index.busy || snapshot.running.isNotEmpty() -> "正在查找"
-        else -> null
+    val fileCount = remember(snapshot.items, focus?.id) {
+        snapshot.items.count { focus == null || it.episodeId == focus.id && it.confidence != Confidence.LOW }
     }
+    val shareCount = remember(index.rows) { index.rows.count { it.website != null } }
+    val status = buildList {
+        if (fileCount > 0) add(if (focus == null) "$fileCount 个文件" else "本集 $fileCount 个文件")
+        if (shareCount > 0) add("$shareCount 个分享")
+        if (index.busy || snapshot.running.isNotEmpty()) add("查找中")
+        else if (isEmpty() && (index.error != null || snapshot.failures.isNotEmpty())) add("查找未完成，可重试")
+    }.joinToString(" · ").ifBlank { null }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         if (local != null) AnimePaneChoice("播放已下载文件", false,
             { dismiss(); controller.playDownload(local.id) }, Icons.Outlined.DownloadDone)
@@ -121,6 +125,16 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
             }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             AnimeQuietLabel(listOfNotNull(focus?.let { animeEpisodeLabel(it) }, detail.subject.title).joinToString(" · "))
         }
+        if (selected == null && folder == null && website == null && transfer == null) {
+            if (index.busy || snapshot.running.isNotEmpty()) {
+                Box(Modifier.size(44.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    contentAlignment = Alignment.Center) {
+                    MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp)
+                }
+            } else MotionIconButton({ controller.refreshDrives() }, Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
+                Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(20.dp))
+            }
+        }
         MotionIconButton(dismiss, Modifier.size(44.dp), tooltip = "关闭来源面板") {
             Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
         }
@@ -143,11 +157,16 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                 })
             quark != null && website != null -> QuarkSharePane(controller, detail, focus, media.quarkShares,
                 quark, website, visible, dismiss)
-            website != null -> CloudSharePane(controller, detail, website, back, dismiss,
+            website != null -> CloudSharePane(controller, detail, focus, website, back, dismiss,
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }
                 })
-            else -> CloudResources(detail, focus, snapshot, index, enabled, navigation) { controller.refreshDrives() }
+            else -> CloudResources(detail, focus, snapshot, index, enabled, navigation,
+                retry = { controller.refreshDrives(it) },
+                play = { episode, file ->
+                    dismiss()
+                    controller.playDrive(episode, file, allowAutomaticCopy = false)
+                })
         }
     }
 }

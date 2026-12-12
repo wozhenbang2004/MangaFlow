@@ -57,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +95,7 @@ import dev.mangaflow.storage.ReadingActivity
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.FeelEvent
@@ -122,7 +124,8 @@ internal fun ReadingStatsSheet(
     val period = ReadingPeriod.entries[periodIndex]
     val today = localToday()
     val earliest = remember(activity, today) {
-        activity.flatMap { it.days.keys }.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+        activity.asSequence().flatMap { it.days.keys.asSequence() }.distinct()
+            .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
             .filter { !it.isAfter(today) }.minOrNull() ?: today
     }
     val rangeStart = when (period) {
@@ -132,17 +135,30 @@ internal fun ReadingStatsSheet(
         ReadingPeriod.YEAR -> today.withDayOfYear(1)
         ReadingPeriod.ALL -> earliest
     }
-    val since = rangeStart.toString()
-    val until = today.toString()
-    val durations = remember(activity, period, since, until) {
-        activity.associate { entry -> entry.manga.id to if (period == ReadingPeriod.ALL) entry.totalMillis else
-            entry.days.entries.filter { it.key >= since && it.key <= until }.sumOf { it.value } }
+    // A hover only previews the cell. An explicit date selection owns both totals and ranking.
+    var focusedDay by remember(period, rangeStart, today) { mutableStateOf<LocalDate?>(null) }
+    val day = focusedDay
+    val rangeLabel = if (day != null) readingHistoryDay(day, today) else period.label
+    val since = (day ?: rangeStart).toString()
+    val until = (day ?: today).toString()
+    val durations = remember(activity, period, day, since, until) {
+        activity.associate { entry ->
+            entry.manga.id to when {
+                day != null -> entry.days[since] ?: 0L
+                period == ReadingPeriod.ALL -> entry.totalMillis
+                else -> entry.days.entries.sumOf { if (it.key >= since && it.key <= until) it.value else 0L }
+            }
+        }
     }
-    val visibleTotal = durations.values.sum()
-    val activeDays = remember(activity, since, until) {
-        activity.flatMap { entry -> entry.days.filter { (date, millis) ->
-            date >= since && date <= until && millis > 0L
-        }.keys }.distinct().size
+    val visibleTotal = remember(durations) { durations.values.sum() }
+    val activeDays = remember(activity, since, until, day, visibleTotal) {
+        if (day != null) {
+            if (visibleTotal > 0L) 1 else 0
+        } else buildSet<String> {
+            activity.forEach { entry -> entry.days.forEach { (date, millis) ->
+                if (millis > 0L && date >= since && date <= until) add(date)
+            } }
+        }.size
     }
     val ordered = remember(activity, durations) {
         activity.filter { durations.getValue(it.manga.id) > 0L }
@@ -165,20 +181,23 @@ internal fun ReadingStatsSheet(
             Text("阅读统计",
                 color = colors.onSurface, style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            if (day != null) MotionTextButton(onClick = { focusedDay = null }) {
+                Text("返回${period.label}", maxLines = 1)
+            }
             MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.Close, "关闭阅读统计", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
             }
         }
         val periods: @Composable () -> Unit = {
-            MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, { periodIndex = it },
+            MotionTabs(periodIndex, ReadingPeriod.entries.map { it.label }, { focusedDay = null; periodIndex = it },
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                 treatment = MotionTabTreatment.Soft, controlHeight = 40.dp,
                 fontSize = 12.sp, muted = colors.onSurfaceVariant)
         }
         val summary: @Composable () -> Unit = {
             ReadingTimeSummary(visibleTotal, activeDays, ordered.size,
-                period.label,
-                average = if (period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
+                rangeLabel,
+                average = if (day == null && period != ReadingPeriod.ALL && period != ReadingPeriod.DAY)
                     visibleTotal / (daysBetween(rangeStart, today) + 1L) else null)
         }
         val calendar: @Composable () -> Unit = {
@@ -187,11 +206,13 @@ internal fun ReadingStatsSheet(
             Text(if (rangeStart == today) "今天" else "${formatUiDate(rangeStart, format)} – ${formatUiDate(today, format)}",
                 color = colors.onSurfaceVariant, fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 8.dp))
-            ReadingHeatmap(activity, rangeStart, today)
+            ReadingHeatmap(activity, rangeStart, today, day) { date ->
+                if (rangeStart < today) focusedDay = date
+            }
         }
         val ranks: LazyListScope.() -> Unit = {
             if (ordered.isNotEmpty()) item(key = "ranking-heading") {
-                Text("${period.label}排行", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
+                Text("${rangeLabel}排行", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(top = 22.dp, bottom = 6.dp))
             }
             if (ordered.isEmpty()) item(key = "empty") {
@@ -202,15 +223,15 @@ internal fun ReadingStatsSheet(
                     Text(when {
                         activity.isEmpty() && desktop -> "当前分区暂无阅读时长记录。阅读后会自动更新。"
                         activity.isEmpty() -> "从下一次阅读开始记录"
-                        period == ReadingPeriod.ALL -> "暂无阅读时长"
-                        else -> "${period.label}暂无阅读记录"
+                        day == null && period == ReadingPeriod.ALL -> "暂无阅读时长"
+                        else -> "${rangeLabel}暂无阅读记录"
                     }, color = colors.onSurfaceVariant, fontSize = 13.sp)
                 }
             }
-            itemsIndexed(ordered, key = { _, entry -> entry.manga.id }) { index, entry ->
+            itemsIndexed(ordered, key = { _, entry -> entry.manga.id }, contentType = { _, _ -> "time-row" }) { index, entry ->
                 val duration = durations.getValue(entry.manga.id)
                 val share = if (visibleTotal > 0L) (duration.toDouble() / visibleTotal).toFloat().coerceIn(0f, 1f) else 0f
-                ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, repository) {
+                ReadingTimeRow(entry, duration, share, index + 1, rankGutter, today, day != null, repository) {
                     onOpenManga(entry.manga)
                     dismiss()
                 }
@@ -233,7 +254,7 @@ internal fun ReadingStatsSheet(
                         }
                         Box(Modifier.width(1.dp).fillMaxHeight().background(colors.outlineVariant.copy(alpha = .45f)))
                         val rankingScroll = rememberLazyListState()
-                        LaunchedEffect(period) { rankingScroll.scrollToItem(0) }
+                        LaunchedEffect(period, day) { rankingScroll.scrollToItem(0) }
                         Box(Modifier.weight(1f).fillMaxHeight()) {
                             LazyColumn(Modifier.fillMaxSize().padding(end = 8.dp), state = rankingScroll, content = ranks)
                             DesktopVerticalScrollbar(rankingScroll, Modifier.align(Alignment.CenterEnd))
@@ -287,7 +308,10 @@ private fun ReadingTimeSummary(millis: Long, activeDays: Int, books: Int, range:
  * The foreground-time store supplies every value; fixed time levels never fabricate activity.
  */
 @Composable
-private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate, today: LocalDate) {
+private fun ReadingHeatmap(
+    activity: List<ReadingActivity>, firstDay: LocalDate, today: LocalDate,
+    focusedDay: LocalDate?, onSelectDay: (LocalDate) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val density = androidx.compose.ui.platform.LocalDensity.current
     val fontScale = density.fontScale.coerceAtLeast(1f)
@@ -317,7 +341,8 @@ private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate,
             }
         }
     }
-    var selectedDay by remember(firstDay, today) { mutableStateOf(today) }
+    val selectedDay = focusedDay ?: today
+    val selectDate by rememberUpdatedState(onSelectDay)
     var previewDay by remember(firstDay, today) { mutableStateOf<LocalDate?>(null) }
     val booksByDay = remember(activity) {
         buildMap<String, Int> { activity.forEach { work -> work.days.forEach { (date, millis) ->
@@ -328,8 +353,8 @@ private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate,
     val feedback = rememberFeelFeedback()
     fun selectDay(date: LocalDate) {
         previewDay = null
-        if (date == selectedDay) return
-        selectedDay = date
+        if (date == focusedDay || firstDay == today) return
+        selectDate(date)
         feedback.perform(FeelEvent.Selection)
     }
     val selectedMillis = daily[selectedDay.toString()] ?: 0L
@@ -413,8 +438,8 @@ private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate,
                 strength.animateTo(1f, tween(MangaMotion.Quick))
             }
         }
-        LaunchedEffect(firstDay, today, scroll.maxValue, if (desktop) selectedDay else null) {
-            if (!desktop) scroll.scrollTo(scroll.maxValue) else {
+        LaunchedEffect(firstDay, today, scroll.maxValue, selectedDay) {
+            if (!desktop && focusedDay == null) scroll.scrollTo(scroll.maxValue) else {
                 val left = with(density) { (step * target.x).roundToPx() }
                 val right = left + with(density) { block.roundToPx() }
                 val available = with(density) { viewport.roundToPx() }
@@ -446,7 +471,7 @@ private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate,
             }
             Box(Modifier.weight(1f).horizontalScroll(scroll)) {
                 Canvas(Modifier.width(chartWidth).height(chartHeight).then(keyboard).then(hover)
-                    .pointerInput(firstDay, today, stepPx, blockPx, labelPx, feedback) {
+                    .pointerInput(firstDay, today, stepPx, blockPx, labelPx, feedback, focusedDay) {
                         detectTapGestures { position ->
                             hitDay(position)?.let { date ->
                                 if (desktop) chartFocus.requestFocus()
@@ -515,8 +540,12 @@ private fun ReadingHeatmap(activity: List<ReadingActivity>, firstDay: LocalDate,
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        if (desktop || firstDay.isBefore(today.minusDays(112))) Text(if (desktop) "悬停预览 · 点击选定" else "左右滑动查看", fontSize = 10.sp, color = colors.onSurfaceVariant)
-        Spacer(Modifier.weight(1f))
+        if (firstDay < today) Text(when {
+            desktop -> "悬停预览 · 点击查看当天排行"
+            firstDay.isBefore(today.minusDays(112)) -> "左右滑动 · 点日期看排行"
+            else -> "点日期看当天排行"
+        }, Modifier.weight(1f), fontSize = 10.sp, color = colors.onSurfaceVariant)
+        else Spacer(Modifier.weight(1f))
         Text("少", fontSize = 10.sp, color = colors.onSurfaceVariant)
         Canvas(Modifier.width(62.dp).height(10.dp).clearAndSetSemantics { }) {
             levels.forEachIndexed { index, color ->
@@ -536,6 +565,7 @@ private fun ReadingTimeRow(
     rank: Int,
     rankGutter: Dp,
     today: LocalDate,
+    singleDay: Boolean,
     repository: MangaRepository,
     onOpen: () -> Unit,
 ) {
@@ -569,7 +599,7 @@ private fun ReadingTimeRow(
                     if (share > 0f) drawRoundRect(colors.primary.copy(alpha = .38f),
                         size = Size(size.width * share, size.height), cornerRadius = radius)
                 }
-                Text(lastReadLabel(entry.lastReadAt, today), color = colors.onSurfaceVariant,
+                Text(if (singleDay) shareLabel else lastReadLabel(entry.lastReadAt, today), color = colors.onSurfaceVariant,
                     fontSize = 10.sp, lineHeight = 14.sp, maxLines = 1)
             }
         }

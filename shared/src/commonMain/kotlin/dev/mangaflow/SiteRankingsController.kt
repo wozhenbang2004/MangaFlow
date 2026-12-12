@@ -117,7 +117,10 @@ class SiteRankingsController(
         if (visible) load()
     }
 
-    fun refresh() = load()
+    fun refresh() {
+        val current = mutable.value
+        if (!current.loading && !current.refreshing && !current.loadingMore) load()
+    }
     fun retry() {
         if ((mutable.value.failedPage ?: 0) > 0) more() else load()
     }

@@ -286,8 +286,14 @@ internal fun AnimeDetailPane(
     val stockFirst = detailPlayEpisode(controller, state, detail, savedProgress)
     val savedLineEpisode = savedProgress?.let { controller.savedResumeEpisode(detail, it) }
     val first = stockFirst ?: savedLineEpisode
-    val offeredSavedLine = savedLineEpisode != null && savedLineEpisode.id == first?.id
-    val firstAvailability = first?.let { controller.episodeAvailability(it.id, state) }
+    // A completed finale (or the last aired episode) replays through the ordinary Play path.
+    // The saved-line shortcut only accepts unfinished checkpoints.
+    val offeredSavedLine = savedProgress?.completed == false && savedLineEpisode != null && savedLineEpisode.id == first?.id
+    val driveResults = controller.driveResults.collectAsStateWithLifecycle()
+    val confirmedDriveEpisodes by remember(driveResults, subject.id) {
+        derivedStateOf { driveResults.value?.takeIf { it.first == subject.id }?.second?.confirmedEpisodes.orEmpty() }
+    }
+    val firstAvailability = first?.let { controller.episodeAvailability(it.id, state, confirmedDriveEpisodes) }
     val bindings = remember(state.sourceBindings, subject.id) { state.sourceBindings.filter { it.subjectId == subject.id } }
     val firstLines = first?.let { controller.confirmedPlaybackLines(it.id, state) }.orEmpty()
     val firstSourceCount = remember(firstLines) { firstLines.distinctBy { it.sourceId }.size }
@@ -799,6 +805,7 @@ internal fun AnimeDetailPane(
                             else -> Column(Modifier.fillMaxSize()) {
                                 AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
+                                    checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
                                     compact = landscapeStage || compactHero,
                                     onOpen = { onSources(first) },
                                     onCloud = controller.cloud?.let { { onCloudSources(first) } },
@@ -957,7 +964,7 @@ internal fun AnimeDetailPane(
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
                                                                     episode.id == savedEpisode?.id,
                                                                     state.episodeProgress[episode.id]?.takeIf { it.subjectId == subject.id },
-                                                                    controller.episodeAvailability(episode.id, state),
+                                                                    controller.episodeAvailability(episode.id, state, confirmedDriveEpisodes),
                                                                     sources = { animeEpisodeSources(episode.id,
                                                                         controller.confirmedPlaybackLines(episode.id, state), controller, state) },
                                                                     backdrop = backdrop, active = active && target == detailTab &&
@@ -1310,14 +1317,21 @@ private fun AnimeDetailSourceRow(
     active: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    checked: Int,
+    total: Int,
     onOpen: () -> Unit,
     onCloud: (() -> Unit)?,
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val checking = if (total > 0 && checked < total) "查找中 $checked/$total" else "正在核对本集"
     val caption = when (availability) {
-        AnimeEpisodeAvailability.MATCHED -> "$sourceCount 个来源 · 自动选择"
-        AnimeEpisodeAvailability.CHECKING -> "正在查找来源"
+        AnimeEpisodeAvailability.MATCHED -> when {
+            sourceCount == 0 -> "本集已匹配网盘文件"
+            looking -> "已找到 $sourceCount 个来源 · $checking"
+            else -> "$sourceCount 个来源"
+        }
+        AnimeEpisodeAvailability.CHECKING -> checking
         AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
         AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
         AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"

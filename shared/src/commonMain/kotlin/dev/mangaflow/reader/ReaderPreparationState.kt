@@ -84,6 +84,8 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
     private var owner: Any? = null
     private var snapshot = ReaderPreparationState(sourceId, pageCount)
     private val rows = mutableMapOf<Int, ReaderPreparationPage>()
+    // Only window() changes membership. Transfer and decoder callbacks update existing rows.
+    private var orderedPages = emptyList<Int>()
     private val tickets = mutableMapOf<Pair<Int, PrefetchStage>, Long>()
     private val activeTickets = mutableSetOf<Long>()
     private val ticketOwners = mutableMapOf<Long, Any?>()
@@ -106,7 +108,10 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
         ahead.forEach { roles[it] = ReaderPreparationRole.AHEAD }; behind.forEach { roles[it] = ReaderPreparationRole.BEHIND }
         // Decode-only neighbours are observable without inflating original-window readiness.
         nearby.filter { it in 0 until pageCount && it !in roles }.forEach { roles[it] = ReaderPreparationRole.NEARBY }
-        rows.keys.retainAll(roles.keys)
+        if (rows.keys != roles.keys) {
+            rows.keys.retainAll(roles.keys)
+            orderedPages = roles.keys.sorted()
+        }
         tickets.filterKeys { it.first !in roles }.values.forEach { activeTickets.remove(it); ticketOwners.remove(it) }
         tickets.keys.removeAll { it.first !in roles }
         roles.forEach { (index, role) ->
@@ -117,13 +122,17 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
                 wanted && step.phase == ReaderPreparationPhase.SKIPPED -> ReaderPreparationStep(ReaderPreparationPhase.QUEUED)
                 else -> step
             }
-            rows[index] = previous.copy(role = role,
-                resolve = requested(previous.resolve, index in network || index in decoded),
-                original = requested(previous.original, index in network), decode = requested(previous.decode, index in decoded),
-                promoted = role == ReaderPreparationRole.VISIBLE && active)
+            val resolve = requested(previous.resolve, index in network || index in decoded)
+            val original = requested(previous.original, index in network)
+            val decode = requested(previous.decode, index in decoded)
+            val promoted = role == ReaderPreparationRole.VISIBLE && active
+            rows[index] = if (previous.role == role && previous.resolve == resolve && previous.original == original &&
+                previous.decode == decode && previous.promoted == promoted) previous
+            else previous.copy(role = role, resolve = resolve, original = original, decode = decode, promoted = promoted)
         }
         val changed = snapshot.firstVisible != first || snapshot.lastVisible != last ||
-            snapshot.direction != direction || snapshot.pages.associate { it.pageIndex to it.role } != roles
+            snapshot.direction != direction || snapshot.pages.size != roles.size ||
+            snapshot.pages.any { roles[it.pageIndex] != it.role }
         snapshot = snapshot.copy(firstVisible = first, lastVisible = last, direction = direction,
             windowRevision = snapshot.windowRevision + if (changed) 1 else 0, active = active, pauseReason = reason,
             windowBytesUsed = windowBytesUsed, windowBytesLimit = windowBytesLimit)
@@ -348,7 +357,8 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
         var absent = 0
         var present = 0
         firstExpiry = Long.MAX_VALUE
-        val pages = rows.values.sortedBy { it.pageIndex }.map { row ->
+        val pages = orderedPages.map { index ->
+            val row = rows.getValue(index)
             val freshOriginal = row.freshUntil?.takeIf { it >= now }
             val freshPreview = row.previewFreshUntil?.takeIf { it >= now }
             if (row.role == ReaderPreparationRole.AHEAD || row.role == ReaderPreparationRole.BEHIND) {

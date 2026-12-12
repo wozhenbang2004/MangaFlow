@@ -3,6 +3,7 @@ package dev.mangaflow.novel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.normalizeNfkc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -19,8 +20,8 @@ internal class NovelCatalogue(
     private val feed: NovelFeed,
     val sources: List<NovelSource>,
 ) {
-    private data class SourcePage(val rows: List<Candidate>, val next: Int?)
-    private data class Failure(val page: Int, val message: String)
+    private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int, val loadedAt: Long)
+    private data class Failure(val page: Int, val message: String, val failedAt: Long)
     private data class Request(val owner: Any, val job: Job)
 
     private val pages = mutableMapOf<String, SourcePage>()
@@ -35,7 +36,18 @@ internal class NovelCatalogue(
 
     suspend fun fresh() = supervisorScope {
         launch { projectRows() }
-        load(sources.filter { it.id !in pages && it.id !in failures }.map { it to 0 })
+        val now = monotonicTimeMillis()
+        load(sources.mapNotNull { source ->
+            val page = pages[source.id]
+            val failed = failures[source.id]
+            when {
+                failed != null -> (source to failed.page).takeIf { now - failed.failedAt >= 30_000L }
+                page == null -> source to 0
+                // A background first-page update must not collapse a paged visit on return.
+                page.lastPage == 0 && now - page.loadedAt >= 5 * 60_000L -> source to 0
+                else -> null
+            }
+        })
     }
 
     suspend fun refresh() {
@@ -87,7 +99,8 @@ internal class NovelCatalogue(
                                 it.sourceId == id && it.id.isNotBlank() && it.title.isNotBlank() && existing.add(it.key)
                             }?.let(::Candidate)
                         }
-                        SourcePage(prior + appended, (page + 1).takeIf { result.hasMore && appended.isNotEmpty() })
+                        SourcePage(prior + appended, (page + 1).takeIf { result.hasMore && appended.isNotEmpty() },
+                            page, monotonicTimeMillis())
                     }
                     if (requests[id]?.owner === owner) {
                         pages[id] = accepted
@@ -99,7 +112,7 @@ internal class NovelCatalogue(
                     throw cancelled
                 } catch (failure: Exception) {
                     if (requests[id]?.owner === owner) failures[id] =
-                        Failure(page, failure.novelMessage("来源暂时不可用"))
+                        Failure(page, failure.novelMessage("来源暂时不可用"), monotonicTimeMillis())
                 } finally {
                     if (requests[id]?.owner === owner) {
                         requests.remove(id)

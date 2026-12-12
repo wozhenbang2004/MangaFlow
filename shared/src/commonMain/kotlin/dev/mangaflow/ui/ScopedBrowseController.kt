@@ -33,7 +33,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -136,6 +137,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     private var generation = 0L
     private var controlsGeneration = 0L
     private var requestJob: Job? = null
+    private var typingDelay: CompletableDeferred<Unit>? = null
     private var controlsJob: Job? = null
     private var controlsOwner: String? = null
     private data class PendingLoad(val force: Boolean, val debounce: Boolean)
@@ -360,6 +362,10 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     fun dispose() { if (!disposed) { setActive(false); disposed = true; snapshots.clear(); selections.clear(); sourceControls.clear() } }
     override fun setQuery(query: String) {
         if (disposed || query == state.value.query) return
+        if (state.value.searchTarget == SearchTarget.TAG) {
+            mutableState.value = state.value.copy(query = query)
+            return
+        }
         val wasSearch = state.value.isSearch
         val isSearch = query.isNotBlank() || state.value.searchTarget != SearchTarget.TITLE ||
             state.value.selectedTags.isNotEmpty()
@@ -378,7 +384,13 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
         if (current.searchTarget == SearchTarget.TAG && current.query.isNotBlank()) {
             val label = current.query.trim().take(120)
             if (label.isNotBlank()) toggleSearchTag(MangaTag(label, "label:" + normalizedBodySourceTitle(label)))
-        } else refresh()
+        } else if (current.hasSearchInput) {
+            val pending = pendingLoad
+            when {
+                pending != null -> pendingLoad = pending.copy(debounce = false)
+                typingDelay?.complete(Unit) != true -> refresh()
+            }
+        }
     }
     override fun setSearchTarget(target: SearchTarget) {
         if (target == SearchTarget.TRANSLATION_GROUP) {
@@ -457,6 +469,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     }
     override fun refresh() { if (active && !disposed && requestJob?.isActive != true) show(selection(state.value), force = true) }
     override fun retryBrowse() {
+        if (!active || disposed || requestJob?.isActive == true) return
         val failed = state.value.searchSources.values.filter { it.error != null }.associate { it.sourceId to (it.failedPage ?: 0) }
         if (failed.isEmpty()) refresh() else startLoad(state.value, failed)
     }
@@ -536,7 +549,7 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
             prepareControls()
             return
         }
-        if (configured.isSearch && !force && cached != null && cached.error == null &&
+        if (configured.isSearch && !force && cached != null && cached.updatedAt > 0 && cached.error == null &&
             cached.searchSources.values.none { it.error != null } && wallTimeMillis() - cached.updatedAt in 0L until 60_000L) return
         startLoad(state.value, selectedSources().associate { it.id to 0 }, reset = true, debounce = debounce, force = force)
     }
@@ -601,7 +614,8 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                 }
                 currentCoroutineContext().ensureActive()
                 if (expected == generation && active && owner == scopeKey() && revision == publicationRevision)
-                    mutableState.value = merged.copy(updatedAt = wallTimeMillis())
+                    mutableState.value = merged.copy(query = state.value.query,
+                        updatedAt = if (sourceLanes.values.any { it.loading }) 0L else wallTimeMillis())
             }
         }
         // Mark the request immediately without regrouping already-published content on UI.
@@ -609,12 +623,16 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
         mutableState.value = publicationBase.copy(items = value.items, sourceMatches = value.sourceMatches,
             sourceChoiceIds = value.sourceChoiceIds, page = if (reset) 0 else value.page + 1,
             loading = rows.isEmpty(), refreshing = reset && rows.isNotEmpty(), loadingMore = !reset,
-            hasMore = lanes.values.any { it.error == null && it.hasMore }, updatedAt = wallTimeMillis(),
+            hasMore = lanes.values.any { it.error == null && it.hasMore }, updatedAt = 0L,
             searchSources = lanes.toMap(),
             sourceNextPages = lanes.mapNotNull { (id, lane) -> lane.nextPage?.let { id to it } }.toMap())
+        val submit = if (debounce) CompletableDeferred<Unit>() else null
+        typingDelay = submit
         requestJob = scope.launch {
             try {
-                if (debounce) delay(450)
+                if (submit != null) withTimeoutOrNull(320L) { submit.await() }
+                if (expected != generation || !active || owner != scopeKey()) return@launch
+                typingDelay = null
                 supervisorScope {
                     requested.map { (id, page) -> async {
                         suspend fun loadSource() {
@@ -718,14 +736,19 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     private fun retainCurrent() {
         selections[sourceId] = selection(state.value)
         sourceControls[sourceId] = controls.value
-        val current = state.value.copy(loading = false, loadingMore = false, refreshing = false,
-            searchSources = state.value.searchSources.mapValues { (_, lane) -> lane.copy(loading = false) })
+        // Leaving mid-request must not turn partial results into a fresh, complete snapshot.
+        val value = state.value
+        val pending = value.loading || value.loadingMore || value.refreshing || value.searchSources.values.any { it.loading }
+        val current = value.copy(loading = false, loadingMore = false, refreshing = false,
+            updatedAt = if (pending) 0L else value.updatedAt,
+            searchSources = value.searchSources.mapValues { (_, lane) -> lane.copy(loading = false) })
         if (current.items.isEmpty() && current.updatedAt <= 0 && current.error == null) return
         if (!current.isSearch) backgrounds[sourceId] = current
         snapshots[key(current)] = current
         while (snapshots.size > 16) snapshots.remove(snapshots.keys.first())
     }
     private fun cancelRequest() {
+        typingDelay = null
         generation++; requestJob?.cancel(); requestJob = null
         mutableState.value = state.value.copy(loading = false, refreshing = false, loadingMore = false)
     }

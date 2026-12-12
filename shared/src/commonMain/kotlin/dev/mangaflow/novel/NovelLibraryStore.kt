@@ -47,7 +47,34 @@ internal data class NovelDownload(
     val volumeId: String,
     val chapter: NovelChapter,
     val savedAt: Long,
+    val order: NovelOfflineOrder? = null,
 )
+
+/** The source catalogue owns reading order. Retries and single chapter downloads can finish out of order. */
+internal data class NovelOfflineOrder(val volume: Int, val chapter: Int, val volumeTitle: String) {
+    fun encode(): JSONObject = JSONObject().put("volume", volume).put("chapter", chapter).put("title", volumeTitle)
+
+    companion object {
+        fun decode(value: JSONObject?): NovelOfflineOrder? {
+            if (value == null) return null
+            val volume = value.optInt("volume", -1)
+            val chapter = value.optInt("chapter", -1)
+            return if (volume >= 0 && chapter >= 0) NovelOfflineOrder(volume, chapter, value.optString("title")) else null
+        }
+    }
+}
+
+/** Older downloads have only a completion time. Keep them together before newly indexed entries. */
+internal fun List<NovelDownload>.offlineVolumes(): List<NovelVolume> =
+    groupBy { it.volumeId }.values.sortedWith(
+        compareBy<List<NovelDownload>> { rows -> rows.firstNotNullOfOrNull { it.order?.volume } ?: -1 }
+            .thenBy { rows -> rows.minOf(NovelDownload::savedAt) }
+    ).map { entries ->
+        val sorted = entries.sortedWith(compareBy<NovelDownload> { it.order?.chapter ?: -1 }
+            .thenBy { it.savedAt })
+        val title = sorted.firstNotNullOfOrNull { it.order?.volumeTitle?.takeIf(String::isNotBlank) }
+        NovelVolume(sorted.first().volumeId, title ?: sorted.first().chapter.title, sorted.map { it.chapter })
+    }
 
 internal data class NovelBookmark(
     val book: NovelBook,
@@ -233,6 +260,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
 
     suspend fun installDownload(
         book: NovelBook, volumeId: String, chapter: NovelChapter, document: NovelDocument,
+        order: NovelOfflineOrder? = null,
     ): Unit = withContext(Dispatchers.IO) {
         require(!chapter.locked && document.blocks.isNotEmpty()) { "章节尚未取得可保存的正文。" }
         awaitLoaded()
@@ -248,7 +276,7 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             }
         }
         if (!reserved) return@withContext
-        val archive = Archive(NovelDownload(book, volumeId, chapter, wallTimeMillis()), generation)
+        val archive = Archive(NovelDownload(book, volumeId, chapter, wallTimeMillis(), order), generation)
         val folder = directory(archive)
         var published = false
         try {
@@ -333,12 +361,13 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
         val document = encodeReading(next).put("downloads", JSONArray(nextArchives.values.map {
             val item = it.entry
             chapterRow(item.book, item.volumeId, item.chapter).put("at", item.savedAt)
-                .put("generation", it.generation)
+                .put("generation", it.generation).put("order", item.order?.encode())
         })).put("lanReading", nextLanLedger)
         writeAtomic(file, document)
+        val downloads = if (archives === nextArchives) before.downloads else downloadEntries(nextArchives)
         archives = nextArchives
         lanLedger = nextLanLedger
-        mutableState.value = next.copy(downloads = downloadEntries(nextArchives))
+        mutableState.value = next.copy(downloads = downloads)
         if (before.copy(downloads = emptyList()) != next.copy(downloads = emptyList())) {
             lanRevision++
             if (notifyLan) mutableLanReadingRevision.value = lanRevision
@@ -390,7 +419,8 @@ internal class NovelLibraryStore private constructor(context: PlatformContext) {
             val generation = it.getString("generation")
             check(GENERATION.matches(generation)) { "离线章节归档编号异常。" }
             Archive(NovelDownload(decodeBook(it.getJSONObject("book")), it.getString("volume"),
-                decodeChapter(it.getJSONObject("chapter")), it.getLong("at")), generation)
+                decodeChapter(it.getJSONObject("chapter")), it.getLong("at"),
+                NovelOfflineOrder.decode(it.optJSONObject("order"))), generation)
         }.associateBy(Archive::key)
         check(stored.values.map(Archive::generation).distinct().size == stored.size) { "离线章节归档重复。" }
         return reading to stored

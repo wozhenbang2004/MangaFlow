@@ -7,9 +7,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
@@ -24,35 +21,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.formatUiDate
-import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.localToday
 import dev.mangaflow.ui.platform.minusDays
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 
 internal fun ReadingProgress.historyBookKey() = manga.sourceId + ":" + manga.id
 
-internal fun readingHistoryByDay(history: List<ReadingProgress>) =
-    history.groupBy { if (it.updatedAt > 0L) localDateAt(it.updatedAt) else null }
+internal fun readingHistoryByDay(history: List<ReadingProgress>): Map<LocalDate?, List<ReadingProgress>> {
+    val zone = TimeZone.currentSystemDefault()
+    return history.groupBy {
+        if (it.updatedAt > 0L) Instant.fromEpochMilliseconds(it.updatedAt).toLocalDateTime(zone).date else null
+    }
+}
 
 internal fun readingHistoryDay(date: LocalDate?, today: LocalDate): String = when {
     date == null -> "早期记录"
@@ -61,8 +60,6 @@ internal fun readingHistoryDay(date: LocalDate?, today: LocalDate): String = whe
     date.year != today.year -> formatUiDate(date, "yyyy/M/d")
     else -> "${date.monthNumber}月${date.dayOfMonth}日"
 }
-
-private val termBreak = Regex("\\s+")
 
 @Composable
 internal fun RecentReadingSheet(
@@ -82,19 +79,12 @@ internal fun RecentReadingSheet(
     var resumeAfterClose by remember { mutableStateOf<ReadingProgress?>(null) }
     var browseHeightPx by remember { mutableIntStateOf(0) }
     val allPosition = rememberLazyListState()
-    val matchesPosition = rememberLazyListState()
-    val terms = remember(query) { normalizeNfkc(query).lowercase().split(termBreak).filter(String::isNotBlank) }
-    val searchIndex = remember(records, searching) {
-        if (searching) records.map { row -> normalizeNfkc(
-            listOf(row.manga.title, row.manga.authors.joinToString(" "), row.chapterTitle).joinToString("\n")
-        ).lowercase() } else emptyList()
-    }
-    val matches = remember(records, terms, searchIndex) {
-        if (terms.isEmpty() || !searching) records
-        else records.filterIndexed { index, _ -> terms.all { it in searchIndex[index] } }
-    }
-    val position = if (terms.isEmpty()) allPosition else matchesPosition
-    LaunchedEffect(terms) { if (terms.isNotEmpty()) matchesPosition.scrollToItem(0) }
+    val terms = remember(query) { readingTerms(query) }
+    val results = if (searching) rememberReadingMatches(records, terms) {
+        it.manga.readingSearchText(it.chapterTitle)
+    } else records
+    val matches = results.orEmpty()
+    val position = if (terms.isEmpty()) allPosition else key(terms) { rememberLazyListState() }
     fun openSearch() { searching = true; focusHeader = true }
     MotionBottomSheet(onDismissRequest = {
         val target = resumeAfterClose
@@ -149,7 +139,11 @@ internal fun RecentReadingSheet(
                 val select: (String) -> Unit = { selection = it; showChapters = true; keyboard?.hide() }
                 val warmCovers = ordinaryCovers && resumeAfterClose == null && !searching && chapter == null
                 CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
-                    if (split && matches.isNotEmpty()) {
+                    if (results == null) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 76.dp), contentAlignment = Alignment.Center) {
+                            if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        }
+                    } else if (split && matches.isNotEmpty()) {
                         DesktopReadingHistory(matches, repository, library, position, true, resume,
                             onRemove = { removals.request(it, onRemoveHistory) },
                             modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
@@ -185,22 +179,7 @@ private fun RecentReadingHeader(
             MotionIconButton(onClick = onBack, modifier = Modifier.size(48.dp), tooltip = "返回全部记录") {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回全部记录", Modifier.size(20.dp))
             }
-            BasicTextField(query, onValueChange = onQuery, singleLine = true,
-                modifier = Modifier.weight(1f).focusRequester(requester).semantics { contentDescription = "查找阅读记录" },
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-                cursorBrush = SolidColor(colors.primary), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { keyboard?.hide() }),
-                decorationBox = { input ->
-                    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text("书名、作者或上次读的章节", color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        input()
-                    }
-                })
-            if (query.isNotEmpty()) MotionIconButton(onClick = { onQuery(""); requester.requestFocus() },
-                modifier = Modifier.size(48.dp), tooltip = "清除搜索") {
-                Icon(Icons.Outlined.Close, "清除搜索", Modifier.size(18.dp))
-            }
+            ReadingQueryField(query, onQuery, "书名、作者或上次读的章节", requester, Modifier.weight(1f))
         } else {
             Text("最近阅读", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)

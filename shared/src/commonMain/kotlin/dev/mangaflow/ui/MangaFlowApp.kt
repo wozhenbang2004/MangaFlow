@@ -832,6 +832,16 @@ private fun Modifier.desktopSectionArrival(profile: String, index: Int, availabl
     }
 }
 
+/** Changes to another book's discovery must not invalidate the current detail pane. */
+@Composable
+private fun <T> StateFlow<Map<String, T>>.collectWorkState(workId: String): State<T?> {
+    val source = this
+    return key(source, workId) {
+        val changes = remember { source.map { it[workId] }.distinctUntilChanged() }
+        changes.collectAsStateWithLifecycle(initialValue = source.value[workId])
+    }
+}
+
 /** Keep the last drawn snapshot while its page is covered; resubscription receives current data. */
 @Composable
 private fun <T> StateFlow<T>.collectVisibleAsState(visible: Boolean): State<T> {
@@ -903,17 +913,8 @@ private fun MangaFlowContent(
     val reading by model.reading.collectAsStateWithLifecycle()
     val sourceManagement by model.sourceManagement.collectAsStateWithLifecycle()
     val sourceOperation by model.chapterSourceOperation.collectAsStateWithLifecycle()
-    val sourceStandbys by model.readerSourceStandbys.collectAsStateWithLifecycle()
-    val standbyAvailability by model.readerSourceStandbyAvailability.collectAsStateWithLifecycle()
-    val sourceSwitchUndoAvailable by model.readerSourceSwitchUndoAvailable.collectAsStateWithLifecycle()
-    val nextChapterPreparation by model.nextChapterPreparation.collectAsStateWithLifecycle()
     val sourceResumeChoice by model.sourceResumeChoice.collectAsStateWithLifecycle()
-    val sourceResumePolicy by model.sourceResumePolicy.collectAsStateWithLifecycle()
-    val sourceCatalogErrors by model.repository.sourceErrors.collectAsStateWithLifecycle()
-    val sourceDiscovery by model.repository.sourceDiscovery.collectAsStateWithLifecycle()
     val libraryOpening by model.libraryOpening.collectAsStateWithLifecycle()
-    val refreshingDownloads by model.refreshingDownloads.collectAsStateWithLifecycle()
-    val chapterPreparations by model.chapterPreparations.collectAsStateWithLifecycle()
     val account by model.account.collectAsStateWithLifecycle()
     val copyShelfSyncSnapshot = model.copyShelfSync.state.collectAsStateWithLifecycle()
     val copyShelfSync by copyShelfSyncSnapshot
@@ -1716,7 +1717,7 @@ private fun MangaFlowContent(
                         model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
                         backdrop = drawerBackdrop, onSearchTag = openScopedTagSearch,
                         onPresenceChange = onPresence, onOpenSourceAccount = recoverProfileAccount) } } else null,
-                    maxHeight = panelHeight, repository = model.repository,
+                    maxHeight = panelHeight, repository = model.repository, onRefresh = browseActions::refresh,
                     onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
                     onOpen = { manga -> selectedCover = null; dismiss(); model.openManga(manga) },
                     onTarget = { browseActions.setSearchTarget(SearchTarget.TAG) }, onTag = browseActions::toggleSearchTag,
@@ -1826,10 +1827,10 @@ private fun MangaFlowContent(
     ) {
     var settingsFindRequest by remember(section, frame.key) { mutableIntStateOf(0) }
     var downloadFindRequest by remember { mutableIntStateOf(0) }
-    var downloadFindAvailable by remember(frame.key) { mutableStateOf(false) }
     val shellOverlayOpen = sourceManagement != null || sourceResumeChoice != null || authorWorks != null ||
         recentReadingOpen || tagSearchVisible || experienceOpen || profileSourcesOpen || sourceSettingsOpen ||
         sourceDetailsEntry != null || copySyncOpen || lanReadingSyncOpen || mangaTrackingOpen || adultProgressOpen
+    var libraryFindRequest by remember(section, frame.key, contentProfile) { mutableIntStateOf(0) }
     val desktopShortcutsActive = desktop && !drawerVisible && !rootHandoff && !shellOverlayOpen
     val previousSection = rootTrail.target(-1)
     val nextSection = rootTrail.target(1)
@@ -1966,14 +1967,24 @@ private fun MangaFlowContent(
             }
         }.onPreviewKeyEvent { event ->
             if (event.type == KeyEventType.KeyDown) experience.noteInteraction()
-            if (desktopShortcutsActive && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+            if (desktopShortcutsActive && frame is Frame.Root && !copyExploreOpen &&
+                (section == Section.DISCOVER || section == Section.BOARDS && !restrictedMode) &&
+                !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
+                (event.key == Key.F5 && !event.isCtrlPressed || event.key == Key.R && event.isCtrlPressed)) {
+                if (event.type == KeyEventType.KeyUp) {
+                    if (section == Section.BOARDS) model.siteRankings.refresh() else browseActions.refresh()
+                }
+                true
+            } else if (desktopShortcutsActive && event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&
                 (event.key == Key.K || event.key == Key.F)) {
                 if (event.type == KeyEventType.KeyDown) {
                     val findInBook = event.key == Key.F && (frame is Frame.Reader ||
                         frame is Frame.Detail && frame.state.rankedWork == null)
                     if (event.key == Key.F && frame is Frame.Root && section == Section.SETTINGS) {
                         settingsFindRequest++
-                    } else if (event.key == Key.F && frame is Frame.Root && section == Section.DOWNLOADS && downloadFindAvailable) {
+                    } else if (event.key == Key.F && frame is Frame.Root && section == Section.LIBRARY) {
+                        libraryFindRequest++
+                    } else if (event.key == Key.F && frame is Frame.Root && section == Section.DOWNLOADS) {
                         downloadFindRequest++
                     } else if (event.key == Key.F && section == Section.NOVEL && novelFindAvailable) {
                         novelFindRequest++
@@ -2274,6 +2285,11 @@ private fun MangaFlowContent(
                         var mounted by remember(current.key) { mutableStateOf(false) }
                         if (mounted || current.key == frame.key && frameOrientationReady) {
                             SideEffect { if (!mounted) mounted = true }
+                            val sourceStandbys by model.readerSourceStandbys.collectAsStateWithLifecycle()
+                            val standbyAvailability by model.readerSourceStandbyAvailability.collectAsStateWithLifecycle()
+                            val sourceSwitchUndoAvailable by model.readerSourceSwitchUndoAvailable.collectAsStateWithLifecycle()
+                            val nextChapterPreparation by model.nextChapterPreparation.collectAsStateWithLifecycle()
+                            val sourceResumePolicy by model.sourceResumePolicy.collectAsStateWithLifecycle()
                             ReaderScreen(
                                 manga = current.session.manga, chapters = current.session.chapters,
                                 adultProfile = current.session.manga.sourceId in privateSourceIds,
@@ -2353,6 +2369,17 @@ private fun MangaFlowContent(
                                         active = current.key == frame.key)
                                 })
                         } else {
+                        val workId = current.state.manga.id
+                        val sourceCatalogErrors by model.repository.sourceErrors.collectWorkState(workId)
+                        val sourceDiscovery by model.repository.sourceDiscovery.collectWorkState(workId)
+                        val chapterPreparations by key(model, workId) {
+                            val initial = remember { model.chapterPreparations.value.filter { it.manga.id == workId } }
+                            val workPreparations = remember {
+                                model.chapterPreparations.map { tasks -> tasks.filter { it.manga.id == workId } }
+                                    .distinctUntilChanged()
+                            }
+                            workPreparations.collectAsStateWithLifecycle(initialValue = initial)
+                        }
                         val downloadFlow = remember(model, current.state.manga.id) {
                             model.downloads.observeManga(current.state.manga.id)
                         }
@@ -2453,15 +2480,15 @@ private fun MangaFlowContent(
                                 onManageSources = model::manageSources,
                                 onCancelSourceSelection = model::cancelSourceSelection,
                                 sourceLoading = sourceOperation.loading,
-                                pendingSourceCount = sourceDiscovery[current.state.manga.id]?.values?.count {
+                                pendingSourceCount = sourceDiscovery?.values?.count {
                                     it.status == dev.mangaflow.data.SourceDiscoveryStatus.NEEDS_CONFIRMATION
                                 } ?: 0,
-                                sourcesChecking = sourceDiscovery[current.state.manga.id]?.values?.any {
+                                sourcesChecking = sourceDiscovery?.values?.any {
                                     it.status in setOf(dev.mangaflow.data.SourceDiscoveryStatus.QUEUED,
                                         dev.mangaflow.data.SourceDiscoveryStatus.SEARCHING,
                                         dev.mangaflow.data.SourceDiscoveryStatus.RETRYING)
                                 } == true,
-                                sourceError = sourceOperation.error ?: sourceCatalogErrors[current.state.manga.id]
+                                sourceError = sourceOperation.error ?: sourceCatalogErrors
                                     ?.values?.takeIf { it.isNotEmpty() }?.joinToString("；"),
                                 onTag = { manga, tag ->
                                     if (restrictedMode) {
@@ -2476,6 +2503,10 @@ private fun MangaFlowContent(
                                 onDownloadVariant = { chapter, variant, route ->
                                     onRequestNotifications()
                                     model.downloadChapterVariant(current.state.manga, chapter, variant, route)
+                                },
+                                onBatchDownload = { targets, route ->
+                                    onRequestNotifications()
+                                    model.downloadChapterBatch(current.state.manga, targets, route)
                                 },
                                 onReviewMore = model::moreReviews, onReviewRetry = model::retryReviews,
                                 onReviewMatch = model::matchReviews, onReviewRelink = model::relinkReviews,
@@ -2730,6 +2761,11 @@ private fun MangaFlowContent(
                                                     onCopyGroupTerm = if (copyGroupEnabled) model::chooseRecentCopyGroupTerm else null,
                                                     onClearCopyGroupTerms = if (copyGroupEnabled) model::clearRecentCopyGroupTerms else null,
                                                     desktopMainContent = true, onEditQuery = { desktopSearchRequest++ },
+                                                    onRefresh = browseActions::refresh, history = ordinaryHistory,
+                                                    onContinue = { record ->
+                                                        focus.clearFocus(force = true)
+                                                        model.continueReading(record)
+                                                    },
                                                     desktopActions = { manga -> listOf(
                                                         DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = {
                                                             if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
@@ -2815,6 +2851,7 @@ private fun MangaFlowContent(
                                         )
                                     }
                                     Section.LIBRARY -> LibraryScreen(
+                                        desktopFindRequest = libraryFindRequest,
                                         cloudFavorites = if (!restrictedMode && account.profile != null) {
                                             if (copyShelfSync.owner == account.profile?.username && copyShelfSync.favoritesReady)
                                                 copyShelfSync.cloudFavorites else account.favorites
@@ -2887,14 +2924,12 @@ private fun MangaFlowContent(
                                         onRetryForQueue = model.downloads::retryCommand,
                                         backdrop = searchBackdrop, navigation = navigation, toolbar = toolbar,
                                         backgroundInParent = true,
-                                        active = rootActive && !shellOverlayOpen && !searchVisible, refreshingIds = refreshingDownloads,
-                                        chapterFindRequest = downloadFindRequest,
-                                        onChapterFindAvailable = { available ->
-                                            if (current.key == frame.key) downloadFindAvailable = available
-                                        },
+                                        active = rootActive && !shellOverlayOpen && !searchVisible,
+                                        refreshingIds = model.refreshingDownloads.collectAsStateWithLifecycle().value,
+                                        findRequest = downloadFindRequest,
                                         history = ordinaryHistory, excludedSourceIds = profileExcludes,
                                         includedSourceIds = profileIncludes,
-                                        preparations = chapterPreparations,
+                                        preparations = model.chapterPreparations.collectAsStateWithLifecycle().value,
                                         onCancelPreparation = model::cancelChapterPreparation,
                                         onRetryPreparation = model::retryChapterPreparation,
                                         onRetryPreparationUsingLatestRoute = model::retryChapterPreparationUsingLatestRoute)
@@ -3171,6 +3206,13 @@ private fun MangaFlowContent(
                                     onPresenceChange = onPresence, inSearch = true,
                                     onOpenSourceAccount = recoverProfileAccount) } } else null,
                                 state = browse, expanded = searchExpanded, active = searchActive,
+                                onRefresh = browseActions::refresh, history = ordinaryHistory,
+                                onContinue = { record ->
+                                    if (retainAndroidSearch) androidSearchReturnedFromDetail = true
+                                    keyboard?.hide()
+                                    focus.clearFocus(force = true)
+                                    model.continueReading(record)
+                                },
                                 scopeInToolbar = true, translationGroupAvailable = !restrictedMode,
                                 recentCopyGroupTerms = if (copyGroupEnabled) copyGroupTerms else emptyList(),
                                 onCopyGroupTerm = if (copyGroupEnabled) model::chooseRecentCopyGroupTerm else null,
@@ -3189,6 +3231,12 @@ private fun MangaFlowContent(
                                 },
                             )
                         }
+                        }
+                        if (rootActive && !shellOverlayOpen && current.section != Section.LIBRARY) {
+                            LibraryOpeningNotice(libraryOpening?.takeIf {
+                                (it.manga.sourceId in privateSourceIds) == restrictedMode
+                            }, model::retryLibraryReading, model::cancelLibraryReading,
+                                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).widthIn(max = 480.dp))
                         }
                         if (dock != null && routes != null && current.key == frame.key && !drawerVisible &&
                             !shellOverlayOpen && libraryOpening == null && frameOrientationReady) {

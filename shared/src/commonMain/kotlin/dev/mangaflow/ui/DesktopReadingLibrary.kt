@@ -260,12 +260,12 @@ internal fun DesktopReadingHistory(
                     contentPadding = PaddingValues(bottom = 16.dp)) {
                     if (header != null) item(key = "history-notice") { header() }
                     groups.forEach { (date, records) ->
-                        item(key = "date:$date") {
+                        item(key = "date:$date", contentType = "history-date") {
                             Text(readingHistoryDay(date, today), Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
                                 .padding(start = 10.dp, top = 10.dp, bottom = 7.dp).semantics { heading() },
                                 style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                         }
-                        items(records, key = { "work:" + it.historyBookKey() }) { record ->
+                        items(records, key = { "work:" + it.historyBookKey() }, contentType = { "history-book" }) { record ->
                             val chosen = record.historyBookKey() == selectedKey
                             val interaction = remember { MutableInteractionSource() }
                             var resumeKey by remember { mutableStateOf<Key?>(null) }
@@ -316,9 +316,11 @@ internal fun DesktopReadingHistory(
                                                 color = colors.onSurface,
                                                 fontWeight = if (workbench && chosen) FontWeight.SemiBold else null,
                                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(mangaNumberText(recentReadingLocation(record)), style = MaterialTheme.typography.bodySmall,
-                                                color = colors.onSurfaceVariant,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                ChapterReadMark(record, size = 12.dp)
+                                                Text(mangaNumberText(recentReadingLocation(record)), style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
                                         if (workbench) Box(Modifier.size(15.dp), contentAlignment = Alignment.Center) {
                                             if (chosen) Icon(Icons.Outlined.Check, null, Modifier.size(14.dp),

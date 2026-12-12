@@ -204,6 +204,7 @@ internal fun NovelReaderPane(
     sourceId: String = "",
     onChapterRead: (() -> Unit)? = null,
     loadingChapterDirection: Int = 0,
+    offlineDirectory: Boolean = false,
 ) {
     val context = LocalMangaContext.current
     val preferences = remember(context) { context.getSharedPreferences("novel-reading-appearance") }
@@ -228,7 +229,8 @@ internal fun NovelReaderPane(
     key(documentKey) {
         NovelChapterReadingSurface(bookTitle, chapterTitle, document, position, appearance, saveFailed,
             updateAppearance, onPosition, onBack, onDirectory, onPrevious, onNext, onDownload,
-            bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection)
+            bookmarkedPositions, onBookmark, findRequest, canDownload, sourceId, onChapterRead, loadingChapterDirection,
+            offlineDirectory)
     }
 }
 
@@ -254,6 +256,7 @@ private fun NovelChapterReadingSurface(
     sourceId: String,
     onChapterRead: (() -> Unit)?,
     loadingChapterDirection: Int,
+    offlineDirectory: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
     val paper = when (appearance.theme) {
@@ -657,7 +660,8 @@ private fun NovelChapterReadingSurface(
                             Column(Modifier.weight(1f, fill = !desktop).padding(end = 8.dp)) {
                                 Text(chapterTitle, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(bookTitle, color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                                Text(if (offlineDirectory) "离线目录 · $bookTitle" else bookTitle,
+                                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }, tools = {
@@ -698,7 +702,8 @@ private fun NovelChapterReadingSurface(
                             }, actions = {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                                     NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                                        if (loadingChapterDirection < 0) "正在读取上一卷目录" else "上一章",
+                                        if (loadingChapterDirection < 0) "正在读取上一卷目录"
+                                        else if (offlineDirectory) "上一个离线章节" else "上一章",
                                         interactive && onPrevious != null, busy = loadingChapterDirection < 0) {
                                         onPrevious?.let { leave(it) }
                                     }
@@ -706,7 +711,8 @@ private fun NovelChapterReadingSurface(
                                     if (canDownload) NovelReaderAction(Icons.Outlined.FileDownload, "下载本章", interactive, onClick = onDownload)
                                     if (onNext != null) {
                                         NovelReaderAction(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                            if (loadingChapterDirection > 0) "正在读取下一卷目录" else "下一章",
+                                            if (loadingChapterDirection > 0) "正在读取下一卷目录"
+                                            else if (offlineDirectory) "下一个离线章节" else "下一章",
                                             interactive, busy = loadingChapterDirection > 0) {
                                             completeChapter()
                                             leave(onNext)

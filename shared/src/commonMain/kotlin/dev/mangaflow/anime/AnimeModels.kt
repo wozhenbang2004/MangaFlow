@@ -61,7 +61,10 @@ data class AnimeDetail(
     val episodes: List<AnimeEpisode>,
     /** Optional, confirmed supplementary metadata. It never replaces the primary catalogue's presentation. */
     val metadataSubject: AnimeSubject? = null,
-)
+) {
+    // Availability, menus and drive rows all read the immutable catalogue by episode identity.
+    internal val episodesById by lazy { episodes.associateBy { it.id } }
+}
 
 data class AnimeSourceTitle(
     val sourceId: String,

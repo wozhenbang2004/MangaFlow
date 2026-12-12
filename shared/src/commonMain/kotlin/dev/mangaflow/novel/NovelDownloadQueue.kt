@@ -40,6 +40,7 @@ internal data class NovelDownloadJob(
     val chapter: NovelChapter,
     val status: NovelDownloadStatus = NovelDownloadStatus.QUEUED,
     val error: String? = null,
+    val order: NovelOfflineOrder? = null,
 ) {
     val key get() = NovelChapterKey(book.key, chapter.id)
     val isActive get() = status == NovelDownloadStatus.QUEUED || status == NovelDownloadStatus.DOWNLOADING
@@ -118,20 +119,28 @@ internal class NovelDownloadQueue(
         }
     }
 
-    fun enqueue(book: NovelBook, volumeId: String, chapters: List<NovelChapter>) = action {
+    fun enqueue(
+        book: NovelBook, volumeId: String, chapters: List<NovelChapter>,
+        volumeIndex: Int = -1, directory: NovelVolume? = null,
+    ) = action {
         if (book.sourceId == "local_novel") return@action
         val registered = library.state.value.downloads.filter { it.book.key == book.key }
             .mapTo(mutableSetOf()) { it.chapter.id }
         val eligible = chapters.distinctBy(NovelChapter::id).filter { chapter ->
             !chapter.locked && (chapter.id !in registered || library.downloaded(book.key, chapter.id) == null)
         }
+        val order = if (volumeIndex >= 0 && directory != null && directory.id == volumeId)
+            directory.chapters.withIndex().associate { (index, row) ->
+                row.id to NovelOfflineOrder(volumeIndex, index, directory.title)
+            }
+        else emptyMap()
         val changed = writer.withLock {
             val before = mutableEntries.value
             val after = before.toMutableMap()
             val identity = book.copy(cover = queueUrl(book.cover), url = queueUrl(book.url))
             eligible.forEach { chapter ->
                 val locator = chapter.locator.substringBefore('?').substringBefore('#').ifBlank { chapter.id }
-                val item = NovelDownloadJob(identity, volumeId, chapter.copy(locator = locator))
+                val item = NovelDownloadJob(identity, volumeId, chapter.copy(locator = locator), order = order[chapter.id])
                 if (after[item.key]?.isActive != true) after[item.key] = item
             }
             if (after == before) false else {
@@ -162,6 +171,23 @@ internal class NovelDownloadQueue(
         if (pending) requestExecution()
     }
 
+    fun retryFailed(failures: List<NovelDownloadJob>) = action {
+        val changed = writer.withLock {
+            val previous = mutableEntries.value
+            val next = previous.toMutableMap()
+            for (job in failures) {
+                if (job.status == NovelDownloadStatus.FAILED && previous[job.key] === job) {
+                    next[job.key] = job.copy(status = NovelDownloadStatus.QUEUED, error = null)
+                }
+            }
+            if (next == previous) false else {
+                persist(next)
+                true
+            }
+        }
+        if (changed) requestExecution()
+    }
+
     fun remove(key: NovelChapterKey, onlyFailed: Boolean = false) = action {
         writer.withLock {
             val previous = mutableEntries.value[key] ?: return@withLock
@@ -189,7 +215,7 @@ internal class NovelDownloadQueue(
             val running = item.copy(status = NovelDownloadStatus.DOWNLOADING, error = null)
             val transfer = async<Unit>(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 if (library.downloaded(item.book.key, item.chapter.id) == null) {
-                    library.installDownload(item.book, item.volumeId, item.chapter, read(item.book, item.chapter))
+                    library.installDownload(item.book, item.volumeId, item.chapter, read(item.book, item.chapter), item.order)
                 }
             }
             active = item.key to transfer
@@ -298,6 +324,7 @@ internal class NovelDownloadQueue(
                 .put("remoteUuid", book.remoteUuid))
             .put("volume", item.volumeId).put("chapter", item.chapter.id).put("title", item.chapter.title)
             .put("locator", item.chapter.locator)
+            .put("order", item.order?.encode())
             .put("status", if (item.isActive) NovelDownloadStatus.QUEUED.name else item.status.name)
             .put("error", if (item.status == NovelDownloadStatus.FAILED) "章节下载失败，请重试。" else "")
     }
@@ -319,6 +346,7 @@ internal class NovelDownloadQueue(
             NovelChapter(chapter, row.getString("title"), row.getString("locator")),
             if (status == NovelDownloadStatus.DOWNLOADING) NovelDownloadStatus.QUEUED else status,
             row.optString("error").takeIf { status == NovelDownloadStatus.FAILED && it.isNotBlank() },
+            NovelOfflineOrder.decode(row.optJSONObject("order")),
         )
     }
 

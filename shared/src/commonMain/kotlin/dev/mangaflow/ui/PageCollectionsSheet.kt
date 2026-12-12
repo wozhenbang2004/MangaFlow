@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -42,6 +43,8 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -56,6 +60,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.platform.*
@@ -87,7 +93,12 @@ import kotlinx.coroutines.delay
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.PageCollection
 import dev.mangaflow.storage.ReadingMode
+import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionBottomSheet
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MotionSwap
@@ -115,7 +126,35 @@ internal fun PageCollectionsSheet(
         }
     }
     MotionBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background, desktopWidth = 1050.dp) { dismiss ->
-        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, bottom = 4.dp),
+        var searching by rememberSaveable { mutableStateOf(false) }
+        var query by rememberSaveable { mutableStateOf("") }
+        var kind by rememberSaveable { mutableStateOf(GalleryPageKind.ALL) }
+        val keyboard = LocalSoftwareKeyboardController.current
+        fun clearFilters() { query = ""; kind = GalleryPageKind.ALL }
+        fun closeSearch() {
+            keyboard?.hide()
+            clearFilters()
+            searching = false
+        }
+        BackHandler(searching, ::closeSearch)
+        if (searching) {
+            val requester = remember { FocusRequester() }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                MotionIconButton(onClick = ::closeSearch, modifier = Modifier.size(44.dp), tooltip = "返回画面收藏") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回画面收藏", Modifier.size(20.dp))
+                }
+                ReadingQueryField(query, { query = it }, "查找作品、章节或页码", requester, Modifier.weight(1f))
+            }
+            LaunchedEffect(requester) {
+                requester.requestFocus()
+                keyboard?.show()
+            }
+            if (kind != GalleryPageKind.ALL || remember(collections) { collections.hasBothPageKinds() }) {
+                MotionTabs(kind.ordinal, GalleryPageKind.entries.map { it.label }, { kind = GalleryPageKind.entries[it] },
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    treatment = MotionTabTreatment.Soft, controlHeight = 44.dp)
+            }
+        } else Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text("画面收藏", modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
             Row(Modifier.padding(start = 8.dp).weight(1f), verticalAlignment = Alignment.CenterVertically,
@@ -126,6 +165,10 @@ internal fun PageCollectionsSheet(
                         Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelMedium,
                         color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            if (!desktop && collections.isNotEmpty()) MotionIconButton(onClick = { searching = true },
+                modifier = Modifier.size(44.dp), tooltip = "查找画面收藏") {
+                Icon(Icons.Outlined.Search, "查找画面收藏", Modifier.size(20.dp))
             }
             MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.Close, "关闭画面收藏", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
@@ -142,22 +185,35 @@ internal fun PageCollectionsSheet(
                     onRemove(entry)
                 })
             }
-        } else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp).navigationBarsPadding(),
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (collections.isEmpty()) item(key = "empty-pictures") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 36.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("还没有收藏的画面", style = MaterialTheme.typography.titleSmall)
-                    Text("阅读时点爱心，保存单页或整组跨页。", style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant)
-                }
-            }
-            items(collections, key = PageCollection::key) { collection ->
-                SwipeToRemove(onRemove = { onRemove(collection) }, label = "移除画面收藏") {
-                    PageCollectionRow(collection, repository) {
-                        onOpen(collection)
-                        dismiss()
+        } else {
+            val terms = remember(query) { readingTerms(query) }
+            val results = if (searching) rememberPageMatches(collections, terms, kind) else collections
+            val allPages = rememberLazyListState()
+            val position = if (terms.isEmpty() && kind == GalleryPageKind.ALL) allPages
+                else key(terms, kind) { rememberLazyListState() }
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp).navigationBarsPadding(), state = position,
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                when {
+                    results == null -> item("finding-pictures") { GalleryPending() }
+                    collections.isEmpty() -> item(key = "empty-pictures") {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 36.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("还没有收藏的画面", style = MaterialTheme.typography.titleSmall)
+                            Text("阅读时点爱心，保存单页或整组跨页。", style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant)
+                        }
+                    }
+                    results.isEmpty() -> item("gallery-no-match") {
+                        EmptyMessage("没有符合条件的画面", "换个关键词，或查看全部收藏。", "清除筛选", ::clearFilters)
+                    }
+                    else -> items(results, key = PageCollection::key, contentType = { "picture" }) { collection ->
+                        SwipeToRemove(onRemove = { onRemove(collection) }, label = "移除画面收藏") {
+                            PageCollectionRow(collection, repository) {
+                                onOpen(collection)
+                                dismiss()
+                            }
+                        }
                     }
                 }
             }
@@ -167,6 +223,27 @@ internal fun PageCollectionsSheet(
 
 private enum class GalleryPageKind(val label: String) { ALL("全部"), SINGLE("单页"), SPREAD("跨页") }
 
+private fun List<PageCollection>.hasBothPageKinds() = any { it.spread } && any { !it.spread }
+
+@Composable
+private fun rememberPageMatches(
+    collections: List<PageCollection>, terms: List<String>, kind: GalleryPageKind,
+): List<PageCollection>? {
+    val matches = rememberReadingMatches(collections, terms) { entry ->
+        entry.manga.readingSearchText(entry.chapter.title + " " + pageCollectionLocation(entry))
+    } ?: return null
+    return remember(matches, kind) {
+        if (kind == GalleryPageKind.ALL) matches else matches.filter { it.spread == (kind == GalleryPageKind.SPREAD) }
+    }
+}
+
+@Composable
+private fun GalleryPending() {
+    Box(Modifier.fillMaxWidth().height(76.dp), contentAlignment = Alignment.Center) {
+        if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+    }
+}
+
 /** Single pages and real two-page spreads share a gallery in their saved order. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -174,29 +251,17 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
     onOpen: (PageCollection) -> Unit, onRemove: (PageCollection) -> Unit) {
     val window = LocalMangaWindow.current
     val columns = MangaLayout.columns(window.width, 4, 210.dp * window.fontScale, 16.dp, 22.dp)
-    val grid = rememberLazyGridState()
+    val allPages = rememberLazyGridState()
     val colors = MaterialTheme.colorScheme
     var query by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableStateOf(GalleryPageKind.ALL) }
-    val term = remember(query) { normalizeNfkc(query).trim().lowercase() }
-    val searchText = remember(collections, term.isNotEmpty()) {
-        if (term.isEmpty()) emptyMap() else collections.associate { entry ->
-            entry.key to normalizeNfkc("${entry.manga.title} ${entry.chapter.title}").lowercase()
-        }
-    }
-    val filtering = term.isNotEmpty() || kind != GalleryPageKind.ALL
+    val terms = remember(query) { readingTerms(query) }
+    val filtering = terms.isNotEmpty() || kind != GalleryPageKind.ALL
+    val grid = if (filtering) key(terms, kind) { rememberLazyGridState() } else allPages
     val placement = if (LocalMotionEnabled.current && !filtering)
         spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null
-    val matches = remember(collections, searchText, term, kind) {
-        if (!filtering) collections else {
-            val words = term.split(' ').filter(String::isNotEmpty)
-            collections.filter { entry ->
-                (kind == GalleryPageKind.ALL || entry.spread == (kind == GalleryPageKind.SPREAD)) &&
-                    words.all { it in searchText.getValue(entry.key) }
-            }
-        }
-    }
-    val hasBothKinds = remember(collections) { collections.any { it.spread } && collections.any { !it.spread } }
+    val matches = rememberPageMatches(collections, terms, kind)
+    val hasBothKinds = remember(collections) { collections.hasBothPageKinds() }
     val boundedHeight = (window.height - 70.dp).coerceIn(1.dp, 780.dp)
     val pinFilters = boundedHeight >= 330.dp * window.fontScale
     val filters: @Composable () -> Unit = {
@@ -205,21 +270,11 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(Modifier.fillMaxWidth(if (wide && showKinds) .52f else 1f).align(Alignment.CenterVertically)) {
-                CatalogueKeywordField(query, { query = it }, "查找作品或章节", true)
+                CatalogueKeywordField(query, { query = it }, "查找作品、章节或页码", true)
             }
             if (showKinds) DesktopFilterOptions("画面类型", GalleryPageKind.entries.map { it.label }, kind.ordinal, true) {
                 kind = GalleryPageKind.entries[it]
             }
-        }
-    }
-    // Keep the editing field mounted. Only a different filter starts a new list position.
-    var previousTerm by remember { mutableStateOf(term) }
-    var previousKind by remember { mutableStateOf(kind) }
-    LaunchedEffect(term, kind) {
-        if (previousTerm != term || previousKind != kind) {
-            previousTerm = term
-            previousKind = kind
-            grid.scrollToItem(0)
         }
     }
     Column(Modifier.fillMaxWidth().heightIn(max = boundedHeight)) {
@@ -229,7 +284,8 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
                 contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 5.dp, bottom = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(17.dp)) {
                 if (!pinFilters) item(key = "gallery-filters", span = { GridItemSpan(maxLineSpan) }) { filters() }
-                if (matches.isEmpty()) item(key = "gallery-no-match", span = { GridItemSpan(maxLineSpan) }) {
+                if (matches == null) item(key = "gallery-pending", span = { GridItemSpan(maxLineSpan) }) { GalleryPending() }
+                else if (matches.isEmpty()) item(key = "gallery-no-match", span = { GridItemSpan(maxLineSpan) }) {
                     CatalogueState("没有符合筛选的画面", "可以换一个作品名、章节名，或查看全部收藏。") {
                         MotionTextButton(onClick = { query = ""; kind = GalleryPageKind.ALL }) { Text("清除筛选") }
                     }
@@ -237,7 +293,7 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
                     Text(mangaNumberText("显示 ${matches.size} / ${collections.size} 项"),
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
-                items(matches, key = PageCollection::key,
+                items(matches.orEmpty(), key = PageCollection::key,
                     span = { GridItemSpan(if (it.spread && columns > 1) 2 else 1) }) { entry ->
                     val actions = listOf(
                         DesktopMenuAction("阅读收藏画面", icon = Icons.AutoMirrored.Outlined.MenuBook) { onOpen(entry) },
@@ -365,7 +421,9 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
             }
             var failed by remember(request) { mutableStateOf(false) }
             Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (request == null || failed) Text("预览不可用", fontSize = 10.sp, lineHeight = 14.sp,
+                if (script && scriptPreviews == null) {
+                    if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+                } else if (request == null || failed) Text("预览不可用", fontSize = 10.sp, lineHeight = 14.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp), maxLines = 2)
                 if (request != null) AsyncImage(model = request, contentDescription = "第 $pageNumber 页",

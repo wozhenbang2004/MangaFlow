@@ -506,6 +506,22 @@ internal class GalGameLibrary(private val context: PlatformContext) {
 
     fun onlineEntry(game: GalOnlineGame): GalGame? = items.orEmpty().findOnline(game)
 
+    /** Index the current immutable snapshot once. Keep the same ambiguity rules as the save path. */
+    inner class DiscoveryLookup(rows: List<GalGame>) {
+        private val byId = rows.associateBy(GalGame::id)
+        private val byPage = rows.filter { it.onlinePage != null }.groupBy { it.onlinePage }
+        private val byVndb = rows.filter { it.vndbId != null }.groupBy { it.vndbId }
+
+        fun entry(game: GalOnlineGame): GalGame? {
+            val vndb = normalizedGalVndbId(game.vndbId)
+            return (listOfNotNull(byId[game.stageId]) + byPage[game.pageUrl].orEmpty() + byVndb[vndb].orEmpty())
+                .distinctBy(GalGame::id).findOnline(game)
+        }
+
+        fun exactEditions(game: GalOnlineGame): List<GalGame> =
+            byPage[game.pageUrl].orEmpty().filter { it.isSameProviderWork(game) }
+    }
+
     fun onlineEditions(game: GalOnlineGame): List<GalGame> = items.orEmpty().filter { entry ->
         entry.isSameProviderWork(game) || entry.isSameVndbWork(game)
     }

@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -74,6 +75,7 @@ import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Check
@@ -113,6 +115,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -200,6 +203,7 @@ fun LibraryScreen(
     onSiteRequestHandled: () -> Unit = {},
     onOpenSiteAccount: ((String) -> Unit)? = null,
     onAddSiteFavorite: ((Manga) -> Unit)? = null,
+    desktopFindRequest: Int = 0,
 ) {
     fun sourceIncluded(sourceId: String): Boolean =
         (includedSourceIds == null || sourceId in includedSourceIds) && sourceId !in excludedSourceIds
@@ -302,26 +306,60 @@ fun LibraryScreen(
             haptics.perform(FeelEvent.Threshold)
         }
     }
+    // The same saveable page owns search and its result position when returning from a book.
+    var finding by rememberSaveable(adultProfile, scopeName, showHistory) { mutableStateOf(false) }
+    var query by rememberSaveable(adultProfile, scopeName, showHistory) { mutableStateOf("") }
+    var filter by rememberSaveable(adultProfile, scopeName, showHistory) { mutableIntStateOf(0) }
+    val terms = remember(query) { if (query.isBlank()) emptyList() else readingTerms(query) }
+    var focusFind by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun clearFilters() { query = ""; filter = 0 }
+    fun closeFind() {
+        keyboard?.hide()
+        focusFind = false
+        finding = false
+        clearFilters()
+    }
+    fun openFind() {
+        onCancelOpen()
+        finding = true
+        focusFind = true
+    }
     val localBooksPosition = rememberLazyGridState()
     val copyBooksPosition = rememberLazyGridState()
     val siteBookPositions = siteSources.associate { source -> key(source.id) {
         source.id to rememberLazyGridState()
     } }
     val siteBooksPosition = siteSource?.let { siteBookPositions[it.id] }
-    val favoritesPosition = when (shelfScope) {
+    val browsePosition = when (shelfScope) {
         UnifiedShelfScope.LOCAL -> localBooksPosition
         UnifiedShelfScope.COPY -> copyBooksPosition
         UnifiedShelfScope.SITE -> siteBooksPosition ?: localBooksPosition
     }
-    val historyPosition = rememberLazyListState()
-    var desktopHistoryBook by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
-    LaunchedEffect(active, showHistory, shelfScope, siteSource?.id) {
-        if (!active || showHistory || shelfScope != UnifiedShelfScope.LOCAL) localBooksPosition.stopScroll()
-        if (!active || showHistory || shelfScope != UnifiedShelfScope.COPY) copyBooksPosition.stopScroll()
-        for ((id, position) in siteBookPositions) {
-            if (!active || showHistory || id != siteSource?.id) position.stopScroll()
+    val readingPosition = rememberLazyListState()
+    val favoritesPosition = if (finding && !showHistory) key(terms, filter) { rememberLazyGridState() }
+        else browsePosition
+    val historyPosition = if (finding && showHistory) key(terms, filter) { rememberLazyListState() }
+        else readingPosition
+    val selectedHistoryBook = rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
+    var desktopHistoryBook by if (finding && showHistory) key(terms, filter) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    } else selectedHistoryBook
+    LaunchedEffect(active, showHistory, favoritesPosition, historyPosition) {
+        // Never suspend waiting for the first layout of a shelf that has never been shown.
+        suspend fun stopIfHidden(position: androidx.compose.foundation.gestures.ScrollableState, visible: Boolean) {
+            if ((!active || !visible) && position.isScrollInProgress) position.stopScroll()
         }
-        if (!active || !showHistory) historyPosition.stopScroll()
+        stopIfHidden(localBooksPosition, !showHistory && favoritesPosition === localBooksPosition)
+        stopIfHidden(copyBooksPosition, !showHistory && favoritesPosition === copyBooksPosition)
+        for (position in siteBookPositions.values) {
+            stopIfHidden(position, !showHistory && favoritesPosition === position)
+        }
+        stopIfHidden(readingPosition, showHistory && historyPosition === readingPosition)
+        if (finding) {
+            stopIfHidden(favoritesPosition, !showHistory)
+            stopIfHidden(historyPosition, showHistory)
+        }
     }
     val progressById = remember(scopedHistory) { scopedHistory.associateBy { it.manga.id } }
     val snackbar = remember { SnackbarHostState() }
@@ -335,47 +373,77 @@ fun LibraryScreen(
     val historyRemoval = rememberHistoryRemoval(snackbar)
     // Projection, not an import: cloud-only titles remain remote and never gain local delete authority.
     // Same title is not proof of the same work. Only identical source-qualified IDs collapse.
-    val localKeys = remember(scopedFavorites, pendingFavorites) {
-        scopedFavorites.filterNot { it.id in pendingFavorites }.map { it.sourceId to it.id }.toSet()
+    val localBooks = remember(scopedFavorites, pendingFavorites) {
+        scopedFavorites.filterNot { it.id in pendingFavorites }.distinctBy { it.sourceId to it.id }
     }
-    val cloudKeys = remember(cloudFavorites) {
-        cloudFavorites.asSequence().filter { it.sourceId == "copy" && !SourceKeys.isEncoded(it.id) }
-            .map { it.sourceId to it.id }.toSet()
+    val localKeys = remember(localBooks) { localBooks.mapTo(mutableSetOf()) { it.sourceId to it.id } }
+    val copyBooks = remember(cloudFavorites, includedSourceIds, excludedSourceIds) {
+        cloudFavorites.filter { it.sourceId == "copy" && !SourceKeys.isEncoded(it.id) && sourceIncluded(it.sourceId) }
+            .distinctBy { it.sourceId to it.id }
     }
-    val unifiedBooks = remember(scopedFavorites, pendingFavorites, cloudFavorites, includedSourceIds, excludedSourceIds) {
-        (scopedFavorites.filterNot { it.id in pendingFavorites } +
-            cloudFavorites.filter { it.sourceId == "copy" && !SourceKeys.isEncoded(it.id) &&
-                sourceIncluded(it.sourceId) }).distinctBy { it.sourceId to it.id }
-    }
-    val localAndCopyFavorites = remember(unifiedBooks, localKeys, cloudKeys,
-        shelfScope, scopedHistory, cloudMetadata, libraryStore) {
-        val filtered = unifiedBooks.filter { book ->
-            val key = book.sourceId to book.id
-            when (shelfScope) {
-                UnifiedShelfScope.LOCAL -> key in localKeys
-                UnifiedShelfScope.COPY -> key in cloudKeys
-                UnifiedShelfScope.SITE -> false
+    val cloudKeys = remember(copyBooks) { copyBooks.mapTo(mutableSetOf()) { it.sourceId to it.id } }
+    // Kotlin's stable sort preserves the source order for ties. A cloud refresh must not
+    // reconstruct and re-sort the local shelf, and reading progress cannot reorder Copy.
+    val books = when (shelfScope) {
+        UnifiedShelfScope.LOCAL -> {
+            val addedAt = libraryStore.favoriteAddedTimes.collectAsStateWithLifecycle().value
+            remember(localBooks, progressById, addedAt) {
+                localBooks.sortedWith(compareByDescending<Manga> { progressById[it.id]?.updatedAt ?: 0L }
+                    .thenByDescending { addedAt[it.id] ?: 0L })
             }
         }
-        val stable = unifiedBooks.withIndex().associate { (index, manga) -> (manga.sourceId to manga.id) to index }
-        fun stableIndex(manga: Manga) = stable[manga.sourceId to manga.id] ?: Int.MAX_VALUE
-        when (shelfScope) {
-            UnifiedShelfScope.LOCAL -> filtered.sortedWith(
-                compareByDescending<Manga> { progressById[it.id]?.updatedAt ?: 0L }
-                    .thenByDescending { libraryStore.favoriteAddedAt(it.id) ?: 0L }
-                    .thenBy(::stableIndex))
-            UnifiedShelfScope.COPY -> filtered.sortedWith(
-                compareByDescending<Manga> { cloudMetadata[it.id]?.readAt ?: 0L }
-                    .thenBy { cloudMetadata[it.id]?.readOrder ?: Int.MAX_VALUE }
-                    .thenByDescending { cloudMetadata[it.id]?.joinedAt ?: 0L }
-                    .thenBy(::stableIndex))
-            UnifiedShelfScope.SITE -> emptyList()
+        UnifiedShelfScope.COPY -> remember(localBooks, copyBooks, cloudMetadata) {
+            val shared = localBooks.filter { (it.sourceId to it.id) in cloudKeys }
+            val remote = copyBooks.filterNot { (it.sourceId to it.id) in localKeys }
+            (shared + remote).sortedWith(compareByDescending<Manga> { cloudMetadata[it.id]?.readAt ?: 0L }
+                .thenBy { cloudMetadata[it.id]?.readOrder ?: Int.MAX_VALUE }
+                .thenByDescending { cloudMetadata[it.id]?.joinedAt ?: 0L })
         }
+        UnifiedShelfScope.SITE -> siteShelf?.books.orEmpty()
     }
-    val visibleFavorites = siteShelf?.books ?: localAndCopyFavorites
-    val visibleHistory = remember(scopedHistory, historyRemoval.pending) {
+    val records = remember(scopedHistory, historyRemoval.pending) {
         scopedHistory.filterNot { it.manga.id in historyRemoval.pending }
     }
+    val findAvailable = if (showHistory) records.isNotEmpty() else books.isNotEmpty()
+    val findActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
+        chapterHistoryManga == null && managedBook == null && draggedFavorite == null
+    var handledFind by remember { mutableIntStateOf(desktopFindRequest) }
+    LaunchedEffect(desktopFindRequest) {
+        if (desktopFindRequest != handledFind) {
+            handledFind = desktopFindRequest
+            if (desktop && desktopFindRequest > 0 && findActive && (finding || findAvailable)) openFind()
+        }
+    }
+    fun resumeTarget(book: Manga) = preferredResumeTargets[book.id]?.takeIf {
+        book.sourceId == "copy" && it.mangaId == book.id
+    }
+    fun savedProgress(book: Manga) = progressById[book.id]?.takeIf { it.manga.sourceId == book.sourceId }
+    val findBooks = finding && !showHistory
+    val findHistory = finding && showHistory
+    val matchingBooks = if (findBooks) {
+        rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, cloudKeys) { book ->
+            val chapter = resumeTarget(book)?.chapterTitle ?: savedProgress(book)?.chapterTitle
+                ?: cloudMetadata[book.id]?.chapterTitle?.takeIf { (book.sourceId to book.id) in cloudKeys }
+            book.readingSearchText(chapter.orEmpty())
+        }
+    } else books
+    val visibleFavorites = remember(matchingBooks, findBooks, filter, progressById, preferredResumeTargets) {
+        if (!findBooks || filter == 0) matchingBooks.orEmpty() else matchingBooks.orEmpty().filter { book ->
+            val continuable = resumeTarget(book) != null || savedProgress(book)?.chapterId?.isNotBlank() == true
+            continuable == (filter == 1)
+        }
+    }
+    val matchingHistory = if (findHistory) rememberReadingMatches(records, terms) {
+        it.manga.readingSearchText(it.chapterTitle)
+    } else records
+    val visibleHistory = remember(matchingHistory, findHistory, filter, localKeys) {
+        if (!findHistory || filter == 0) matchingHistory.orEmpty() else matchingHistory.orEmpty().filter {
+            (it.manga.sourceId to it.manga.id) in localKeys
+        }
+    }
+    val preparingMatches = matchingBooks == null || matchingHistory == null
+    val partial = !showHistory && (siteShelf?.nextPage != null ||
+        shelfScope == UnifiedShelfScope.COPY && !cloudComplete)
     val copyNotice = copySyncState?.takeIf {
         it.owner != null && (it.differences.isNotEmpty() || it.favoritesError != null || it.progressError != null)
     }
@@ -405,16 +473,15 @@ fun LibraryScreen(
         if (scopedHistory.any { it.manga.id == mangaId }) historyRemoval.request(mangaId, onRemoveHistory)
     }
     LaunchedEffect(active, showHistory, shelfScope) {
-        if (!active) { libraryActionsOpen = false; pendingLibraryTool = null }
+        if (!active) { libraryActionsOpen = false; pendingLibraryTool = null; focusFind = false }
         managedBook = null
         draggedFavorite = null
         dragPoint = Offset.Unspecified
         trashBounds = null
-        if (!active || showHistory) onCancelOpen()
+        if (!active) onCancelOpen()
     }
-    BackHandler(active && showHistory && !showCollections && !showStats &&
-        chapterHistoryManga == null && !libraryActionsOpen) {
-        showHistory = false
+    BackHandler(findActive && opening == null && (finding || showHistory)) {
+        if (finding) closeFind() else showHistory = false
     }
     if (showCollections) PageCollectionsSheet(collections, repository,
         onOpen = { showCollections = false; onOpenPageCollection(it) },
@@ -432,7 +499,10 @@ fun LibraryScreen(
         ChapterHistorySheet(manga, libraryStore, onDismiss = { chapterHistoryManga = null }, onContinue = onContinue)
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-    val shelfWidth = (maxWidth - 140.dp).coerceAtMost((if (adultProfile) 284 else 196).dp).coerceAtLeast(112.dp)
+    val actionsWidth = 142.dp + (if (findAvailable) 44.dp else 0.dp) +
+        (if (showHistory && onAdultProgressSync != null) 44.dp else 0.dp)
+    val shelfWidth = (maxWidth - actionsWidth).coerceIn(if (showHistory) 72.dp else 112.dp,
+        if (adultProfile) 284.dp else 196.dp)
     val historyInset = 16.dp + ((maxWidth - if (desktop) 1040.dp else MangaLayout.ListWidth) / 2f).coerceAtLeast(0.dp)
     val splitHistory = desktop && maxWidth >= 720.dp * density.fontScale.coerceAtLeast(1f) &&
         maxHeight - headerPadding > 300.dp && visibleHistory.isNotEmpty()
@@ -451,9 +521,10 @@ fun LibraryScreen(
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)) {
         wallpaper()
         Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(Modifier.weight(1f).fillMaxWidth()
+            .then(if (finding && !desktop) Modifier.imePadding() else Modifier)) {
             if (!libraryReady) LibraryRestoreStatus(libraryStore, Modifier.padding(top = headerPadding))
-            else CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
+            else if (!preparingMatches) CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
                 if (tab == 1 && splitHistory) {
                     DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
@@ -477,7 +548,9 @@ fun LibraryScreen(
                             CopyShelfImportHint(copyNotice, active, importCopy)
                         }
                         if (visibleHistory.isEmpty()) item(key = "empty-history") {
-                            if (desktop) CatalogueState("还没有阅读记录", "读过的作品和上次停下的页码会显示在这里。") {
+                            if (findHistory && records.isNotEmpty()) EmptyMessage("没有符合条件的阅读记录",
+                                "换个关键词，或查看全部记录。", "清除筛选", ::clearFilters)
+                            else if (desktop) CatalogueState("还没有阅读记录", "读过的作品和上次停下的页码会显示在这里。") {
                                 TextButton(onClick = onDiscover) { Text("去发现") }
                             } else EmptyMessage("从第一页开始", "读过的章节会留在这里，下次接着看。", "去发现", onDiscover)
                         }
@@ -545,7 +618,7 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(if (desktop) 14.dp else 8.dp),
                         ) {
                             val recent = visibleHistory.take(if (desktop) 3 else 1)
-                            if (shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
+                            if (!findBooks && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -563,11 +636,13 @@ fun LibraryScreen(
                                     if (desktop) DesktopResumeShelf(recent, repository, active && !showHistory, onContinue, onDetails,
                                         onHistory = { chapterHistoryManga = it })
                                     else ContinueRow(recent.first(), repository, prominent = true,
-                                        onContinue = { if (active) onContinue(it) })
+                                        onContinue = { if (active) onContinue(it) },
+                                        onHistory = { if (active) chapterHistoryManga = recent.first().manga },
+                                        namedHistory = true)
                                 }
                             }
                             val showCollectionHeading = desktop || adultProfile || shelfScope == UnifiedShelfScope.LOCAL && androidManga
-                            if (showCollectionHeading && visibleFavorites.isNotEmpty()) item(
+                            if (!findBooks && showCollectionHeading && visibleFavorites.isNotEmpty()) item(
                                 key = if (adultProfile) "adult-shelf-section" else "shelf-collection-section", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
@@ -613,7 +688,7 @@ fun LibraryScreen(
                                     onAction = { runSiteAction { retryRead() } },
                                 )
                             }
-                            if (siteShelf != null && visibleFavorites.isEmpty() && collectionError == null &&
+                            if (siteShelf != null && books.isEmpty() && collectionError == null &&
                                 siteShelf.nextPage == null) item(key = "site-collection-state", span = {
                                 androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                             }) {
@@ -651,7 +726,13 @@ fun LibraryScreen(
                                     }, Modifier.padding(start = 7.dp), style = MaterialTheme.typography.labelSmall)
                                 }
                             }
-                            if (siteShelf == null && visibleFavorites.isEmpty() &&
+                            if (findBooks && books.isNotEmpty() && visibleFavorites.isEmpty()) item(
+                                key = "empty-filter", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
+                            ) {
+                                EmptyMessage("没有符合条件的收藏", if (partial) "已载入的作品中没有匹配项，可继续加载。"
+                                    else "换个关键词，或查看全部收藏。", "清除筛选", ::clearFilters)
+                            }
+                            if (siteShelf == null && books.isEmpty() &&
                                 (shelfScope == UnifiedShelfScope.LOCAL || !cloudLoading && cloudComplete)) item(
                                 key = "empty-collection", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
@@ -675,8 +756,8 @@ fun LibraryScreen(
                                 val remote = siteShelf != null
                                 val allowLocalRemoval = local && !remote
                                 val addBook = if (remote) onAddSiteFavorite else onAddCloudFavorite
-                                val saved = progressById[manga.id]
-                                val preferred = preferredResumeTargets[manga.id]?.takeIf { it.mangaId == manga.id }
+                                val saved = savedProgress(manga)?.takeIf { it.chapterId.isNotBlank() }
+                                val preferred = resumeTarget(manga)
                                 val hasContinuation = preferred != null || saved != null
                                 val dragged = ownsFavoriteDrag(manga)
                                 val interaction = remember(manga.id) { MutableInteractionSource() }
@@ -832,13 +913,13 @@ fun LibraryScreen(
                 }
             }
             }
-            if (desktop && libraryReady && (!showHistory || !splitHistory)) {
+            if (desktop && libraryReady && !preparingMatches && (!showHistory || !splitHistory)) {
                 val track = Modifier.align(Alignment.CenterEnd).padding(top = headerPadding, bottom = bottomInset)
                 if (showHistory) DesktopVerticalScrollbar(historyPosition, track)
                 else DesktopVerticalScrollbar(favoritesPosition, track)
             }
-            if (!showHistory) LibraryOpeningNotice(opening?.takeIf { sourceIncluded(it.manga.sourceId) }, onRetryOpen, onCancelOpen,
-                Modifier.align(Alignment.BottomCenter).padding(16.dp))
+            LibraryOpeningNotice(opening?.takeIf { sourceIncluded(it.manga.sourceId) }, onRetryOpen, onCancelOpen,
+                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).widthIn(max = 480.dp))
         }
         }
     }
@@ -865,8 +946,29 @@ fun LibraryScreen(
                     }
                 }) else null)
         }
-        if (desktop) {
-            val stackedTools = maxWidth < 680.dp * density.fontScale.coerceAtLeast(1f)
+        val findButton: @Composable () -> Unit = {
+            if (findAvailable) {
+                val label = if (showHistory) "查找阅读记录" else "查找收藏"
+                MotionIconButton(onClick = ::openFind, enabled = findActive,
+                    modifier = Modifier.size(if (desktop) 36.dp else 44.dp),
+                    tooltip = if (desktop) "$label · Ctrl+F" else label) {
+                    Icon(Icons.Outlined.Search, label, Modifier.size(20.dp))
+                }
+            }
+        }
+        if (finding) {
+            val scopeLabel = if (showHistory) historyTitle else shelfLabels[selectedShelfIndex] + "收藏"
+            LibraryFindToolbar(scopeLabel, showHistory, query, { query = it },
+                filter, { filter = it }, when {
+                    preparingMatches -> null
+                    showHistory -> visibleHistory.size
+                    else -> visibleFavorites.size
+                }, partial, findActive, focusFind, { focusFind = false }, ::closeFind, backdrop,
+                Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
+                    .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
+                    .padding(horizontal = if (desktop) 20.dp else 8.dp, vertical = if (desktop) 8.dp else 2.dp))
+        } else if (desktop) {
+            val stackedTools = maxWidth < 728.dp * density.fontScale.coerceAtLeast(1f)
             val readingStatsAction: @Composable () -> Unit = {
                 MotionIconButton(onClick = { showStats = true }, enabled = active && libraryReady,
                     modifier = Modifier.size(36.dp), tooltip = "阅读统计") {
@@ -875,15 +977,20 @@ fun LibraryScreen(
             }
             DesktopManagementToolbar(if (showHistory) historyTitle else shelfTitle, Modifier.align(Alignment.TopCenter)
                 .onSizeChanged { headerHeightPx = it.height },
-                navigation = navigation, minimumToolsWidth = 680.dp) {
-                // Keep time statistics in view before the shelf tabs fill the narrow tool row.
-                if (stackedTools) readingStatsAction()
+                navigation = navigation, minimumToolsWidth = 728.dp) {
+                if (stackedTools) {
+                    findButton()
+                    readingStatsAction()
+                }
                 if (showHistory) MotionIconButton(onClick = { showHistory = false },
                     modifier = Modifier.size(36.dp), tooltip = "返回书架") {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回书架", Modifier.size(19.dp))
                 } else if (hasShelfTabs) scopeTabs(if (stackedTools) Modifier.width(240.dp * density.fontScale.coerceIn(1f, 1.5f))
                     else Modifier.widthIn(max = 280.dp).weight(1f, fill = false), 36.dp)
-                if (!stackedTools) Spacer(Modifier.weight(1f))
+                if (!stackedTools) {
+                    Spacer(Modifier.weight(1f))
+                    findButton()
+                }
                 if (!showHistory) {
                     val openHistory = { onCancelOpen(); showHistory = true }
                     if (stackedTools) MotionIconButton(onClick = openHistory, enabled = active, modifier = Modifier.size(36.dp),
@@ -935,6 +1042,7 @@ fun LibraryScreen(
                 }),
                 actions = {
                     toolbar {
+                        findButton()
                         if (showHistory && onAdultProgressSync != null) MotionIconButton(onClick = onAdultProgressSync,
                             enabled = active, modifier = Modifier.size(44.dp), tooltip = "同步成人阅读进度") {
                             Icon(Icons.Outlined.Sync, "同步成人阅读进度", Modifier.size(19.dp))
@@ -1171,7 +1279,7 @@ private fun EmptyBookshelf(onDiscover: () -> Unit, editorial: Boolean) {
 }
 
 @Composable
-private fun LibraryOpeningNotice(
+internal fun LibraryOpeningNotice(
     state: LibraryOpenState?, onRetry: () -> Unit, onCancel: () -> Unit, modifier: Modifier,
 ) {
     val busyVisible = rememberDelayedBusy(state?.loading == true)
@@ -1182,7 +1290,7 @@ private fun LibraryOpeningNotice(
         Column(Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 4.dp)) {
             Text(state.manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), style = MaterialTheme.typography.labelMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(if (state.loading) "正在打开首章…" else state.error ?: "暂时无法打开，请重试。",
+            Text(if (state.loading) "正在打开章节…" else state.error ?: "暂时无法打开，请重试。",
                 style = MaterialTheme.typography.bodySmall,
                 color = if (state.loading) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(top = 3.dp), maxLines = 3, overflow = TextOverflow.Ellipsis)

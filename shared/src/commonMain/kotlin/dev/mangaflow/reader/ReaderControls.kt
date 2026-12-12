@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.platform.PlatformKind
@@ -104,6 +106,8 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.MotionSwitchThumb
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.roundToInt
 
 /** Reader controls follow the app theme, independently from the artwork background preference. */
@@ -362,6 +366,35 @@ internal fun ReaderDockGroups(desktop: Boolean, modifier: Modifier, progress: @C
     }
 }
 
+/** The tracker publishes sorted, freshness-checked observations. A request, decoded
+ * preview or replacement from another source does not prove primary original availability. */
+@Composable
+private fun rememberReadyOriginals(): List<IntRange> {
+    val tracker = LocalReaderPreparationTracker.current ?: return emptyList()
+    val replacements = LocalReaderPageRepair.current?.state?.replacements?.keys.orEmpty()
+    return key(tracker, replacements) {
+        val ranges = remember {
+            tracker.state.map { state ->
+                buildList<IntRange> {
+                    if (!state.active) return@buildList
+                    var start = -1
+                    var last = -1
+                    for (row in state.pages) {
+                        if (row.originalPresent != true || row.pageIndex in replacements) continue
+                        if (start < 0 || row.pageIndex != last + 1) {
+                            if (start >= 0) add(start..last)
+                            start = row.pageIndex
+                        }
+                        last = row.pageIndex
+                    }
+                    if (start >= 0) add(start..last)
+                }
+            }.distinctUntilChanged()
+        }
+        ranges.collectAsStateWithLifecycle(initialValue = emptyList()).value
+    }
+}
+
 /** Keeps Material's seek, keyboard and accessibility behavior, with a quiet track and stable thumb slot. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -407,9 +440,10 @@ internal fun ReaderSeekBar(
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
     val previewValue = if (inspect) hoverIndex.toFloat().coerceIn(valueRange) else value.coerceIn(valueRange)
+    val readyOriginals = if (lastHoverIndex > 0) rememberReadyOriginals() else emptyList()
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
         val index = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, (count - 1).coerceAtLeast(0))
-        "${index + 1} / $count"
+        if (readyOriginals.any { index in it }) "${index + 1} / $count · 已备原图" else "${index + 1} / $count"
     } ?: "${(fraction * 100f).roundToInt()}%"
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
@@ -523,6 +557,7 @@ internal fun ReaderSeekBar(
                 .semantics {
                     contentDescription = label
                     valueLabel?.let { stateDescription = it(value.coerceIn(valueRange)) }
+                    if (readyOriginals.any { value.roundToInt() in it }) stateDescription = "已备原图"
                 },
             thumb = {
                 Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
@@ -546,6 +581,15 @@ internal fun ReaderSeekBar(
                     val width = (2.5f + engagement.value).dp.toPx()
                     drawLine(colors.onSurface.copy(alpha = if (contrast) .48f else .16f), Offset(start, middle),
                         Offset(end, middle), width, StrokeCap.Round)
+                    // Half-page boundaries keep separated runs distinct, including one-page hits.
+                    for (range in readyOriginals) {
+                        val from = ((range.first - .5f) / lastHoverIndex).coerceIn(0f, 1f)
+                        val to = ((range.last + .5f) / lastHoverIndex).coerceIn(0f, 1f)
+                        if (to <= fraction) continue
+                        drawLine(foreground.copy(alpha = if (contrast) .65f else .34f),
+                            Offset(start + (end - start) * from, middle),
+                            Offset(start + (end - start) * to, middle), width, StrokeCap.Butt)
+                    }
                     // Use real page boundaries. Keep even a long chapter's rail quiet.
                     if (pageCount != null && pageCount >= 12 && size.width >= 104.dp.toPx()) {
                         val interval = when {

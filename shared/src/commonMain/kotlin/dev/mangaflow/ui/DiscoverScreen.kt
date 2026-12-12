@@ -384,7 +384,11 @@ internal fun DiscoverySearchResults(
     onCopyGroupTerm: ((String) -> Unit)? = null,
     onClearCopyGroupTerms: (() -> Unit)? = null,
     onEditQuery: (() -> Unit)? = null,
+    onRefresh: (() -> Unit)? = null,
+    history: List<ReadingProgress> = emptyList(),
+    onContinue: ((ReadingProgress) -> Unit)? = null,
 ) {
+    val historyByWork = remember(history) { history.associateBy { it.manga.id } }
     val adultProfile = sourceControls != null
     var retainedSearch by remember { mutableStateOf(state) }
     SideEffect { if (expanded) retainedSearch = state }
@@ -584,8 +588,9 @@ internal fun DiscoverySearchResults(
                             .padding(horizontal = if (tagsOnly) 0.dp else 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (showSourceSummary) SearchSourceSummary(search.searchSources, onRetry, Modifier.weight(1f),
-                            showNames = index)
+                        if (showSourceSummary) key(searchKey) {
+                            SearchSourceProgress(search, backdrop, contentActive, onRetry, Modifier.weight(1f), index)
+                        }
                         else Spacer(Modifier.weight(1f))
                         if (desktopMainContent && showResults && search.items.isEmpty() && initialSearchWait) {
                             Text("正在查找作品…", modifier = Modifier.semantics {
@@ -608,7 +613,7 @@ internal fun DiscoverySearchResults(
                                 CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
                         }
                         if (showCacheStatus && backdrop != null) BrowseCacheStatus(search, backdrop,
-                            active = contentActive)
+                            active = contentActive, onRefresh = onRefresh)
                     }
                 }
             }
@@ -616,37 +621,14 @@ internal fun DiscoverySearchResults(
                 DesktopIndexLabels("正文来源", if (adultProfile) null else "热度与评分", modifier = Modifier.padding(end = 12.dp))
             when {
                 selectingTags || awaitingKeyword || !search.isSearch -> Unit
-                desktopMainContent && search.items.isEmpty() -> DesktopSearchFeedback(
-                    search, index, adultProfile, contentActive, slowSearch, onEditQuery,
-                    onRetry, onMore, onTarget, onTag,
-                    Modifier.weight(1f).fillMaxWidth().then(arrival))
-                search.loading && search.items.isEmpty() -> Box(
+                search.items.isEmpty() && !desktopMainContent && initialSearchWait -> Box(
                     Modifier.fillMaxWidth().height(80.dp), contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = "正在查找漫画" },
                     strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                search.items.isEmpty() -> Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 16.dp).motionInputGate(contentActive),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(if (search.error != null) "暂不可用" else "没有匹配",
-                        style = MaterialTheme.typography.bodyMedium)
-                    if (search.error != null) {
-                        Text(search.error, modifier = Modifier.padding(top = 6.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 3, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = onRetry, enabled = contentActive) { Text("重试") }
-                    } else if (adultProfile) {
-                        Text(if (search.searchSources.values.any { it.error != null }) "可用来源没有匹配结果"
-                            else "试试缩短关键词，或调整搜索范围。",
-                            modifier = Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-                    }
-                    if (search.error == null && search.hasMore) {
-                        if (search.loadingMore) CircularProgressIndicator(Modifier.padding(8.dp).size(18.dp), strokeWidth = 2.dp)
-                        else TextButton(onClick = onMore, enabled = contentActive) { Text("继续筛选") }
-                    }
-                }
+                search.items.isEmpty() -> SearchFeedback(
+                    search, index, adultProfile, contentActive, slowSearch, onEditQuery,
+                    onRetry, onMore, onTarget, onTag, desktopMainContent,
+                    Modifier.weight(1f, fill = desktopMainContent).fillMaxWidth().then(arrival))
                 else -> Box(Modifier.fillMaxWidth().weight(1f, fill = desktopMainContent).then(arrival).motionInputGate(contentActive)) {
                     LazyColumn(
                         state = retainedResults,
@@ -676,7 +658,18 @@ internal fun DiscoverySearchResults(
                                     val direct = if (federated) search.sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) }
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
+                                    val record = historyByWork[manga.id]?.takeIf {
+                                        it.manga.sourceId == manga.sourceId && it.chapterId.isNotBlank()
+                                    }
                                     SearchResultRow(manga, repository, "search-$searchKey", modifier = rowFocus,
+                                        resume = if (record != null && onContinue != null) {
+                                            { SearchResumeAction(record, contentActive) {
+                                                selectedResultId = manga.id
+                                                returnResultId = manga.id.takeIf { keyboardNavigation() }
+                                                transition?.select?.invoke(null)
+                                                onContinue(record)
+                                            } }
+                                        } else null,
                                         desktop = desktopMainContent, index = index, query = search.query,
                                         horizontalInset = if (tagsOnly) 0.dp else 6.dp,
                                         adultProfile = adultProfile,
@@ -698,9 +691,10 @@ internal fun DiscoverySearchResults(
                                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                                     if (search.loadingMore) {
                                         CircularProgressIndicator(Modifier.padding(12.dp).size(19.dp), strokeWidth = 2.dp)
-                                    } else MotionIconButton(onClick = onMore, enabled = contentActive, modifier = Modifier.size(44.dp)) {
-                                        Icon(Icons.Outlined.ExpandMore, "加载更多结果", Modifier.size(20.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    } else if (search.error == null) TextButton(onClick = onMore,
+                                        enabled = contentActive && !search.loading && !search.refreshing) {
+                                        Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+                                        Text("显示更多结果", style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
@@ -733,15 +727,16 @@ internal fun DiscoverySearchResults(
 }
 
 @Composable
-private fun DesktopSearchFeedback(search: BrowseState, index: Boolean, adult: Boolean, active: Boolean, showSkeleton: Boolean,
+private fun SearchFeedback(search: BrowseState, index: Boolean, adult: Boolean, active: Boolean, showSkeleton: Boolean,
     onEdit: (() -> Unit)?, onRetry: () -> Unit, onMore: () -> Unit, onTarget: (SearchTarget) -> Unit,
-    onTag: (MangaTag) -> Unit, modifier: Modifier = Modifier) {
+    onTag: (MangaTag) -> Unit, desktop: Boolean, modifier: Modifier = Modifier) {
     val loading = search.loading || search.refreshing || search.loadingMore
     val failures = search.searchSources.values.filter { it.error != null }
     val allFailed = search.searchSources.isNotEmpty() && failures.size == search.searchSources.size
     val scroll = rememberScrollState()
     Box(modifier) {
-        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(end = 12.dp),
+        Column(Modifier.fillMaxWidth().then(if (desktop) Modifier.fillMaxHeight() else Modifier)
+            .verticalScroll(scroll).padding(end = if (desktop) 12.dp else 0.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (loading) {
                 if (showSkeleton) repeat(4) {
@@ -758,7 +753,9 @@ private fun DesktopSearchFeedback(search: BrowseState, index: Boolean, adult: Bo
                     search.searchTarget == SearchTarget.TRANSLATION_GROUP -> "没有找到这个汉化组的作品"
                     else -> "没有找到匹配的作品"
                 }
-                val detail = search.error ?: when {
+                val detail = when {
+                    allFailed -> "没有来源成功返回，请检查网络或重试。"
+                    search.error != null -> search.error
                     failures.isNotEmpty() -> failures.joinToString("、") { it.sourceName } + " 暂未返回结果。"
                     search.hasMore -> "当前页没有匹配项，还可以继续查找后续页。"
                     tag != null -> "可以移除最近选中的标签「${tag.name}」，扩大查找范围。"
@@ -766,7 +763,7 @@ private fun DesktopSearchFeedback(search: BrowseState, index: Boolean, adult: Bo
                 }
                 CatalogueState(title, detail, selectableDetail = search.error != null) {
                     if (search.error != null || failures.isNotEmpty()) TextButton(onClick = onRetry, enabled = active) {
-                        Text("重新查找")
+                        Text(if (failures.isEmpty()) "重新查找" else "重试失败来源")
                     }
                     if (search.hasMore && search.error == null) TextButton(onClick = onMore, enabled = active) {
                         Text("继续查找")
@@ -781,7 +778,7 @@ private fun DesktopSearchFeedback(search: BrowseState, index: Boolean, adult: Bo
                 }
             }
         }
-        DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+        if (desktop) DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
     }
 }
 
@@ -1703,12 +1700,25 @@ private fun searchMatchText(value: String, term: String, accent: Color): Annotat
     }
 
 @Composable
+private fun SearchResumeAction(record: ReadingProgress, active: Boolean, onResume: () -> Unit) {
+    val location = recentReadingLocation(record)
+    TextButton(onClick = onResume, enabled = active,
+        modifier = Modifier.heightIn(min = 40.dp).semantics(mergeDescendants = true) {
+            contentDescription = "继续阅读${record.manga.title}，$location"
+        }, contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp)) {
+        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
+        Text("续读 · $location", style = MaterialTheme.typography.labelMedium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement: String,
     horizontalInset: Dp = 6.dp, bodySources: List<Manga> = emptyList(),
     alignedSources: List<Manga> = emptyList(), tagSearch: Boolean = false,
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "",
-    modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    resume: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
     val interaction = remember { MutableInteractionSource() }
     val target = modifier.fillMaxWidth()
@@ -1724,22 +1734,29 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         MangaCover(manga, repository, SearchResultCoverFrame.mangaSharedCover(manga.id, placement)
             .mangaCoverCard(if (desktop) 5.dp else 8.dp, shadowRadius = if (desktop) 3.dp else 6.dp))
     }
+    val accent = MaterialTheme.colorScheme.primary
+    val term = query.trim().takeUnless { tagSearch }.orEmpty()
+    val alias = remember(manga.title, manga.alternativeTitles, term) {
+        if (term.isEmpty() || manga.title.contains(term, ignoreCase = true)) null
+        else manga.alternativeTitles.firstOrNull { it.contains(term, ignoreCase = true) }
+    }
+    val authors = remember(manga.authors, term, desktop) {
+        val names = manga.authors.filter(String::isNotBlank).distinct()
+        val match = names.firstOrNull { term.isNotEmpty() && it.contains(term, ignoreCase = true) }
+        val shown = if (match == null) names else listOf(match) + (names - match)
+        shown.take(if (desktop) 3 else 2).joinToString(" / ")
+    }
+    val identity: @Composable () -> Unit = {
+        Text(searchMatchText(manga.title, term, accent),
+            style = if (desktop) browseTitleStyle(18.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
+            color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (alias != null) Text(searchMatchText(alias, term, accent), style = MaterialTheme.typography.bodySmall,
+            color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (authors.isNotEmpty()) Text(searchMatchText(authors, term, accent), style = MaterialTheme.typography.bodySmall,
+            color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        resume?.invoke()
+    }
     if (desktop) {
-        val accent = MaterialTheme.colorScheme.primary
-        val term = query.trim()
-        val alias = remember(manga, term) {
-            if (term.isEmpty() || manga.title.contains(term, ignoreCase = true)) null
-            else manga.alternativeTitles.firstOrNull { it.contains(term, ignoreCase = true) }
-        }
-        val authors = remember(manga.authors) { manga.authors.filter(String::isNotBlank).distinct().take(3).joinToString(" / ") }
-        val identity: @Composable () -> Unit = {
-            Text(searchMatchText(manga.title, term, accent), style = browseTitleStyle(18.sp, 24.sp),
-                color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (alias != null) Text(searchMatchText(alias, term, accent), style = MaterialTheme.typography.bodySmall,
-                color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (authors.isNotEmpty()) Text(searchMatchText(authors, term, accent), style = MaterialTheme.typography.bodySmall,
-                color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
         val sources: @Composable () -> Unit = {
             if (!index && adultProfile && bodySources.size <= 1) MangaBrowseSource(manga, foreground = secondary)
             else if (bodySources.isNotEmpty()) SearchSourceMarks(bodySources, Modifier.fillMaxWidth(), onSource,
@@ -1773,13 +1790,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         Column(Modifier.weight(1f).heightIn(min = SearchResultCoverHeight).padding(start = 13.dp,
             end = if (platformKind == PlatformKind.DESKTOP) 44.dp else 0.dp),
             verticalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(manga.title, style = browseTitleStyle(16.sp, 21.sp),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (manga.authors.isNotEmpty()) Text(manga.authors.take(2).joinToString(" / "),
-                    style = MaterialTheme.typography.bodySmall, color = secondary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) { identity() }
             Column(Modifier.fillMaxWidth().padding(top = 3.dp)) {
                 if (adultProfile && bodySources.size <= 1) MangaBrowseSource(manga, foreground = secondary)
                 else SearchSourceMarks(bodySources, Modifier.fillMaxWidth(), onSource, alignedSources, tagSearch)

@@ -270,6 +270,7 @@ fun DetailScreen(
     desktopFindRequest: Int = 0,
     onDesktopFindHandled: (Int) -> Unit = {},
     onFavoriteResult: (((Boolean) -> Unit) -> Unit)? = null,
+    onBatchDownload: ((List<Pair<Chapter, ChapterVariant>>, DownloadRouteMode?) -> Unit)? = null,
 ) {
     val current = detail?.manga ?: manga
     // Layout parity is independent of provider capability; restricted metadata actions
@@ -278,18 +279,18 @@ fun DetailScreen(
     var batchChapterIds by remember(current.id) { mutableStateOf<Set<String>?>(null) }
     var pendingDownload by remember(current.id) { mutableStateOf<Chapter?>(null) }
     var pendingDownloadAnchor by remember(current.id) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-    val downloadSourceEntries = remember(downloadEntries) { downloadEntries.associateBy { it.chapter.id } }
+    // The store keys a download by both the work and chapter, including unqualified local IDs.
+    val downloaded = remember(downloadEntries, current.id) {
+        downloadEntries.asSequence().filter { it.manga.id == current.id }.associateBy { it.chapter.id }
+    }
     val preparingSources = remember(downloadPreparations, current.id) {
-        downloadPreparations.filter { it.manga.id == current.id }.associateBy { it.chapter.id }
+        downloadPreparations.asSequence().filter { it.manga.id == current.id }.associateBy { it.chapter.id }
     }
     LaunchedEffect(active, current.id) {
         if (!active) {
             pendingDownload = null
             batchChapterIds = null
         }
-    }
-    val downloaded = remember(downloadEntries, manga.id) {
-        downloadEntries.filter { it.manga.id == manga.id }.associateBy { it.chapter.id }
     }
     val chapters = remember(detail, downloaded) {
         detail?.chapters ?: downloaded.values.filter { it.status == DownloadStatus.COMPLETED }
@@ -300,6 +301,7 @@ fun DetailScreen(
             .filter(String::isNotBlank).distinct().count()
     }
     val resume = progress?.takeIf { it.manga.id == manga.id && it.chapterId.isNotBlank() }
+    val preferredChapterId = preferredResumeChapter?.id?.takeIf { onContinuePreferred != null }
     val copyProgress = cloudProgress?.takeIf { it.mangaId == current.id && it.owner != null }
     var section by rememberSaveable(manga.id) { mutableIntStateOf(0) }
     var handledFindRequest by rememberSaveable(manga.id) { mutableIntStateOf(0) }
@@ -453,11 +455,12 @@ fun DetailScreen(
                 sections.SaveableStateProvider(targetSection) {
                     when (targetSection) {
                         0 -> DetailCatalog(
-                            mangaId = current.id, chapters = chapters, downloaded = downloaded,
+                            mangaId = current.id, chapters = chapters, downloaded = downloaded, preparations = preparingSources,
                             repository = repository,
                             progress = resume, chapterPositions = chapterPositions,
                             locateRevision = chapterLocateRevision,
-                            onLocate = { chapterLocateRevision++ },
+                            preferredChapterId = preferredChapterId,
+                            onLocate = { openMobileSearch(); chapterLocateRevision++ },
                             onLocateSources = onManageSources,
                             loading = loading, error = error,
                             active = active && targetSection == activeSection,
@@ -480,7 +483,7 @@ fun DetailScreen(
                             sourceLoading = sourceLoading, sourceError = sourceError,
                             desktopFindRequest = handledFindRequest,
                             onOpenMobileSearch = openMobileSearch,
-                            onBatchDownload = { scoped ->
+                            onBatchDownload = if (onBatchDownload == null && platformKind != PlatformKind.DESKTOP) null else { scoped ->
                                 if (active) batchChapterIds = scoped.mapTo(linkedSetOf(), Chapter::id)
                             },
                         )
@@ -674,7 +677,7 @@ fun DetailScreen(
             // chapter header; tapping its ordinary tab restores the prior hero.
             contentsRequestedWhileInComments = fromComments
             section = 0
-            if (resume != null) chapterLocateRevision++
+            if (resume != null || preferredChapterId != null) chapterLocateRevision++
             dockHidden = false
             if (!fixedDetail && !fromComments) collapseChapterHeader() else contentsJump?.cancel()
         }
@@ -985,16 +988,19 @@ fun DetailScreen(
         DetailRatingSheet(current, backdrop = readingBackdrop) { fullRatings = false }
     batchChapterIds?.takeIf { active }?.let { ids ->
         val scoped = remember(chapters, ids) { chapters.filter { it.id in ids }.distinctBy(Chapter::id) }
-        ChapterBatchDownloadSheet(current, scoped, downloadSourceEntries, preparingSources, readingBackdrop,
+        ChapterBatchDownloadSheet(current, scoped, downloaded, preparingSources, readingBackdrop,
             onSubmit = { targets, route ->
-                if (active && batchChapterIds == ids) targets.forEach { (chapter, variant) ->
-                    if (chapter.variants.isEmpty()) onDownload(chapter, route) else onDownloadVariant(chapter, variant, route)
+                if (active && batchChapterIds == ids) {
+                    if (onBatchDownload != null) onBatchDownload(targets, route)
+                    else targets.forEach { (chapter, variant) ->
+                        if (chapter.variants.isEmpty()) onDownload(chapter, route) else onDownloadVariant(chapter, variant, route)
+                    }
                 }
             }, onDismiss = { batchChapterIds = null })
     }
     pendingDownload?.takeIf { active }?.let { pending ->
         key(current.id, pending.logicalId, pending.id) {
-            ChapterDownloadSourceSheet(current, pending, downloadSourceEntries, readingBackdrop,
+            ChapterDownloadSourceSheet(current, pending, downloaded, readingBackdrop,
                 preparations = preparingSources,
                 onSelect = { variant, route ->
                     if (active && pendingDownload == pending) {

@@ -90,6 +90,33 @@ data class DownloadEntry(
     val progress: DownloadProgress = DownloadProgress(),
 )
 
+/** One immutable publication. Only a page sample may reuse the previous directory.
+ * Rows and their index always come from the same publication, even across a delete/retry. */
+internal class DownloadQueueSnapshot(
+    private val rows: List<DownloadEntry> = emptyList(),
+    private val positions: Map<String, Int> = buildMap {
+        rows.forEachIndexed { index, entry -> put(entry.id, index) }
+    },
+    val directory: List<DownloadEntry> = rows,
+) : AbstractList<DownloadEntry>(), RandomAccess {
+    override val size: Int get() = rows.size
+    override fun get(index: Int): DownloadEntry = rows[index]
+
+    fun find(id: String): DownloadEntry? = positions[id]?.let(rows::get)
+
+    fun progressFor(captured: DownloadEntry): DownloadEntry {
+        val index = positions[captured.id] ?: return captured
+        return if (directory[index] == captured) rows[index] else captured
+    }
+
+    fun updated(entry: DownloadEntry, progressOnly: Boolean): DownloadQueueSnapshot? {
+        val index = positions[entry.id] ?: return null
+        val next = rows.toMutableList()
+        next[index] = entry
+        return DownloadQueueSnapshot(next, positions, if (progressOnly) directory else next)
+    }
+}
+
 internal data class DownloadRecord(
     val entry: DownloadEntry,
     val pages: List<Page>,
@@ -128,9 +155,9 @@ class DownloadStore private constructor(context: Context) {
     private val verifiedPageFiles = linkedMapOf<PageTransferKey, VerifiedPageFile>()
     private val reconcileLock = Mutex()
     private val pageWriteVersions = mutableMapOf<String, MutableMap<Int, Long>>()
-    private var entryOrder = emptyList<String>()
-    private val _entries = MutableStateFlow<List<DownloadEntry>>(emptyList())
-    val entries: StateFlow<List<DownloadEntry>> = _entries.asStateFlow()
+    private val _entries = MutableStateFlow(DownloadQueueSnapshot())
+    internal val queue = _entries.asStateFlow()
+    val entries: StateFlow<List<DownloadEntry>> = queue
     private val initialized = CompletableDeferred<Unit>()
     private val _loading = MutableStateFlow(true)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
@@ -175,16 +202,17 @@ class DownloadStore private constructor(context: Context) {
     fun observeManga(mangaId: String): Flow<List<DownloadEntry>> = entries
         .map { all -> all.filter { it.manga.id == mangaId } }.distinctUntilChanged()
 
-    fun observeChapter(mangaId: String, chapterId: String): Flow<DownloadEntry?> = entries
-        .map { all -> all.firstOrNull { it.manga.id == mangaId && it.chapter.id == chapterId } }
-        .distinctUntilChanged()
+    fun observeChapter(mangaId: String, chapterId: String): Flow<DownloadEntry?> {
+        val id = chapterKey(mangaId, chapterId)
+        return queue.map { it.find(id) }.distinctUntilChanged()
+    }
 
     /** Only this exact page can advance a reader's no-progress deadline; siblings cannot lend bytes. */
     fun observePageTransfer(mangaId: String, chapterId: String, index: Int,
         expectedPage: Page? = null): Flow<DownloadProgress?> {
         val id = chapterKey(mangaId, chapterId)
-        return entries.map { published -> synchronized(lock) {
-            val visible = published.firstOrNull { it.id == id } ?: return@synchronized null
+        return queue.map { published -> synchronized(lock) {
+            val visible = published.find(id) ?: return@synchronized null
             val record = records[id]?.takeIf { it.entry.status in ACTIVE_STATUSES &&
                 it.generation == visible.progress.generation && it.workId == visible.progress.workId }
                 ?: return@synchronized null
@@ -276,7 +304,7 @@ class DownloadStore private constructor(context: Context) {
                     // Startup verification is a cache/index correction, not a durable user intent.
                     // Avoid rewriting every manifest and requiring free disk just to read a chapter.
                     records[id] = current.copy(entry = current.entry.copy(completedPages = available.size, downloadedBytes = bytes))
-                    publish(reorder = false)
+                    publish(id)
                 }
             }
         }
@@ -668,12 +696,11 @@ class DownloadStore private constructor(context: Context) {
     }
 
     /** Delayed UI removals must not delete a replacement task or a task that moved out of its filter. */
-    internal suspend fun removeIfSameTask(expected: DownloadEntry, completed: Boolean?): Boolean =
+    internal suspend fun removeIfSameTask(expected: DownloadEntry, includes: (DownloadStatus) -> Boolean): Boolean =
         removeOwned(expected.id) { current, generation ->
             current.createdAt == expected.createdAt && current.manga.id == expected.manga.id &&
                 current.manga.sourceId == expected.manga.sourceId && current.chapter.id == expected.chapter.id &&
-                generation == expected.progress.generation &&
-                (completed == null || (current.status == DownloadStatus.COMPLETED) == completed)
+                generation == expected.progress.generation && includes(current.status)
         }
 
     private suspend fun removeOwned(id: String, matches: (DownloadEntry, String) -> Boolean): Boolean =
@@ -898,7 +925,7 @@ class DownloadStore private constructor(context: Context) {
                                 pageTransferRates.remove(key)
                                 if (pageProgress.remove(key) != null) records[key.id]?.takeIf { it.generation == key.generation }?.let { latest ->
                                     records[key.id] = latest.copy(entry = latest.entry.copy(progress = aggregateProgress(latest)))
-                                    publish(reorder = false)
+                                    publish(key.id, progressOnly = true)
                                 }
                             }
                         }
@@ -1078,7 +1105,7 @@ class DownloadStore private constructor(context: Context) {
                 pageTransferRates.remove(key)
                 if (pageProgress.remove(key) != null) records[key.id]?.takeIf { it.generation == key.generation }?.let { latest ->
                     records[key.id] = latest.copy(entry = latest.entry.copy(progress = aggregateProgress(latest)))
-                    publish(reorder = false)
+                    publish(key.id, progressOnly = true)
                 }
             }
             runCatching { ownedClient?.close() }
@@ -1253,7 +1280,7 @@ class DownloadStore private constructor(context: Context) {
         val phaseChanged = previous?.phase != safe.phase
         if (phaseChanged || now < record.entry.progress.updatedAt || now - record.entry.progress.updatedAt >= 250L) {
             records[key.id] = record.copy(entry = record.entry.copy(progress = aggregateProgress(record)))
-            publish(reorder = false)
+            publish(key.id, progressOnly = true)
         }
     }
 
@@ -1487,7 +1514,7 @@ class DownloadStore private constructor(context: Context) {
         records[normalized.entry.id] = normalized
         if (normalized.entry.status in setOf(DownloadStatus.PAUSED, DownloadStatus.COMPLETED, DownloadStatus.FAILED))
             clearProgress(normalized.entry.id)
-        publish(reorder = previous == null || previous.entry.createdAt != record.entry.createdAt)
+        publish(normalized.entry.id.takeIf { previous?.entry?.createdAt == normalized.entry.createdAt })
     }
 
     private fun writeManifest(targetDirectory: File, record: DownloadRecord) {
@@ -1515,19 +1542,21 @@ class DownloadStore private constructor(context: Context) {
         }
     }
 
-    private fun publish(reorder: Boolean = true) {
-        if (reorder || entryOrder.size != records.size) {
-            entryOrder = records.values.sortedByDescending { it.entry.createdAt }.map { it.entry.id }
-        }
-        _entries.value = entryOrder.mapNotNull { id ->
-            records[id]?.let { record ->
-                val entry = record.entry
-                // Local imports and legacy persisted entries may not have live progress.
-                // A UI action still needs their real task generation.
-                if (entry.progress.generation == record.generation) entry
-                else entry.copy(progress = entry.progress.copy(generation = record.generation))
-            }
-        }
+    private fun DownloadRecord.publishedEntry(): DownloadEntry =
+        // Local imports and older manifests still need their real generation for user actions.
+        if (entry.progress.generation == generation) entry
+        else entry.copy(progress = entry.progress.copy(generation = generation))
+
+    private fun publish(changedId: String? = null, progressOnly: Boolean = false) {
+        val previous = _entries.value
+        // The order only changes on insert, removal or a different creation time.
+        // Never edit an emitted list. A transfer copies references, without re-reading every record.
+        val changed = if (changedId != null && previous.size == records.size) {
+            previous.updated(records.getValue(changedId).publishedEntry(), progressOnly)
+        } else null
+        _entries.value = changed ?: DownloadQueueSnapshot(
+            records.values.sortedByDescending { it.entry.createdAt }.map { it.publishedEntry() }
+        )
     }
 
     private fun memoryFailure(id: String, error: Exception, generation: String? = null) = synchronized(lock) {
