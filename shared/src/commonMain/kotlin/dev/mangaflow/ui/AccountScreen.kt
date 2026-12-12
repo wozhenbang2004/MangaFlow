@@ -16,7 +16,6 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -258,7 +257,7 @@ fun AccountScreen(
                 val passwordFocus = remember { FocusRequester() }
                 if (desktop) PreferenceSectionLabel("密码登录")
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    OutlinedTextField(
+                    MangaFormField(
                         value = username, onValueChange = { if (formActive) username = it },
                         modifier = Modifier.fillMaxWidth(), enabled = formActive && !busy, singleLine = true,
                         label = { Text("账号") },
@@ -267,7 +266,7 @@ fun AccountScreen(
                         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 5.dp, bottomEnd = 5.dp),
                         colors = settingsInputColors(),
                     )
-                    OutlinedTextField(
+                    MangaFormField(
                         value = password, onValueChange = { if (formActive) password = it },
                         modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus), enabled = formActive && !busy, singleLine = true,
                         label = { Text("密码") },
@@ -305,7 +304,7 @@ fun AccountScreen(
                     Modifier.fillMaxWidth().padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    OutlinedTextField(
+                    MangaFormField(
                         value = token,
                         onValueChange = { if (active && !busy) token = it },
                         modifier = Modifier.fillMaxWidth(),

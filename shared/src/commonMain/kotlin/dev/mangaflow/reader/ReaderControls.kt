@@ -59,13 +59,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -101,9 +98,10 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DesktopFloatKind
+import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
-import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionInputGate
@@ -114,22 +112,6 @@ import kotlin.math.roundToInt
 
 /** Reader controls follow the app theme, independently from the artwork background preference. */
 @Composable
-internal fun ReaderSurface(
-    modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(22.dp),
-    content: @Composable () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = modifier.softSurfaceShadow(shape, colors.surface.luminance() > .5f),
-        shape = shape,
-        color = lerp(colors.background, colors.surface, .8f),
-        contentColor = colors.onSurface,
-        tonalElevation = 0.dp,
-    ) { content() }
-}
-
-@Composable
 internal fun ReaderDialogSurface(
     modifier: Modifier = Modifier,
     backdrop: HazeState,
@@ -138,10 +120,10 @@ internal fun ReaderDialogSurface(
 ) {
     if (dialogWindow) {
         ConfigureReaderDialogWindow(.12f)
-        if (platformKind == PlatformKind.DESKTOP) ReaderSurface(modifier, content = content)
+        if (platformKind == PlatformKind.DESKTOP) DesktopFloatingSurface(modifier, backdrop = backdrop, content = content)
         else LiquidGlassSurface(backdrop, modifier, role = GlassSurfaceRole.PANEL, softCard = true) { content() }
     } else {
-        // The workspace supplies one continuous matte surface behind all three inspector views.
+        // The dock already owns the shared surface for all inspector views.
         Box(modifier) { content() }
     }
 }
@@ -261,7 +243,7 @@ internal fun ReaderWorkspace(
                 translationX = side * 18.dp.toPx() * (1f - amount)
                 alpha = amount
             }.padding(start = 6.dp, top = 8.dp, end = 8.dp, bottom = 8.dp).motionInputGate(panelVisible)) {
-                ReaderSurface(Modifier.fillMaxSize(), RoundedCornerShape(18.dp), content = panel)
+                DesktopFloatingSurface(Modifier.fillMaxSize(), content = panel)
             }
         }
     }
@@ -588,23 +570,26 @@ internal fun ReaderSeekBar(
         val bubbleX = (thumbX - bubbleWidth / 2f).coerceIn(0.dp, bubbleLimit)
         val origin = ((thumbX - bubbleX) / bubbleWidth.coerceAtLeast(1.dp)).coerceIn(0f, 1f)
         val bubble: @Composable (Modifier, Float) -> Unit = { placement, pivot ->
-            Surface(
-                modifier = placement.heightIn(min = 24.dp).graphicsLayer {
-                    val amount = bubbleReveal.value.coerceIn(0f, 1f)
-                    transformOrigin = TransformOrigin(pivot, 1f)
-                    alpha = amount
-                    scaleX = .87f + amount * .13f
-                    scaleY = .72f + amount * .28f
-                    if (!desktopRuler) translationY = (1f - amount) * 10.dp.toPx()
-                }.clearAndSetSemantics { },
-                shape = RoundedCornerShape(50), color = colors.surface, contentColor = colors.onSurface,
-                shadowElevation = if (bubbleShown) 2.dp else 0.dp, tonalElevation = 0.dp,
-            ) {
-                Box(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), contentAlignment = Alignment.Center) {
-                    Text(mangaNumberText(previewText), color = colors.onSurface.copy(alpha = .86f),
-                        fontSize = 12.sp, lineHeight = 17.sp, textAlign = TextAlign.Center, maxLines = 1, softWrap = false)
+            val body = placement.heightIn(min = 24.dp).graphicsLayer {
+                val amount = bubbleReveal.value.coerceIn(0f, 1f)
+                transformOrigin = TransformOrigin(pivot, 1f)
+                alpha = amount
+                scaleX = .87f + amount * .13f
+                scaleY = .72f + amount * .28f
+                if (!desktopRuler) translationY = (1f - amount) * 10.dp.toPx()
+            }.clearAndSetSemantics { }
+            val caption: @Composable () -> Unit = {
+                Box(Modifier.padding(horizontal = if (desktopRuler) 10.dp else 8.dp, vertical = if (desktopRuler) 5.dp else 2.dp),
+                    contentAlignment = Alignment.Center) {
+                    Text(mangaNumberText(previewText), color = colors.onSurface.copy(alpha = if (desktopRuler) 1f else .86f),
+                        fontSize = 12.sp, lineHeight = 17.sp, textAlign = TextAlign.Center,
+                        maxLines = if (desktopRuler) 2 else 1, softWrap = desktopRuler)
                 }
             }
+            if (desktopRuler) DesktopFloatingSurface(body, DesktopFloatKind.Tooltip, content = caption)
+            else Surface(modifier = body, shape = RoundedCornerShape(50), color = colors.surface,
+                contentColor = colors.onSurface, shadowElevation = if (bubbleShown) 2.dp else 0.dp,
+                tonalElevation = 0.dp, content = caption)
         }
         if (floatingRulerLabel) {
             val revealing by remember(bubbleReveal) { derivedStateOf { bubbleReveal.value > 0f } }

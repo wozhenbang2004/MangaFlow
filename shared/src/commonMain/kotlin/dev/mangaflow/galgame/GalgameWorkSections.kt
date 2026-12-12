@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.mangaflow.anime.sources.animeMediaUrl
+import dev.mangaflow.ui.ManagementResultFilter
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
 
@@ -120,9 +120,8 @@ private fun GalProfileDescriptions(workId: String, descriptions: List<GalWorkDes
     if (ordered.size > 1) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             ordered.forEach { description ->
-                FilterChip(selected = description == selected, onClick = { choice = description }, label = {
-                    Text(description.provenance().ifBlank { "原文" })
-                })
+                ManagementResultFilter(description.provenance().ifBlank { "原文" }, selected = description == selected,
+                    enabled = true) { choice = description }
             }
         }
     } else selected.provenance().takeIf(String::isNotEmpty)?.let { GalProfileNote(it) }

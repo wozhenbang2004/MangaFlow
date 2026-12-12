@@ -1,11 +1,11 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -144,7 +144,7 @@ internal fun GalCloudSaveControls(game: GalGame, library: GalGameLibrary, enable
 
     if (showPairing) {
         Text("复制配对码到另一台设备可连接同一存档组。不同版本可各用一组。", style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(input, { input = it.take(100) }, Modifier.fillMaxWidth(), enabled = canAct,
+        MangaFormField(input, { input = it.take(100) }, Modifier.fillMaxWidth(), enabled = canAct,
             singleLine = true, label = { Text("另一设备的配对码") })
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MotionTextButton(onClick = {

@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -63,7 +62,6 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
-import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -236,7 +234,7 @@ private fun AnimeSearchReceiptTrack(returned: Int, total: Int, failed: Int, trac
 
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
-    onOpenGroup: (AnimeSearchGroup) -> Unit, onManage: (AnimeSubject) -> Unit,
+    onOpenGroup: (AnimeSearchGroup) -> Unit, workActions: AnimeWorkActions,
     onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
     shares: IndexState?, onRetryShares: () -> Unit, backdrop: HazeState,
     history: Map<String, AnimeLibraryEntry>, onResume: (AnimeLibraryEntry) -> Unit,
@@ -327,7 +325,7 @@ internal fun LazyListScope.animeSearchResults(
     val result: @Composable (AnimeSearchGroup) -> Unit = work@{ group ->
         val canonical = group.subject
         val subject = animeSearchDisplaySubject(group, controller) ?: return@work
-        val manage = if (!active || matchingReference) null else canonical?.let { { onManage(it) } }
+        val managed = canonical?.takeIf { active && !matchingReference }
         val ratings: (@Composable () -> Unit)? = if (matchingReference || canonical == null) null else
             ({ AnimeSubjectRatings(canonical, enabled = active) })
         val original = remember(canonical, subject.title, search.query) {
@@ -353,9 +351,10 @@ internal fun LazyListScope.animeSearchResults(
         val sources = remember(versions, providerNames) {
             versions.mapNotNull { hit -> providerNames[hit.sourceId]?.let { hit.sourceId to it } }.distinctBy { it.first }
         }
-        DesktopContextMenuArea(manage?.let { listOf(DesktopMenuAction("番剧操作", icon = Icons.Outlined.MoreHoriz, onClick = it)) }.orEmpty()) {
+        DesktopContextMenuArea(managed?.let { workActions.desktopMenu(it) }.orEmpty(), backdrop) {
             AnimeSearchWorkRow(subject, facts, original, sources, active, { onOpenGroup(group) },
-                if (matchingReference) "选择这部番剧" else "查看番剧详情", manage, ratings, showSourceNames = twoColumns,
+                if (matchingReference) "选择这部番剧" else "查看番剧详情",
+                managed?.let { { workActions.showSheet(it) } }, ratings, showSourceNames = twoColumns,
                 versionCount = versions.size, catalogueResult = true,
                 resumeLabel = entry?.let {
                     val action = animeContinuationLabel(it, controller.continuationEpisode(it.subject.id))

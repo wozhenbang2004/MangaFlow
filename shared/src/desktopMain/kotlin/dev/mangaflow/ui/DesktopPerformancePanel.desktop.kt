@@ -2,7 +2,6 @@ package dev.mangaflow.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -11,7 +10,6 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -37,9 +35,7 @@ fun DesktopPerformancePanel(
 ) {
     MotionDialog(visible, onDismiss, maximumWidth = 620.dp,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        // This separate diagnostic window has no captured backdrop. Use the same
-        // readable panel fallback as existing dialogs, rather than sampling itself.
-        Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+        DesktopFloatingSurface(Modifier.padding(12.dp)) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Windows 性能", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)

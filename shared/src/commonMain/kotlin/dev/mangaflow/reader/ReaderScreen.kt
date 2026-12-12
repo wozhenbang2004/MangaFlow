@@ -2,6 +2,7 @@
 
 package dev.mangaflow.reader
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
@@ -150,7 +151,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
@@ -2093,6 +2093,8 @@ fun ReaderScreen(
                                         CompactGlassPopover(
                                             visible = secondaryActions && showReaderActions && readerToolsVisible && active && !leavingReader,
                                             backdrop = readerBackdrop, aboveAnchor = true,
+                                            sizeToContent = desktop, actionNavigation = desktop,
+                                            maximumWidth = if (desktop) 264.dp * readerFontScale.coerceAtMost(1.5f) else 264.dp,
                                             onDismiss = { showReaderActions = false },
                                             onPresenceChange = { readerActionsPresent = it },
                                         ) {
@@ -5339,7 +5341,7 @@ private fun ReaderPageJump(
     val invalid = input.isNotEmpty() && destination == null
     // Retain the editing session when a narrow inspector or large text moves the actions below it.
     Layout(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), content = {
-        OutlinedTextField(value = input, onValueChange = { input = it.trim().take(12) },
+        MangaFormField(value = input, onValueChange = { input = it.trim().take(12) },
             modifier = Modifier.focusRequester(numberFocus).then(enter), enabled = visible, singleLine = true, isError = invalid,
             label = { Text(if (invalid) "页码范围 1–$pageCount" else "跳到页码", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             placeholder = { Text("${currentIndex + 1} / $pageCount") }, textStyle = MaterialTheme.typography.bodyMedium,
@@ -5802,6 +5804,7 @@ private fun ReaderChaptersDialog(
         val focus = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
         val stackHeading = android && (LocalMangaWindow.current.width < 390.dp || fontScale > 1.2f)
+        val headingActionSize = if (embedded) 36.dp else if (desktop) 40.dp else 48.dp
         var selectedGroup by rememberSaveable(manga.id, currentId) { mutableStateOf<String?>(null) }
         var locateCurrent by remember(manga.id, currentId) { mutableStateOf(false) }
         val group = selectedGroup?.takeIf { it in groups } ?: currentGroup ?: groups.firstOrNull().orEmpty()
@@ -5833,7 +5836,9 @@ private fun ReaderChaptersDialog(
                         Text(countLabel, color = colors.onSurfaceVariant, fontSize = 11.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
-                        Text("章节", style = MaterialTheme.typography.titleLarge)
+                        Text("章节", Modifier.semantics { heading() },
+                            style = if (desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                            fontWeight = if (desktop) FontWeight.SemiBold else null)
                         Text(mangaNumberText(countLabel), Modifier.weight(1f).padding(start = 8.dp),
                             color = colors.onSurfaceVariant, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -5857,7 +5862,7 @@ private fun ReaderChaptersDialog(
                         }
                     }
                     ReaderIcon(Icons.Outlined.MyLocation, "定位当前话", enabled = currentGroup != null,
-                        interactive = visible, buttonSize = if (embedded) 36.dp else 48.dp) {
+                        interactive = visible, buttonSize = headingActionSize) {
                         if (android && searchExpanded) {
                             keyboard?.hide()
                             focus.clearFocus(force = true)
@@ -5868,8 +5873,8 @@ private fun ReaderChaptersDialog(
                         locateCurrent = true
                     }
                     ReaderIcon(Icons.Rounded.Refresh, "刷新目录", enabled = !loading, interactive = visible,
-                        buttonSize = if (embedded) 36.dp else 48.dp, onClick = onRetry)
-                    if (!embedded) ReaderIcon(Icons.Rounded.Close, "关闭目录", onClick = onDismiss)
+                        buttonSize = headingActionSize, onClick = onRetry)
+                    if (!embedded) ReaderIcon(Icons.Rounded.Close, "关闭目录", buttonSize = headingActionSize, onClick = onDismiss)
                 }
                 if (searchVisible) ChapterSearchField(
                     query, onQuery, if (android) mobileFindRequest else focusRequest, visible,
@@ -6034,10 +6039,12 @@ private fun ReaderChaptersDialog(
 
 @Composable
 internal fun ReaderPanelHeading(title: String, closeLabel: String, onDismiss: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.weight(1f))
-        ReaderIcon(Icons.Rounded.Close, closeLabel, onClick = onDismiss)
+    val desktop = platformKind == PlatformKind.DESKTOP
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f).semantics { heading() }, color = MaterialTheme.colorScheme.onSurface,
+            style = if (desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+            fontWeight = if (desktop) FontWeight.SemiBold else null)
+        ReaderIcon(Icons.Rounded.Close, closeLabel, buttonSize = if (desktop) 40.dp else 48.dp, onClick = onDismiss)
     }
 }
 

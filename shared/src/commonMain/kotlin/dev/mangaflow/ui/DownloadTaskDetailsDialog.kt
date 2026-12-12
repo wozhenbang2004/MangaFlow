@@ -315,8 +315,7 @@ internal fun DownloadTaskDetails(
     if (inPane) content() else MotionDialog(visible = entry != null, onDismissRequest = onDismiss, onClosed = onClosed,
         properties = DialogProperties(usePlatformDefaultWidth = false), maximumWidth = 520.dp) {
         Box(Modifier.padding(horizontal = 12.dp)) {
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-                role = GlassSurfaceRole.PANEL, elevation = 0.dp) {
+            FloatingPanel(Modifier.fillMaxWidth(), backdrop) {
                 key(shown.id, shown.manga.id, shown.chapter.id, shown.createdAt) { content() }
             }
         }

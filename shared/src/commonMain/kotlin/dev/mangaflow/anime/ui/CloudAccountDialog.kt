@@ -1,5 +1,6 @@
 package dev.mangaflow.anime.ui
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.anime.cloud.*
+import dev.mangaflow.ui.FloatingPanel
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.PreferenceHeading
 import dev.mangaflow.ui.SettingsToggle
@@ -73,8 +75,7 @@ internal fun CloudAccountDialog(media: CloudMedia, onDismiss: () -> Unit) {
     val navigation = remember { DriveSettingsNavigation() }
     fun back() { if (!navigation.back()) visible = false }
     MotionDialog(visible, ::back, properties = animePanelDialogProperties, maximumWidth = 540.dp, onClosed = onDismiss) {
-        Surface(Modifier.padding(horizontal = 12.dp).imePadding().fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
+        FloatingPanel(Modifier.padding(horizontal = 12.dp).imePadding().fillMaxWidth()) {
             Column(Modifier.heightIn(max = minOf(LocalMangaWindow.current.height * .88f, 730.dp))) {
                 DriveSettingsPane(media, navigation, visible, embedded = false, back = ::back, close = { visible = false })
             }
@@ -462,7 +463,7 @@ private fun DriveHint(text: String) {
 
 @Composable
 internal fun CloudSecretInput(value: String, label: String, enabled: Boolean, change: (String) -> Unit) {
-    OutlinedTextField(value, change, Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+    MangaFormField(value, change, Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
         label = { Text(label) }, visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         shape = RoundedCornerShape(14.dp), colors = settingsInputColors())

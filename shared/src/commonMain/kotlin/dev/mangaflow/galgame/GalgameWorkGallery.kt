@@ -3,6 +3,7 @@ package dev.mangaflow.galgame
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,12 +19,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -43,11 +39,13 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 
 @Composable
 internal fun GalProfileGallery(
@@ -81,12 +79,14 @@ internal fun GalProfileGallery(
                     else if (portrait) 110.dp else 228.dp
                 val height = if (compact) { if (portrait) 104.dp else 86.dp }
                     else if (portrait) 149.dp else 128.dp
+                val interaction = remember { MutableInteractionSource() }
                 Column(Modifier.width(width)) {
                     AsyncImage(model = galGalleryImageRequest(image), contentDescription = image.label ?: kind.title,
                         contentScale = if (compact && portrait) ContentScale.Fit else ContentScale.Crop,
                         modifier = Modifier.fillMaxWidth().height(height)
                             .clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
-                            .clickable(role = Role.Button, onClickLabel = "查看原图") { preview = image })
+                            .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "查看原图") { preview = image }
+                            .motionPress(interaction, pressedScale = .98f))
                     val caption = listOfNotNull(image.label, image.source).distinct().joinToString(" · ")
                     if (caption.isNotEmpty()) Text(caption, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -100,8 +100,7 @@ internal fun GalProfileGallery(
         fun step(direction: Int) { images.getOrNull(index + direction)?.let { preview = it } }
         MotionDialog(visible = true, onDismissRequest = { preview = null }, maximumWidth = 1160.dp,
             properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp), shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            GalPanelSurface(compact, gallery = true) {
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(if (compact) 6.dp else 10.dp)) {
                     val sideControls = maxWidth >= 440.dp && maxWidth >= maxHeight * 1.25f
                     @Composable
@@ -109,9 +108,11 @@ internal fun GalProfileGallery(
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(image.label ?: image.kind.title, style = MaterialTheme.typography.titleMedium,
                                 maxLines = if (sideControls) 2 else 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            MotionIconButton(onClick = { preview = null }, tooltip = "关闭原图") {
-                                Icon(Icons.Outlined.Close, contentDescription = "关闭原图")
+                            if (platformKind == PlatformKind.DESKTOP && images.size > 1) {
+                                Text("${index + 1} / ${images.size}", Modifier.padding(horizontal = 6.dp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
                             }
+                            GalPanelClose(onDismiss = { preview = null }, label = "关闭原图")
                         }
                     }
                     @Composable
@@ -138,8 +139,7 @@ internal fun GalProfileGallery(
                             PreviewImage(Modifier.weight(1f).fillMaxHeight())
                             Column(Modifier.width(controlsWidth).fillMaxHeight()) {
                                 Header()
-                                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)) { PreviewActions() }
+                                GalPanelColumn(Modifier.weight(1f).fillMaxWidth(), rememberScrollState(), 3.dp) { PreviewActions() }
                             }
                         }
                     } else {

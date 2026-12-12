@@ -1,12 +1,12 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -83,7 +83,7 @@ internal fun GalTouchGalSettings(onChanged: (Boolean) -> Unit) {
             style = MaterialTheme.typography.bodySmall)
     }
     if (editing) {
-        OutlinedTextField(
+        MangaFormField(
             value = input,
             onValueChange = { input = it.take(500) },
             label = { Text("TouchGal API Token") },

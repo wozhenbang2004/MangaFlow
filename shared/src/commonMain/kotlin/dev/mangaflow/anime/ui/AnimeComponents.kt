@@ -68,6 +68,9 @@ import kotlinx.coroutines.withContext
 import dev.mangaflow.ui.mangaFontFamily
 import dev.mangaflow.typography.MangaFontScene
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -303,10 +306,13 @@ internal fun AnimePanelSurface(
     cornerRadius: Dp = 24.dp,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    LiquidGlassSurface(backdrop, modifier, cornerRadius = cornerRadius,
-        role = GlassSurfaceRole.PANEL, softCard = true, preferSource = true) {
+    val body: @Composable () -> Unit = {
         Box(Modifier.fillMaxWidth(), propagateMinConstraints = true, content = content)
     }
+    if (platformKind == PlatformKind.DESKTOP) {
+        DesktopFloatingSurface(modifier, backdrop = backdrop, content = body)
+    } else LiquidGlassSurface(backdrop, modifier, cornerRadius = cornerRadius,
+        role = GlassSurfaceRole.PANEL, softCard = true, preferSource = true) { body() }
 }
 
 /** Ovio's stationary hit cells, kept readable when a source supplies many long category names. */

@@ -561,18 +561,8 @@ private fun AnimeWorkspaceContent(
         openingSubject = entry.subject
         controller.resumeEpisode(entry.subject.id, progress.episodeId)
     }
-    fun showWorkActions(subject: AnimeSubject) {
-        if (!active || !searchRouteActive || actionSubject != null) return
-        focusSearchInput = false
-        pendingWorkAction = null
-        actionSubject = subject
-    }
-    fun completeWorkActions() {
-        val subject = actionSubject
-        val action = pendingWorkAction
-        actionSubject = null
-        pendingWorkAction = null
-        if (!active || !searchRouteActive || subject == null || action == null) return
+    fun performWorkAction(subject: AnimeSubject, action: AnimeWorkAction) {
+        if (!active || !searchRouteActive) return
         when (action) {
             AnimeWorkAction.OPEN -> open(subject)
             AnimeWorkAction.FOLLOW -> controller.setFollowed(subject, true)
@@ -580,6 +570,30 @@ private fun AnimeWorkspaceContent(
             AnimeWorkAction.RATINGS -> ratingUi.open(AnimeRatingRequest(subject.id, subject.title, subject,
                 animeSubjectRatingSeeds(subject)))
         }
+    }
+    fun completeWorkActions() {
+        val subject = actionSubject
+        val action = pendingWorkAction
+        actionSubject = null
+        pendingWorkAction = null
+        if (subject != null && action != null) performWorkAction(subject, action)
+    }
+    fun requestWorkAction(subject: AnimeSubject, action: AnimeWorkAction?) {
+        if (!active || !searchRouteActive || actionSubject != null) return
+        focusSearchInput = false
+        if (action != null) performWorkAction(subject, action)
+        else {
+            pendingWorkAction = null
+            actionSubject = subject
+        }
+    }
+    val followedIds = remember(state.library, state.libraryReadUnavailable) {
+        if (platformKind != PlatformKind.DESKTOP || state.libraryReadUnavailable) null
+        else state.library.asSequence().filter { it.followed }.map { it.subject.id }.toSet()
+    }
+    val requestAction by rememberUpdatedState(::requestWorkAction)
+    val workActions = remember(followedIds) {
+        AnimeWorkActions(followedIds) { subject, action -> requestAction(subject, action) }
     }
     fun playDownload(selection: AnimeDownloadSelection) {
         controller.restoreFullPlayback()
@@ -1031,7 +1045,7 @@ private fun AnimeWorkspaceContent(
                                 when (shownPane) {
                                     AnimeWorkspacePane.DISCOVERY -> AnimeDiscovery(state, controller, backdrop, discoveryScrolls,
                                         onOpenItem = ::openDiscoveryItem,
-                                        onManage = ::showWorkActions, active = paneActive,
+                                        workActions = workActions, active = paneActive,
                                         onResume = ::resume, onOpenHistory = { if (paneActive) selectLibrary(history = true) },
                                         onOpenSchedule = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.CALENDAR) },
                                         onOpenRanking = { if (paneActive) selectDiscovery(AnimeDiscoveryTab.RANKING) },
@@ -1146,7 +1160,7 @@ private fun AnimeWorkspaceContent(
                             }
                         }, onPrepareFilters = ::releaseSearchInput, onConfigure = {
                             if (inputActive) { releaseSearchInput(); applyTagQuery(it) }
-                        }, onOpen = { releaseSearchInput(); openDiscoveryItem(it) }, onManage = ::showWorkActions)
+                        }, onOpen = { releaseSearchInput(); openDiscoveryItem(it) }, workActions = workActions)
                     return@ExpandingSearchBar
                 }
                 val matchingReference = browseCandidate != null
@@ -1242,7 +1256,14 @@ private fun AnimeWorkspaceContent(
                         else -> animeSearchResults(search, controller, matchingReference, inputActive,
                             shares = publicShares.takeIf { searchIndex != null && !matchingReference },
                             onRetryShares = { shareRefresh++ }, backdrop = backdrop,
-                            onOpenGroup = { openSearchResult(it) }, onManage = ::showWorkActions,
+                            onOpenGroup = { openSearchResult(it) },
+                            workActions = workActions.forCurrent { subject ->
+                                val current = controller.searchState.value
+                                if (inputActive && searchExpanded && !current.indexOnly &&
+                                    current.query == query.trim() && current.catalogProvider == search.catalogProvider)
+                                    current.groups.firstOrNull { it.subject?.id == subject.id }?.subject
+                                else null
+                            },
                             onShowSources = { releaseSearchInput(); searchProgressVisible = true }, pull = searchPull,
                             history = historyBySubject, onResume = { entry ->
                                 val live = controller.state.value

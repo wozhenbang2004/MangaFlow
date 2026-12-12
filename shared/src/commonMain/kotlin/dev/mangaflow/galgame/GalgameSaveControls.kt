@@ -1,9 +1,9 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.motion.MotionCheckOption
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -98,12 +98,11 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         MotionTextButton(onClick = { import.launch() }, enabled = allowed) { Text("导入存档 ZIP") }
     }
     if (platformKind == PlatformKind.DESKTOP) {
-        FilterChip(selected = game.autoSnapshotOnExit, enabled = allowed && selectedFolder != null, onClick = {
-            val enable = !game.autoSnapshotOnExit
+        MotionCheckOption("本地进程退出时自动备份", game.autoSnapshotOnExit, enabled = allowed && selectedFolder != null) { enable ->
             perform(if (enable) "已开启退出后自动备份。" else "已关闭退出后自动备份。") {
                 library.setAutoSnapshotOnExit(game.id, enable)
             }
-        }, label = { Text("本地进程退出时自动备份") })
+        }
         library.autoSnapshotFailures[game.id]?.let { reason ->
             Text("上次自动备份失败。$reason", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         }

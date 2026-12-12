@@ -32,6 +32,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -127,8 +129,10 @@ internal fun DetailReadingDock(
         else -> "暂无可读章节"
     }
     val options = buildList {
-        if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
-        add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录", onClick = onContents))
+        if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读",
+            desktopIcon = Icons.Outlined.RestartAlt) { onRestart(firstChapter) })
+        add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录",
+            desktopIcon = Icons.Outlined.ViewList, onClick = onContents))
     }
     // A release may target only the chapter that was shown when the press began.
     key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming) {
@@ -168,7 +172,12 @@ internal data class DetailDockContent(
     val showReadingOptions: Boolean = false,
 )
 
-internal data class DetailDockOption(val label: String, val desktopLabel: String = label, val onClick: () -> Unit)
+internal data class DetailDockOption(
+    val label: String,
+    val desktopLabel: String = label,
+    val desktopIcon: ImageVector? = null,
+    val onClick: () -> Unit,
+)
 
 /** The original manga dock's layout, optical surface, progress and input; media owners supply only real actions. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -201,7 +210,7 @@ internal fun DetailActionDock(
     val fixedDesktop = desktop && persistent
     val colors = MaterialTheme.colorScheme
     val desktopActions = if (desktop) options.map { option ->
-        DesktopMenuAction(option.desktopLabel, enabled = active, onClick = option.onClick)
+        DesktopMenuAction(option.desktopLabel, enabled = active, icon = option.desktopIcon, onClick = option.onClick)
     } else emptyList()
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     // Read scroll progress only in the dock, not the whole detail scene.
@@ -292,7 +301,7 @@ internal fun DetailActionDock(
                 alpha = visibility.coerceIn(0f, 1f)
                 translationY = (1f - visibility) * minOf(size.height * .55f, 28.dp.toPx())
             }.motionInputGate(active && shown && visibility > .4f)) {
-            DesktopContextMenuArea(desktopActions) {
+            DesktopContextMenuArea(desktopActions, backdrop = backdrop) {
                 Box(readTarget, contentAlignment = Alignment.Center) {
                     LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().graphicsLayer {
                         val reach = if (motion) pull else 0f
@@ -379,8 +388,9 @@ internal fun DetailActionDock(
                                         modifier = Modifier.size(22.dp))
                                 }
                             }
-                            if (desktopActions.isNotEmpty()) Box(Modifier.size(32.dp)) {
-                                DesktopMoreButton(desktopActions, label = optionsLabel)
+                            if (desktopActions.isNotEmpty()) {
+                                Spacer(Modifier.width(6.dp))
+                                DesktopMoreButton(desktopActions, label = optionsLabel, backdrop = backdrop)
                             }
                         }
                     }

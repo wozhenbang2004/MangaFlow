@@ -23,7 +23,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -538,7 +537,7 @@ private fun TrackingInput(
     number: Boolean = false,
     onSubmit: (() -> Unit)? = null,
 ) {
-    OutlinedTextField(value, onValueChange, modifier = modifier, enabled = enabled, singleLine = true,
+    MangaFormField(value, onValueChange, modifier = modifier, enabled = enabled, singleLine = true,
         label = { Text(label) }, shape = RoundedCornerShape(16.dp),
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false,

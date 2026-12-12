@@ -191,8 +191,7 @@ internal fun CopyShelfSyncSheet(
                 val table = desktop && maxWidth >= 690.dp * fontScale
                 val short = desktop && height < 350.dp * fontScale
                 val stackedSides = maxWidth - 32.dp - (if (onlySelected) 32.dp else 82.dp) < 188.dp * LocalDensity.current.fontScale
-                LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-                    role = GlassSurfaceRole.PANEL, elevation = 0.dp) {
+                FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 22.dp) {
                     Column(Modifier.fillMaxWidth().heightIn(max = height)
                         .padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {

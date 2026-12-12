@@ -44,7 +44,6 @@ import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import dev.mangaflow.ui.motion.MotionSlider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
@@ -84,7 +83,6 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
-import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import dev.mangaflow.ui.motion.MotionTabs
@@ -465,28 +463,19 @@ internal fun WallpaperSettings(
         onDismiss = { localEngineVisible = false },
         onApplied = { localEngineVisible = false; feedback.perform(FeelEvent.Confirm) },
     )
-    MotionDialog(visible = removalVisible,
-        onDismissRequest = { removalVisible = false }) {
-        Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow, tonalElevation = 0.dp) {
-            Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(if (clearRequested) "清空全部壁纸？" else "移除这张壁纸？",
-                    style = MaterialTheme.typography.titleMedium)
-                if (!clearRequested) Text(removal?.name.orEmpty(), style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    MotionTextButton(onClick = { removalVisible = false }) { Text("取消") }
-                    MotionTextButton(onClick = {
-                        val target = removal
-                        val all = clearRequested
-                        change(FeelEvent.Confirm) {
-                            if (all) store.clear() else if (target != null) store.remove(target.mediaPath)
-                        }
-                        removalVisible = false
-                    }) { Text(if (clearRequested) "清空" else "移除", color = colors.error) }
-                }
-            }
-        }
+    val prompt = when {
+        !removalVisible -> null
+        clearRequested -> ActionPrompt("清空全部壁纸？", "将从漫流移除全部壁纸并停止轮换。", removeLabel = "清空")
+        else -> removal?.let { ActionPrompt("移除这张壁纸？", "将从漫流的壁纸列表移除。", it.name, removeLabel = "移除") }
     }
+    ActionPromptDialog(prompt, onDismiss = { removalVisible = false }, backdrop = backdrop, onRemove = {
+        val target = removal
+        val all = clearRequested
+        change(FeelEvent.Confirm) {
+            if (all) store.clear() else if (target != null) store.remove(target.mediaPath)
+        }
+        removalVisible = false
+    })
 }
 
 /** Reuses the existing slider with one label/value row; commit belongs to the completed gesture. */

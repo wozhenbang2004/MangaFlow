@@ -3,6 +3,8 @@ package dev.mangaflow.anime.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -15,6 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -467,11 +471,13 @@ internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
     onChoose: (Boolean) -> Unit, onDismiss: () -> Unit) {
     var retained by remember { mutableStateOf<AnimePlaybackChoice?>(null) }
     SideEffect { if (choice != null) retained = choice }
-    MotionDialog(choice != null, onDismissRequest = onDismiss, maximumWidth = 480.dp,
-        onClosed = { retained = null }) {
+    MotionDialog(choice != null, onDismissRequest = onDismiss, maximumWidth = animePanelWidth(424.dp, 480.dp),
+        properties = animePanelDialogProperties, onClosed = { retained = null }) {
         val shown = choice ?: retained
         if (shown != null) AnimePanelSurface(backdrop) {
-            Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (platformKind == PlatformKind.DESKTOP) key(shown) {
+                DesktopResumeChoice(shown, choice != null, onChoose, onDismiss)
+            } else Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 val position = animeTime(shown.previousPositionMs)
                 Text("从哪里继续？", style = MaterialTheme.typography.titleLarge)
                 Text(animeEpisodeLabel(shown.episode), style = MaterialTheme.typography.titleSmall)
@@ -491,6 +497,53 @@ internal fun AnimeResumePanel(choice: AnimePlaybackChoice?, backdrop: HazeState,
                 }
                 MotionTextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) { Text("取消") }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DesktopResumeChoice(choice: AnimePlaybackChoice, active: Boolean, onChoose: (Boolean) -> Unit, onDismiss: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    val explore = LocalPlatformAccessibilityPreferences.current.touchExploration
+    val position = animeTime(choice.previousPositionMs)
+    val scroll = rememberScrollState()
+    val colors = MaterialTheme.colorScheme
+    LaunchedEffect(active, explore) {
+        if (active && !explore) {
+            withFrameNanos { }
+            focus.requestFocus()
+        }
+    }
+    Box(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.panelHeight)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(start = 18.dp, end = 14.dp, top = 10.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("从哪里继续？", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                MotionIconButton(onDismiss, Modifier.size(34.dp), enabled = active, tooltip = "取消") {
+                    Icon(Icons.Outlined.Close, "取消", Modifier.size(17.dp))
+                }
+            }
+            Text(animeEpisodeLabel(choice.episode), style = MaterialTheme.typography.titleSmall)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(17.dp), tint = colors.primary)
+                Text("从 ${animeSourceName(choice.previousSourceId)} 切换到 ${choice.option.sourceName}",
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            Text("不同线路的片头和剪辑可能不同，续播位置可能偏移。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                MotionTextButton({ onChoose(false) }, enabled = active) { Text("从头播放") }
+                MotionButton({ onChoose(true) }, Modifier.focusRequester(focus), enabled = active,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
+                    Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("从 $position 继续")
+                }
+            }
+        }
+        Box(Modifier.matchParentSize().padding(vertical = 12.dp)) {
+            DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
         }
     }
 }

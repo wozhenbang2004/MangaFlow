@@ -19,7 +19,6 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -451,10 +450,9 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                 }
             }
             Box(Modifier.width(panelWidth)) {
-                if (backdrop != null) LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = radius,
-                    role = GlassSurfaceRole.PANEL, elevation = 0.dp) { panel() }
-                else Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(radius),
-                    color = colors.surfaceContainerLow, tonalElevation = 0.dp) { panel() }
+                FloatingPanel(Modifier.fillMaxWidth(), backdrop,
+                    surfaceColor = if (backdrop == null) colors.surfaceContainerLow else colors.surface,
+                    cornerRadius = radius, content = panel)
             }
         }
     }

@@ -78,7 +78,7 @@ private const val WATCH_HISTORY_PREVIEW = 8
 @Composable
 internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, onOpenItem: (AnimeDiscoveryItem) -> Unit,
-    onManage: (AnimeSubject) -> Unit, active: Boolean,
+    workActions: AnimeWorkActions, active: Boolean,
     onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
     contentBottomPadding: Dp, contentTopPadding: Dp,
     onOpenSchedule: (() -> Unit)? = null, onOpenRanking: (() -> Unit)? = null) {
@@ -93,7 +93,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
         order = { it.broadcastDestination().ordinal }) { tab ->
         when (tab) {
             AnimeDiscoveryTab.HOME -> AnimeDiscoveryHome(state, controller, backdrop, scrolls, contentBottomPadding, contentTopPadding,
-                onOpen = onOpenItem, onScores = ::openScores, onManage = onManage,
+                onOpen = onOpenItem, onScores = ::openScores, workActions = workActions,
                 onResume = onResume, onOpenHistory = onOpenHistory,
                 onOpenSchedule = onOpenSchedule, onOpenRanking = onOpenRanking,
                 active = browseActive && state.discoveryTab == tab)
@@ -166,7 +166,8 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
                         modifier = modifier.mangaHazeSource(backdrop).motionInputGate(contentActive), active = contentActive,
                         onOpen = { if (ownsCurrentFeed()) onOpenItem(it) },
                         onScores = { if (ownsCurrentFeed()) openScores(it) },
-                        onManage = { if (ownsCurrentFeed()) onManage(it) }, onRefresh = ::refresh,
+                        workActions = workActions.forCurrent { subject -> subject.takeIf { ownsCurrentFeed() } },
+                        onRefresh = ::refresh,
                         onRetry = {
                             if (ownsCurrentFeed()) {
                                 if (!staleWeek) controller.retryDiscovery(key)
@@ -233,7 +234,7 @@ internal fun AnimeDiscovery(state: AnimeScreenState, controller: AnimeController
 @Composable
 private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, contentBottomPadding: Dp, contentTopPadding: Dp, onOpen: (AnimeDiscoveryItem) -> Unit,
-    onScores: (AnimeDiscoveryItem) -> Unit, onManage: (AnimeSubject) -> Unit,
+    onScores: (AnimeDiscoveryItem) -> Unit, workActions: AnimeWorkActions,
     onResume: (AnimeLibraryEntry) -> Unit, onOpenHistory: () -> Unit,
     onOpenSchedule: (() -> Unit)?, onOpenRanking: (() -> Unit)?, active: Boolean) {
     val key = animeDiscoveryFeedKey(AnimeDiscoveryTab.HOME)
@@ -268,7 +269,7 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
     }
     AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
         modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(contentActive), active = contentActive,
-        onOpen = onOpen, onScores = onScores, onManage = onManage,
+        onOpen = onOpen, onScores = onScores, workActions = workActions,
         onRefresh = controller::refreshDiscovery, onRetry = { controller.retryDiscovery(key) },
         onMore = { controller.loadMoreDiscovery(key) },
         onPreparePage = { controller.prepareCachedDiscoveryPage(key) },
@@ -334,24 +335,11 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
-                CompactGlassPopover(showOrders && active, backdrop, onDismiss = { showOrders = false },
-                    alignToStart = true, maximumWidth = 184.dp) {
-                    Column(Modifier.selectableGroup()) {
-                        orders.forEach { order ->
-                            val selected = order == query.order
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                                .selectable(selected = selected, role = Role.RadioButton, onClick = {
-                                    showOrders = false
-                                    if (!selected) onOrder(order)
-                                }).heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text(title(order), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                                if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = colors.onSurface)
-                            }
-                        }
-                    }
-                }
+                AnchoredActionMenu(showOrders && active, if (!showOrders) emptyList() else orders.map { order ->
+                    val selected = order == query.order
+                    ActionMenuEntry(title(order), selected = selected) { if (!selected) onOrder(order) }
+                }, onDismiss = { showOrders = false }, backdrop = backdrop, alignToStart = true,
+                    panelModifier = Modifier.selectableGroup(), maximumWidth = 184.dp)
             }
             if (refreshing) Icon(Icons.Outlined.Sync, "正在更新", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
             gridActions()
@@ -370,7 +358,7 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
 internal fun AnimeTagSearch(state: AnimeScreenState, controller: AnimeController, backdrop: HazeState,
     scrolls: AnimeDiscoveryScrolls, draft: String, choosing: Boolean, active: Boolean, maxHeight: Dp,
     onChoosingChange: (Boolean) -> Unit, onPrepareFilters: () -> Unit, onConfigure: (AnimeDiscoveryQuery) -> Unit,
-    onOpen: (AnimeDiscoveryItem) -> Unit, onManage: (AnimeSubject) -> Unit) {
+    onOpen: (AnimeDiscoveryItem) -> Unit, workActions: AnimeWorkActions) {
     val tab = AnimeDiscoveryTab.GENRES
     val key = animeDiscoveryFeedKey(tab)
     val feed = state.discoveryFeeds[key]
@@ -421,13 +409,14 @@ internal fun AnimeTagSearch(state: AnimeScreenState, controller: AnimeController
             val ratings = LocalAnimeRatings.current
             fun currentFeed() = controller.state.value.discoveryFeeds[key]?.takeIf { contentActive && it.query == query }
             fun currentItem(item: AnimeDiscoveryItem) = currentFeed()?.items?.firstOrNull { it.key == item.key }
-            AnimeDiscoveryFeedGrid(key, feed, 1, scrolls, 8.dp,
+            val columns = if (platformKind == PlatformKind.DESKTOP) state.discoveryColumns else 1
+            AnimeDiscoveryFeedGrid(key, feed, columns, scrolls, 8.dp,
                 modifier = Modifier.fillMaxWidth().weight(1f), active = contentActive,
                 onOpen = { item -> currentItem(item)?.let(onOpen) },
                 onScores = { item -> currentItem(item)?.let { ratings.open(it.ratingRequest()) } },
-                onManage = { subject -> currentFeed()?.items?.firstNotNullOfOrNull {
+                workActions = workActions.forCurrent { subject -> currentFeed()?.items?.firstNotNullOfOrNull {
                     it.subject?.takeIf { current -> current.id == subject.id }
-                }?.let(onManage) },
+                } },
                 onRefresh = { if (currentFeed() != null) controller.refreshDiscoveryTags() },
                 onRetry = { if (currentFeed() != null) controller.retryDiscovery(key) },
                 onMore = { if (currentFeed() != null) controller.loadMoreDiscovery(key) },
@@ -513,7 +502,7 @@ internal fun AnimeCatalogueGridActions(width: Dp, preference: Int?, backdrop: Ha
 private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, preference: Int?,
     scrolls: AnimeDiscoveryScrolls, contentBottomPadding: Dp, modifier: Modifier, active: Boolean,
     onOpen: (AnimeDiscoveryItem) -> Unit, onScores: (AnimeDiscoveryItem) -> Unit,
-    onManage: (AnimeSubject) -> Unit, onRefresh: () -> Unit,
+    workActions: AnimeWorkActions, onRefresh: () -> Unit,
     onRetry: () -> Unit, onMore: () -> Unit, onPreparePage: () -> Unit, onClearTag: () -> Unit, onShowFullWeek: (() -> Unit)? = null,
     featured: List<AnimeFeaturedEntry> = emptyList(),
     watchShelf: (@Composable () -> Unit)? = null, homeShortcuts: (@Composable () -> Unit)? = null,
@@ -673,7 +662,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                     items(shows, key = { it.key }, contentType = { "anime-work" }) { item ->
                         AnimeDiscoveryCard(item, feed.query, list = columns == 1, showPoster = hasCalendarArtwork,
                             onScores = onScores.takeIf { active },
-                            onManage = item.subject?.takeIf { active }?.let { subject -> { onManage(subject) } },
+                            workActions = workActions.takeIf { active },
                             onOpen = { if (active) onOpen(item) })
                     }
                 }
@@ -687,7 +676,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 }
                 items(works, key = { it.key }, contentType = { "anime-work" }) { item ->
                     AnimeDiscoveryCard(item, feed.query, list = columns == 1, showPoster = hasCalendarArtwork, onScores = onScores.takeIf { active },
-                        onManage = item.subject?.takeIf { active }?.let { subject -> { onManage(subject) } },
+                        workActions = workActions.takeIf { active },
                         onOpen = { if (active) onOpen(item) })
                 }
             }
@@ -1221,11 +1210,32 @@ private fun <T> AnimeFilterChoices(options: List<T>, selected: T?, label: (T) ->
 }
 
 @Composable
-private fun AnimeFilterGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
+private fun AnimeFilterGroup(title: String, fullWidth: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    val window = LocalMangaWindow.current
+    val inline = platformKind == PlatformKind.DESKTOP && !fullWidth && window.width >= 440.dp * window.fontScale
+    val label: @Composable (Modifier) -> Unit = { modifier ->
+        Text(title, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold)
+    }
+    if (inline) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        label(Modifier.width(74.dp * window.fontScale).padding(top = 13.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
+    } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        label(Modifier)
         content()
+    }
+}
+
+@Composable
+private fun ColumnScope.AnimeFilterBody(desktop: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    val scroll = rememberScrollState()
+    Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(scroll)
+            .padding(top = 6.dp, end = if (desktop) 10.dp else 0.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (desktop) 6.dp else 12.dp), content = content)
+        if (desktop) Box(Modifier.matchParentSize()) {
+            DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+        }
     }
 }
 
@@ -1287,17 +1297,18 @@ private fun AnimeDiscoveryFilterPanel(tab: AnimeDiscoveryTab, query: AnimeDiscov
     val clearAvailable = year.isNotEmpty() || season != null || tags.isNotEmpty() || region.isNotEmpty() || format != null ||
         (tab != AnimeDiscoveryTab.HOME && order != defaultOrder)
 
+    val desktop = platformKind == PlatformKind.DESKTOP
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop, containerColor = colors.surface) { dismiss ->
-        Column(Modifier.fillMaxWidth().heightIn(max = 580.dp).imePadding().padding(horizontal = 18.dp)
+        Column(Modifier.fillMaxWidth().heightIn(max = if (desktop) 672.dp else 580.dp).imePadding()
+            .padding(horizontal = 18.dp).padding(top = if (desktop) 10.dp else 0.dp)
             .semantics { paneTitle = "番剧筛选" }) {
             AnimeSectionTitle(if (tab == AnimeDiscoveryTab.HOME) "筛选番剧" else "筛选与排序",
                 scope, action = {
-                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(48.dp), tooltip = "关闭筛选") {
+                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(if (desktop) 36.dp else 48.dp), tooltip = "关闭筛选") {
                         Icon(Icons.Outlined.Close, "关闭筛选", Modifier.size(20.dp))
                     }
                 })
-            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
-                .padding(top = 6.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            AnimeFilterBody(desktop) {
                 if (tab != AnimeDiscoveryTab.HOME) AnimeFilterGroup("排序") {
                     AnimeFilterChoices(orders, order, {
                         if (ranking) animeRankingOrderLabel(provider, it) else animeDiscoveryFilterOrderLabel(it)
@@ -1342,7 +1353,7 @@ private fun AnimeDiscoveryFilterPanel(tab: AnimeDiscoveryTab, query: AnimeDiscov
                         error = null
                     }
                 }
-                AnimeFilterGroup(if (tags.size > 1) "标签 · 同时匹配" else "标签") {
+                AnimeFilterGroup(if (tags.size > 1) "标签 · 同时匹配" else "标签", fullWidth = true) {
                     AnimeTagPicker(controller, provider, tags, tagQuery, active = true,
                         maxChoicesHeight = 240.dp, onQuery = { tagQuery = it.take(80) },
                         onToggle = { tag -> tags = if (tag in tags) tags - tag else tags + tag })

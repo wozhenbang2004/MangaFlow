@@ -41,10 +41,13 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -505,12 +508,14 @@ internal fun NovelDetailPane(
                 val destination = if (checkpoint != null) "第 ${checkpoint.blockIndex + 1L} 段 · ${readTarget.title}" else readTarget.title
                 val options = buildList {
                     if (checkpoint != null && first != null && (openVolume != checkpoint.volumeId || first.id != checkpoint.chapter.id)) {
-                        add(DetailDockOption("从本卷第一章开始", onClick = { openChapter(first, "read") }))
+                        add(DetailDockOption("从本卷第一章开始", desktopIcon = Icons.Outlined.RestartAlt) { openChapter(first, "read") })
                     }
                     if (checkpoint != null && volumes.any { it.id == checkpoint.volumeId }) {
-                        add(DetailDockOption("定位到上次阅读", onClick = { enterVolume(checkpoint.volumeId, checkpoint.chapter.id) }))
+                        add(DetailDockOption("定位到上次阅读", desktopIcon = Icons.Outlined.MyLocation) {
+                            enterVolume(checkpoint.volumeId, checkpoint.chapter.id)
+                        })
                     }
-                    add(DetailDockOption("章节列表", onClick = jumpToCatalogue))
+                    add(DetailDockOption("章节列表", desktopIcon = Icons.Outlined.ViewList, onClick = jumpToCatalogue))
                 }
                 Box(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 6.dp)) {
                     DetailActionDock(owner, backdrop,

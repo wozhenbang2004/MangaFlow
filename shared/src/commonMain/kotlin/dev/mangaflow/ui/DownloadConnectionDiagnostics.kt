@@ -91,13 +91,13 @@ private fun NetworkAutoScheduleControls(controller: NetworkAutoCheckController, 
         CopyShelfReveal(expanded) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    androidx.compose.material3.OutlinedTextField(value = minutes,
+                    MangaFormField(value = minutes,
                         onValueChange = { minutes = it.filter(Char::isDigit) },
                         modifier = Modifier.weight(1f), singleLine = true, enabled = active,
                         label = { Text("周期 · 分钟") },
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                             keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                    androidx.compose.material3.OutlinedTextField(value = workers,
+                    MangaFormField(value = workers,
                         onValueChange = { workers = it.filter(Char::isDigit) },
                         modifier = Modifier.weight(1f), singleLine = true, enabled = active,
                         label = { Text("并发 · 个") },

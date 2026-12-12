@@ -10,7 +10,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -52,6 +51,7 @@ import dev.mangaflow.data.sources.SourceAccountState
 import dev.mangaflow.data.sources.SourceCapabilities
 import dev.mangaflow.data.sources.SourceRegistrationRequest
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionCheckOption
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionTabs
@@ -433,13 +433,8 @@ internal fun SourceAccountControls(
                             Text("下一步", fontSize = 12.sp)
                         }
                     } else {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = registerConsent, onCheckedChange = { registerConsent = it },
-                                enabled = enabled && !running)
-                            Text("我确认已年满18岁，并同意向该站点提交注册资料",
-                                fontSize = 11.sp, color = colors.onSurfaceVariant,
-                                modifier = Modifier.weight(1f))
-                        }
+                        MotionCheckOption("我确认已年满18岁，并同意向该站点提交注册资料",
+                            registerConsent, enabled = enabled && !running) { registerConsent = it }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (secondPage) MotionTextButton(onClick = {
                                 registerStage = 0
@@ -542,24 +537,27 @@ internal fun SourceAccountField(
     modifier: Modifier = Modifier, onSubmit: (() -> Unit)? = null, onChange: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val desktop = platformKind == PlatformKind.DESKTOP
+    val transform = if (secret) PasswordVisualTransformation() else VisualTransformation.None
+    val options = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
+        imeAction = if (onSubmit != null) ImeAction.Done else if (singleLine) ImeAction.Next else ImeAction.Default)
+    val actions = KeyboardActions(onDone = { if (enabled) onSubmit?.invoke() })
+    val field = modifier.fillMaxWidth().semantics { contentDescription = label }
+    if (platformKind == PlatformKind.DESKTOP) {
+        MangaFormField(value, onChange, field, enabled = enabled, label = { Text(label) },
+            singleLine = singleLine, maxLines = if (singleLine) 1 else 6, visualTransformation = transform,
+            keyboardOptions = options, keyboardActions = actions)
+        return
+    }
     var focused by remember { mutableStateOf(false) }
-    BasicTextField(value, onChange, modifier = modifier.fillMaxWidth().semantics { contentDescription = label }
-        .onFocusChanged { focused = it.isFocused }.then(if (desktop) Modifier else Modifier
+    BasicTextField(value, onChange, modifier = field.onFocusChanged { focused = it.isFocused }
             .clip(RoundedCornerShape(14.dp))
             .background(lerp(colors.surface, if (focused) colors.primary else colors.onSurface, if (focused) .095f else .045f))
-            .heightIn(min = 50.dp).padding(horizontal = 14.dp, vertical = 8.dp)), singleLine = singleLine,
+            .heightIn(min = 50.dp).padding(horizontal = 14.dp, vertical = 8.dp), singleLine = singleLine,
         maxLines = if (singleLine) 1 else 6, enabled = enabled,
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text,
-            imeAction = if (onSubmit != null) ImeAction.Done else if (singleLine) ImeAction.Next else ImeAction.Default),
-        keyboardActions = KeyboardActions(onDone = { if (enabled) onSubmit?.invoke() }),
+        visualTransformation = transform, keyboardOptions = options, keyboardActions = actions,
         cursorBrush = SolidColor(colors.primary), textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-        decorationBox = { inner -> Column(verticalArrangement = Arrangement.spacedBy(if (desktop) 5.dp else 2.dp)) {
+        decorationBox = { inner -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, style = MaterialTheme.typography.labelMedium, color = if (focused) colors.primary else colors.onSurfaceVariant)
-            if (desktop) Box(Modifier.fillMaxWidth().background(if (focused) colors.primary.copy(alpha = .09f)
-                else colors.onSurface.copy(alpha = .05f), RoundedCornerShape(9.dp)).heightIn(min = 42.dp)
-                .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) { inner() }
-            else inner()
+            inner()
         } })
 }

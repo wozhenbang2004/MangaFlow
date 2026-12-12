@@ -1,17 +1,13 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.motion.MotionCheckOption
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -19,10 +15,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.platform.PlatformNotices
@@ -237,24 +233,24 @@ internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, en
             (game.personalScore?.let { " · $it/10" } ?: "") + if (game.hidden) " · 已隐藏" else "")
     }
     if (!open) return
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         GalLibraryMenu(status, GalPlayStatus.entries, { "状态 · ${it.title}" }, allowed) { status = it }
         GalLibraryMenu(score, listOf<Int?>(null) + (1..10).toList(), { it?.let { value -> "评分 · $value/10" } ?: "未评分" }, allowed) {
             score = it
         }
-        FilterChip(selected = hidden, onClick = { hidden = !hidden }, label = { Text("隐藏此游戏") }, enabled = allowed)
+        MotionCheckOption("隐藏此游戏", hidden, allowed) { hidden = it }
     }
     val normalizedTags = normalizedGalTags(tags.split(galTagSeparators))
-    OutlinedTextField(tags, { tags = it.take(1_300) }, label = { Text("标签，用逗号分隔") }, enabled = allowed,
+    MangaFormField(tags, { tags = it.take(1_300) }, label = { Text("标签，用逗号分隔") }, enabled = allowed,
         singleLine = true, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(notes, { notes = it.take(GAL_MAX_NOTES_LENGTH) }, label = { Text("游玩备注") }, enabled = allowed,
+    MangaFormField(notes, { notes = it.take(GAL_MAX_NOTES_LENGTH) }, label = { Text("游玩备注") }, enabled = allowed,
         minLines = 2, maxLines = 5, modifier = Modifier.fillMaxWidth())
     Text("自动补资料时保留", style = MaterialTheme.typography.bodySmall)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         GalMetadataField.entries.forEach { field ->
-            FilterChip(selected = field in locks, onClick = {
-                locks = if (field in locks) locks - field else locks + field
-            }, label = { Text(field.title) }, enabled = allowed)
+            MotionCheckOption(field.title, field in locks, allowed) { lock ->
+                locks = if (lock) locks + field else locks - field
+            }
         }
     }
     val changed = status != game.playStatus || normalizedTags != game.customTags || notes != game.notes ||
@@ -279,16 +275,7 @@ internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, en
 
 @Composable
 private fun <T> GalLibraryMenu(selected: T, options: List<T>, label: (T) -> String, enabled: Boolean, onSelect: (T) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        MotionTextButton(onClick = { expanded = true }, enabled = enabled) {
-            Text(label(selected), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }, modifier = Modifier.heightIn(max = 320.dp)) {
-            options.forEach { option ->
-                DropdownMenuItem(text = { Text(label(option), fontWeight = if (option == selected) FontWeight.SemiBold else FontWeight.Normal) },
-                    onClick = { expanded = false; onSelect(option) })
-            }
-        }
+    GalChoiceMenu(label(selected), enabled = enabled) {
+        for (option in options) add(ActionMenuEntry(label(option), selected = option == selected) { onSelect(option) })
     }
 }

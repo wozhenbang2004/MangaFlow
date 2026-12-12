@@ -43,7 +43,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -82,7 +81,6 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -167,6 +165,7 @@ import dev.mangaflow.storage.ChapterPreparationPhase
 import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -912,14 +911,17 @@ fun DownloadsScreen(
                             else Icon(Icons.Outlined.Add, "导入漫画", Modifier.size(21.dp), tint = foreground)
                         }
                         Box {
-                            MotionIconButton(onClick = {
+                            val toggleQueueMenu = {
                                 pendingNetworkSettings = false
                                 filterMenuExpanded = false
                                 showQueueActions = !showQueueActions
-                            }, enabled = active, modifier = Modifier.size(44.dp)) {
+                            }
+                            if (desktop) DesktopMoreTrigger(showQueueActions, "存储与下载管理",
+                                enabled = active, onClick = toggleQueueMenu)
+                            else MotionIconButton(onClick = toggleQueueMenu, enabled = active, modifier = Modifier.size(44.dp)) {
                                 Icon(Icons.Outlined.MoreHoriz, "存储与下载管理", Modifier.size(21.dp), tint = secondary)
                             }
-                            CompactGlassPopover(visible = showQueueActions && active, backdrop = backdrop,
+                            CompactGlassPopover(visible = showQueueActions && active, backdrop = backdrop, actionNavigation = true,
                                 onDismiss = { showQueueActions = false },
                                 onPresenceChange = { queueActionsPresent = it },
                                 maximumWidth = 216.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.35f)) {
@@ -990,9 +992,11 @@ fun DownloadsScreen(
                     }
     }
 
+    val overlayFree = !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
+        !showEnhancement && !showImportSources && pendingImport == null && pendingDeletion == null
     BoxWithConstraints(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
         // An inspection owns text selection, including the frame before its pane is drawn.
-        if (!active || !desktop || chapterFieldFocused || inspection != null || inspectedTask != null ||
+        if (!active || !desktop || !overlayFree || chapterFieldFocused || inspection != null || inspectedTask != null ||
             event.type != KeyEventType.KeyDown) false
         else if (event.key == Key.Escape && workSearchOpen && !managing && inlineSearchWork == null) {
             closeWorkSearch()
@@ -1036,8 +1040,6 @@ fun DownloadsScreen(
         val inspectedChapters = remember(desktopSplit, inspectedBook, paneWorks, entriesById) {
             if (!desktopSplit) emptyList() else inspectedBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
         }
-        val overlayFree = !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
-            !showEnhancement && !showImportSources && pendingImport == null && pendingDeletion == null
         val canUseChapters = active && overlayFree && inspectedTask == null
         val desktopFindAvailable = desktopSplit && !managing && inspectedChapters.size >= 6 && canUseChapters
         val requestDesktopFind: () -> Unit = {
@@ -1439,35 +1441,28 @@ fun DownloadsScreen(
         repository = repository as? dev.mangaflow.data.UnifiedMangaRepository,
         initialScene = NetworkDownloadScene.CATEGORIES)
 
-    pendingDeletion?.let { request ->
-        val targets = request.targets
-        if (active && targets.isNotEmpty()) AlertDialog(onDismissRequest = { pendingDeletion = null }, shape = RoundedCornerShape(22.dp),
-            containerColor = colors.surface,
-            title = { Text("删除 ${targets.size} 话下载？", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                val titles = targets.map { it.manga.title }.distinct()
-                Text("${titles.take(3).joinToString("、")}${if (titles.size > 3) "等 ${titles.size} 部作品" else ""}\n" +
-                    "${targets.size} 话 · ${downloadedSizeLabel(targets)}\n阅读记录和收藏保留。",
-                    style = MaterialTheme.typography.bodyMedium, color = secondary)
-            },
-            confirmButton = {
-                DownloadTextAction(onClick = {
+    key(downloadScope) {
+        val request = pendingDeletion?.takeIf { active && !queueActionsPresent && !showQueueActions && it.targets.isNotEmpty() }
+        ActionPromptDialog(prompt = remember(request) { request?.removalPrompt() }, backdrop = backdrop,
+            onDismiss = { if (pendingDeletion === request) pendingDeletion = null },
+            onRemove = {
+                if (request != null && pendingDeletion === request) {
                     val liveTargets = resolveDeletion(request)
                     pendingDeletion = null
-                    if (liveTargets.size != targets.size) {
+                    if (liveTargets.size != request.targets.size) {
                         scope.launch { snackbar.showSnackbar("下载任务已变化，请重新选择") }
                     } else {
                         managing = false
                         selectedTasks = emptyMap()
                         removeWithUndo(request)
                     }
-                }) { Text("删除", color = colors.error) }
-            }, dismissButton = { DownloadTextAction(onClick = { pendingDeletion = null }) { Text("取消", color = secondary) } })
+                }
+            })
     }
 
-    MotionDialog(visible = showImportSources && localImportAllowed && !queueActionsPresent && active, onDismissRequest = { showImportSources = false }) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 24.dp,
-            role = GlassSurfaceRole.PANEL, elevation = 0.dp) {
+    MotionDialog(visible = showImportSources && localImportAllowed && !queueActionsPresent && active,
+        onDismissRequest = { showImportSources = false }, maximumWidth = if (desktop) 416.dp else MangaLayout.PanelWidth) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             var showFormats by remember { mutableStateOf(false) }
             Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height)
                 .verticalScroll(rememberScrollState()).padding(20.dp),
@@ -1587,21 +1582,29 @@ private fun ChapterPreparationRow(
                 color = colors.error)
         }
         Box(Modifier.width(if (failed || retryPresent) 44.dp else 0.dp).height(44.dp)) {
+            if (!failed && !retryPresent && !retryMenu) return@Box
+            val trigger = remember(state.id, state.generation) { FocusRequester() }
+            var restoreFocus by remember(state.id, state.generation) { mutableStateOf(false) }
+            if (restoreFocus && !retryMenu) LaunchedEffect(Unit) {
+                if (active && failed) trigger.requestFocus()
+                restoreFocus = false
+            }
             if (failed) MotionIconButton(onClick = { retryMenu = !retryMenu }, enabled = active,
-                modifier = Modifier.size(44.dp), tooltip = "选择重试线路") {
+                modifier = Modifier.size(44.dp).focusRequester(trigger), tooltip = "选择重试线路".takeUnless { retryMenu }) {
                 Icon(Icons.Outlined.Refresh, "选择 ${state.chapter.title} 的重试线路", Modifier.size(20.dp), tint = colors.error)
             }
-            CompactGlassPopover(visible = retryMenu && failed && active, backdrop = backdrop,
-                onDismiss = { retryMenu = false }, onPresenceChange = { retryPresent = it }, maximumWidth = 240.dp) {
-                CompactMenuAction(Icons.Outlined.Refresh, "原线路重试", enabled = failed && active && state.route != null) {
-                    retryMenu = false
-                    onRetry()
-                }
-                CompactMenuAction(Icons.Outlined.Refresh, "使用当前设置重试", enabled = failed && active) {
-                    retryMenu = false
-                    onRetryUsingLatestRoute()
-                }
-            }
+            if (retryMenu || retryPresent) AnchoredActionMenu(
+                visible = retryMenu && failed && active,
+                actions = listOf(
+                    ActionMenuEntry("原线路重试", enabled = failed && active && state.route != null,
+                        icon = Icons.Outlined.Refresh, onClick = onRetry),
+                    ActionMenuEntry("使用当前设置重试", enabled = failed && active,
+                        icon = Icons.Outlined.Tune, onClick = onRetryUsingLatestRoute),
+                ),
+                backdrop = backdrop, onDismiss = { retryMenu = false },
+                onPresenceChange = { retryPresent = it }, maximumWidth = 240.dp,
+                onKeyboardDismiss = { retryMenu = false; restoreFocus = true },
+            )
         }
         MotionIconButton(onClick = onCancel, enabled = active && !committing, modifier = Modifier.size(44.dp),
             tooltip = if (committing) "加入下载后可暂停" else if (failed) "移除准备记录" else "取消准备") {
@@ -1688,12 +1691,15 @@ private fun LocalImportChoice(
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
+    val compact = platformKind == PlatformKind.DESKTOP && !LocalTouchExplorationEnabled.current
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
         .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
-        .motionPress(interaction, enabled = enabled, pressedScale = .985f).heightIn(min = 52.dp).padding(horizontal = 6.dp, vertical = 8.dp),
+        .motionPress(interaction, enabled = enabled, pressedScale = .985f)
+        .heightIn(min = if (compact) 40.dp else 52.dp).padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(icon, null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
+        Icon(icon, null, Modifier.size(if (compact) 18.dp else 22.dp), tint = colors.onSurfaceVariant)
+        Text(title, Modifier.weight(1f), style = if (compact) MaterialTheme.typography.bodyMedium
+            else MaterialTheme.typography.bodyLarge, color = colors.onSurface)
         Text(detail, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp),
             tint = colors.onSurfaceVariant.copy(alpha = .65f))
@@ -1882,9 +1888,9 @@ private fun LocalImportDetailsDialog(
             onConfirm(displayed, mangaTitle, chapterTitle)
         }
     }
-    MotionDialog(visible = pending != null, onDismissRequest = onDismiss) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 24.dp,
-            role = GlassSurfaceRole.PANEL, elevation = 0.dp) {
+    MotionDialog(visible = pending != null, onDismissRequest = onDismiss,
+        maximumWidth = if (platformKind == PlatformKind.DESKTOP) 456.dp else MangaLayout.PanelWidth) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height)
                 .verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1965,18 +1971,16 @@ private fun LocalImportNameField(
 }
 
 
-@Composable
-private fun DownloadTextAction(
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-    contentPadding: PaddingValues = ButtonDefaults.TextButtonContentPadding,
-    content: @Composable RowScope.() -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    TextButton(onClick = onClick, enabled = enabled, contentPadding = contentPadding, interactionSource = interaction) {
-        Row(verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center, content = content)
+private fun DownloadDeletionRequest.removalPrompt(): ActionPrompt {
+    val books = targets.distinctBy { it.manga.id }
+    val title = books.take(3).joinToString("、") { it.manga.title }
+    val subject = when {
+        targets.size == 1 -> listOf(title, targets.single().chapter.title).filter(String::isNotBlank).joinToString(" · ")
+        books.size > 3 -> "$title 等 ${books.size} 部作品"
+        else -> title
     }
+    return ActionPrompt(title = "删除 ${targets.size} 话下载？", subject = subject,
+        message = "将移除下载任务和已下载的文件（${downloadedSizeLabel(targets)}）。阅读记录和收藏保留。")
 }
 
 // Keep the wide accumulator out of the Compose methods' JVM local slots.

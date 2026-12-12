@@ -1,25 +1,22 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.motion.MotionCheckOption
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,6 +40,7 @@ import dev.mangaflow.anime.sources.objects
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
@@ -294,8 +292,10 @@ private fun KungalBrowseEditor(
         KungalBrowsePicker("排序", kungalBrowseSorts, setOf(draft.sort), false, clearable = false) { sort ->
             if (sort != null) onChange(draft.copy(sort = sort))
         }
-        FilterChip(selected = !draft.descending, onClick = { onChange(draft.copy(descending = !draft.descending)) },
-            label = { Text(if (draft.descending) "降序" else "升序") })
+        MotionTextButton(onClick = { onChange(draft.copy(descending = !draft.descending)) }) {
+            Icon(if (draft.descending) Icons.Outlined.KeyboardArrowDown else Icons.Outlined.KeyboardArrowUp, null, Modifier.size(16.dp))
+            Text(if (draft.descending) "降序" else "升序")
+        }
         for (axis in listOf(KungalBrowseAxis.TYPE, KungalBrowseAxis.LANGUAGE, KungalBrowseAxis.HOST)) {
             KungalBrowseAxisPicker(draft, axis, onChange)
         }
@@ -304,20 +304,19 @@ private fun KungalBrowseEditor(
         { onChange(draft.copy(releasedFrom = it)) }, { onChange(draft.copy(releasedTo = it)) })
     MotionTextButton(onClick = onMore) { Text(if (more) "收起更多筛选" else "更多筛选") }
     if (!more) return
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         for (axis in listOf(KungalBrowseAxis.EXCLUDED_HOST, KungalBrowseAxis.GAME_TYPE,
             KungalBrowseAxis.RELEASE_MONTH, KungalBrowseAxis.COLLECTED_MONTH)) {
             KungalBrowseAxisPicker(draft, axis, onChange)
         }
-        FilterChip(selected = draft.allOriginalLanguages,
-            onClick = { onChange(draft.copy(allOriginalLanguages = !draft.allOriginalLanguages)) }, label = { Text("全部原始语言") })
+        MotionCheckOption("全部原始语言", draft.allOriginalLanguages) { onChange(draft.copy(allOriginalLanguages = it)) }
     }
     KungalBrowseDateRange("收录", draft.collectedFrom, draft.collectedTo,
         { onChange(draft.copy(collectedFrom = it)) }, { onChange(draft.copy(collectedTo = it)) })
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(draft.rating, { onChange(draft.copy(rating = it.trim().take(6))) },
+        MangaFormField(draft.rating, { onChange(draft.copy(rating = it.trim().take(6))) },
             modifier = Modifier.weight(1f), singleLine = true, label = { Text("最低评分") })
-        OutlinedTextField(draft.ratingCount, { onChange(draft.copy(ratingCount = it.trim().take(10))) },
+        MangaFormField(draft.ratingCount, { onChange(draft.copy(ratingCount = it.trim().take(10))) },
             modifier = Modifier.weight(1f), singleLine = true, label = { Text("最低评分人数") })
     }
 }
@@ -325,9 +324,9 @@ private fun KungalBrowseEditor(
 @Composable
 private fun KungalBrowseDateRange(label: String, from: String, to: String, fromChange: (String) -> Unit, toChange: (String) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(from, { fromChange(it.trim().take(7)) }, modifier = Modifier.weight(1f), singleLine = true,
+        MangaFormField(from, { fromChange(it.trim().take(7)) }, modifier = Modifier.weight(1f), singleLine = true,
             label = { Text("${label}起始年月") })
-        OutlinedTextField(to, { toChange(it.trim().take(7)) }, modifier = Modifier.weight(1f), singleLine = true,
+        MangaFormField(to, { toChange(it.trim().take(7)) }, modifier = Modifier.weight(1f), singleLine = true,
             label = { Text("${label}结束年月") })
     }
 }
@@ -344,22 +343,18 @@ private fun KungalBrowsePicker(
     title: String, options: Map<String, String>, selected: Set<String>, multiple: Boolean,
     clearable: Boolean = true, onSelect: (String?) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
     val summary = when (selected.size) {
         0 -> title
         1 -> "$title · ${options[selected.first()].orEmpty()}"
         else -> "$title · ${selected.size} 项"
     }
-    Box {
-        MotionTextButton(onClick = { expanded = true }) { Text(summary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-        DropdownMenu(expanded, onDismissRequest = { expanded = false }, modifier = Modifier.heightIn(max = 320.dp)) {
-            if (clearable) DropdownMenuItem(text = { Text("不限") }, onClick = { onSelect(null); expanded = false })
-            for ((value, label) in options) {
-                DropdownMenuItem(text = { Text(label) }, onClick = { onSelect(value); if (!multiple) expanded = false },
-                    trailingIcon = { if (value in selected) Icon(Icons.Outlined.Check, contentDescription = "已选") })
-            }
-            if (multiple) DropdownMenuItem(text = { Text("完成") }, onClick = { expanded = false })
+    GalChoiceMenu(summary) {
+        if (clearable) add(ActionMenuEntry("不限", selected = selected.isEmpty()) { onSelect(null) })
+        for ((value, label) in options) {
+            add(ActionMenuEntry(label, selected = value in selected, keepOpen = multiple) { onSelect(value) })
         }
+        // Every toggle updates the draft. The final row only commits the menu's normal close.
+        if (multiple) add(ActionMenuEntry(if (selected.isEmpty()) "完成" else "完成 · 已选 ${selected.size} 项") {})
     }
 }
 

@@ -4,6 +4,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.rememberTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -41,17 +43,25 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -62,12 +72,18 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.anchoredMenuReveal
 import dev.mangaflow.ui.motion.surfaceReveal
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+
+private val DesktopMenuRowHeight = 34.dp
+private val DesktopMenuInset = 5.dp
 
 /** Reuse DetailCommentFilter's retained glass presence for compact contextual action menus. */
 @Composable
@@ -87,9 +103,12 @@ internal fun CompactGlassPopover(
     focusable: Boolean = true,
     panelModifier: Modifier = Modifier,
     glassRole: GlassSurfaceRole = GlassSurfaceRole.POPOVER,
+    actionNavigation: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val compact = desktop && !LocalPlatformAccessibilityPreferences.current.touchExploration
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val presence = remember { MutableTransitionState(false) }
@@ -107,10 +126,18 @@ internal fun CompactGlassPopover(
     DisposableEffect(Unit) { onDispose { reportPresence(false) } }
     if (!present) return
     var anchorRoom by remember { mutableIntStateOf(Int.MAX_VALUE) }
-    val position = remember(density, aboveAnchor, alignToStart, pointerAnchor) {
-        val gap = with(density) { 8.dp.roundToPx() }
-        val margin = with(density) { 12.dp.roundToPx() }
-        val minimumListHeight = with(density) { 96.dp.roundToPx() }
+    val position = remember(density, aboveAnchor, alignToStart, pointerAnchor, compact) {
+        val gap = with(density) {
+            when {
+                !compact -> 8.dp
+                pointerAnchor != null -> 2.dp
+                else -> 4.dp
+            }.roundToPx()
+        }
+        val margin = with(density) { (if (compact) 8.dp else 12.dp).roundToPx() }
+        val minimumListHeight = with(density) {
+            (if (compact) (DesktopMenuRowHeight + DesktopMenuInset) * 2 else 96.dp).roundToPx()
+        }
         object : PopupPositionProvider {
             override fun calculatePosition(
                 anchorBounds: IntRect,
@@ -161,30 +188,66 @@ internal fun CompactGlassPopover(
         properties = PopupProperties(focusable = visible && focusable)) {
         val shortcutFocus = remember { FocusRequester() }
         val handlesShortcuts = onPopupShortcut != null
-        LaunchedEffect(visible, handlesShortcuts) {
-            if (visible && handlesShortcuts) {
+        // Opt in only for vertical command lists, so embedded text fields,
+        // sliders and radio groups retain their native arrow-key behavior.
+        val listKeys = compact && actionNavigation && focusable
+        val focus = LocalFocusManager.current
+        LaunchedEffect(visible, handlesShortcuts, listKeys) {
+            if (visible && (handlesShortcuts || listKeys)) {
                 withFrameNanos { }
                 shortcutFocus.requestFocus()
             }
         }
-        val shortcutInput = if (handlesShortcuts) {
-            Modifier.onPreviewKeyEvent { visible && onPopupShortcut?.invoke(it) == true }
-                .focusRequester(shortcutFocus).focusable(enabled = visible)
+        val shortcutInput = if (handlesShortcuts || listKeys) {
+            Modifier.onPreviewKeyEvent { event ->
+                when {
+                    !visible -> false
+                    onPopupShortcut?.invoke(event) == true -> true
+                    !listKeys || event.type != KeyEventType.KeyDown -> false
+                    else -> when (event.key) {
+                        Key.DirectionUp -> focus.moveFocus(FocusDirection.Previous)
+                        Key.DirectionDown -> focus.moveFocus(FocusDirection.Next)
+                        Key.Escape, Key.Tab -> { onDismiss(); true }
+                        else -> false
+                    }
+                }
+            }.focusRequester(shortcutFocus)
+                .then(if (listKeys) Modifier.focusGroup() else Modifier.focusable(enabled = visible))
         } else Modifier
-        val sideRoom = if (sizeToContent) 24.dp else 48.dp
+        val sideRoom = if (compact) 16.dp else if (sizeToContent) 24.dp else 48.dp
         val limit = (LocalMangaWindow.current.width - sideRoom).coerceAtLeast(1.dp).coerceAtMost(maximumWidth)
-        val width = if (sizeToContent) Modifier.widthIn(min = minOf(164.dp, limit), max = limit).width(IntrinsicSize.Max)
+        val minWidth = if (compact) 124.dp else 164.dp
+        val width = if (sizeToContent) Modifier.widthIn(min = minOf(minWidth, limit), max = limit).width(IntrinsicSize.Max)
             else Modifier.width(limit)
-        val surface = width.motionInputGate(visible).then(panelModifier).anchoredMenuReveal(reveal, 18.dp) { origin }
+        // Navigation with a live source keeps its lens. Detached menus use the same
+        // desktop surface even when no source was registered by their owning pane.
+        val desktopMenu = desktop && (glassRole == GlassSurfaceRole.POPOVER || backdrop == null)
+        val radius = if (desktopMenu) DesktopFloatKind.Menu.radius else 18.dp
+        val surface = width.motionInputGate(visible).then(panelModifier).anchoredMenuReveal(reveal, radius) { origin }
         val body: @Composable () -> Unit = {
-            val windowHeight = (LocalMangaWindow.current.height - 64.dp).coerceAtLeast(1.dp)
+            val windowHeight = (LocalMangaWindow.current.height - (if (compact) 16.dp else 64.dp)).coerceAtLeast(1.dp)
             val height = if (scrollContent) minOf(windowHeight, maximumHeight, with(density) { anchorRoom.toDp() })
                 else minOf(windowHeight, maximumHeight)
-            val scroll = if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier
-            Column(shortcutInput.heightIn(max = height.coerceAtLeast(1.dp)).then(scroll).padding(7.dp),
-                content = content)
+            val bounds = shortcutInput.heightIn(max = height.coerceAtLeast(1.dp))
+            val padding = if (compact && sizeToContent) DesktopMenuInset else 7.dp
+            if (desktop && scrollContent) {
+                val scroll = rememberScrollState()
+                Box(bounds) {
+                    Column(Modifier.verticalScroll(scroll).padding(padding), content = content)
+                    // Measure the rail against the viewport, never against the unbounded menu content.
+                    Box(Modifier.matchParentSize().padding(vertical = padding)) {
+                        DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(8.dp))
+                    }
+                }
+            } else {
+                val scroll = if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                Column(bounds.then(scroll).padding(padding), content = content)
+            }
         }
-        if (backdrop != null) {
+        if (desktopMenu) {
+            DesktopFloatingSurface(surface, DesktopFloatKind.Menu, backdrop ?: LocalDesktopSceneBackdrop.current,
+                content = body)
+        } else if (backdrop != null) {
             LiquidGlassSurface(backdrop, surface, cornerRadius = 18.dp, role = glassRole,
                 softCard = true, preferSource = true, materialExpansion = { reveal.value }) { body() }
         } else {
@@ -205,29 +268,48 @@ internal fun ActionMenuRow(action: ActionMenuEntry, modifier: Modifier = Modifie
     showKeyboardFocus: Boolean = true, onActivate: () -> Unit = action.onClick) {
     val interaction = remember { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val access = LocalPlatformAccessibilityPreferences.current
+    val contrast = access.increaseContrast
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val compact = desktop && !access.touchExploration
+    val selectedRow = action.selected == true
+    val multiple = action.keepOpen && action.selected != null
+    val accented = desktop && !contrast && selectedRow && !action.destructive
     val ink = when {
         action.destructive -> colors.error
-        action.selected == true -> colors.onSecondaryContainer
+        accented -> colors.primary
+        selectedRow -> colors.onSecondaryContainer
         else -> colors.onSurface
     }
-    val iconInk = if (action.destructive || action.selected == true || contrast) ink else colors.onSurfaceVariant
+    val iconInk = if (action.destructive || selectedRow || contrast) ink else colors.onSurfaceVariant
     val alpha = if (action.enabled) 1f else if (contrast) .62f else .40f
-    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-        .then(if (action.selected == true) Modifier.background(colors.secondaryContainer) else Modifier)
-        .then(action.selected?.let { choice -> Modifier.semantics { selected = choice } } ?: Modifier)
+    val iconSize = if (compact) 17.dp else 18.dp
+    val rowHeight = if (compact) DesktopMenuRowHeight else 48.dp
+    val selectedFill = if (accented) colors.primary.copy(alpha = .11f) else colors.secondaryContainer
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(if (compact) 9.dp else 10.dp))
+        .then(if (selectedRow) Modifier.background(selectedFill) else Modifier)
+        .then(action.selected?.let { choice -> Modifier.semantics {
+            if (multiple) toggleableState = if (choice) ToggleableState.On else ToggleableState.Off
+            else selected = choice
+        } } ?: Modifier)
         .clickable(enabled = action.enabled, interactionSource = interaction, indication = null,
-            role = if (action.selected != null) Role.RadioButton else Role.Button, onClick = onActivate)
-        .motionPress(interaction, action.enabled, pressedScale = .98f, showKeyboardFocus = showKeyboardFocus)
-        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-        if (reserveIcon) Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
-            action.icon?.let { Icon(it, null, Modifier.size(18.dp), tint = iconInk.copy(alpha = alpha)) }
+            role = if (multiple) Role.Checkbox else if (action.selected != null) Role.RadioButton else Role.Button,
+            onClick = onActivate)
+        .motionPress(interaction, action.enabled, pressedScale = if (compact) .987f else .98f,
+            showKeyboardFocus = showKeyboardFocus, feedbackInk = if (desktop) ink else colors.onSurface)
+        .heightIn(min = rowHeight)
+        .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = if (compact) 6.dp else 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 9.dp else 11.dp)) {
+        if (reserveIcon) Box(Modifier.size(iconSize), contentAlignment = Alignment.Center) {
+            action.icon?.let { Icon(it, null, Modifier.size(iconSize), tint = iconInk.copy(alpha = alpha)) }
         }
         Text(action.label, Modifier.weight(1f), color = ink.copy(alpha = alpha),
             style = MaterialTheme.typography.bodyMedium)
         if (reserveCheck) Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-            if (action.selected == true) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = ink.copy(alpha = alpha))
+            if (multiple) MotionSwap(selectedRow) { marked ->
+                if (marked) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = ink.copy(alpha = alpha))
+            } else if (selectedRow) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = ink.copy(alpha = alpha))
         }
     }
 }

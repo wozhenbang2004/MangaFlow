@@ -1,8 +1,8 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,7 +40,7 @@ internal fun GalInstalledAppPicker(onDismiss: () -> Unit, busy: Boolean, onSelec
         rows.orEmpty().filter { it.title.contains(term, ignoreCase = true) || it.packageName.contains(term, ignoreCase = true) }
     }
     GalPanel("添加已安装游戏", onDismiss, dismissEnabled = !busy) {
-        OutlinedTextField(query, { query = it.take(160) }, label = { Text("应用名或包名") },
+        MangaFormField(query, { query = it.take(160) }, label = { Text("应用名或包名") },
             singleLine = true, modifier = Modifier.fillMaxWidth())
         when {
             failed -> MotionTextButton(onClick = { retry++ }) { Text("应用列表暂时无法读取 · 重试") }

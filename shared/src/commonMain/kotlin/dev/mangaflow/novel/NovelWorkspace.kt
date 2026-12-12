@@ -28,11 +28,9 @@ import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -65,6 +63,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.NovelReaderPane
+import dev.mangaflow.ui.ActionPrompt
+import dev.mangaflow.ui.ActionPromptDialog
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.CatalogueKeywordField
 import dev.mangaflow.ui.ChapterSourceLogo
@@ -737,22 +737,39 @@ internal fun NovelWorkspace(
         )
     }
 
-    problem?.let { message ->
-        AlertDialog(onDismissRequest = { problem = null }, title = { Text("轻小说") },
-            text = { Text(message) }, confirmButton = { TextButton(onClick = { problem = null }) { Text("知道了") } })
+    // Match the Back stack. A late error waits behind the decision about this exact edition.
+    val history = historyConfirmation
+    val offline = saveConfirmation
+    val message = problem
+    val prompt = when {
+        !active -> null
+        history != null -> ActionPrompt("删除阅读历史？", "清除这本书和各章节的阅读进度，保留书签和离线内容。",
+            subject = "${history.title} · ${services.label(history.sourceId)}")
+        offline != null -> ActionPrompt("删除离线章节？", "仅删除本章的离线文件，保留阅读进度。",
+            subject = "${offline.book.title} · ${services.label(offline.book.sourceId)}\n${offline.chapter.title}")
+        else -> message?.let { ActionPrompt("轻小说", it) }
     }
-    saveConfirmation?.let { item ->
-        NovelRemovalDialog("删除离线章节", item.chapter.title, onDismiss = { saveConfirmation = null }) {
-            saveConfirmation = null
-            runWork("无法删除离线章节") { services.library.removeDownload(item.book.key, item.chapter.id) }
+    ActionPromptDialog(prompt, onDismiss = {
+        when {
+            history != null && historyConfirmation === history -> historyConfirmation = null
+            offline != null && saveConfirmation === offline -> saveConfirmation = null
+            history == null && offline == null && problem == message -> problem = null
         }
-    }
-    historyConfirmation?.let { item ->
-        NovelRemovalDialog("删除阅读历史", item.title, onDismiss = { historyConfirmation = null }) {
-            historyConfirmation = null
-            runWork("无法删除阅读历史") { services.library.removeProgress(item.key) }
-        }
-    }
+    }, onRemove = when {
+        history != null -> ({
+            if (historyConfirmation === history) {
+                historyConfirmation = null
+                runWork("无法删除阅读历史") { services.library.removeProgress(history.key) }
+            }
+        })
+        offline != null -> ({
+            if (saveConfirmation === offline) {
+                saveConfirmation = null
+                runWork("无法删除离线章节") { services.library.removeDownload(offline.book.key, offline.chapter.id) }
+            }
+        })
+        else -> null
+    })
 }
 
 internal suspend fun <T> novelResult(task: suspend () -> T): Result<T> = try {
@@ -791,13 +808,6 @@ private fun NovelWorkStatus(
             else EmptyMessage("轻小说暂时无法打开", error, actionLabel, onRetry)
         }
     }
-}
-
-@Composable
-private fun NovelRemovalDialog(title: String, item: String, onDismiss: () -> Unit, onRemove: () -> Unit) {
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = { Text(item) },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        confirmButton = { TextButton(onClick = onRemove) { Text("删除") } })
 }
 
 @Composable
@@ -879,13 +889,13 @@ private fun NovelPersonalPane(
         horizontalAlignment = Alignment.CenterHorizontally) {
         NovelWorkspaceHeader(tab, onTab, navigation, backdrop = backdrop, actions = {
             if (tab == NovelTab.SHELF) {
-                MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp)) {
+                MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
                 }
-                if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing, modifier = Modifier.size(44.dp)) {
+                if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing, modifier = Modifier.size(44.dp), tooltip = "检查追更") {
                     Icon(Icons.Outlined.Refresh, "检查追更")
                 }
-                MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp)) {
+                MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
                     Icon(Icons.Outlined.MoreVert, "轻小说书架工具")
                 }
             }
@@ -984,8 +994,8 @@ private fun NovelPersonalPane(
                             NovelPersonalRow(entry.book, entry.chapter.title + position, sourceLabel(entry.book.sourceId),
                                 onOpen = { if (resumable) onResume(entry) else onOpenBook(entry.book) },
                                 onOpenLabel = if (resumable) "继续阅读" else "打开目录") {
-                                MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp)) {
-                                    Icon(Icons.Outlined.DeleteOutline, "删除历史")
+                                MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp), tooltip = "删除阅读历史") {
+                                    Icon(Icons.Outlined.DeleteOutline, "删除阅读历史")
                                 }
                             }
                         }
@@ -1014,7 +1024,7 @@ private fun NovelPersonalPane(
                                         MotionTextButton(onClick = { onPauseDownload(job) }) { Text("暂停") }
                                 }
                                 if (job.status == NovelDownloadStatus.FAILED) {
-                                    MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp)) {
+                                    MotionIconButton(onClick = { onDismissFailure(job) }, modifier = Modifier.size(48.dp), tooltip = "移除失败记录") {
                                         Icon(Icons.Outlined.DeleteOutline, "移除失败记录")
                                     }
                                 } else MotionTextButton(onClick = { onCancelDownload(job) }) { Text("取消") }
@@ -1027,7 +1037,7 @@ private fun NovelPersonalPane(
                                 sourceLabel(entry.book.sourceId), onOpen = {
                                     if (resume != null) onResume(resume) else onOpenDownload(entry)
                                 }) {
-                                MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp)) {
+                                MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp), tooltip = "删除离线章节") {
                                     Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
                                 }
                             }

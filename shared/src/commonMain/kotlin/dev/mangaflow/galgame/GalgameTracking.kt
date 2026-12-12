@@ -1,17 +1,15 @@
 package dev.mangaflow.galgame
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -23,6 +21,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.tracking.BangumiGameCollection
 import dev.mangaflow.tracking.MangaTrackingProvider
 import dev.mangaflow.tracking.MangaTrackingStatus
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import kotlinx.coroutines.CancellationException
@@ -54,7 +53,6 @@ internal fun GalTrackingControls(game: GalGame, library: GalGameLibrary, enabled
     var remote by remember(game.id, subjectId, account) { mutableStateOf<BangumiGameCollection?>(null) }
     var selected by remember(game.id, subjectId, account) { mutableStateOf<MangaTrackingStatus?>(null) }
     var busy by remember(game.id, subjectId, account) { mutableStateOf(false) }
-    var statusMenu by remember(game.id, subjectId, account) { mutableStateOf(false) }
     var problem by remember(game.id, subjectId, account) { mutableStateOf<String?>(null) }
 
     fun checkBinding() {
@@ -118,13 +116,10 @@ internal fun GalTrackingControls(game: GalGame, library: GalGameLibrary, enabled
         MotionTextButton(onClick = { runAction(writing = false) { tracking.repository.readBangumiGame(subjectId) } },
             enabled = enabled && !busy) { Text(if (receipt == null) "读取状态" else "重新读取") }
         if (receipt != null) {
-            Box {
-                MotionTextButton(onClick = { statusMenu = true }, enabled = enabled && !busy) {
-                    Text(selected?.let(bangumiGameStatuses::get) ?: "选择状态")
-                }
-                DropdownMenu(expanded = statusMenu && enabled && !busy, onDismissRequest = { statusMenu = false }) {
-                    bangumiGameStatuses.forEach { (status, title) ->
-                        DropdownMenuItem(text = { Text(title) }, onClick = { selected = status; statusMenu = false })
+            key(work, account) {
+                GalChoiceMenu(selected?.let(bangumiGameStatuses::get) ?: "选择状态", enabled = enabled && !busy) {
+                    for ((status, title) in bangumiGameStatuses) {
+                        add(ActionMenuEntry(title, selected = selected == status) { selected = status })
                     }
                 }
             }

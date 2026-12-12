@@ -97,8 +97,7 @@ internal fun SiteRankingFiltersDialog(
             // MotionDialog already accounts for safe drawing and IME; one stable height owner.
             val panelHeight = minOf(maxHeight, 640.dp)
             val split = desktop && fitsDesktopIndex(maxWidth, 690.dp)
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().height(panelHeight),
-                cornerRadius = 24.dp, role = GlassSurfaceRole.PANEL, softCard = true) {
+            FloatingPanel(Modifier.fillMaxWidth().height(panelHeight), backdrop, cornerRadius = 24.dp) {
                 Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)
                     .semantics { paneTitle = "榜单筛选与排序" }) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp),

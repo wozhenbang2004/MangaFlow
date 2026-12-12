@@ -1,5 +1,6 @@
 package dev.mangaflow.novel
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,7 +22,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -421,7 +421,7 @@ private fun NovelTrackingInput(
     value: String, onValue: (String) -> Unit, label: String, enabled: Boolean,
     modifier: Modifier = Modifier.fillMaxWidth(), number: Boolean = false, submit: (() -> Unit)? = null,
 ) {
-    OutlinedTextField(value, onValue, modifier = modifier, enabled = enabled, singleLine = true,
+    MangaFormField(value, onValue, modifier = modifier, enabled = enabled, singleLine = true,
         label = { Text(label) }, shape = RoundedCornerShape(16.dp), colors = settingsInputColors(),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false,
             imeAction = if (submit == null) ImeAction.Default else ImeAction.Done,

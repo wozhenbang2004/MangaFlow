@@ -465,8 +465,7 @@ private fun CopyCatalogControls(
         maximumWidth = 420.dp) {
         BoxWithConstraints {
             val panelHeight = maxHeight.coerceAtMost(560.dp)
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().heightIn(max = panelHeight),
-                cornerRadius = 24.dp, role = GlassSurfaceRole.PANEL, softCard = true) {
+            FloatingPanel(Modifier.fillMaxWidth().heightIn(max = panelHeight), backdrop, cornerRadius = 24.dp) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("筛选与排序", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -548,8 +547,7 @@ private fun CopyDirectoryDialog(
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp)) {
             // Capture the outer BoxWithConstraints receiver before entering the glass lambda.
             val directoryWidth = maxWidth
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().height(minOf(maxHeight, 650.dp)),
-                cornerRadius = 24.dp, role = GlassSurfaceRole.PANEL, softCard = true) {
+            FloatingPanel(Modifier.fillMaxWidth().height(minOf(maxHeight, 650.dp)), backdrop, cornerRadius = 24.dp) {
                 Column(Modifier.fillMaxSize().padding(14.dp).semantics { paneTitle = "拷贝题材与展会目录" }) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         MotionTabs(group, listOf("题材", "展会"),

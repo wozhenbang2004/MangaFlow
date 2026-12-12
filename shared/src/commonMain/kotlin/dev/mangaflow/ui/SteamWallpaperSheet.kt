@@ -49,7 +49,6 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -738,10 +737,9 @@ internal fun SteamWallpaperSheet(
                     }
                 }
             }
-            if (backdrop != null) LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 22.dp, role = GlassSurfaceRole.PANEL, elevation = 0.dp) { panel() }
-            else Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow,
-                tonalElevation = 0.dp) { panel() }
+            FloatingPanel(Modifier.fillMaxWidth(), backdrop,
+                surfaceColor = if (backdrop == null) colors.surfaceContainerLow else colors.surface,
+                cornerRadius = 22.dp, content = panel)
         }
     }
 }

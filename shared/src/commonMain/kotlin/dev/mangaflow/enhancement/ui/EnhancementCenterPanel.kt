@@ -95,11 +95,12 @@ internal fun EnhancementCenterPanel(
             else Modifier.fillMaxWidth().heightIn(max = minOf(window.panelHeight, 560.dp))
         MotionBackHandler(visible && navigation.parent != null, state = null, onBack = { navigation.back() })
         Column(bounds) {
+            val actionSize = if (desktop) 36.dp else 44.dp
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 navigation.parent?.let { parent ->
                     val backLabel = "返回${parent.titleFor(sessionKey != null)}"
-                    MotionIconButton({ navigation.back() }, Modifier.size(44.dp), tooltip = backLabel) {
+                    MotionIconButton({ navigation.back() }, Modifier.size(actionSize), tooltip = backLabel) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                     }
                 }
@@ -111,7 +112,8 @@ internal fun EnhancementCenterPanel(
                             navigation.page == EnhancementPage.CACHE -> "缓存预算"
                         else -> navigation.page.title
                     }
-                    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                    Text(title, Modifier.semantics { heading() }, style = if (desktop) MaterialTheme.typography.titleMedium
+                        else MaterialTheme.typography.headlineSmall)
                     if (!navigation.page.isPrimary)
                         Text(content.settingsLabel, style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -120,7 +122,7 @@ internal fun EnhancementCenterPanel(
                     MotionTabs(mediaCategories.indexOf(content.settingsOwner), mediaCategories.map { it.settingsLabel },
                         onSelect = { content = mediaCategories[it] }, modifier = Modifier.width(158.dp * window.fontScale),
                         controlHeight = 38.dp, treatment = MotionTabTreatment.Soft)
-                MotionIconButton(onDismiss, Modifier.size(44.dp), tooltip = "关闭增强设置") {
+                MotionIconButton(onDismiss, Modifier.size(actionSize), tooltip = "关闭增强设置") {
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                 }
             }

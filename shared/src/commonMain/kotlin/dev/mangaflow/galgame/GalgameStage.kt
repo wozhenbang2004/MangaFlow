@@ -164,8 +164,8 @@ import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
-import dev.mangaflow.ui.CompactGlassPopover
-import dev.mangaflow.ui.CompactMenuAction
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalDesktopExteriorNavigationActive
@@ -1078,38 +1078,33 @@ private fun GalStageHeader(
                 }
                 if (!showSearch) {
                     Box {
-                        GalStageIcon("更多", { moreOpen = true }, enabled = active, focusColor = ink) {
+                        val moreTrigger = remember { FocusRequester() }
+                        var restoreMore by remember(view, active) { mutableStateOf(false) }
+                        if (restoreMore && active && !moreOpen) LaunchedEffect(Unit) {
+                            moreTrigger.requestFocus()
+                            restoreMore = false
+                        }
+                        GalStageIcon("更多", { moreOpen = true }, enabled = active, focusColor = ink, expanded = moreOpen,
+                            modifier = Modifier.focusRequester(moreTrigger)
+                                .semantics { stateDescription = if (moreOpen) "已展开" else "已收起" }) {
                             Icon(Icons.Outlined.MoreHoriz, "更多", Modifier.size(glyphSize), tint = ink)
                         }
-                        CompactGlassPopover(moreOpen && active, backdrop, onDismiss = { moreOpen = false }) {
+                        val entries = if (moreOpen && active) buildList<ActionMenuEntry> {
                             if (view == GalView.DISCOVER) {
-                                CompactMenuAction(Icons.Outlined.CalendarMonth, "发行日历") {
-                                    moreOpen = false
-                                    onCalendar()
-                                }
-                                CompactMenuAction(Icons.Outlined.Leaderboard, "NextMoe 榜单") {
-                                    moreOpen = false
-                                    onRankings()
-                                }
+                                add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth, onClick = onCalendar))
+                                add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard, onClick = onRankings))
                             }
-                            if (changeLayout != null && !directLayout) CompactMenuAction(layoutIcon, layoutLabel, enabled = !busy) {
-                                moreOpen = false
-                                changeLayout()
+                            if (changeLayout != null && !directLayout) {
+                                add(ActionMenuEntry(layoutLabel, enabled = !busy, icon = layoutIcon, onClick = changeLayout))
                             }
-                            CompactMenuAction(Icons.Outlined.Download, "下载记录") {
-                                moreOpen = false
-                                onDownloads()
-                            }
-                            if (!directTools) CompactMenuAction(if (discover) Icons.Outlined.Language else Icons.Outlined.Tune,
-                                sourceToolsLabel) {
-                                moreOpen = false
-                                onSourceTools()
-                            }
-                            if (!directAdd) CompactMenuAction(Icons.Outlined.Add, "添加游戏", enabled = !busy) {
-                                moreOpen = false
-                                onImport()
-                            }
-                        }
+                            add(ActionMenuEntry("下载记录", icon = Icons.Outlined.Download, onClick = onDownloads))
+                            if (!directTools) add(ActionMenuEntry(sourceToolsLabel,
+                                icon = if (discover) Icons.Outlined.Language else Icons.Outlined.Tune, onClick = onSourceTools))
+                            if (!directAdd) add(ActionMenuEntry("添加游戏", enabled = !busy,
+                                icon = Icons.Outlined.Add, onClick = onImport))
+                        } else emptyList()
+                        AnchoredActionMenu(moreOpen && active, entries, onDismiss = { moreOpen = false }, backdrop = backdrop,
+                            onKeyboardDismiss = { moreOpen = false; restoreMore = true })
                     }
                 }
             }
@@ -1134,6 +1129,7 @@ private fun GalStageIcon(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
     focusColor: Color = GalAccent,
+    expanded: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1141,7 +1137,7 @@ private fun GalStageIcon(
     MotionIconButton(
         onClick = onClick,
         enabled = enabled,
-        tooltip = label,
+        tooltip = label.takeUnless { expanded },
         modifier = modifier.onFocusChanged { focused = it.isFocused }
             .then(if (focused) Modifier.border(1.5.dp, focusColor, shape) else Modifier),
         content = content,

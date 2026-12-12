@@ -7,7 +7,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -24,7 +23,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -197,7 +195,7 @@ internal fun NetworkDownloadDialog(visible: Boolean, backdrop: HazeState?, onDis
                         val routeStore = remember(context) { DownloadRoutingStore.get(context) }
                         val routing by routeStore.state.collectAsStateWithLifecycle()
                         val overrides = routing.categoryOverrides.size + routing.sourceOverrides.size
-                        Box(Modifier.width(railWidth).fillMaxHeight().background(colors.surfaceContainerLow)) {
+                        Box(Modifier.width(railWidth).fillMaxHeight().background(colors.surfaceContainerLow.copy(alpha = .70f))) {
                             Column(Modifier.fillMaxWidth().verticalScroll(railScroll).padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("网络与代理", Modifier.padding(start = 9.dp, top = 8.dp, bottom = 13.dp),
@@ -290,9 +288,8 @@ internal fun NetworkDownloadDialog(visible: Boolean, backdrop: HazeState?, onDis
                     }
                 }
             }
-            if (backdrop != null) LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-                role = GlassSurfaceRole.PANEL, elevation = 0.dp) { panel() }
-            else Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow, tonalElevation = 0.dp) { panel() }
+            FloatingPanel(Modifier.fillMaxWidth(), backdrop,
+                surfaceColor = if (backdrop == null) colors.surfaceContainerLow else colors.surface, content = panel)
         }
     }
     MotionDialog(showInfo && visible, onDismissRequest = { showInfo = false },
@@ -312,8 +309,7 @@ internal fun NetworkDownloadDialog(visible: Boolean, backdrop: HazeState?, onDis
                         Icon(Icons.Outlined.Close, "关闭网络信息", Modifier.size(20.dp))
                     }
                 }
-                Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                PreferenceDialogBody(Modifier.weight(1f, fill = false), spacing = 12.dp) {
                     if (scene == NetworkDownloadScene.CHECK) {
                         NetworkAutoEvidenceDetails(autoState, autoInfoRow, autoReceipt)
                     } else {
@@ -328,9 +324,8 @@ internal fun NetworkDownloadDialog(visible: Boolean, backdrop: HazeState?, onDis
                 }
             }
         }
-        if (backdrop != null) LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-            role = GlassSurfaceRole.PANEL, elevation = 0.dp) { info() }
-        else Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow, tonalElevation = 0.dp) { info() }
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop,
+            surfaceColor = if (backdrop == null) colors.surfaceContainerLow else colors.surface, content = info)
     }
 }
 

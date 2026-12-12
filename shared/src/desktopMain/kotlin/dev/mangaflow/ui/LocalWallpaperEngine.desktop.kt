@@ -28,8 +28,6 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -168,8 +166,7 @@ internal actual fun LocalWallpaperEngineSheet(
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(Modifier.padding(12.dp)) {
             val panelHeight = minOf(maxHeight, 680.dp)
-            Surface(Modifier.fillMaxWidth().height(panelHeight), shape = RoundedCornerShape(24.dp),
-                color = colors.surface) {
+            DesktopFloatingSurface(Modifier.fillMaxWidth().height(panelHeight)) {
                 Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -189,7 +186,7 @@ internal actual fun LocalWallpaperEngineSheet(
                             Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                         }
                     }
-                    OutlinedTextField(query, { query = it.take(160) }, singleLine = true,
+                    MangaFormField(query, { query = it.take(160) }, singleLine = true,
                         label = { Text("查找标题或工坊编号") }, modifier = Modifier.fillMaxWidth())
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {

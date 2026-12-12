@@ -1,8 +1,5 @@
 package dev.mangaflow.anime.ui
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -196,7 +193,7 @@ internal fun animeDiscoveryMetric(item: AnimeDiscoveryItem, query: AnimeDiscover
 internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQuery,
     modifier: Modifier = Modifier, list: Boolean = false, showPoster: Boolean = true,
     onScores: ((AnimeDiscoveryItem) -> Unit)? = null,
-    onManage: (() -> Unit)? = null,
+    workActions: AnimeWorkActions? = null,
     onOpen: () -> Unit) {
     val provider = item.discoveryProvider ?: query.provider
     val scores = observedAnimeRatingSnapshot(item.subject, animeDiscoverySourceScores(item, provider),
@@ -236,7 +233,8 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
         rank = rank,
         modifier = modifier, list = list, showPoster = showPoster,
         captionLines = if (schedule != null && (query.calendar || query.season != null)) 2 else 1,
-        onManage = onManage, onOpen = onOpen)
+        onManage = workActions?.let { actions -> item.subject?.let { subject -> { actions.showSheet(subject) } } },
+        desktopActions = item.subject?.let { workActions?.desktopMenu(it, onOpen) }.orEmpty(), onOpen = onOpen)
 }
 
 @Composable
@@ -308,15 +306,15 @@ internal fun AnimeSourceGroupDiscoveryCard(group: AnimeSearchGroup, sources: Lis
 private fun AnimeCompactCoverCard(key: String, title: String, cover: String, caption: String, sourceId: String,
     ratings: (@Composable () -> Unit)?, description: String, modifier: Modifier,
     list: Boolean, captionBadge: (@Composable () -> Unit)? = null, fallbackCover: String? = null, showPoster: Boolean = true,
-    captionLines: Int = 1, rank: Int? = null, onManage: (() -> Unit)? = null, onOpen: () -> Unit) {
+    captionLines: Int = 1, rank: Int? = null, onManage: (() -> Unit)? = null,
+    desktopActions: List<DesktopMenuAction> = emptyList(), onOpen: () -> Unit) {
     val interaction = remember(key) { MutableInteractionSource() }
     val click = modifier.motionPress(interaction, pressedScale = .98f)
         .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看$title", onLongClickLabel = "番剧操作".takeIf { onManage != null },
             onLongClick = onManage, onClick = onOpen)
         .semantics(mergeDescendants = true) { contentDescription = description }
-    DesktopContextMenuArea(if (onManage != null) listOf(
-        DesktopMenuAction("查看详情", icon = Icons.Outlined.Info, onClick = onOpen), DesktopMenuAction("番剧操作", icon = Icons.Outlined.MoreHoriz, onClick = onManage)) else emptyList()) {
+    DesktopContextMenuArea(desktopActions) {
     if (list) {
         Row(click.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp, horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,

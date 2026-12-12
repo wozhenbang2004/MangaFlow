@@ -1410,17 +1410,20 @@ private fun AnimeSourceMenu(sourceId: String, subjectId: String, visit: Pair<Lon
         MotionIconButton(onClick = { expanded = true }, modifier = Modifier.size(44.dp), tooltip = "来源设置") {
             Icon(Icons.Outlined.MoreHoriz, "来源设置", Modifier.size(19.dp))
         }
-        CompactGlassPopover(expanded, backdrop, onDismiss = { expanded = false }) {
+        CompactGlassPopover(expanded, backdrop, onDismiss = { expanded = false },
+            sizeToContent = platformKind == PlatformKind.DESKTOP, actionNavigation = true) {
             AnimeQuietLabel("后续请求 · " + route, Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             if (controller.explicitPlaybackSource(subjectId) != sourceId)
                 CompactMenuAction(Icons.Outlined.StarOutline, "设为本剧固定来源", onClick = {
                     expanded = false
                     controller.setPreferredSource(sourceId, subjectId, visit)
                 })
-            CompactMenuAction(Icons.Outlined.Language, "使用直连", onClick = {
+            ActionMenuRow(ActionMenuEntry("使用直连", icon = Icons.Outlined.Language,
+                selected = state.sourceRoutes[sourceId] == DownloadRouteMode.DIRECT) {
                 expanded = false; controller.setSourceRoute(sourceId, DownloadRouteMode.DIRECT)
             })
-            CompactMenuAction(Icons.Outlined.Public, "使用代理", onClick = {
+            ActionMenuRow(ActionMenuEntry("使用代理", icon = Icons.Outlined.Public,
+                selected = state.sourceRoutes[sourceId] == DownloadRouteMode.PROXY) {
                 expanded = false; controller.setSourceRoute(sourceId, DownloadRouteMode.PROXY)
             })
             if (controller.sourceHomes[sourceId] != null) {

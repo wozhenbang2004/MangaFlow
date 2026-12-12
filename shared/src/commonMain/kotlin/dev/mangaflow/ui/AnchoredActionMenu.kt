@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
@@ -52,6 +54,7 @@ internal data class ActionMenuEntry(
     val icon: ImageVector? = null,
     val destructive: Boolean = false,
     val selected: Boolean? = null,
+    val keepOpen: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -78,6 +81,7 @@ internal fun AnchoredActionMenu(
     maximumWidth: Dp = 264.dp, onPresenceChange: (Boolean) -> Unit = {},
     takeFocus: Boolean = true, panelModifier: Modifier = Modifier,
     glassRole: GlassSurfaceRole = GlassSurfaceRole.POPOVER,
+    onKeyboardDismiss: () -> Unit = onDismiss,
 ) {
     var mounted by remember { mutableStateOf(false) }
     val open = visible && actions.isNotEmpty()
@@ -87,12 +91,15 @@ internal fun AnchoredActionMenu(
     SideEffect { if (open) lastShown = actions }
     val keyboard = rememberKeyboardNavigation()
     val access = LocalPlatformAccessibilityPreferences.current
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
     CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = { present ->
         if (present != mounted) {
             mounted = present
             onPresenceChange(present)
         }
-    }, alignToStart = alignToStart, maximumWidth = maximumWidth * LocalDensity.current.fontScale.coerceIn(1f, 1.5f),
+    }, alignToStart = alignToStart, maximumWidth = maximumWidth * scale,
+        maximumHeight = if (desktop) 368.dp * scale else Dp.Infinity,
         pointerAnchor = pointerAnchor, sizeToContent = true, focusable = takeFocus, panelModifier = panelModifier,
         glassRole = glassRole) {
         val (destructive, ordinary) = shown.partition { it.destructive }
@@ -126,7 +133,7 @@ internal fun AnchoredActionMenu(
                 if (!open || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 showFocus = true
                 when (event.key) {
-                    Key.Escape, Key.Tab -> { onDismiss(); true }
+                    Key.Escape, Key.Tab -> { onKeyboardDismiss(); true }
                     Key.DirectionUp, Key.DirectionDown, Key.MoveHome, Key.MoveEnd -> {
                         if (enabled.isNotEmpty()) {
                             val current = enabled.indexOf(focused)
@@ -147,15 +154,18 @@ internal fun AnchoredActionMenu(
             val reserveCheck = entries.any { it.selected != null }
             entries.forEachIndexed { index, action ->
                 if (ordinary.isNotEmpty() && destructive.isNotEmpty() && index == ordinary.size) {
-                    HorizontalDivider(Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant)
+                    val separator = MaterialTheme.colorScheme.outlineVariant
+                    HorizontalDivider(Modifier.padding(horizontal = 10.dp, vertical = if (desktop) 3.dp else 4.dp),
+                        color = if (desktop && !access.increaseContrast) separator.copy(alpha = .66f) else separator)
                 }
                 ActionMenuRow(action, modifier = Modifier.focusRequester(requesters[index]).onFocusChanged {
                     if (it.isFocused) focused = index else if (focused == index) focused = -1
                 }, reserveIcon = reserveIcon, reserveCheck = reserveCheck, showKeyboardFocus = showFocus) {
                     if (open && action.enabled && !activated) {
-                        activated = true
-                        onDismiss()
+                        if (!action.keepOpen) {
+                            activated = true
+                            onDismiss()
+                        }
                         action.onClick()
                     }
                 }

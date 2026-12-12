@@ -254,6 +254,7 @@ internal fun AnimeLibrary(
                             "片单选项", Modifier.size(20.dp))
                     }
                     CompactGlassPopover(optionsOpen && active && !showingHistory, backdrop, onDismiss = { optionsOpen = false },
+                        sizeToContent = platformKind == PlatformKind.DESKTOP, actionNavigation = true,
                         onPresenceChange = { optionsPresent = it }) {
                         if (state.canUndo) CompactMenuAction(Icons.Outlined.Undo, "撤销上次修改",
                             onClick = { optionsOpen = false; controller.undo() })

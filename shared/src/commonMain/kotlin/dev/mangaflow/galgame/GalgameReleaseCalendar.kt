@@ -2,8 +2,10 @@
 
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.motion.MotionCheckOption
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,19 +22,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -65,12 +63,15 @@ import dev.mangaflow.anime.sources.objects
 import dev.mangaflow.json.JSONObject
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.MotionDialog
-import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -251,13 +252,17 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
         }
     }
 
-    MotionDialog(visible = true, onDismissRequest = onDismiss, maximumWidth = 680.dp,
+    val desktop = platformKind == PlatformKind.DESKTOP
+    MotionDialog(visible = true, onDismissRequest = onDismiss,
+        maximumWidth = if (desktop && view == GalCalendarView.MONTH) 896.dp else 680.dp,
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val compact = isCompactLandscapeViewport(maxWidth, maxHeight)
-            val split = view == GalCalendarView.MONTH && maxWidth >= 525.dp && maxWidth >= maxHeight * 1.25f
+            val split = view == GalCalendarView.MONTH && if (desktop) {
+                maxWidth >= 740.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            } else maxWidth >= 525.dp && maxWidth >= maxHeight * 1.25f
             val inlineTabs = compact && maxWidth >= 500.dp
-            val listState = key(request) { rememberLazyListState() }
+            val listState = key(request, if (split) selectedDay else 0) { rememberLazyListState() }
             val calendarScroll = key(request) { rememberScrollState() }
             @Composable
             fun Tabs(modifier: Modifier) {
@@ -273,8 +278,10 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
                 }
             }
             @Composable
-            fun Releases(modifier: Modifier) {
-                LazyColumn(modifier, state = listState, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            fun ReleaseList() {
+                val lane = if (desktop) 12.dp else 0.dp
+                LazyColumn(Modifier.fillMaxWidth().padding(end = lane), state = listState,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (!split) item("calendar-controls") { Column { CalendarOptions() } }
                     when (result) {
                         null -> item {
@@ -307,21 +314,29 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
                     }
                 }
             }
-            Surface(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp,
-                vertical = if (compact) 4.dp else 12.dp), shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
-                color = MaterialTheme.colorScheme.surface) {
+            @Composable
+            fun Releases(modifier: Modifier) {
+                Box(modifier) {
+                    ReleaseList()
+                    if (desktop) Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                        DesktopVerticalScrollbar(listState)
+                    }
+                }
+            }
+            GalPanelSurface(compact) {
                 Column(Modifier.fillMaxWidth().heightIn(max = 740.dp)
                     .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 5.dp else 10.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("发售日历", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                        Text("发售日历", Modifier.weight(1f).semantics { heading() },
+                            style = if (desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
                         if (inlineTabs) Tabs(Modifier.weight(2.8f))
-                        MotionIconButton(onClick = onDismiss, tooltip = "关闭") { Icon(Icons.Outlined.Close, "关闭") }
+                        GalPanelClose(onDismiss)
                     }
                     if (!inlineTabs) Tabs(Modifier.fillMaxWidth())
                     HorizontalDivider()
                     if (split) {
                         Row(Modifier.fillMaxWidth().weight(1f, fill = false), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Column(Modifier.weight(1.2f).verticalScroll(calendarScroll)) { CalendarOptions() }
+                            GalPanelColumn(Modifier.weight(1.2f), calendarScroll) { CalendarOptions() }
                             Releases(Modifier.weight(1f))
                         }
                     } else {
@@ -359,7 +374,7 @@ private fun GalCalendarToolbar(view: GalCalendarView, data: GalCalendarData?, re
                 }
                 else -> Unit
             }
-            FilterChip(selected = doujin, onClick = { onDoujin(!doujin) }, label = { Text("包含同人作品") })
+            MotionCheckOption("包含同人作品", doujin, onChange = onDoujin)
         }
         Text("鲲 Galgame 收录的日语原作 · 日期按日本时间", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -410,9 +425,12 @@ private fun GalCalendarMonthGrid(month: String, today: LocalDate?, works: List<G
                             current -> colors.secondaryContainer
                             else -> Color.Transparent
                         }
+                        val interaction = remember(month, day) { MutableInteractionSource() }
                         Box(cell.clip(RoundedCornerShape(8.dp)).background(background)
                             .semantics { if (active) selected = true }
-                            .clickable(enabled = count > 0, role = Role.Button, onClickLabel = "${day} 日的 $count 部作品") { onDay(day) },
+                            .clickable(interaction, indication = null, enabled = count > 0, role = Role.Button,
+                                onClickLabel = "${day} 日的 $count 部作品") { onDay(day) }
+                            .motionPress(interaction, enabled = count > 0),
                             contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(day.toString(), style = MaterialTheme.typography.labelLarge,
@@ -444,8 +462,10 @@ private fun GalCalendarWorkRow(entry: GalCalendarWork, today: LocalDate?, showDa
         GalReleasePrecision.YEAR -> date?.let { "${it.year} 年" }.orEmpty()
         GalReleasePrecision.UNKNOWN -> ""
     }
+    val interaction = remember { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
-        .clickable(role = Role.Button, onClickLabel = "查看作品") { onWork(game) }.padding(vertical = 5.dp, horizontal = 4.dp),
+        .clickable(interaction, indication = null, role = Role.Button, onClickLabel = "查看作品") { onWork(game) }
+        .motionPress(interaction, pressedScale = .99f).padding(vertical = 5.dp, horizontal = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         game.cover?.let { image ->
             AsyncImage(model = image, contentDescription = null, modifier = Modifier.width(41.dp).height(56.dp)

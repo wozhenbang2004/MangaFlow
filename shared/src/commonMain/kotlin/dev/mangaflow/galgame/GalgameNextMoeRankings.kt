@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -19,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -229,7 +229,7 @@ internal fun GalNextMoeRankings(onWork: (GalOnlineGame) -> Unit, onDismiss: () -
                 MotionTextButton(onClick = { ascending = !ascending }) { Text(if (ascending) "改为降序" else "改为升序") }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(year, { value -> year = value.take(9) }, label = { Text("发行年份或区间") },
+                MangaFormField(year, { value -> year = value.take(9) }, label = { Text("发行年份或区间") },
                     placeholder = { Text("如 2015-2020") }, singleLine = true, modifier = Modifier.weight(1f))
                 MotionTextButton(onClick = { savedYear = year.trim() }, enabled = validRankYear(year.trim()) && year.trim() != savedYear) { Text("应用") }
             }

@@ -170,8 +170,7 @@ internal fun CloudAccountHeader(
                 CopyAccountAction.LOGOUT -> if (state.canRetrySync || state.syncingFavorites.isNotEmpty()) confirmLogout = true else onLogout()
             }
         }) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 24.dp,
-            role = GlassSurfaceRole.PANEL, softCard = true) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             val scroll = rememberScrollState()
             Box(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .8f)) {
                 Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 10.dp),
@@ -243,8 +242,7 @@ internal fun CloudAccountHeader(
         }
     }
     MotionDialog(confirmLogout, onDismissRequest = { confirmLogout = false }, maximumWidth = 400.dp) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 24.dp,
-            role = GlassSurfaceRole.POPOVER, softCard = true) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             Column(Modifier.then(if (desktop) Modifier.heightIn(max = LocalMangaWindow.current.height * .9f)
                 .verticalScroll(rememberScrollState()) else Modifier).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("仍有内容待同步", style = MaterialTheme.typography.titleMedium)

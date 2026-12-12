@@ -111,6 +111,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.data.ChapterVariant
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -357,7 +358,7 @@ private fun BoxWithConstraintsScope.DesktopChapterSources(
 ) {
     val density = LocalDensity.current
     val availableWidth = (maxWidth - 20.dp).coerceAtLeast(1.dp)
-    val panelWidth = minOf(380.dp * density.fontScale.coerceIn(1f, 1.28f), availableWidth)
+    val panelWidth = minOf(344.dp * density.fontScale.coerceIn(1f, 1.4f), availableWidth)
     val availableHeight = (maxHeight - 20.dp).coerceAtLeast(1.dp)
     val panelMaxHeight = minOf(availableHeight, 570.dp * density.fontScale.coerceAtLeast(1f))
     val viewport = constraints
@@ -382,7 +383,7 @@ private fun BoxWithConstraintsScope.DesktopChapterSources(
     val focus = LocalFocusManager.current
     val state = rememberLazyListState()
     val colors = MaterialTheme.colorScheme
-    LiquidGlassSurface(backdrop, Modifier.absoluteOffset { panelOffset }.width(panelWidth).heightIn(max = panelMaxHeight)
+    DesktopFloatingSurface(Modifier.absoluteOffset { panelOffset }.width(panelWidth).heightIn(max = panelMaxHeight)
         .onGloballyPositioned { measuredHeight = it.size.height }
         .anchoredMenuReveal(visibleFraction, 20.dp) { pivot }
         .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
@@ -394,7 +395,7 @@ private fun BoxWithConstraintsScope.DesktopChapterSources(
                 Key.DirectionDown -> focus.moveFocus(FocusDirection.Next)
                 else -> false
             }
-        }, cornerRadius = 20.dp, role = GlassSurfaceRole.PANEL, softCard = true) {
+        }, backdrop = backdrop) {
         Box(Modifier.fillMaxWidth()) {
             LazyColumn(state = state, modifier = Modifier.fillMaxWidth().motionInputGate(canInteract),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 10.dp, end = 16.dp,
@@ -575,8 +576,9 @@ private fun DesktopChapterSourceOption(
     val metadata = listOfNotNull(secondary.takeIf(String::isNotBlank),
         resolution?.takeIf { it.known }?.compactLabel,
         "正在准备".takeIf { busy }).distinct().joinToString(" · ")
-    Column(modifier.clip(RoundedCornerShape(12.dp))
-        .background(colors.onSurface.copy(alpha = if (selected) .065f else .025f))) {
+    val compact = !LocalTouchExplorationEnabled.current
+    Column(modifier.clip(RoundedCornerShape(10.dp))
+        .then(if (selected) Modifier.background(colors.primary.copy(alpha = .10f)) else Modifier)) {
         Row(Modifier.fillMaxWidth().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                 .clickable(enabled = enabled, role = Role.Button, interactionSource = interaction, indication = null,
@@ -584,7 +586,7 @@ private fun DesktopChapterSourceOption(
                 .motionPress(interaction, enabled, pressedScale = .99f)
                 .semantics { stateDescription = listOfNotNull("当前来源".takeIf { selected },
                     metadata.takeIf(String::isNotBlank)).joinToString("，") }
-                .heightIn(min = 54.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                .heightIn(min = if (compact) 44.dp else 54.dp).padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
                     ChapterSourceLogo(variant.sourceId, variant.sourceName, Modifier.size(25.dp))

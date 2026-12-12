@@ -10,6 +10,9 @@ import dev.mangaflow.ui.MangaWindowSize
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.DesktopTooltipSession
+import dev.mangaflow.ui.DesktopFloatingSurface
+import dev.mangaflow.ui.LocalDesktopFloatingBackdrop
+import dev.mangaflow.ui.LocalDesktopSceneBackdrop
 import dev.mangaflow.ui.LocalDesktopTooltipSession
 import dev.mangaflow.ui.mangaOverlayScrim
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -481,7 +484,7 @@ internal fun MotionIconButton(
     content: @Composable () -> Unit,
 ) {
     val interaction = interactionSource ?: remember { MutableInteractionSource() }
-    Box(modifier.size(48.dp)
+    Box(modifier.size(if (LocalCompactCommands.current) 34.dp else 48.dp)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.Button, onClick = onClick)
         .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true),
@@ -609,7 +612,12 @@ internal fun MotionDialog(
                         maximumWidth >= 704.dp -> .64f
                         else -> .54f
                     }
-                    (maxWidth * fraction).coerceIn(minimumWidth, minOf(maxWidth, maximumWidth))
+                    // Keep two readable result columns in a medium desktop window while
+                    // leaving the source work visible. Smaller tools keep their own width.
+                    val floor = if (desktop && maximumWidth >= 840.dp)
+                        minOf(736.dp * scale, maxWidth - 96.dp) else minimumWidth
+                    (maxWidth * fraction).coerceIn(maxOf(minimumWidth, floor).coerceAtMost(maximumWidth),
+                        minOf(maxWidth, maximumWidth))
                 } else if (desktop || workspaceSheet) minOf(maxWidth, maximumWidth) else maxWidth
                 val panelWindow = MangaWindowSize(panelWidth, maxHeight, scale)
                 val close by rememberUpdatedState(onDismissRequest)
@@ -633,7 +641,13 @@ internal fun MotionDialog(
                 else Modifier.widthIn(max = maximumWidth)
                 val edgeGesture = if (drag != null && visible) Modifier.sheetEdgeDismiss(endSign, drag, motion) { close() }
                     else Modifier
-                CompositionLocalProvider(LocalMangaWindow provides panelWindow) {
+                // Only an actual overlay may use the scene as fallback. Sampling the root
+                // while rendering an inline panel would include that panel in its own input.
+                CompositionLocalProvider(
+                    LocalMangaWindow provides panelWindow,
+                    LocalDesktopFloatingBackdrop provides LocalDesktopSceneBackdrop.current,
+                    LocalDesktopSceneBackdrop provides null,
+                ) {
                     Box(bounds.heightIn(max = maxHeight).then(edgeGesture).motionInputGate(visible).graphicsLayer {
                         val progress = if (motion) reveal.value.coerceIn(0f, 1f) else if (visible) 1f else 0f
                         val rest = 1f - progress
@@ -870,15 +884,18 @@ private fun WorkspaceSheet(
                 val bodyWindow = MangaWindowSize(maxWidth, maxHeight, panelWindow.fontScale)
                 CompositionLocalProvider(LocalContentColor provides contentColor, LocalMangaWindow provides bodyWindow) {
                     Column(Modifier.fillMaxWidth().motionInputGate(visible)) {
-                        if (closeButton) Row(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 6.dp),
+                        val clearance = when {
+                            !closeButton -> 0.dp
+                            LocalPlatformAccessibilityPreferences.current.touchExploration -> 48.dp
+                            else -> 36.dp
+                        }
+                        if (closeButton) Row(Modifier.fillMaxWidth().height(clearance).padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f))
-                            MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp), tooltip = "关闭") {
-                                Icon(Icons.Outlined.Close, "关闭", Modifier.size(18.dp), tint = contentColor)
+                            MotionIconButton(onClick = dismiss, modifier = Modifier.size(clearance), tooltip = "关闭") {
+                                Icon(Icons.Outlined.Close, "关闭", Modifier.size(17.dp), tint = contentColor)
                             }
                         }
-                        // The optional close row is part of the content height budget.
-                        val clearance = if (closeButton) 44.dp else 0.dp
                         Box(Modifier.heightIn(max = (bodyWindow.height - clearance).coerceAtLeast(1.dp))) {
                             Column(Modifier.fillMaxWidth(), content = { content(dismiss) })
                         }
@@ -889,7 +906,10 @@ private fun WorkspaceSheet(
         val bounds = Modifier.padding(12.dp)
             .widthIn(max = contentWidth).fillMaxWidth()
             .heightIn(max = (panelWindow.height - 24.dp).coerceAtLeast(1.dp))
-        if (backdrop != null) LiquidGlassSurface(backdrop, bounds.then(modifier),
+        if (platformKind == PlatformKind.DESKTOP) {
+            DesktopFloatingSurface(bounds.then(modifier), backdrop = backdrop,
+                surfaceColor = containerColor, content = foreground)
+        } else if (backdrop != null) LiquidGlassSurface(backdrop, bounds.then(modifier),
             cornerRadius = 24.dp, role = GlassSurfaceRole.PANEL, surfaceColor = containerColor,
             elevation = 0.dp, softCard = true) { foreground() }
         else Surface(modifier = bounds.then(modifier), shape = RoundedCornerShape(24.dp),

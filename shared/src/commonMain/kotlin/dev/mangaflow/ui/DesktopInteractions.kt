@@ -1,6 +1,9 @@
 package dev.mangaflow.ui
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -9,14 +12,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.BookmarkRemove
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,6 +28,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isShiftPressed
@@ -41,6 +47,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -54,6 +61,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionFocusVisible
 import kotlinx.coroutines.awaitCancellation
@@ -127,15 +136,43 @@ internal fun DesktopMoreButton(
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) return
     var visible by remember { mutableStateOf(false) }
+    val trigger = remember { FocusRequester() }
+    var restoreFocus by remember { mutableStateOf(false) }
+    // A chosen command may open a new panel. Only explicit keyboard cancellation returns here.
+    if (restoreFocus && !visible) LaunchedEffect(Unit) {
+        trigger.requestFocus()
+        restoreFocus = false
+    }
     Box {
-        val colors = MaterialTheme.colorScheme
-        val selected = if (visible) Modifier.background(colors.primary.copy(alpha = .10f), RoundedCornerShape(9.dp)) else Modifier
-        MotionIconButton(onClick = { visible = !visible }, modifier = Modifier.size(32.dp).then(selected)
-            .semantics { stateDescription = if (visible) "已展开" else "已收起" }, tooltip = label.takeUnless { visible }) {
-            Icon(Icons.Outlined.MoreHoriz, label, Modifier.size(19.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        DesktopMoreTrigger(visible, label, Modifier.focusRequester(trigger)) {
+            restoreFocus = false
+            visible = !visible
         }
-        AnchoredActionMenu(visible, actions, { visible = false }, backdrop, onPresenceChange = onExpandedChange)
+        AnchoredActionMenu(visible, actions, { visible = false }, backdrop, onPresenceChange = onExpandedChange,
+            onKeyboardDismiss = { visible = false; restoreFocus = true })
+    }
+}
+
+/** A menu with its own status header has the same trigger as a list of commands. */
+@Composable
+internal fun DesktopMoreTrigger(
+    visible: Boolean, label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val reveal = animateFloatAsState(if (visible) 1f else 0f,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+        label = "more-trigger")
+    MotionIconButton(onClick = onClick, enabled = enabled,
+        modifier = modifier.size(32.dp).drawBehind {
+            val amount = reveal.value
+            if (amount > 0f) drawRoundRect(colors.primary.copy(alpha = .12f * amount),
+                cornerRadius = CornerRadius(9.dp.toPx()))
+        }.semantics { stateDescription = if (visible) "已展开" else "已收起" },
+        tooltip = label.takeUnless { visible }) {
+        Icon(Icons.Outlined.MoreHoriz, label, Modifier.size(19.dp).graphicsLayer {
+            rotationZ = 90f * reveal.value
+        }, tint = if (visible) colors.primary else colors.onSurfaceVariant)
     }
 }
 
@@ -234,11 +271,17 @@ internal fun DesktopIconTooltip(label: String?, interaction: MutableInteractionS
     val overMedia = LocalDesktopTooltipOverMedia.current
     val colors = if (overMedia) MangaDarkColorScheme else MaterialTheme.colorScheme
     Popup(popupPositionProvider = position, properties = PopupProperties(focusable = false)) {
-        Surface(shape = RoundedCornerShape(9.dp), color = if (overMedia) colors.surfaceContainerHigh else colors.surface,
-            tonalElevation = 0.dp, shadowElevation = if (overMedia) 1.dp else 3.dp) {
-            Text(label, Modifier.widthIn(max = 300.dp).padding(horizontal = 11.dp, vertical = 6.dp),
+        val motion = LocalMotionEnabled.current
+        val reveal = remember(owner, motion) { Animatable(if (motion) 0f else 1f) }
+        if (motion) LaunchedEffect(reveal) {
+            reveal.animateTo(1f, tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing))
+        }
+        val maxWidth = (LocalMangaWindow.current.width - 16.dp).coerceIn(1.dp, 300.dp)
+        DesktopFloatingSurface(Modifier.widthIn(max = maxWidth).graphicsLayer { alpha = reveal.value },
+            DesktopFloatKind.Tooltip, surfaceColor = if (overMedia) colors.surfaceContainerHigh else colors.surface) {
+            Text(label, Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 color = colors.onSurface, fontSize = 12.sp, lineHeight = 17.sp,
-                maxLines = 2)
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }

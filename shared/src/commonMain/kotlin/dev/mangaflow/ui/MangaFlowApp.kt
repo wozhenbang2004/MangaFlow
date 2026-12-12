@@ -124,7 +124,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.data.Manga
-import dev.mangaflow.ui.motion.MotionBottomSheet
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -207,6 +206,7 @@ import dev.mangaflow.ui.motion.LocalDesktopKeyboardFocus
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.HistoryActionIcon
 import dev.mangaflow.ui.motion.MotionNavigationColumn
@@ -856,6 +856,41 @@ private fun <T> StateFlow<T>.collectVisibleAsState(visible: Boolean): State<T> {
     return visibleFlow.collectAsStateWithLifecycle(initialValue = source.value)
 }
 
+/** The title stays anchored when a tag, a page or one more provider changes the results. */
+@Composable
+private fun TagSearchSheet(
+    backdrop: HazeState,
+    onDismiss: () -> Unit,
+    results: @Composable (Dp, () -> Unit) -> Unit,
+) {
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val mobileHeight = if (desktop) 0.dp else (LocalMangaWindow.current.height * .72f - 60.dp).coerceAtLeast(1.dp)
+    MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop.takeIf { desktop },
+        desktopWidth = if (desktop) 900.dp else MangaLayout.PanelWidth) { dismiss ->
+        val window = LocalMangaWindow.current
+        val bounds = if (desktop) {
+            val height = if (window.shortHeight) window.height else minOf(780.dp, window.height * .91f)
+            Modifier.height(height).padding(horizontal = if (window.width < 460.dp) 12.dp else 16.dp)
+                .padding(bottom = 8.dp)
+        } else Modifier.padding(horizontal = 20.dp).navigationBarsPadding()
+        Column(Modifier.fillMaxWidth().then(bounds).semantics { paneTitle = "标签筛选" }) {
+            Row(Modifier.fillMaxWidth().heightIn(min = if (desktop && window.shortHeight) 38.dp else 48.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (desktop) Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("标签筛选", Modifier.weight(1f).semantics { heading() }, fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                val closeSize = if (desktop && !LocalPlatformAccessibilityPreferences.current.touchExploration) 32.dp else 44.dp
+                MotionIconButton(onClick = dismiss, tooltip = "关闭标签筛选", modifier = Modifier.size(closeSize)) {
+                    Icon(Icons.Outlined.Close, "关闭标签筛选", Modifier.size(if (desktop) 17.dp else 20.dp))
+                }
+            }
+            if (desktop) BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                results(maxHeight.coerceAtLeast(1.dp), dismiss)
+            } else results(mobileHeight, dismiss)
+        }
+    }
+}
+
 @Composable
 fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
     model: MangaViewModel = rememberMangaViewModel(), localVideoPath: String? = null) {
@@ -866,7 +901,12 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
     AnimeMiniPlaybackHost(anime, reading != null) {
         MangaAdaptiveLayout {
             val window = rememberUpdatedState(LocalMangaWindow.current)
-            MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, window, anime, localVideoPath)
+            val backdrop = rememberHazeState()
+            CompositionLocalProvider(LocalDesktopSceneBackdrop provides
+                backdrop.takeIf { platformKind == PlatformKind.DESKTOP }) {
+                MangaFlowContent(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model,
+                    window, anime, localVideoPath, backdrop)
+            }
         }
     }
 }
@@ -876,7 +916,7 @@ fun MangaFlowApp(openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNo
 private fun MangaFlowContent(
     openUpdatesRequest: Int, openDownloadsRequest: Int, onRequestNotifications: () -> Unit,
     model: MangaViewModel, window: State<MangaWindowSize>, compactController: AnimeController?,
-    localVideoPath: String?,
+    localVideoPath: String?, drawerBackdrop: HazeState,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
     val experience = remember(wallpaperContext) { ExperiencePolicyStore.get(wallpaperContext) }
@@ -1116,7 +1156,6 @@ private fun MangaFlowContent(
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val drawerScroll = key(contentProfile) { rememberScrollState() }
-    val drawerBackdrop = rememberHazeState()
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val savedState = rememberSaveableStateHolder()
@@ -1725,16 +1764,12 @@ private fun MangaFlowContent(
     }
     if (tagSearchVisible) {
         CompositionLocalProvider(LocalMangaMetrics provides displayedMetrics) {
-        val panelHeight = (window.value.height * .72f - 60.dp).coerceAtLeast(1.dp)
-        val closeTags: () -> Unit = { tagSearchVisible = false; browseActions.clearSearch() }
-        MotionBottomSheet(onDismissRequest = closeTags) { dismiss ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding()) {
-                Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("标签筛选", Modifier.weight(1f), fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                    MotionIconButton(onClick = dismiss, modifier = Modifier.size(44.dp)) {
-                        Icon(Icons.Outlined.Close, "关闭标签筛选", Modifier.size(20.dp))
-                    }
+            TagSearchSheet(backdrop = drawerBackdrop,
+                onDismiss = { tagSearchVisible = false; browseActions.clearSearch() }) { panelHeight, dismiss ->
+                val open: (Manga) -> Unit = { manga ->
+                    selectedCover = null
+                    dismiss()
+                    model.openManga(manga)
                 }
                 DiscoverySearchResults(browse, expanded = true, active = true,
                     translationGroupAvailable = !restrictedMode,
@@ -1743,13 +1778,20 @@ private fun MangaFlowContent(
                         backdrop = drawerBackdrop, onSearchTag = openScopedTagSearch,
                         onPresenceChange = onPresence, onOpenSourceAccount = recoverProfileAccount) } } else null,
                     maxHeight = panelHeight, repository = model.repository, onRefresh = browseActions::refresh,
-                    onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
-                    onOpen = { manga -> selectedCover = null; dismiss(); model.openManga(manga) },
+                    onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore, onOpen = open,
                     onTarget = { browseActions.setSearchTarget(SearchTarget.TAG) }, onTag = browseActions::toggleSearchTag,
                     onRetryTags = browseActions::retrySearchTags, tagsOnly = true, onTagQuery = browseActions::setQuery,
+                    history = if (desktop && !restrictedMode) ordinaryHistory else emptyList(),
+                    onContinue = if (desktop && !restrictedMode) { record ->
+                        dismiss()
+                        model.continueReading(record)
+                    } else null,
+                    desktopActions = if (desktop && !restrictedMode) { manga -> listOf(
+                        DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { open(manga) },
+                        desktopShelfAction(manga.id in favoriteIds) { model.toggleFavorite(manga) },
+                    ) } else null,
                     backdrop = drawerBackdrop)
             }
-        }
         }
     }
     val darkSystem = desktopGlass || isSystemInDarkTheme()

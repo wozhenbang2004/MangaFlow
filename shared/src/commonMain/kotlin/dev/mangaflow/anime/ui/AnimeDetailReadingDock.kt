@@ -8,6 +8,8 @@ import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -236,8 +238,8 @@ internal fun AnimeDetailPlayAction(
     ), canActivate = control.mode != AnimeDetailPlayMode.WAIT, active = active, persistent = persistent,
         collapseProgress = collapseProgress, modifier = modifier, onHeightChanged = onHeightChanged,
         optionsLabel = "播放选项", options = listOfNotNull(
-            onLines?.let { DetailDockOption("本集来源", onClick = it) },
-            onWorkSources?.let { DetailDockOption("管理作品来源", onClick = it) },
-            DetailDockOption("集数列表", onClick = onEpisodes),
+            onLines?.let { DetailDockOption("本集来源", desktopIcon = Icons.Outlined.Link, onClick = it) },
+            onWorkSources?.let { DetailDockOption("管理作品来源", desktopIcon = Icons.Outlined.Tune, onClick = it) },
+            DetailDockOption("集数列表", desktopIcon = Icons.Outlined.ViewList, onClick = onEpisodes),
         ), onActivate = onActivate)
 }

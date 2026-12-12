@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -8,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,14 +19,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -68,7 +65,6 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
     var attempt by remember(gameId) { mutableIntStateOf(0) }
     var submitted by remember(gameId) { mutableStateOf("") }
     var result by remember(gameId) { mutableStateOf<GalSourceResults?>(null) }
-    var showSources by remember(gameId) { mutableStateOf(false) }
 
     fun search(provider: GalSource = source) {
         keyboard?.hide()
@@ -94,22 +90,14 @@ internal fun GalMetadataPicker(gameId: String, title: String, onSelect: (GalOnli
         Text(if (open) "收起资料搜索" else "搜索并关联作品资料", Modifier.padding(start = 6.dp))
     }
     if (!open) return
-    Box {
-        MotionTextButton(onClick = { showSources = true }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-            Text("资料来源 · ${source.title}", Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
-        }
-        DropdownMenu(expanded = showSources, onDismissRequest = { showSources = false }) {
-            GalSource.entries.filter { it.kind == GalSourceKind.METADATA }.forEach { provider ->
-                DropdownMenuItem(text = { Text(provider.title) }, onClick = {
-                    showSources = false
-                    search(provider)
-                }, modifier = Modifier.semantics { selected = provider == source },
-                    trailingIcon = if (source == provider) ({ Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)) }) else null)
+    key(gameId) {
+        GalChoiceMenu("资料来源 · ${source.title}") {
+            for (provider in GalSource.entries) if (provider.kind == GalSourceKind.METADATA) {
+                add(ActionMenuEntry(provider.title, selected = provider == source) { search(provider) })
             }
         }
     }
-    OutlinedTextField(query, { query = it.take(160) }, label = { Text("作品名或别名") },
+    MangaFormField(query, { query = it.take(160) }, label = { Text("作品名或别名") },
         singleLine = true, modifier = Modifier.fillMaxWidth(),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { if (query.isNotBlank()) search() }),

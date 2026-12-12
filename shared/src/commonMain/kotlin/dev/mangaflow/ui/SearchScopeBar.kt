@@ -17,7 +17,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -31,6 +30,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -56,10 +56,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -74,6 +78,7 @@ import dev.mangaflow.data.MangaTagKind
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.data.isCopyConventionTag
 import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
@@ -102,7 +107,10 @@ internal fun SearchScopeBar(
     choicesExpanded: Boolean? = null,
     onChoicesExpandedChange: ((Boolean) -> Unit)? = null,
     choicesFooter: (@Composable () -> Unit)? = null,
+    trailingSummary: (@Composable () -> Unit)? = null,
 ) {
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val desktopPicker = desktop && tagsOnly && showScope
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -132,8 +140,11 @@ internal fun SearchScopeBar(
     }
     val releaseInput = { keyboard?.hide(); focus.clearFocus(force = true) }
     val chooseTag: (MangaTag) -> Unit = { tag ->
-        expandChoices(false)
-        releaseInput()
+        // Keep an explicitly opened desktop directory available for refining several tags.
+        if (!desktopPicker || !tagsExpanded) {
+            expandChoices(false)
+            releaseInput()
+        }
         onTag(tag)
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -152,45 +163,43 @@ internal fun SearchScopeBar(
             })
 
         }
-        if (target != SearchTarget.TITLE && showScope) {
+        if (target != SearchTarget.TITLE && showScope && !desktopPicker) {
             Text(if (target == SearchTarget.TRANSLATION_GROUP) "汉化组搜索使用拷贝来源。"
                 else "部分来源的作者／标签检索结果可能不完整。",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 2)
         }
         if (selectedTags.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.semantics(mergeDescendants = true) {
-                            contentDescription = "已选 ${selectedPaths.size} 个标签"
-                        }) {
-                        Icon(Icons.Outlined.Check, null, Modifier.size(12.dp), tint = colors.onSurfaceVariant)
-                        Text(selectedPaths.size.toString(), style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().heightIn(min = if (desktop) 36.dp else 44.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f, fill = !desktopPicker).horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!desktop || selectedPaths.size > 1) Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.semantics(mergeDescendants = true) {
+                                contentDescription = "已选 ${selectedPaths.size} 个标签"
+                            }) {
+                            Icon(Icons.Outlined.Check, null, Modifier.size(12.dp), tint = colors.onSurfaceVariant)
+                            Text(selectedPaths.size.toString(), style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant)
+                        }
+                        selectedTags.distinctBy { it.path }.forEach { tag ->
+                            SearchTagChoice(tag, selected = true, remove = true) { chooseTag(tag) }
+                        }
                     }
-                    selectedTags.distinctBy { it.path }.forEach { tag ->
-                        SearchTagChoice(tag, selected = true, remove = true) { chooseTag(tag) }
-                    }
-                }
-                if (target == SearchTarget.TAG) {
-                    val action = remember { MutableInteractionSource() }
-                    Row(Modifier.size(44.dp)
-                        .clickable(interactionSource = action, indication = null, role = Role.Button,
-                            onClickLabel = if (showChoices) "收起标签选择" else "添加筛选标签",
-                            onClick = {
-                                releaseInput()
-                                expandChoices(!showChoices)
-                            })
-                        .motionPress(action, pressedScale = .97f)
-                        .semantics { contentDescription = if (showChoices) "收起标签选择" else "添加筛选标签" },
-                        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                        Icon(if (showChoices) Icons.Outlined.ExpandLess else Icons.Outlined.Add, null,
-                            Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    if (target == SearchTarget.TAG) {
+                        val action = if (showChoices) "收起标签选择" else "添加筛选标签"
+                        MotionIconButton(onClick = {
+                            releaseInput()
+                            expandChoices(!showChoices)
+                        }, modifier = Modifier.size(if (desktop) 34.dp else 44.dp), tooltip = action) {
+                            Icon(if (showChoices) Icons.Outlined.ExpandLess else Icons.Outlined.Add, action,
+                                Modifier.size(17.dp), tint = if (showChoices) colors.primary else colors.onSurfaceVariant)
+                        }
                     }
                 }
+                trailingSummary?.invoke()
             }
         }
         MotionTabContent(showChoices, Modifier.fillMaxWidth(), contentKey = { it },
@@ -198,8 +207,16 @@ internal fun SearchScopeBar(
             if (visible) Column(Modifier.fillMaxWidth().heightIn(max = maxChoicesHeight.coerceAtLeast(0.dp)),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (tagsOnly && onTagQuery != null) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
-                        .background(colors.onSurface.copy(alpha = .045f)).padding(horizontal = 12.dp, vertical = 8.dp),
+                    val field = remember { FocusRequester() }
+                    var focused by remember { mutableStateOf(false) }
+                    if (desktopPicker && showChoices && tagsExpanded && !LocalTouchExplorationEnabled.current) {
+                        LaunchedEffect(field) { field.requestFocus() }
+                    }
+                    Row(Modifier.fillMaxWidth().heightIn(min = if (desktop) 36.dp else 44.dp)
+                        .clip(RoundedCornerShape(if (desktop) 10.dp else 12.dp))
+                        .background(if (desktop && focused) colors.primary.copy(alpha = .11f)
+                            else colors.onSurface.copy(alpha = if (desktop) .055f else .045f))
+                        .padding(horizontal = 12.dp, vertical = if (desktop) 4.dp else 8.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                         BasicTextField(value = query, onValueChange = onTagQuery, singleLine = true,
@@ -207,11 +224,19 @@ internal fun SearchScopeBar(
                             cursorBrush = SolidColor(colors.onSurface),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = { releaseInput() }),
-                            modifier = Modifier.weight(1f).semantics { contentDescription = "查找可选标签" },
+                            modifier = Modifier.weight(1f).focusRequester(field).onFocusChanged { focused = it.isFocused }
+                                .semantics { contentDescription = "查找可选标签" },
                             decorationBox = { input -> Box {
                                 if (query.isEmpty()) Text("查找标签", color = colors.onSurfaceVariant, fontSize = 12.sp)
                                 input()
                             } })
+                        if (desktop && query.isNotEmpty()) MotionIconButton(onClick = {
+                            onTagQuery("")
+                            field.requestFocus()
+                        },
+                            modifier = Modifier.size(26.dp), tooltip = "清空关键词") {
+                            Icon(Icons.Outlined.Close, "清空关键词", Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                        }
                     }
                 }
                 val (themes, events) = remember(tagChoices, query) {
@@ -251,44 +276,51 @@ internal fun SearchScopeBar(
                 }
                 val lookupScroll = remember(query, showEvents) { ScrollState(0) }
                 val scroll = if (query.isNotBlank()) lookupScroll else if (showEvents) eventScroll else themeScroll
-                Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(scroll),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (showTagSources && origins.isNotEmpty()) {
-                        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            origins.forEach { source ->
-                                Row(verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    ReviewSourceMark(source, size = 12.dp)
-                                    Text(sourceDisplayName(source), style = MaterialTheme.typography.labelSmall,
-                                        color = colors.onSurfaceVariant)
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(end = if (desktop) 12.dp else 0.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (showTagSources && origins.isNotEmpty()) {
+                            if (desktopPicker) Text("各来源收录的标签不同，部分作品可能未标注。",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                origins.forEach { source ->
+                                    Row(verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        ReviewSourceMark(source, size = 12.dp)
+                                        Text(sourceDisplayName(source), style = MaterialTheme.typography.labelSmall,
+                                            color = colors.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }
-                    }
-                    when {
-                        tagsLoading && choices.isEmpty() -> Row(Modifier.heightIn(min = 44.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            MotionBusyIndicator(Modifier.size(16.dp).semantics { contentDescription = "正在读取标签" },
-                                color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
-                        }
-                        choices.isEmpty() -> if (tagsError == null) Text(
-                            if (query.isBlank()) "暂无可选标签" else if (showEvents) "没有匹配的展会" else "没有匹配的题材",
-                            color = colors.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(vertical = 8.dp))
-                        else -> FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            choices.forEach { tag ->
-                                SearchTagChoice(tag, tag.path in selectedPaths,
-                                    includeProvenance = translationGroupAvailable, showOrigins = showTagSources) { chooseTag(tag) }
+                        when {
+                            tagsLoading && choices.isEmpty() -> Row(Modifier.heightIn(min = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                MotionBusyIndicator(Modifier.size(16.dp).semantics { contentDescription = "正在读取标签" },
+                                    color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
+                            }
+                            choices.isEmpty() -> if (tagsError == null) Text(
+                                if (query.isBlank()) "暂无可选标签" else if (showEvents) "没有匹配的展会" else "没有匹配的题材",
+                                color = colors.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(vertical = 8.dp))
+                            else -> FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                choices.forEach { tag ->
+                                    SearchTagChoice(tag, tag.path in selectedPaths,
+                                        includeProvenance = translationGroupAvailable, showOrigins = showTagSources) { chooseTag(tag) }
+                                }
                             }
                         }
-                    }
-                    if (tagsError != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(tagsError, color = colors.onSurfaceVariant, fontSize = 11.sp, maxLines = 2,
-                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        MotionIconButton(onClick = onRetryTags, modifier = Modifier.size(44.dp)) {
-                            Icon(Icons.Outlined.Refresh, "重试加载标签", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                        if (tagsError != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(tagsError, color = colors.onSurfaceVariant, fontSize = 11.sp, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            MotionIconButton(onClick = onRetryTags, modifier = Modifier.size(44.dp)) {
+                                Icon(Icons.Outlined.Refresh, "重试加载标签", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                            }
                         }
+                        choicesFooter?.invoke()
                     }
-                    choicesFooter?.invoke()
+                    if (desktop) Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                        DesktopVerticalScrollbar(scroll, Modifier.fillMaxHeight())
+                    }
                 }
             } else Spacer(Modifier.height(0.dp))
         }
@@ -354,10 +386,11 @@ internal fun RecentCopyGroupSearches(terms: List<String>, query: String, onChoos
 private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = false,
     includeProvenance: Boolean = false, showOrigins: Boolean = false, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val desktop = platformKind == PlatformKind.DESKTOP
     val interaction = remember(tag.path) { MutableInteractionSource() }
     val origins = if (includeProvenance && !remove) tag.providerPaths.keys else emptySet()
     val copyCount = tag.count?.takeIf { it >= 0 && "copy" in origins }
-    Box(Modifier.heightIn(min = 44.dp)
+    Box(Modifier.heightIn(min = if (desktop) 36.dp else 44.dp)
         .toggleable(selected, interactionSource = interaction, indication = null, role = Role.Checkbox,
             onValueChange = { onClick() })
         .motionPress(interaction, pressedScale = .97f)
@@ -367,15 +400,17 @@ private fun SearchTagChoice(tag: MangaTag, selected: Boolean, remove: Boolean = 
                 copyCount?.let { "拷贝统计 $it 部" }).joinToString("，")
         },
         contentAlignment = Alignment.Center) {
-        Row(Modifier.clip(RoundedCornerShape(10.dp))
-            .background(if (selected) colors.primary.copy(alpha = .10f) else colors.onSurface.copy(alpha = .025f))
-            .padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (remove || selected) Icon(if (remove) Icons.Outlined.Close else Icons.Outlined.Check, null,
-                Modifier.size(12.dp), tint = colors.primary)
+        Row(Modifier.clip(RoundedCornerShape(if (desktop) 8.dp else 10.dp))
+            .background(if (selected) colors.primary.copy(alpha = if (desktop) .13f else .10f)
+                else colors.onSurface.copy(alpha = if (desktop) .045f else .025f))
+            .padding(horizontal = 10.dp, vertical = if (desktop) 5.dp else 7.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (selected && (!remove || !desktop)) Icon(if (remove) Icons.Outlined.Close else Icons.Outlined.Check,
+                null, Modifier.size(12.dp), tint = colors.primary)
             Text(tag.name, fontSize = 13.sp, lineHeight = 18.sp,
                 color = if (selected) colors.primary else colors.onSurface,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (remove && desktop) Icon(Icons.Outlined.Close, null, Modifier.size(13.dp), tint = colors.primary)
             if (showOrigins) origins.filterNot { it == "copy" && copyCount != null }.forEach { origin ->
                 ReviewSourceMark(origin, size = 12.dp)
             }

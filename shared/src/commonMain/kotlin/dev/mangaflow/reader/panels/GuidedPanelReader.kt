@@ -73,7 +73,7 @@ import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.isReaderPrefetchFailure
 import dev.mangaflow.reader.readerTimeoutIsSource
 import dev.mangaflow.reader.rememberReaderPageTransfer
-import dev.mangaflow.reader.ReaderSurface
+import dev.mangaflow.ui.FloatingPanel
 import dev.mangaflow.reader.ReaderWaitCaption
 import dev.mangaflow.storage.ReaderPreferences
 import dev.mangaflow.storage.DownloadProgress
@@ -551,7 +551,7 @@ internal fun GuidedPanelReader(
             .padding(bottom = clearance + if (atEnd) 80.dp else 12.dp, start = 16.dp, end = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             (imageNotice ?: detection?.notice)?.takeIf { error == null }?.let { notice ->
-                ReaderSurface {
+                FloatingPanel(cornerRadius = 12.dp) {
                     Text(notice, Modifier.padding(horizontal = 12.dp, vertical = 6.dp), color = foreground,
                         fontSize = 11.sp, lineHeight = 15.sp, textAlign = TextAlign.Center)
                 }

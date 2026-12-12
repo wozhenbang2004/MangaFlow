@@ -36,6 +36,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -47,6 +48,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -96,7 +98,6 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -944,16 +945,30 @@ private data class WebDavBackupDraft(
     val remotePath: String,
 )
 
+/** Keep the action row visible. The scrollbar follows the measured body without stretching short forms. */
+@Composable
+internal fun PreferenceDialogBody(
+    modifier: Modifier,
+    scroll: ScrollState = rememberScrollState(),
+    spacing: Dp = 8.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val desktop = platformKind == PlatformKind.DESKTOP
+    Box(modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(end = if (desktop) 12.dp else 0.dp).verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(spacing), content = content)
+        if (desktop) Box(Modifier.matchParentSize()) {
+            DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+        }
+    }
+}
+
 @Composable
 private fun ReadingBackupPanel(backdrop: HazeState?, modifier: Modifier, content: @Composable () -> Unit) {
-    if (backdrop != null) {
-        LiquidGlassSurface(backdrop, modifier, cornerRadius = 22.dp,
-            role = GlassSurfaceRole.PANEL, elevation = 0.dp) { content() }
-    } else {
-        val colors = MaterialTheme.colorScheme
-        Surface(modifier, shape = RoundedCornerShape(22.dp),
-            color = lerp(colors.background, colors.surface, .85f), tonalElevation = 0.dp) { content() }
-    }
+    val colors = MaterialTheme.colorScheme
+    FloatingPanel(modifier, backdrop,
+        surfaceColor = if (backdrop == null) lerp(colors.background, colors.surface, .85f) else colors.surface,
+        content = content)
 }
 
 @Composable
@@ -1032,8 +1047,7 @@ private fun WebDavBackupDialog(
                     }
                     val upload = pendingUpload
                     if (upload != null) {
-                        Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PreferenceDialogBody(Modifier.weight(1f, fill = false)) {
                             Text("服务器", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             Text(upload.endpoint, style = MaterialTheme.typography.bodyMedium)
                             Text("远端文件", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
@@ -1053,8 +1067,7 @@ private fun WebDavBackupDialog(
                         }
                         return@dialogBody
                     }
-                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(overviewScroll),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PreferenceDialogBody(Modifier.weight(1f, fill = false), overviewScroll) {
                         CopyShelfReveal(!editing && config.configured) {
                             Column {
                                 WebDavTransferAction(Icons.Outlined.Tune, "连接设置", config.endpoint, active, opensDetails = true) {
@@ -1069,20 +1082,20 @@ private fun WebDavBackupDialog(
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("HTTPS 连接 · 密码加密保存在本机", style = MaterialTheme.typography.labelSmall,
                                     color = colors.onSurfaceVariant)
-                                OutlinedTextField(
+                                MangaFormField(
                                     value = endpoint, onValueChange = { endpoint = it }, modifier = Modifier.fillMaxWidth(),
                                     enabled = active, singleLine = true, label = { Text("服务器") },
                                     placeholder = { Text("https://cloud.example.com/dav/") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                                     shape = RoundedCornerShape(14.dp), colors = settingsInputColors(),
                                 )
-                                OutlinedTextField(
+                                MangaFormField(
                                     value = username, onValueChange = { username = it }, modifier = Modifier.fillMaxWidth(),
                                     enabled = active, singleLine = true, label = { Text("用户名") },
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                     shape = RoundedCornerShape(14.dp), colors = settingsInputColors(),
                                 )
-                                OutlinedTextField(
+                                MangaFormField(
                                     value = password, onValueChange = { password = it }, modifier = Modifier.fillMaxWidth(),
                                     enabled = active, singleLine = true, label = { Text("密码") },
                                     placeholder = { Text(if (config.hasPassword) "留空保留；更换服务器或用户名需重输" else "可留空") },
@@ -1095,7 +1108,7 @@ private fun WebDavBackupDialog(
                         SettingsDisclosure("文件与路由", remotePath, Icons.Outlined.FolderOpen, advanced,
                             { if (active) advanced = !advanced }) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
+                                MangaFormField(
                                     value = remotePath, onValueChange = { remotePath = it }, modifier = Modifier.fillMaxWidth(),
                                     enabled = active && editing, singleLine = true, label = { Text("远端文件") },
                                     placeholder = { Text(WebDavBackupConfig.DEFAULT_REMOTE_PATH) },
@@ -1174,8 +1187,7 @@ private fun BackupRestoreDialog(
                 Column(Modifier.heightIn(max = LocalMangaWindow.current.height * .84f)
                     .padding(horizontal = 18.dp, vertical = 12.dp)) {
                     PreferenceHeading("恢复阅读备份", Modifier.padding(vertical = 6.dp))
-                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PreferenceDialogBody(Modifier.weight(1f, fill = false), spacing = 10.dp) {
                         val date = restore.info.createdAt.takeIf { it > 0 }?.let {
                             formatInstantMillis(it, "yyyy-MM-dd HH:mm")
                         } ?: "未知时间"

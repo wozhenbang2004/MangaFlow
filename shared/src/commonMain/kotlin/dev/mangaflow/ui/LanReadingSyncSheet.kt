@@ -57,54 +57,56 @@ internal fun LanReadingInvitationDialog(
     MotionDialog(invitation != null, onDismissRequest = close, maximumWidth = 460.dp) {
         val request = invitation ?: return@MotionDialog
         var direction by remember(request.session) { mutableStateOf<LanReadingDirection?>(null) }
-        Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .8f)
-            .verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            PreferenceHeading(if (request.incoming) "来自 ${request.deviceName} 的同步邀请" else "邀请 ${request.deviceName} 同步")
-            Text(if (request.incoming) "请先核对两端校验码，再选择阅读数据的传输方向。"
-                else "请在另一台设备核对校验码并选择方向。对方可以接收、发送到本机或双向合并。",
-                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-            Text(request.code.split(' ').chunked(4).joinToString("\n") { it.joinToString(" ") },
-                fontFamily = FontFamily.Monospace, fontSize = 17.sp, lineHeight = 26.sp)
-            if (request.incoming && !request.accepted) {
-                val options = listOf(
-                    LanReadingDirection.TO_RECEIVER to "${request.deviceName} → 本机",
-                    LanReadingDirection.TO_INVITER to "本机 → ${request.deviceName}",
-                    LanReadingDirection.MERGE to "双向合并并配对",
-                )
-                options.forEach { (choice, label) ->
-                    MotionTextButton(onClick = { direction = choice },
-                        modifier = Modifier.fillMaxWidth().semantics { selected = direction == choice }) {
-                        Text(label, Modifier.weight(1f))
-                        if (direction == choice) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+        FloatingPanel(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().heightIn(max = LocalMangaWindow.current.height * .8f)
+                .verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                PreferenceHeading(if (request.incoming) "来自 ${request.deviceName} 的同步邀请" else "邀请 ${request.deviceName} 同步")
+                Text(if (request.incoming) "请先核对两端校验码，再选择阅读数据的传输方向。"
+                    else "请在另一台设备核对校验码并选择方向。对方可以接收、发送到本机或双向合并。",
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                Text(request.code.split(' ').chunked(4).joinToString("\n") { it.joinToString(" ") },
+                    fontFamily = FontFamily.Monospace, fontSize = 17.sp, lineHeight = 26.sp)
+                if (request.incoming && !request.accepted) {
+                    val options = listOf(
+                        LanReadingDirection.TO_RECEIVER to "${request.deviceName} → 本机",
+                        LanReadingDirection.TO_INVITER to "本机 → ${request.deviceName}",
+                        LanReadingDirection.MERGE to "双向合并并配对",
+                    )
+                    options.forEach { (choice, label) ->
+                        MotionTextButton(onClick = { direction = choice },
+                            modifier = Modifier.fillMaxWidth().semantics { selected = direction == choice }) {
+                            Text(label, Modifier.weight(1f))
+                            if (direction == choice) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+                        }
                     }
+                    Text(when (direction) {
+                        LanReadingDirection.MERGE -> "合并两端阅读数据，并允许以后自动同步。"
+                        null -> "选择传输方向后再接受邀请。账号与离线文件留在本机。"
+                        else -> "只传输一次阅读记录，由接收端合并。单向传输不含番剧。"
+                    },
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
-                Text(when (direction) {
-                    LanReadingDirection.MERGE -> "合并两端阅读数据，并允许以后自动同步。"
-                    null -> "选择传输方向后再接受邀请。账号与离线文件留在本机。"
-                    else -> "只传输一次阅读记录，由接收端合并。单向传输不含番剧。"
-                },
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            }
-            if (!request.incoming && request.direction != null && !request.accepted) {
-                Text(when (request.direction) {
-                    LanReadingDirection.TO_RECEIVER -> "本机 → ${request.deviceName}"
-                    LanReadingDirection.TO_INVITER -> "${request.deviceName} → 本机"
-                    LanReadingDirection.MERGE -> "双向合并并配对"
-                }, style = MaterialTheme.typography.titleSmall)
-            }
-            if (request.accepted) {
-                QuietLoading(if (request.incoming) "等待另一端确认并处理同步…" else "正在处理同步…")
-            } else {
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    MotionTextButton(onClick = close) {
-                        Text(if (request.incoming) "拒绝" else "取消邀请")
-                    }
-                    if (request.incoming) MotionButton(
-                        onClick = { direction?.let { answer(request.session, it) } },
-                        enabled = direction != null,
-                    ) { Text("接受邀请") }
-                    else request.direction?.let { chosen ->
-                        MotionButton(onClick = { answer(request.session, chosen) }) { Text("校验码一致，确认") }
+                if (!request.incoming && request.direction != null && !request.accepted) {
+                    Text(when (request.direction) {
+                        LanReadingDirection.TO_RECEIVER -> "本机 → ${request.deviceName}"
+                        LanReadingDirection.TO_INVITER -> "${request.deviceName} → 本机"
+                        LanReadingDirection.MERGE -> "双向合并并配对"
+                    }, style = MaterialTheme.typography.titleSmall)
+                }
+                if (request.accepted) {
+                    QuietLoading(if (request.incoming) "等待另一端确认并处理同步…" else "正在处理同步…")
+                } else {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        MotionTextButton(onClick = close) {
+                            Text(if (request.incoming) "拒绝" else "取消邀请")
+                        }
+                        if (request.incoming) MotionButton(
+                            onClick = { direction?.let { answer(request.session, it) } },
+                            enabled = direction != null,
+                        ) { Text("接受邀请") }
+                        else request.direction?.let { chosen ->
+                            MotionButton(onClick = { answer(request.session, chosen) }) { Text("校验码一致，确认") }
+                        }
                     }
                 }
             }
@@ -141,14 +143,18 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
 
     // Leaving the sheet closes first-contact admission, while established sync remains enabled.
     DisposableEffect(controller) { onDispose { controller.closePairing() } }
-    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 720.dp) { dismiss ->
+    MotionBottomSheet(onDismissRequest = onDismiss, desktopWidth = 620.dp) { dismiss ->
         val height = LocalMangaWindow.current.height
         Column(Modifier.fillMaxWidth()
             .heightIn(max = if (desktop) height.coerceAtMost(720.dp) else (height - 64.dp).coerceAtLeast(200.dp))
             .padding(horizontal = 20.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (desktop) {
+                    Icon(Icons.Outlined.Devices, null, Modifier.size(18.dp), tint = colors.primary)
+                    Spacer(Modifier.width(8.dp))
+                }
                 PreferenceHeading("局域网阅读同步", Modifier.weight(1f))
-                MotionIconButton(onClick = dismiss, tooltip = "关闭", modifier = Modifier.size(44.dp)) {
+                MotionIconButton(onClick = dismiss, tooltip = "关闭", modifier = if (desktop) Modifier else Modifier.size(44.dp)) {
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(18.dp))
                 }
             }

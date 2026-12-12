@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,18 +20,14 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -58,6 +55,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.ui.ManagementProgressTrack
+import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.motion.LocalMotionKeyboardFocus
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -331,24 +329,9 @@ private fun GalDetailTools(
     val libraryIcon = if (stored) Icons.Outlined.Edit else Icons.Outlined.BookmarkAdd
     val glyph = if (LocalGalCompactDetail.current) 18.dp else 21.dp
     if (asMenu && originLabel != null) {
-        var expanded by remember { mutableStateOf(false) }
-        LaunchedEffect(active) { if (!active) expanded = false }
-        Box {
-            MotionIconButton(onClick = { expanded = true }, enabled = active, tooltip = "更多作品操作") {
-                Icon(Icons.Outlined.MoreHoriz, "更多作品操作", Modifier.size(glyph))
-            }
-            DropdownMenu(expanded = active && expanded, onDismissRequest = { expanded = false }) {
-                DropdownMenuItem(text = { Text(originLabel) }, leadingIcon = { Icon(Icons.Outlined.Language, null) },
-                    onClick = {
-                        expanded = false
-                        onOrigin()
-                    })
-                DropdownMenuItem(text = { Text(libraryLabel) }, leadingIcon = { Icon(libraryIcon, null) },
-                    enabled = canSave, onClick = {
-                        expanded = false
-                        onLibrary()
-                    })
-            }
+        GalChoiceMenu("更多作品操作", enabled = active, overflowGlyph = glyph) {
+            add(ActionMenuEntry(originLabel, icon = Icons.Outlined.Language, onClick = onOrigin))
+            add(ActionMenuEntry(libraryLabel, enabled = canSave, icon = libraryIcon, onClick = onLibrary))
         }
     } else {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -719,7 +702,7 @@ private fun GalFileActions(
             if (onConfigure != null) MotionButton(onClick = onConfigure, enabled = canBind) { Text(if (currentGalDownloadPlatform == GalDownloadPlatform.WINDOWS) "选择启动文件" else "选择运行方式") }
             if (file.isArchive && installed == null && onConfigure == null) {
                 state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (enterPassword) OutlinedTextField(password, { password = it.take(200) },
+                if (enterPassword) MangaFormField(password, { password = it.take(200) },
                     label = { Text("解压密码") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth())
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -1,5 +1,6 @@
 package dev.mangaflow.galgame
 
+import dev.mangaflow.ui.MangaFormField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,24 +18,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Leaderboard
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -58,8 +56,10 @@ import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -74,6 +74,8 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.isCompactLandscapeViewport
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MotionButton
@@ -919,7 +921,8 @@ internal fun GalgameWorkspace(
     }
 
     val showSourcePicker = sourcePickerOpen && discoveryTool == null && !downloadQueueOpen && visit == null && website == null
-    if (showSourcePicker) GalPanel("线上来源", { sourcePickerOpen = false }) {
+    if (showSourcePicker) GalPanel("线上来源", { sourcePickerOpen = false },
+        maximumWidth = if (platformKind == PlatformKind.DESKTOP) 520.dp else 620.dp) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             GalSourceChoice("全部来源", null, source == null, enabled = true, modifier = Modifier.weight(1f)) {
                 chooseSource(null)
@@ -929,17 +932,11 @@ internal fun GalgameWorkspace(
                 Icon(Icons.Outlined.Download, contentDescription = "下载记录", modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            GalSourceActions("更多浏览工具") { close ->
-                DropdownMenuItem(text = { Text("刷新当前来源") }, onClick = { close(); retryDiscover() })
-                DropdownMenuItem(text = { Text("鲲站筛选") }, onClick = {
-                    close(); discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER
-                })
-                DropdownMenuItem(text = { Text("发行日历") }, onClick = {
-                    close(); discoveryTool = GalDiscoveryTool.CALENDAR
-                })
-                DropdownMenuItem(text = { Text("NextMoe 榜单") }, onClick = {
-                    close(); discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS
-                })
+            GalChoiceMenu("更多浏览工具", overflowGlyph = 18.dp) {
+                add(ActionMenuEntry("刷新当前来源", icon = Icons.Outlined.Refresh) { retryDiscover() })
+                add(ActionMenuEntry("鲲站筛选", icon = Icons.Outlined.Tune) { discoveryTool = GalDiscoveryTool.KUNGAL_BROWSER })
+                add(ActionMenuEntry("发行日历", icon = Icons.Outlined.CalendarMonth) { discoveryTool = GalDiscoveryTool.CALENDAR })
+                add(ActionMenuEntry("NextMoe 榜单", icon = Icons.Outlined.Leaderboard) { discoveryTool = GalDiscoveryTool.NEXTMOE_RANKINGS })
             }
         }
         for (kind in GalSourceKind.entries) {
@@ -957,24 +954,24 @@ internal fun GalgameWorkspace(
                     else -> null
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GalSourceChoice(option.title, status, source == option, enabled = enabled, modifier = Modifier.weight(1f)) {
+                    GalSourceChoice(option.title, status, source == option, enabled = enabled, modifier = Modifier.weight(1f),
+                        alignStatus = result?.error == null) {
                         chooseSource(option)
                         sourcePickerOpen = false
                     }
-                    GalSourceActions("${option.title} 操作") { close ->
+                    GalChoiceMenu("${option.title} 操作", overflowGlyph = 18.dp) {
                         if (result?.error != null && option !in pending) {
-                            DropdownMenuItem(text = { Text("重试") }, onClick = { close(); retryDiscover(option) })
+                            add(ActionMenuEntry("重试", icon = Icons.Outlined.Refresh) { retryDiscover(option) })
                         }
-                        DropdownMenuItem(text = { Text("打开站点") }, onClick = {
-                            close()
+                        add(ActionMenuEntry("打开站点", icon = Icons.Outlined.Language) {
                             if (!openWebsite(option.home, option.title)) notify("无法打开来源网站。")
                         })
                         if (option == GalSource.TOUCHGAL) {
-                            DropdownMenuItem(text = { Text("授权设置") }, onClick = { close(); touchGalSettings = !touchGalSettings })
+                            add(ActionMenuEntry("授权设置", icon = Icons.Outlined.Lock) { touchGalSettings = !touchGalSettings })
                         }
                         if (option != GalSource.TOUCHGAL || touchGalConfigured) {
-                            DropdownMenuItem(text = { Text(if (enabled) "停用" else "启用") }, onClick = {
-                                close()
+                            add(ActionMenuEntry(if (enabled) "停用" else "启用",
+                                icon = if (enabled) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility) {
                                 val next = if (enabled) hiddenSources + option.name else hiddenSources - option.name
                                 hiddenSources = next
                                 if (enabled && sourceName == option.name) chooseSource(null)
@@ -1239,8 +1236,11 @@ private fun GalWindowsEntryPicker(
 }
 
 @Composable
-private fun GalSourceChoice(title: String, status: String?, checked: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun GalSourceChoice(title: String, status: String?, checked: Boolean, enabled: Boolean, modifier: Modifier,
+    alignStatus: Boolean = false, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val window = LocalMangaWindow.current
+    val inline = alignStatus && platformKind == PlatformKind.DESKTOP && window.width >= 420.dp * window.fontScale.coerceAtLeast(1f)
     MotionTextButton(onClick = onClick, enabled = enabled, modifier = modifier.semantics { selected = checked },
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1249,22 +1249,13 @@ private fun GalSourceChoice(title: String, status: String?, checked: Boolean, en
                 checked -> colors.primary
                 else -> colors.onSurface
             })
-            if (status != null) Text(status, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            if (!inline && status != null) Text(status, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
-        if (checked) Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp), tint = colors.primary)
-    }
-}
-
-@Composable
-private fun GalSourceActions(label: String, items: @Composable (close: () -> Unit) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    val close = { open = false }
-    Box {
-        MotionIconButton(onClick = { open = true }, tooltip = label) {
-            Icon(Icons.Outlined.MoreHoriz, contentDescription = label, modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (inline && status != null) Text(status, textAlign = TextAlign.End,
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (checked || inline) Box(Modifier.width(23.dp), contentAlignment = Alignment.CenterEnd) {
+            if (checked) Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(17.dp), tint = colors.primary)
         }
-        DropdownMenu(expanded = open, onDismissRequest = close) { items(close) }
     }
 }
 
@@ -1329,9 +1320,9 @@ private fun GalgameEditor(
             GalRecordPreview(draft.artwork, "当前横版原画", Modifier.weight(.69f).height(112.dp))
         }
         if (editingUrls) {
-            OutlinedTextField(coverUrl, { coverUrl = it.take(2048); urlError = false }, label = { Text("封面图片网址") },
+            MangaFormField(coverUrl, { coverUrl = it.take(2048); urlError = false }, label = { Text("封面图片网址") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(artworkUrl, { artworkUrl = it.take(2048); urlError = false }, label = { Text("横版图片网址") },
+            MangaFormField(artworkUrl, { artworkUrl = it.take(2048); urlError = false }, label = { Text("横版图片网址") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             if (urlError) Text("请输入完整的 HTTPS 图片网址。", color = MaterialTheme.colorScheme.error)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1368,7 +1359,7 @@ private fun GalgameEditor(
                 MotionTextButton(onClick = { onChange(draft.copy(vndbId = null)) }) { Text("解除 VNDB 关联") }
             }
         }
-        OutlinedTextField(draft.synopsis, { onChange(draft.copy(synopsis = it.take(6000))) },
+        MangaFormField(draft.synopsis, { onChange(draft.copy(synopsis = it.take(6000))) },
             label = { Text("简介") }, maxLines = 4, modifier = Modifier.fillMaxWidth())
         CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) {
             GalMetadataPicker(draft.game.id, draft.title) { match ->
@@ -1416,7 +1407,7 @@ private fun GalgameEditor(
             return@GalPanel
         }
         if (onPlay != null) MotionButton(onClick = onPlay, enabled = !busy) { Text("启动已保存的游戏") }
-        OutlinedTextField(draft.title, { onChange(draft.copy(title = it.take(200))) },
+        MangaFormField(draft.title, { onChange(draft.copy(title = it.take(200))) },
             label = { Text("作品名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
         if (device == GalDownloadPlatform.ANDROID && (draft.game.androidPackageName != null || draft.game.pspDocumentUri != null)) {
@@ -1439,7 +1430,7 @@ private fun GalgameEditor(
             }
             if (device == GalDownloadPlatform.WINDOWS || preview.folderUri?.startsWith("content:") == true &&
                     preview.androidEdition?.windowsExecutables?.isNotEmpty() == true) {
-                OutlinedTextField(draft.executable, { onChange(draft.copy(executable = it.take(1024))) },
+                MangaFormField(draft.executable, { onChange(draft.copy(executable = it.take(1024))) },
                     label = { Text("启动文件 · 相对于游戏目录") }, singleLine = true, isError = !executableValid,
                     supportingText = { if (!executableValid) Text("请输入游戏目录下的 .exe 路径") },
                     modifier = Modifier.fillMaxWidth())
@@ -1525,6 +1516,7 @@ internal fun GalPanel(
     footerInHeader: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val desktop = platformKind == PlatformKind.DESKTOP
     val mainContent by rememberUpdatedState(content)
     val secondaryContent by rememberUpdatedState(supportingContent)
     val placeContent = remember { movableContentOf { mainContent() } }
@@ -1538,41 +1530,37 @@ internal fun GalPanel(
             val inlineFooter = footerInHeader && compact && maxWidth >= 480.dp && LocalDensity.current.fontScale <= 1.6f
             val mainScroll = rememberScrollState()
             val secondaryScroll = rememberScrollState()
-            val space = if (compact) 5.dp else 10.dp
-            Surface(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 12.dp,
-                vertical = if (compact) 4.dp else 12.dp), shape = RoundedCornerShape(if (compact) 18.dp else 24.dp),
-                color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
+            val space = if (compact) 5.dp else if (desktop) 8.dp else 10.dp
+            GalPanelSurface(compact) {
                 Column(Modifier.fillMaxWidth().heightIn(max = 680.dp)
-                    .padding(horizontal = if (compact) 12.dp else 22.dp, vertical = if (compact) 5.dp else 22.dp),
+                    .padding(horizontal = if (compact) 12.dp else if (desktop) 18.dp else 22.dp,
+                        vertical = if (compact) 5.dp else if (desktop) 14.dp else 22.dp),
                     verticalArrangement = Arrangement.spacedBy(space)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(title, style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
-                            maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text(title, style = if (compact || desktop) MaterialTheme.typography.titleMedium else MaterialTheme.typography.headlineSmall,
+                            maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).semantics { heading() })
                         if (inlineFooter && footer != null) footer()
-                        MotionIconButton(onClick = onDismiss, enabled = dismissEnabled, tooltip = "关闭") {
-                            Icon(Icons.Outlined.Close, contentDescription = "关闭")
-                        }
+                        GalPanelClose(onDismiss, enabled = dismissEnabled)
                     }
                     if (split) {
                         Row(Modifier.fillMaxWidth().weight(1f, fill = false),
                             horizontalArrangement = Arrangement.spacedBy(if (compact) 18.dp else 24.dp)) {
-                            Column(Modifier.weight(1f).verticalScroll(mainScroll), verticalArrangement = Arrangement.spacedBy(space)) {
-                                placeContent()
-                            }
-                            Column(Modifier.weight(1f).verticalScroll(secondaryScroll), verticalArrangement = Arrangement.spacedBy(space)) {
-                                placeSupportingContent()
-                            }
+                            GalPanelColumn(Modifier.weight(1f), mainScroll, space) { placeContent() }
+                            GalPanelColumn(Modifier.weight(1f), secondaryScroll, space) { placeSupportingContent() }
                         }
                     } else {
-                        val scroll = if (scrollContent) Modifier.verticalScroll(mainScroll) else Modifier
-                        Column(Modifier.fillMaxWidth().weight(1f, fill = false).then(scroll),
-                            verticalArrangement = Arrangement.spacedBy(space)) {
+                        GalPanelColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+                            mainScroll.takeIf { scrollContent }, space) {
                             placeContent()
                             if (supportingContent != null) placeSupportingContent()
                         }
                     }
-                    if (!inlineFooter && footer != null) footer()
+                    if (!inlineFooter && footer != null) {
+                        if (desktop) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { footer() }
+                        else footer()
+                    }
                 }
             }
         }

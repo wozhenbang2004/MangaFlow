@@ -107,6 +107,8 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.imagePlatformContext
+import dev.mangaflow.ui.ActionMenuEntry
+import dev.mangaflow.ui.AnchoredActionMenu
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.CommunityPanel
@@ -961,23 +963,17 @@ internal fun AnimeDetailPane(
                                             var menu by remember { mutableStateOf(false) }
                                             LaunchedEffect(active, detailTab) { if (!active || detailTab != 0) menu = false }
                                             DetailAction(Icons.Outlined.MoreHoriz, "剧集排序与布局", selected = menu,
-                                                hitSize = 48.dp, enabled = paneActive, onClick = { menu = true })
-                                            CompactGlassPopover(menu, backdrop, onDismiss = { menu = false }, maximumWidth = 194.dp) {
-                                                if (locateInMenu) CompactMenuAction(Icons.Outlined.MyLocation, "定位上次观看集") {
-                                                    menu = false
-                                                    locateSavedEpisode()
-                                                }
-                                                CompactMenuAction(Icons.Outlined.SwapVert,
-                                                    if (episodeReversed) "改为正序" else "改为倒序") {
-                                                    menu = false
-                                                    episodeReversed = !episodeReversed
-                                                }
-                                                CompactMenuAction(if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList,
-                                                    if (listPreference) "集数网格" else "分集列表") {
-                                                    menu = false
+                                                hitSize = if (desktop) 36.dp else 48.dp, enabled = paneActive, onClick = { menu = true })
+                                            AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
+                                                if (locateInMenu) add(ActionMenuEntry("定位上次观看集",
+                                                    icon = Icons.Outlined.MyLocation, onClick = ::locateSavedEpisode))
+                                                add(ActionMenuEntry(if (episodeReversed) "改为正序" else "改为倒序",
+                                                    icon = Icons.Outlined.SwapVert) { episodeReversed = !episodeReversed })
+                                                add(ActionMenuEntry(if (listPreference) "集数网格" else "分集列表",
+                                                    icon = if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList) {
                                                     episodeListChoice = !listPreference
-                                                }
-                                            }
+                                                })
+                                            }, onDismiss = { menu = false }, backdrop = backdrop, maximumWidth = 194.dp)
                                         } else {
                                             DetailAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
                                                 selected = episodeReversed, enabled = paneActive, onClick = { episodeReversed = !episodeReversed })
@@ -1615,7 +1611,7 @@ private fun AnimeDetailRefreshNotice(error: String, backdrop: HazeState, active:
     LaunchedEffect(active) { if (!active) noticeOpen = false }
     Box {
         DetailAction(Icons.Outlined.CloudOff, "资料刷新失败，查看原因", enabled = active, onClick = { noticeOpen = true })
-        CompactGlassPopover(noticeOpen && active, backdrop, onDismiss = { noticeOpen = false }) {
+        CompactGlassPopover(noticeOpen && active, backdrop, onDismiss = { noticeOpen = false }, actionNavigation = true) {
             AnimeQuietLabel(error, Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
             CompactMenuAction(Icons.Outlined.Refresh, "重新加载资料", onClick = { noticeOpen = false; onRetry() })
         }
@@ -1768,9 +1764,21 @@ private fun AnimeDetailFollow(
                 }
             }
         }
-        CompactGlassPopover(
-            open, backdrop,
-            onDismiss = { open = false; trackingAfterStatus = false },
+        AnchoredActionMenu(
+            open, if (!open) emptyList() else buildList {
+                AnimeWatchStatus.entries.forEach { option ->
+                    val icon = when (option) {
+                        AnimeWatchStatus.WISH -> Icons.Outlined.BookmarkBorder
+                        AnimeWatchStatus.WATCHING -> Icons.Outlined.PlayArrow
+                        AnimeWatchStatus.COMPLETED -> Icons.Outlined.DoneAll
+                        AnimeWatchStatus.ON_HOLD -> Icons.Outlined.Pause
+                        AnimeWatchStatus.DROPPED -> Icons.Outlined.Block
+                    }
+                    add(ActionMenuEntry(animeStatusLabel(option), icon = icon, selected = option == status) { onStatus(option) })
+                }
+                if (!native) add(ActionMenuEntry("核对追番进度", icon = Icons.Outlined.Sync) { trackingAfterStatus = true })
+            },
+            backdrop = backdrop, onDismiss = { open = false; trackingAfterStatus = false },
             onPresenceChange = { present ->
                 onPresence(present)
                 if (!present && trackingAfterStatus) {
@@ -1778,18 +1786,7 @@ private fun AnimeDetailFollow(
                     if (active) onTracking()
                 }
             },
-        ) {
-            AnimeWatchStatus.entries.forEach { option ->
-                CompactMenuAction(
-                    if (option == status) Icons.Outlined.Check else Icons.Outlined.RadioButtonUnchecked,
-                    animeStatusLabel(option), onClick = { open = false; onStatus(option) },
-                )
-            }
-            if (!native) CompactMenuAction(Icons.Outlined.Sync, "核对追番进度", onClick = {
-                trackingAfterStatus = true
-                open = false
-            })
-        }
+        )
     }
 }
 
@@ -1951,7 +1948,7 @@ private fun AnimeEpisodeCell(
             }
         } else AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
             active && !menuMounted, selectEpisode, selectSources, onMore = openMenu, mobileDirectory = mobileDirectory, numberGrid = true)
-        if (menuMounted) CompactGlassPopover(menuVisible, backdrop,
+        if (menuMounted) CompactGlassPopover(menuVisible, backdrop, actionNavigation = true,
             onDismiss = { menuVisible = false; sourcesAfterMenu = false },
             onPresenceChange = { present ->
                 onMenuPresenceChange(present)

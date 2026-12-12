@@ -239,8 +239,7 @@ internal fun MangaAwardsScreen(
 
     MotionDialog(infoVisible && active, onDismissRequest = { infoVisible = false },
         maximumWidth = 360.dp, onClosed = { if (!infoVisible) infoPresent = false }) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-            role = GlassSurfaceRole.PANEL, softCard = true) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 22.dp) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -351,8 +350,7 @@ private fun MangaAwardYearDialog(
     MotionDialog(visible, onDismissRequest = onDismiss, maximumWidth = if (desktop) 460.dp else 360.dp, onClosed = onClosed) {
         val colors = MaterialTheme.colorScheme
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 24.dp,
-            role = GlassSurfaceRole.PANEL, softCard = true) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 24.dp) {
             Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -509,8 +507,7 @@ private fun MangaAwardLookupDialog(
             }
         }
         BoxWithConstraints(Modifier.padding(horizontal = 12.dp)) {
-            LiquidGlassSurface(backdrop, Modifier.fillMaxWidth().height(minOf(maxHeight, 640.dp)),
-                cornerRadius = 24.dp, role = GlassSurfaceRole.PANEL, softCard = true) {
+            FloatingPanel(Modifier.fillMaxWidth().height(minOf(maxHeight, 640.dp)), backdrop, cornerRadius = 24.dp) {
                 Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)
                     .semantics { paneTitle = "查找获奖作品" }) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {

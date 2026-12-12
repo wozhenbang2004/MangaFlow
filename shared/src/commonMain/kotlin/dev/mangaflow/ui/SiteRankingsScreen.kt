@@ -298,8 +298,7 @@ internal fun SiteRankingsScreen(
         })
     MotionDialog(visible = infoVisible && active, onDismissRequest = { infoVisible = false },
         maximumWidth = 360.dp, onClosed = { if (!infoVisible) infoPresent = false }) {
-        LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-            role = GlassSurfaceRole.PANEL, softCard = true) {
+        FloatingPanel(Modifier.fillMaxWidth(), backdrop, cornerRadius = 22.dp) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 10.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

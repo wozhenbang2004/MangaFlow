@@ -48,6 +48,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LocalMangaWindow
@@ -140,7 +141,9 @@ internal fun EnhancementPanelHost(
                                 scaleY = scaleX
                             }
                         if (surface != null) surface(panelModifier, content)
-                        else LiquidGlassSurface(
+                        else if (desktop && !playbackOverlay) DesktopFloatingSurface(panelModifier, backdrop = backdrop) {
+                            Box(Modifier.fillMaxWidth(), propagateMinConstraints = true) { content() }
+                        } else LiquidGlassSurface(
                             backdrop ?: fallbackBackdrop, panelModifier,
                             cornerRadius = 24.dp,
                             role = GlassSurfaceRole.PANEL,

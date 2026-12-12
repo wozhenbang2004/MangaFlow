@@ -36,6 +36,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.downloads.*
 import dev.mangaflow.anime.sources.isRetiredAnimeSource
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 
@@ -140,7 +142,7 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                         Icon(Icons.Outlined.MoreHoriz, "下载选项", Modifier.size(20.dp))
                     }
                     CompactGlassPopover(actionsOpen, backdrop, onDismiss = { actionsOpen = false },
-                        onPresenceChange = { actionsPresent = it }) {
+                        actionNavigation = readyRows.isNotEmpty(), onPresenceChange = { actionsPresent = it }) {
                         AnimeQuietLabel(when {
                             controller.downloads.capabilities.systemBackgroundExecution -> "Android 可在后台继续下载。"
                             controller.downloads.capabilities.processBackgroundExecution -> "窗口在后台可继续下载，退出后可手动续传。"
@@ -269,13 +271,14 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
     versions: List<VideoEnhancementVersion>, onEnhance: () -> Unit, onOriginal: () -> Unit,
     onPlayVersion: (String) -> Unit, onPauseVersion: (String) -> Unit, onResumeVersion: (String) -> Unit,
     onCancelVersion: (String) -> Unit, onRemoveVersion: (String) -> Unit) {
-    var menu by remember(entry.id) { mutableStateOf(false) }
+    val completed = entry.status == AnimeDownloadStatus.COMPLETED
+    var menu by remember(entry.id, completed) { mutableStateOf(false) }
     var menuPresent by remember(entry.id) { mutableStateOf(false) }
     var removeRequested by remember(entry.id) { mutableStateOf(false) }
     var originalRequested by remember(entry.id) { mutableStateOf(false) }
     var versionsExpanded by rememberSaveable(entry.id) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
-    val completed = entry.status == AnimeDownloadStatus.COMPLETED
+    val desktop = platformKind == PlatformKind.DESKTOP
     val retired = isRetiredAnimeSource(entry.sourceId)
     val active = entry.status == AnimeDownloadStatus.DOWNLOADING ||
         entry.status == AnimeDownloadStatus.QUEUED || entry.status == AnimeDownloadStatus.WAITING
@@ -343,25 +346,25 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
                     maxLines = 1)
             }
             Box {
-                MotionIconButton(onClick = { menuPresent = true; menu = true }, enabled = !menuPresent,
-                    modifier = Modifier.size(44.dp), tooltip = "管理下载") {
+                MotionIconButton(onClick = { menu = true }, enabled = !menu && !menuPresent,
+                    modifier = Modifier.size(if (desktop) 36.dp else 44.dp), tooltip = "管理下载") {
                     Icon(Icons.Outlined.MoreHoriz, "管理下载", Modifier.size(19.dp))
                 }
-                CompactGlassPopover(menu, backdrop, onDismiss = { menu = false }, onPresenceChange = { present ->
+                AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
+                    if (completed) {
+                        add(ActionMenuEntry("增强此集", icon = Icons.Outlined.AutoAwesome, onClick = onEnhance))
+                        add(ActionMenuEntry("播放原始版", icon = Icons.Outlined.PlayArrow) { originalRequested = true })
+                    }
+                    add(ActionMenuEntry("移除下载", icon = Icons.Outlined.DeleteOutline, destructive = true) {
+                        removeRequested = true
+                    })
+                }, onDismiss = { menu = false }, backdrop = backdrop, onPresenceChange = { present ->
                     menuPresent = present
                     if (!present) {
                         if (removeRequested) { removeRequested = false; onRemove() }
                         else if (originalRequested) { originalRequested = false; onOriginal() }
                     }
-                }) {
-                    if (entry.status == AnimeDownloadStatus.COMPLETED) {
-                        CompactMenuAction(Icons.Outlined.AutoAwesome, "增强此集", onClick = { menu = false; onEnhance() })
-                        CompactMenuAction(Icons.Outlined.PlayArrow, "播放原始版",
-                            onClick = { originalRequested = true; menu = false })
-                    }
-                    CompactMenuAction(Icons.Outlined.DeleteOutline, "移除下载", destructive = true,
-                        onClick = { removeRequested = true; menu = false })
-                }
+                })
             }
         }
         val total = entry.totalBytes?.takeIf { it > 0L }
@@ -405,11 +408,14 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
             }
         }
         if (versionsExpanded) for (version in versions) key(version.id) {
-            var versionMenu by remember(version.id) { mutableStateOf(false) }
             var versionMenuPresent by remember(version.id) { mutableStateOf(false) }
             var removeVersionRequested by remember(version.id) { mutableStateOf(false) }
             var cancelVersionRequested by remember(version.id) { mutableStateOf(false) }
             val working = version.phase in setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING)
+            val canCancel = working || version.phase == EnhancementTaskPhase.PAUSED
+            val canClear = version.phase == EnhancementTaskPhase.COMPLETED
+            // A finished task cannot turn a pressed “cancel” command into “delete”.
+            var versionMenu by remember(version.id, canCancel, canClear) { mutableStateOf(false) }
             val versionAction = when {
                 version.phase == EnhancementTaskPhase.COMPLETED -> "播放增强版"
                 working -> "暂停增强"
@@ -433,24 +439,27 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
                         working -> Icons.Outlined.Pause; else -> Icons.Outlined.Refresh },
                         "$versionAction · ${version.label}", Modifier.size(19.dp))
                 }
-                Box {
-                    MotionIconButton(onClick = { versionMenuPresent = true; versionMenu = true },
-                        enabled = !menuPresent && !versionMenuPresent, tooltip = "管理增强版本", modifier = Modifier.size(48.dp)) {
+                if (canCancel || canClear || versionMenuPresent) Box {
+                    MotionIconButton(onClick = { versionMenu = true }, enabled = !menuPresent && !versionMenuPresent,
+                        tooltip = "管理增强版本", modifier = Modifier.size(if (desktop) 36.dp else 48.dp)) {
                         Icon(Icons.Outlined.MoreHoriz, "管理增强版本 · ${version.label}", Modifier.size(18.dp))
                     }
-                    CompactGlassPopover(versionMenu, backdrop, onDismiss = { versionMenu = false }, onPresenceChange = { present ->
+                    AnchoredActionMenu(versionMenu, when {
+                        !versionMenu -> emptyList()
+                        canCancel -> listOf(ActionMenuEntry("取消增强", icon = Icons.Outlined.Close) {
+                            cancelVersionRequested = true
+                        })
+                        canClear -> listOf(ActionMenuEntry("清理增强版", icon = Icons.Outlined.DeleteOutline,
+                            destructive = true) { removeVersionRequested = true })
+                        else -> emptyList()
+                    }, onDismiss = { versionMenu = false }, backdrop = backdrop, onPresenceChange = { present ->
                         versionMenuPresent = present
                         if (!present) {
+                            versionMenu = false
                             if (removeVersionRequested) { removeVersionRequested = false; onRemoveVersion(version.id) }
                             else if (cancelVersionRequested) { cancelVersionRequested = false; onCancelVersion(version.id) }
                         }
-                    }) {
-                        if (working || version.phase == EnhancementTaskPhase.PAUSED)
-                            CompactMenuAction(Icons.Outlined.Close, "取消增强", onClick = { cancelVersionRequested = true; versionMenu = false })
-                        if (version.phase == EnhancementTaskPhase.COMPLETED)
-                            CompactMenuAction(Icons.Outlined.DeleteOutline, "清理增强版", destructive = true,
-                                onClick = { removeVersionRequested = true; versionMenu = false })
-                    }
+                    })
                 }
             }
             val completed = version.progress?.completed

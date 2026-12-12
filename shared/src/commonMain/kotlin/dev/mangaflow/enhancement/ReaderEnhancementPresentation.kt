@@ -18,7 +18,7 @@ import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.AbsoluteAlignment
@@ -419,7 +419,7 @@ internal fun ReaderEnhancedLayer(
         if (pageVisible && tileReadFailed && presentation?.originalPeek?.value != true &&
             (previewState is AsyncImagePainter.State.Error || displayedPreview != null) &&
             comparisonBounds().height > 0f && batch?.covers(sourceBounds(drawingBounds())) != true) {
-            TextButton(onClick = { displayAttempt++ }, modifier = Modifier.align(Alignment.TopCenter).offset {
+            MotionTextButton(onClick = { displayAttempt++ }, modifier = Modifier.align(Alignment.TopCenter).offset {
                 val visible = comparisonBounds()
                 IntOffset(0, (visible.bottom.roundToInt() - 48.dp.roundToPx()).coerceAtLeast(visible.top.roundToInt()))
             }) { Text(if (displayedPreview == null) "增强图读取失败 · 重试显示" else "正在显示增强预览 · 重试细节") }

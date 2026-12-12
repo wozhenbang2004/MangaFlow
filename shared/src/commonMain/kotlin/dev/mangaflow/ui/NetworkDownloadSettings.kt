@@ -47,8 +47,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
@@ -85,6 +94,7 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
@@ -643,6 +653,9 @@ private fun DownloadRouteSelector(
     backdrop: HazeState?,
     compact: Boolean = false,
 ) {
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val anchored = desktop || backdrop != null
+    val inlineHelp = desktop || backdrop == null
     val effective = selected ?: inherited
     val followsSource = taskOnly && category == DownloadCategory.CHAPTERS && selected == null
     val inheritLabel = if (taskOnly && category == DownloadCategory.CHAPTERS) "使用漫画源设置"
@@ -679,23 +692,45 @@ private fun DownloadRouteSelector(
     val directHelp = if (relayManaged) "直连与未指定地址的代理交给 Relay；联动中断时明确失败，不会自动换线。"
         else "直连只跳过 HTTP / SOCKS，系统 VPN 仍可能接管。"
     val panel: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Request focus in the popup's own window. Skip an unavailable saved proxy without changing it.
+        val focus = LocalFocusManager.current
+        val initialFocus = remember { FocusRequester() }
+        val firstChoice = selected?.takeIf { it in selectableDownloadRoutes && (it != DownloadRouteMode.PROXY || hasProxy) }
+        val pointerLayout = desktop && !LocalTouchExplorationEnabled.current
+        if (pointerLayout && expanded && enabled) LaunchedEffect(Unit) {
+            withFrameNanos { }
+            initialFocus.requestFocus()
+        }
+        val keys = if (!pointerLayout) Modifier else Modifier.onPreviewKeyEvent { event ->
+            if (!expanded || event.type != KeyEventType.KeyDown) false
+            else when (event.key) {
+                Key.DirectionUp -> focus.moveFocus(FocusDirection.Previous)
+                Key.DirectionDown -> focus.moveFocus(FocusDirection.Next)
+                Key.Escape -> {
+                    if (showHelp) showHelp = false else expanded = false
+                    true
+                }
+                else -> false
+            }
+        }
+        Column(Modifier.fillMaxWidth().then(keys), verticalArrangement = Arrangement.spacedBy(if (desktop) 2.dp else 6.dp)) {
             Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(downloadCategoryLabel(category), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 MotionIconButton(onClick = {
-                    if (backdrop == null) showHelp = !showHelp
+                    if (inlineHelp) showHelp = !showHelp
                     else { pendingHelp = true; expanded = false }
                 }, enabled = enabled,
-                    modifier = Modifier.size(44.dp), tooltip = if (showHelp) "收起线路说明" else "线路说明") {
+                    modifier = Modifier.size(if (pointerLayout) 32.dp else 44.dp), tooltip = if (showHelp) "收起线路说明" else "线路说明") {
                     Icon(Icons.Outlined.Info, "线路说明", Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
-                if (backdrop == null) MotionIconButton(onClick = { expanded = false }, modifier = Modifier.size(44.dp)) {
+                if (!anchored) MotionIconButton(onClick = { expanded = false }, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Outlined.Close, "关闭线路选择", Modifier.size(20.dp))
                 }
             }
             RouteChoiceRow(
                 mode = inherited, label = inheritLabel, selected = selected == null, enabled = enabled, inherits = true,
+                modifier = if (desktop && firstChoice == null) Modifier.focusRequester(initialFocus) else Modifier,
                 detail = if (taskOnly && category == DownloadCategory.CHAPTERS) "按所选漫画源确定"
                     else "当前${downloadRouteLabel(inherited)} · " + if (taskOnly) "创建任务时确定" else "随全局变化",
                 onClick = {
@@ -710,6 +745,7 @@ private fun DownloadRouteSelector(
                 RouteChoiceRow(
                     mode = choice, label = (if (taskOnly) "本次" else "单独") + downloadRouteLabel(choice),
                     selected = selected == choice, enabled = enabled && (!needsProxy || hasProxy),
+                    modifier = if (desktop && firstChoice == choice) Modifier.focusRequester(initialFocus) else Modifier,
                     detail = if (needsProxy && !hasProxy) "尚未配置" else null,
                     onClick = {
                         notice = null
@@ -719,21 +755,25 @@ private fun DownloadRouteSelector(
                     },
                 )
             }
-            if (showHelp && backdrop == null) {
-                Text(currentHelp, modifier = Modifier.padding(horizontal = 10.dp),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                Text(scopeHelp,
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                Text(directHelp, modifier = Modifier.padding(horizontal = 10.dp),
-                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            if (inlineHelp) CopyShelfReveal(showHelp) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(currentHelp, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Text(scopeHelp, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Text(directHelp, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
             }
             notice?.let { Text(it, modifier = Modifier.padding(horizontal = 10.dp),
                 style = MaterialTheme.typography.bodySmall, color = colors.error) }
         }
     }
     Box(modifier) {
-        MotionTextButton(onClick = { notice = null; pendingHelp = false; expanded = !expanded }, enabled = enabled,
+        MotionTextButton(onClick = {
+            notice = null
+            pendingHelp = false
+            if (desktop && !expanded) showHelp = false
+            expanded = !expanded
+        }, enabled = enabled,
             contentPadding = PaddingValues(horizontal = if (compact) 6.dp else 10.dp, vertical = 6.dp),
             modifier = Modifier.heightIn(min = 44.dp).semantics {
                 contentDescription = downloadCategoryLabel(category) + "的" + heading + "，" +
@@ -745,13 +785,13 @@ private fun DownloadRouteSelector(
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (backdrop != null) {
+        if (anchored) {
             CompactGlassPopover(visible = expanded && enabled, backdrop = backdrop,
                 onDismiss = { expanded = false }, onPresenceChange = { popupPresent = it },
-                maximumWidth = 216.dp * LocalMangaWindow.current.fontScale.coerceIn(1f, 1.35f)) { panel() }
+                maximumWidth = (if (desktop) 248.dp else 216.dp) * LocalMangaWindow.current.fontScale.coerceIn(1f, 1.35f)) { panel() }
         }
     }
-    if (backdrop != null) MotionDialog(visible = showHelp && enabled, onDismissRequest = { showHelp = false },
+    if (!desktop && backdrop != null) MotionDialog(visible = showHelp && enabled, onDismissRequest = { showHelp = false },
         maximumWidth = 360.dp) {
         LiquidGlassSurface(backdrop, Modifier.fillMaxWidth(), cornerRadius = 22.dp,
             role = GlassSurfaceRole.PANEL, softCard = true) {
@@ -771,7 +811,7 @@ private fun DownloadRouteSelector(
             }
         }
     }
-    if (backdrop == null) {
+    if (!anchored) {
         MotionDialog(visible = expanded && enabled, onDismissRequest = { expanded = false }, maximumWidth = 360.dp) {
             Surface(shape = RoundedCornerShape(22.dp), color = colors.surfaceContainerLow,
                 tonalElevation = 0.dp) {
@@ -811,12 +851,15 @@ private fun RouteChoiceRow(
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
+    val compact = platformKind == PlatformKind.DESKTOP && !LocalTouchExplorationEnabled.current
+    val highlight = if (compact) colors.primary.copy(alpha = .09f) else colors.onSurface.copy(alpha = .065f)
     Row(modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp))
-        .background(colors.onSurface.copy(alpha = if (selected) .065f else 0f))
+        .then(if (selected) Modifier.background(highlight) else Modifier)
         .semantics(mergeDescendants = true) { this.selected = selected }
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.RadioButton, onClick = onClick).motionPress(interaction, enabled)
-        .heightIn(min = 44.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+        .heightIn(min = if (compact) 36.dp else 44.dp)
+        .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Icon(when {
             inherits -> Icons.Outlined.Link
@@ -830,7 +873,8 @@ private fun RouteChoiceRow(
                 color = colors.onSurface.copy(alpha = if (enabled) 1f else .5f))
             detail?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant) }
         }
-        if (selected) Icon(Icons.Outlined.Check, "已选", Modifier.size(18.dp), tint = colors.onSurface)
+        if (selected) Icon(Icons.Outlined.Check, "已选", Modifier.size(18.dp),
+            tint = if (compact) colors.primary else colors.onSurface)
         else Spacer(Modifier.size(18.dp))
     }
 }
