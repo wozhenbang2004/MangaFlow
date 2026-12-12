@@ -620,7 +620,7 @@ private fun AnimeWorkspaceContent(
             controller.openDiscoveryItem(item)
         } else item.reference?.let { chooseReference(it, false) }
     }
-    fun openSearchResult(visibleGroup: AnimeSearchGroup, chosenVersion: AnimeSourceTitle? = null) {
+    fun openSearchResult(visibleGroup: AnimeSearchGroup, chosenVersion: AnimeSourceTitle? = null, chooseVersion: Boolean = false) {
         if (!active || !searchExpanded || !searchRouteActive) return
         val current = controller.searchState.value
         if (current.query != query.trim() || current.indexOnly != (browseCandidate != null)) return
@@ -634,6 +634,13 @@ private fun AnimeWorkspaceContent(
             } }
         } ?: return
         val group = matched.copy(sources = current.currentReferences(matched))
+        if (chooseVersion) {
+            if (!current.indexOnly && controller.currentVideoCandidates(group.sources).isNotEmpty()) {
+                focusSearchInput = false
+                searchVersionChoice = group
+            }
+            return
+        }
         pendingAssociation = null
         if (current.indexOnly) {
             group.subject?.let(::open)
@@ -1209,6 +1216,10 @@ private fun AnimeWorkspaceContent(
                         else -> animeSearchResults(search, controller, matchingReference, inputActive,
                             onOpenGroup = { openSearchResult(it) }, onManage = ::showWorkActions,
                             onShowSources = { releaseSearchInput(); searchProgressVisible = true }, pull = searchPull,
+                            onBrowseVersions = if (platformKind != PlatformKind.ANDROID || matchingReference) null else { selected ->
+                                releaseSearchInput()
+                                openSearchResult(selected, chooseVersion = true)
+                            },
                             twoColumns = twoColumns)
                     }
                 }

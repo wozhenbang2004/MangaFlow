@@ -329,7 +329,8 @@ private fun AnimeHomeCatalogueHeader(query: AnimeDiscoveryQuery, backdrop: HazeS
                     .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(title(query.order), Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                        style = if (platformKind == PlatformKind.ANDROID) MaterialTheme.typography.titleMedium
+                            else MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                 }
@@ -579,6 +580,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 top = if (wideFeature) 0.dp else contentTopPadding + 4.dp, bottom = contentBottomPadding),
             horizontalArrangement = Arrangement.spacedBy(animeDiscoveryGap(columns)),
             verticalArrangement = Arrangement.spacedBy(when {
+                platformKind == PlatformKind.ANDROID && featured.isNotEmpty() && !wideFeature -> 10.dp
                 columns == 1 -> 9.dp
                 desktop -> 20.dp
                 columns >= 4 -> 13.dp

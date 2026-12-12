@@ -92,11 +92,20 @@ class UnifiedMangaRepository(
     private val catalogFetchedAt = LinkedHashMap<String, CatalogStamp>()
     private class CatalogGate(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val catalogGates = mutableMapOf<String, CatalogGate>()
-    private data class SearchKey(val source: String, val query: String, val page: Int,
+    private data class SearchKey(val source: String, val query: String?, val page: Int, val adult: Boolean,
+        val target: SearchTarget? = null, val tags: List<MangaTag> = emptyList(),
+        val feed: SourceBrowseRequest? = null, val options: List<String> = emptyList(),
         val network: String = DownloadRoutingStore.sourceRevision(source))
     private data class CachedSearch(val storedAt: Long, val generation: Long, val page: MangaPage)
+    private class TitleQuery(text: String) {
+        val key = normalizedBodySourceTitle(text)
+        val terms = bodySourceSearchTerms(text)
+    }
+    private fun Exception.stopsSourceSearch(): Boolean = this is DownloadRouteException ||
+        this is SourceException && (retryAfterSeconds > 0L || httpStatus in setOf(209, 210, 401, 403, 429))
     private val sourceSearchCache = LinkedHashMap<SearchKey, CachedSearch>()
-    private val searchLocks = Array(16) { Mutex() }
+    private class ListingRequest(val generation: Long, val result: Deferred<MangaPage>, var readers: Int = 0)
+    private val listingRequests = mutableMapOf<SearchKey, ListingRequest>()
     private data class GenreSource(val adapter: BodySource, val info: BodySourceInfo, val route: String) {
         val key: String get() = "${info.id}:${info.revision}:${info.homeUrl}:$route"
     }
@@ -113,6 +122,9 @@ class UnifiedMangaRepository(
     private val refreshedAt = mutableMapOf<String, Long>()
     @Volatile private var sourceCheckPreferences = SourceCheckPreferences()
     private var admittedSourceChecks = 0
+    private class SourceCheckTicket(val workId: String)
+    private val sourceCheckQueue = mutableListOf<SourceCheckTicket>()
+    private var foregroundCheckWork: String? = null
     private val sourceCheckPulse = MutableStateFlow(0L)
     private val mutableSourceCheckActive = MutableStateFlow(0)
     val sourceCheckActive = mutableSourceCheckActive.asStateFlow()
@@ -314,40 +326,90 @@ class UnifiedMangaRepository(
         return result
     }
 
-    suspend fun searchSource(sourceId: String, query: String, page: Int = 0, forceRefresh: Boolean = false): MangaPage {
-        val key = SearchKey(sourceId, query.trim(), page)
-        val requestedAt = repositoryNanoTime()
-        return searchLocks[(key.hashCode() and Int.MAX_VALUE) % searchLocks.size].withLock {
-            val generation = synchronized(unifiedMangaRepositoryStateLock) { pageCacheGenerations[sourceId] ?: 0L }
+    internal fun sourceRequestAllowed(id: String, adult: Boolean): Boolean {
+        val current = sourceEligibility
+        return id in current.ids && current.profiles[id] == adult && registrationCurrent(current)
+    }
+
+    /** Join only identical requests. Hash collisions between unrelated providers must never
+     * serialize their transports. A listener can time out without aborting another live reader. */
+    private suspend fun listing(key: SearchKey, cacheTitle: Boolean = false, forceRefresh: Boolean = false,
+        fetch: suspend () -> MangaPage): MangaPage {
+        val source = key.source
+        fun requireCurrent() {
+            if (!sourceRequestAllowed(source, key.adult) || key.network != DownloadRoutingStore.sourceRevision(source))
+                throw SourceException("来源设置已经变化，请刷新列表。")
+        }
+        currentCoroutineContext().ensureActive()
+        requireCurrent()
+        val request = synchronized(unifiedMangaRepositoryStateLock) {
+            val generation = pageCacheGenerations[source] ?: 0L
+            if (cacheTitle && !forceRefresh) sourceSearchCache[key]?.takeIf {
+                it.generation == generation && repositoryNanoTime() - it.storedAt in
+                    0L until freshNanos(ContentCacheKind.SEARCH, it.page.items.isEmpty())
+            }?.let { return it.page }
+            val shared = listingRequests[key]?.takeIf {
+                it.generation == generation && !it.result.isCompleted && !it.result.isCancelled
+            } ?: ListingRequest(generation, scope.async(start = CoroutineStart.LAZY) {
+                requireCurrent()
+                val result = fetch()
+                val owner = currentCoroutineContext()
+                owner.ensureActive()
+                requireCurrent()
+                synchronized(unifiedMangaRepositoryStateLock) {
+                    owner.ensureActive()
+                    if ((pageCacheGenerations[source] ?: 0L) != generation)
+                        throw SourceException("来源已更新，请刷新列表。")
+                    if (cacheTitle && listingRequests[key]?.result === owner[Job]) {
+                        sourceSearchCache.remove(key)
+                        if (result.items.size <= MAX_SEARCH_CACHE_HITS)
+                            sourceSearchCache[key] = CachedSearch(repositoryNanoTime(), generation, result)
+                        while (sourceSearchCache.size > MAX_SEARCH_CACHE_PAGES ||
+                            sourceSearchCache.values.sumOf { it.page.items.size } > MAX_SEARCH_CACHE_HITS)
+                            sourceSearchCache.remove(sourceSearchCache.keys.first())
+                    }
+                }
+                result
+            }).also { listingRequests[key] = it }
+            shared.readers++
+            shared
+        }
+        try {
+            request.result.start()
+            val result = request.result.await()
+            requireCurrent()
+            return result
+        } finally {
             synchronized(unifiedMangaRepositoryStateLock) {
-                sourceSearchCache[key]?.takeIf { it.generation == generation &&
-                    (it.storedAt >= requestedAt || !forceRefresh &&
-                        repositoryNanoTime() - it.storedAt in 0L until
-                            freshNanos(ContentCacheKind.SEARCH, it.page.items.isEmpty())) }?.page
-            }?.let { return@withLock it }
-            val result = diagnostics.track(sourceId, SourceStage.SEARCH) {
-                if (sourceId == "copy") copy.search(key.query, page) else adapter(sourceId).search(key.query, page)
+                request.readers--
+                if (request.readers == 0) {
+                    if (listingRequests[key] === request) listingRequests.remove(key)
+                    if (!request.result.isCompleted) request.result.cancel()
+                }
             }
-            if (sourceId.startsWith("js_") && synchronized(unifiedMangaRepositoryStateLock) { (pageCacheGenerations[sourceId] ?: 0L) != generation })
-                throw CancellationException("源包已更新或移除，请重新搜索。")
-            if (synchronized(unifiedMangaRepositoryStateLock) { (pageCacheGenerations[sourceId] ?: 0L) == generation }) synchronized(unifiedMangaRepositoryStateLock) {
-                sourceSearchCache.remove(key)
-                if (result.items.size <= MAX_SEARCH_CACHE_HITS)
-                    sourceSearchCache[key] = CachedSearch(repositoryNanoTime(), generation, result)
-                while (sourceSearchCache.size > MAX_SEARCH_CACHE_PAGES ||
-                    sourceSearchCache.values.sumOf { it.page.items.size } > MAX_SEARCH_CACHE_HITS)
-                    sourceSearchCache.remove(sourceSearchCache.keys.first())
+        }
+    }
+
+    suspend fun searchSource(sourceId: String, query: String, page: Int = 0, forceRefresh: Boolean = false,
+        adult: Boolean = isAdultSource(sourceId)): MangaPage {
+        val text = query.trim()
+        return listing(SearchKey(sourceId, text, page, adult), cacheTitle = true, forceRefresh = forceRefresh) {
+            diagnostics.track(sourceId, SourceStage.SEARCH) {
+                if (sourceId == "copy") copy.search(text, page) else adapter(sourceId).search(text, page)
             }
-            result
         }
     }
 
     /** Explicit private-source browsing does not add the adapter to global search/matching. */
-    suspend fun browseSource(sourceId: String, page: Int = 0, request: SourceBrowseRequest? = null): MangaPage {
+    suspend fun browseSource(sourceId: String, page: Int = 0, request: SourceBrowseRequest? = null,
+        adult: Boolean = isAdultSource(sourceId)): MangaPage {
         require(page in 0..100_000) { "页码无效。" }
-        return diagnostics.track(sourceId, SourceStage.CATALOGUE) {
-            if (sourceId == "copy") copy.discover(page)
-            else if (request == null) adapter(sourceId).discover(page) else adapter(sourceId).browse(request.copy(page = page))
+        val feed = request?.copy(page = page, options = request.options.toList())
+        return listing(SearchKey(sourceId, null, page, adult, feed = feed)) {
+            diagnostics.track(sourceId, SourceStage.CATALOGUE) {
+                if (sourceId == "copy") copy.discover(page)
+                else if (feed == null) adapter(sourceId).discover(page) else adapter(sourceId).browse(feed)
+            }
         }
     }
 
@@ -425,15 +487,18 @@ class UnifiedMangaRepository(
         MangaGenreDirectory(results.flatMap { it.second }, results.mapNotNull { (id, _, error) -> error?.let { id to it } }.toMap())
     }
 
-    suspend fun sourceTargetSearch(id: String, query: String, target: SearchTarget, page: Int): MangaPage =
+    suspend fun sourceTargetSearch(id: String, query: String, target: SearchTarget, page: Int,
+        adult: Boolean = isAdultSource(id)): MangaPage =
         if (target == SearchTarget.TRANSLATION_GROUP) throw SourceException("汉化组仅支持拷贝专用检索。")
-        else diagnostics.track(id, SourceStage.SEARCH) {
+        else listing(SearchKey(id, query, page, adult, target = target)) {
             require(id != "copy") { "请走拷贝专用检索接口。" }
-            adapter(id).searchTarget(query, target, page)
+            diagnostics.track(id, SourceStage.SEARCH) { adapter(id).searchTarget(query, target, page) }
         }
-    suspend fun sourceFilteredSearch(id: String, query: String, page: Int, options: List<String>, forceRefresh: Boolean = false): MangaPage =
-        if (options.isEmpty()) searchSource(id, query, page, forceRefresh) else diagnostics.track(id, SourceStage.SEARCH) {
-            adapter(id).searchFiltered(query, page, options)
+    suspend fun sourceFilteredSearch(id: String, query: String, page: Int, options: List<String>,
+        forceRefresh: Boolean = false, adult: Boolean = isAdultSource(id)): MangaPage =
+        if (options.isEmpty()) searchSource(id, query, page, forceRefresh, adult)
+        else listing(SearchKey(id, query, page, adult, options = options.toList())) {
+            diagnostics.track(id, SourceStage.SEARCH) { adapter(id).searchFiltered(query, page, options) }
         }
     suspend fun sourceSettings(id: String): List<SourceSetting> = if (id == "copy") emptyList() else adapter(id).settings()
     suspend fun saveSourceSetting(id: String, key: String, value: String) { adapter(id).saveSetting(key, value); invalidatePageCache(id) }
@@ -538,6 +603,7 @@ class UnifiedMangaRepository(
     /** Each callback is an immutable cumulative snapshot of this requested batch only. */
     suspend fun searchAll(query: String, pages: Map<String, Int>? = null, forceRefresh: Boolean = false,
         target: SearchTarget = SearchTarget.TITLE, selectedTags: List<MangaTag> = emptyList(),
+        revalidateThrough: Int = 0,
         onUpdate: (FederatedSearchPage) -> Unit = {}): FederatedSearchPage = withContext(Dispatchers.IO) {
         if (target == SearchTarget.TRANSLATION_GROUP)
             throw SourceException("汉化组仅支持拷贝专用检索。")
@@ -560,31 +626,56 @@ class UnifiedMangaRepository(
         }
         val hits = LinkedHashMap<Pair<String, String>, Manga>()
         val updateLock = Mutex()
-        fun snapshot() = FederatedSearchPage(hits.values.toList(), states.toMap())
+        var lastRound = 0
+        fun snapshot() = FederatedSearchPage(hits.values.toList(), states.toMap(), lastRound)
         ensureEligibility(eligibility)
         onUpdate(snapshot())
+        // Unicode folding/transliteration are query work, not per-adapter work.
+        val title = if (target == SearchTarget.TITLE && tags.isEmpty() && 0 in requested.values)
+            TitleQuery(text) else null
         // Different sources start independently; each adapter retains its own request limits.
         supervisorScope {
-            requested.map { (sourceId, page) -> async {
-                var found: List<Manga> = emptyList()
+            requested.map { (sourceId, initialPage) -> async {
+                var page = initialPage
+                var round = 0
+                val found = LinkedHashMap<Pair<String, String>, Manga>()
                 val state = try {
                     require(sourceId in infos && !infos.getValue(sourceId).adult) {
                         "普通漫画检索禁止访问成人来源。"
                     }
                     require(page >= 0) { "搜索分页无效。" }
-                    ensureEligibility(eligibility, sourceId)
-                    val result = withTimeout(15_000L) {
-                        searchSourceTerms(sourceId, text, page, forceRefresh, target, tags)
+                    // Each provider follows only its own cursor. A slow first page on one
+                    // site must not stall the next page of every other site.
+                    var next: Int?
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        ensureEligibility(eligibility, sourceId)
+                        val cursor = page
+                        val result = withTimeout(15_000L) {
+                            if (target == SearchTarget.TITLE && tags.isEmpty())
+                                searchSourceTerms(sourceId, text, cursor, forceRefresh, target, tags, title)
+                            else listing(SearchKey(sourceId, text, cursor, adult = false, target = target, tags = tags)) {
+                                searchSourceTerms(sourceId, text, cursor, forceRefresh, target, tags)
+                            }
+                        }
+                        next = if (result.hasMore) result.nextPage ?: (cursor + 1) else null
+                        require(next == null || next > cursor) { "该来源没有返回有效的下一页。" }
+                        val batch = result.items.associateBy(::federatedMangaIdentity)
+                        require(batch.all { (key, work) -> key.first == sourceId && work.sourceId == sourceId }) {
+                            "作品与当前来源不一致。"
+                        }
+                        found.putAll(batch)
+                        if (next == null || round >= revalidateThrough) break
+                        page = next
+                        round++
                     }
-                    found = result.items.distinctBy(::federatedMangaIdentity)
-                    val next = if (result.hasMore) result.nextPage ?: (page + 1) else null
-                    require(next == null || next > page) { "该来源没有返回有效的下一页。" }
                     FederatedSearchSource(sourceId, infos.getValue(sourceId).name,
-                        hasMore = result.hasMore, nextPage = next)
+                        hasMore = next != null, nextPage = next)
                 } catch (cancel: CancellationException) {
-                    if (cancel !is kotlinx.coroutines.TimeoutCancellationException) throw cancel
+                    currentCoroutineContext().ensureActive()
                     FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
-                        error = "该来源搜索超时，请重试。", failedPage = page)
+                        error = if (cancel is kotlinx.coroutines.TimeoutCancellationException) "该来源搜索超时，请重试。"
+                            else "该来源搜索已中断，请重试。", failedPage = page)
                 } catch (failure: Exception) {
                     FederatedSearchSource(sourceId, infos[sourceId]?.name ?: sourceDisplayName(sourceId),
                         error = failure.message?.take(300) ?: "该来源暂时无法搜索，请重试。", failedPage = page)
@@ -592,7 +683,8 @@ class UnifiedMangaRepository(
                 currentCoroutineContext().ensureActive()
                 updateLock.withLock {
                     ensureEligibility(eligibility, sourceId)
-                    found.forEach { hits[federatedMangaIdentity(it)] = it }
+                    lastRound = maxOf(lastRound, round)
+                    hits.putAll(found)
                     states[sourceId] = state
                     onUpdate(snapshot())
                 }
@@ -603,7 +695,7 @@ class UnifiedMangaRepository(
     }
 
     private suspend fun searchSourceTerms(sourceId: String, query: String, page: Int,
-        forceRefresh: Boolean, target: SearchTarget, selectedTags: List<MangaTag>): MangaPage {
+        forceRefresh: Boolean, target: SearchTarget, selectedTags: List<MangaTag>, title: TitleQuery? = null): MangaPage {
         if (target != SearchTarget.TITLE || selectedTags.isNotEmpty()) {
             if (sourceId == "copy") {
                 // Tags from another source carry only a display name, never its foreign path.
@@ -648,16 +740,17 @@ class UnifiedMangaRepository(
         val retained = if (page > 0) synchronized(unifiedMangaRepositoryStateLock) {
             searchTerms[query]?.get(sourceId)
         } else null
-        if (page > 0) return searchSource(sourceId, retained ?: query, page, forceRefresh = forceRefresh)
-        val titleKey = normalizedBodySourceTitle(query)
+        if (page > 0) return searchSource(sourceId, retained ?: query, page, forceRefresh = forceRefresh, adult = false)
+        val spelling = requireNotNull(title)
+        val titleKey = spelling.key
         var chosen: Pair<String, MangaPage>? = null
         var empty: MangaPage? = null
         var failure: Exception? = null
-        for ((index, term) in bodySourceSearchTerms(query).withIndex()) {
+        for ((index, term) in spelling.terms.withIndex()) {
             currentCoroutineContext().ensureActive()
             val result = try {
                 withTimeoutOrNull(if (index == 0) 8_000L else 2_000L) {
-                    searchSource(sourceId, term, page, forceRefresh = forceRefresh)
+                    searchSource(sourceId, term, page, forceRefresh = forceRefresh, adult = false)
                 } ?: throw SourceException("该来源搜索超时，请重试。")
             } catch (cancel: CancellationException) {
                 if (cancel !is kotlinx.coroutines.TimeoutCancellationException) throw cancel
@@ -665,6 +758,10 @@ class UnifiedMangaRepository(
                 failure = cancel
                 continue
             } catch (error: Exception) {
+                if (error.stopsSourceSearch()) {
+                    if (chosen == null) throw error
+                    break
+                }
                 failure = error
                 continue
             }
@@ -723,25 +820,37 @@ class UnifiedMangaRepository(
         }
     }
 
-    /** Resizing changes admission for subsequent work, without replacing a live semaphore. */
-    private suspend fun <T> withSourceCheckSlot(block: suspend () -> T): T {
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val pulse = sourceCheckPulse.value
-            val entered = synchronized(unifiedMangaRepositoryStateLock) {
-                if (admittedSourceChecks < sourceCheckPreferences.concurrency) {
-                    admittedSourceChecks++
-                    mutableSourceCheckActive.value = admittedSourceChecks
-                    true
-                } else false
+    /** The work being opened takes the next available slot ahead of scheduled library
+     * checks. Preserve the user's ceiling, FIFO within a priority, and admitted requests. */
+    private suspend fun <T> withSourceCheckSlot(workId: String, block: suspend () -> T): T {
+        val ticket = SourceCheckTicket(workId)
+        var admitted = false
+        synchronized(unifiedMangaRepositoryStateLock) { sourceCheckQueue += ticket }
+        try {
+            while (!admitted) {
+                currentCoroutineContext().ensureActive()
+                val pulse = sourceCheckPulse.value
+                synchronized(unifiedMangaRepositoryStateLock) {
+                    if (admittedSourceChecks < sourceCheckPreferences.concurrency) {
+                        val next = sourceCheckQueue.firstOrNull { it.workId == foregroundCheckWork }
+                            ?: sourceCheckQueue.firstOrNull()
+                        if (next === ticket) {
+                            sourceCheckQueue.remove(ticket)
+                            admitted = true
+                            admittedSourceChecks++
+                            mutableSourceCheckActive.value = admittedSourceChecks
+                            if (sourceCheckQueue.isNotEmpty() && admittedSourceChecks < sourceCheckPreferences.concurrency)
+                                sourceCheckPulse.value++
+                        }
+                    }
+                }
+                if (!admitted) sourceCheckPulse.first { it != pulse }
             }
-            if (entered) break
-            sourceCheckPulse.first { it != pulse }
-        }
-        try { return block() }
-        finally {
+            currentCoroutineContext().ensureActive()
+            return block()
+        } finally {
             synchronized(unifiedMangaRepositoryStateLock) {
-                admittedSourceChecks--
+                if (admitted) admittedSourceChecks-- else sourceCheckQueue.remove(ticket)
                 mutableSourceCheckActive.value = admittedSourceChecks
                 sourceCheckPulse.value += 1L
             }
@@ -792,6 +901,10 @@ class UnifiedMangaRepository(
         synchronized(unifiedMangaRepositoryStateLock) {
             val eligibility = sourceEligibility
             if (!registrationCurrent(eligibility) || eligibility.ids.isEmpty()) return null
+            if (!preserveIdentity && !cachedOnly && foregroundCheckWork != work.id) {
+                foregroundCheckWork = work.id
+                sourceCheckPulse.value++
+            }
             if (preserveIdentity) discoveryIdentities[work.id]?.let { known ->
                 identity = known
                 signature = discoverySignature(known)
@@ -851,12 +964,13 @@ class UnifiedMangaRepository(
             var processedSignature = signature
             val job = scope.async(start = CoroutineStart.LAZY) {
                 if (!cachedOnly) supervisorScope {
+                    val terms = lazy { bodySourceSearchTerms(work.title, identity.aliases) }
                     targets.map { info ->
                         async {
                             ensureEligibility(eligibility, info.id)
                             publishDiscovery(work.id, generation,
                                 SourceDiscoveryResult(info.id, info.name, SourceDiscoveryStatus.QUEUED))
-                            checkOneSource(work, identity.aliases, info, generation, force, eligibility)
+                            checkOneSource(work, identity.aliases, terms, info, generation, force, eligibility)
                         }
                     }.forEach { it.await() }
                 }
@@ -901,7 +1015,7 @@ class UnifiedMangaRepository(
             it.status == SourceDiscoveryStatus.NEEDS_CONFIRMATION && it.sourceId in eligibility.ids &&
                 eligibility.sharesProfile(work.sourceId, it.sourceId)
         }
-        pending.forEach { result ->
+        suspend fun reconsider(result: SourceDiscoveryResult) {
             currentCoroutineContext().ensureActive()
             ensureEligibility(eligibility, result.sourceId)
             if (!isCurrentDiscovery(work.id, generation)) return
@@ -910,12 +1024,12 @@ class UnifiedMangaRepository(
                 it.manga.sourceId == result.sourceId && it.confirmedAt > 0L
             }) {
                 reconcileSourceDiscovery(work.id)
-                return@forEach
+                return
             }
-            val info = sources.firstOrNull { it.id == result.sourceId } ?: return@forEach
-            if (result.candidates.size !in 1..4 || identity.conflictingIds.isNotEmpty()) return@forEach
+            val info = sources.firstOrNull { it.id == result.sourceId } ?: return
+            if (result.candidates.size !in 1..4 || identity.conflictingIds.isNotEmpty()) return
             val exact = result.candidates.filter { discoveryTitleMatches(work, it, identity.aliases) }
-            if (exact.isEmpty()) return@forEach
+            if (exact.isEmpty()) return
             if (exact.size == 1 && loadedSourceDetail(exact.single().id) == null &&
                 SourceDiscoveryIdentity.authorEvidence(work, exact.single()) != SourceDiscoveryIdentity.AuthorEvidence.CONFLICT) {
                 val candidate = exact.single()
@@ -924,7 +1038,7 @@ class UnifiedMangaRepository(
                     val fresh = unified.settings(work.id)
                     if (info.id in fresh.excludedSources || fresh.links.any {
                         it.manga.sourceId == info.id && it.confirmedAt > 0L
-                    }) return@forEach
+                    }) return
                     val key = IdentityCatalogAttempt(work.id, candidate.id, eligibility.generation,
                         pageCacheGenerations[info.id] ?: 0L)
                     identityCatalogAttempts.add(key).also {
@@ -935,7 +1049,8 @@ class UnifiedMangaRepository(
                 if (attempt) try {
                     // Only the retained, newly identifiable candidate needs its native directory.
                     // Existing catalog stripes/TTL coalesce it; no source search is restarted.
-                    withSourceCheckSlot { withTimeout(sourceCheckPreferences.timeoutSeconds.toLong() * 1_000L) {
+                    withSourceCheckSlot(work.id) { withTimeout(sourceCheckPreferences.timeoutSeconds.toLong() * 1_000L) {
+                        ensureEligibility(eligibility, info.id)
                         detailSource(info.id, candidate.id)
                     } }
                 } catch (cancel: CancellationException) {
@@ -948,9 +1063,10 @@ class UnifiedMangaRepository(
             currentCoroutineContext().ensureActive()
             ensureEligibility(eligibility, result.sourceId)
             val loaded = exact.mapNotNull { loadedSourceDetail(it.id) }
-            if (loaded.size != exact.size) return@forEach
+            if (loaded.size != exact.size) return
             associateCandidates(identity, loaded, info, generation, eligibility)
         }
+        supervisorScope { pending.map { async { reconsider(it) } }.forEach { it.await() } }
     }
 
     /** Origin/settings changes must not reuse a chapter URL from the previous source session. */
@@ -988,7 +1104,7 @@ class UnifiedMangaRepository(
             cachedSourceDetail(it.manga.id)?.chapters?.size ?: 0
         }
 
-    private suspend fun checkOneSource(work: Manga, aliases: List<String>, info: BodySourceInfo,
+    private suspend fun checkOneSource(work: Manga, aliases: List<String>, terms: Lazy<List<String>>, info: BodySourceInfo,
         generation: Long, force: Boolean, eligibility: SourceEligibility) {
         val preferences = sourceCheckPreferences
         val started = repositoryNanoTime()
@@ -998,12 +1114,12 @@ class UnifiedMangaRepository(
             ensureEligibility(eligibility, info.id)
             if (!isCurrentDiscovery(work.id, generation)) throw CancellationException("来源配置已改变。")
             try {
-                withSourceCheckSlot {
+                withSourceCheckSlot(work.id) {
                     if (!isCurrentDiscovery(work.id, generation)) throw CancellationException("来源配置已改变。")
                     publishDiscovery(work.id, generation, SourceDiscoveryResult(info.id, info.name,
                         SourceDiscoveryStatus.SEARCHING, attempt = attempt.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()))
                     withTimeout(preferences.timeoutSeconds.toLong() * 1_000L) {
-                        discoverOneSource(work, aliases, info, generation, force || attempt > 1L, eligibility)
+                        discoverOneSource(work, aliases, terms, info, generation, force || attempt > 1L, eligibility)
                     }
                 }
                 _sourceDiscovery.value[work.id]?.get(info.id)?.let { result ->
@@ -1071,7 +1187,7 @@ class UnifiedMangaRepository(
         }
     }
 
-    private suspend fun discoverOneSource(work: Manga, aliases: List<String>,
+    private suspend fun discoverOneSource(work: Manga, aliases: List<String>, terms: Lazy<List<String>>,
         info: BodySourceInfo, generation: Long, force: Boolean, eligibility: SourceEligibility) {
         ensureEligibility(eligibility, info.id)
         fun report(status: SourceDiscoveryStatus, message: String = "", candidates: List<Manga> = emptyList(), chapters: Int = 0) =
@@ -1121,12 +1237,14 @@ class UnifiedMangaRepository(
         }
         var results: List<Manga> = emptyList()
         var searchFailure: Exception? = null
-        for (query in bodySourceSearchTerms(work.title, aliases)) {
+        for (query in terms.value) {
             currentCoroutineContext().ensureActive()
             ensureEligibility(eligibility, info.id)
-            val found = try { searchSource(info.id, query, forceRefresh = force).items }
+            val found = try { searchSource(info.id, query, forceRefresh = force,
+                adult = eligibility.profiles[work.sourceId] == true).items }
             catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
+                if (failure.stopsSourceSearch()) throw failure
                 searchFailure = failure
                 continue
             }
@@ -1671,7 +1789,7 @@ class UnifiedMangaRepository(
                 links.map { link ->
                     async {
                         try {
-                            withSourceCheckSlot {
+                            withSourceCheckSlot(workId) {
                                 ensureEligibility(eligibility, link.manga.sourceId)
                                 if (useDiskCache() && cachedSourceDetail(link.manga.id) == null) {
                                     catalogStore?.read(link.manga.id)?.let {

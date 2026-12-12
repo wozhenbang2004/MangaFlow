@@ -83,7 +83,7 @@ internal class AndroidAnimeCache private constructor(context: Context) : AnimeDi
                 .setFragmentSize(REPLAY_FRAGMENT_BYTES))
         val reader = readOnlyDataSource(asset, upstream)
         return DataSource.Factory {
-            ReplayingAnimeDataSource(writer.createDataSource(), reader.createDataSource()) { spec ->
+            ReplayingAnimeDataSource(writer, reader) { spec ->
                 targetBytes > 0L && (!speculative || spec.length in 1L..REPLAY_FRAGMENT_BYTES)
             }
         }
@@ -97,9 +97,15 @@ internal class AndroidAnimeCache private constructor(context: Context) : AnimeDi
             .setCacheWriteDataSinkFactory(null)
 
     /** The key stays opaque. Native metadata stores object labels, never URLs or headers. */
-    fun register(asset: AnimePlaybackAsset, key: String): String = synchronized(cache) {
+    fun register(asset: AnimePlaybackAsset, key: String): String {
+        // Identity includes a digest of the exact route and revision. Keep this work off the
+        // SimpleCache monitor used by both the current player and the next episode.
         val value = AssetMetadata(asset.playbackIdentity(), asset.subjectId, asset.episodeId, asset.sourceId,
             asset.subjectTitle, asset.episodeTitle.ifBlank { asset.title })
+        return register(key, value)
+    }
+
+    private fun register(key: String, value: AssetMetadata): String = synchronized(cache) {
         // The current asset is authoritative; disk classification is optional.
         if (metadata[key] != value) {
             metadata[key] = value
@@ -204,15 +210,25 @@ internal class AndroidAnimeCache private constructor(context: Context) : AnimeDi
 
 /** One Media3 source may be reopened for many seeks. Choose admission at each open. */
 private class ReplayingAnimeDataSource(
-    private val writer: DataSource,
-    private val reader: DataSource,
+    private val writerFactory: DataSource.Factory,
+    private val readerFactory: DataSource.Factory,
     private val canWrite: (DataSpec) -> Boolean,
 ) : DataSource {
+    // Most segments only ever use one path. Retain listener registration across reopens
+    // without constructing two CacheDataSources and two HTTP readers for each segment.
+    private val listeners = mutableListOf<TransferListener>()
+    private var writer: DataSource? = null
+    private var reader: DataSource? = null
     private var active: DataSource? = null
+
+    private fun create(factory: DataSource.Factory) = factory.createDataSource().also { source ->
+        listeners.forEach(source::addTransferListener)
+    }
 
     override fun open(dataSpec: DataSpec): Long {
         check(active == null)
-        val source = if (canWrite(dataSpec)) writer else reader
+        val source = if (canWrite(dataSpec)) writer ?: create(writerFactory).also { writer = it }
+            else reader ?: create(readerFactory).also { reader = it }
         active = source // Media3 also calls close() after a failed open.
         // HLS chunks do not opt into early span publication by default. Commit large
         // chunks incrementally so a second reader can reuse the downloaded prefix.
@@ -223,8 +239,10 @@ private class ReplayingAnimeDataSource(
     }
 
     override fun addTransferListener(transferListener: TransferListener) {
-        writer.addTransferListener(transferListener)
-        reader.addTransferListener(transferListener)
+        if (transferListener in listeners) return
+        listeners += transferListener
+        writer?.addTransferListener(transferListener)
+        reader?.addTransferListener(transferListener)
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
@@ -281,10 +299,21 @@ private class AdjustableAnimeEvictor(private val canTrim: (String) -> Boolean,
     private fun evict(cache: Cache, incoming: Long, limit: Long = targetBytes,
         canEvict: () -> Boolean = { true }): Boolean {
         val available = (limit - incoming).coerceAtLeast(0L)
-        while (bytes > available && spans.isNotEmpty()) {
+        if (bytes <= available) return canEvict()
+        // Removal synchronously mutates the ordered set. Select in one LRU pass so a
+        // protected playing episode is not re-scanned for every evicted segment.
+        val victims = mutableListOf<CacheSpan>()
+        var required = bytes - available
+        for (span in spans) {
             if (!canEvict()) return false
-            val removable = spans.firstOrNull { canTrim(it.key) } ?: break
-            cache.removeSpan(removable)
+            if (!canTrim(span.key)) continue
+            victims.add(span)
+            required -= span.length
+            if (required <= 0L) break
+        }
+        for (span in victims) {
+            if (!canEvict()) return false
+            if (canTrim(span.key)) cache.removeSpan(span)
         }
         return canEvict()
     }

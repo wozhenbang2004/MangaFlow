@@ -20,18 +20,14 @@ import dev.mangaflow.json.JSONArray
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
+import kotlinx.coroutines.IO
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -151,7 +147,6 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
     private val feedSelections = mutableMapOf<Pair<String, DiscoveryMode>, String>()
     private val suspendedSearches = mutableMapOf<String, BrowseState>()
     private val backgrounds = mutableMapOf<String, BrowseState>()
-    private val requestSlots = if (platformKind == PlatformKind.DESKTOP) null else Semaphore(3)
     // A cancelled generation must settle before another merge uses Default capacity.
     private val resultMergeMutex = Mutex()
 
@@ -634,99 +629,105 @@ internal class ScopedBrowseController(private val repository: UnifiedMangaReposi
                 if (expected != generation || !active || owner != scopeKey()) return@launch
                 typingDelay = null
                 supervisorScope {
+                    // Launch every eligible adapter before waiting for a network reply. Native
+                    // session locks, source cooldowns and the transport still own admission.
                     requested.map { (id, page) -> async {
-                        suspend fun loadSource() {
-                            var coverage = lanes[id]?.coverage
-                            try {
-                                val result = withTimeout(25_000L) {
-                                    val required = when {
-                                        value.isSearch -> SourceFeature.SEARCH
-                                        value.mode == DiscoveryMode.RANKING -> SourceFeature.RANKING
-                                        selectedControls.feeds.any { it.id == selectedControls.feedId && it.kind == SourceFeedKind.CATEGORY } -> SourceFeature.CATEGORIES
-                                        else -> SourceFeature.DISCOVERY
-                                    }
-                                    val capabilities = repository.sourceCapabilities(id)
-                                    if (!capabilities.supports(required)) return@withTimeout null
-                                    coverage = when (value.searchTarget) {
-                                        SearchTarget.AUTHOR -> capabilities.authorSearch
-                                        SearchTarget.TAG -> capabilities.tagSearch
-                                        else -> null
-                                    }
-                                    if (value.isSearch) {
-                                        val phrase = if (value.searchTarget == SearchTarget.TAG)
-                                            value.selectedTags.firstOrNull()?.name.orEmpty().ifBlank { value.query.trim() }
-                                        else value.query.trim()
-                                        if (phrase.isBlank()) return@withTimeout null
-                                        val found = if (value.searchTarget == SearchTarget.TITLE &&
-                                            value.selectedTags.isEmpty())
-                                            repository.sourceFilteredSearch(id, phrase, page,
-                                                if (selectedSource == ALL) emptyList() else selectedControls.searchFilters.mapIndexed { index, filter ->
-                                                    filter.normalize(selectedControls.options.getOrNull(index).takeUnless { filter.id == "target" }) },
-                                                forceRefresh = force)
-                                        else repository.sourceTargetSearch(id, phrase, value.searchTarget, page)
-                                        if (value.selectedTags.size <= 1) found
-                                        else {
-                                            val names = value.selectedTags.drop(1).map { normalizedBodySourceTitle(it.name) }.toSet()
-                                            found.copy(items = found.items.filter { manga ->
-                                                val actual = (manga.tags + manga.tagPaths.keys)
-                                                    .map(::normalizedBodySourceTitle).toSet()
-                                                names.all { it in actual }
-                                            })
-                                        }
-                                    } else {
-                                        val request = when (value.mode) {
-                                            DiscoveryMode.RECOMMENDED -> if (selectedSource != ALL) {
-                                                selectedControls.feedId.takeIf(String::isNotEmpty)
-                                                    ?.let { SourceBrowseRequest(it, page, selectedControls.options) }
-                                            } else {
-                                                repository.primarySourceFeed(id, SourceFeedKind.EXPLORE)
-                                                    ?.let { SourceBrowseRequest(it.id, page, it.filters.map { filter -> filter.normalize() }) }
-                                            }
-                                            DiscoveryMode.RANKING, DiscoveryMode.LATEST -> {
-                                                val kind = if (value.mode == DiscoveryMode.RANKING)
-                                                    SourceFeedKind.RANKING else SourceFeedKind.LATEST
-                                                val feeds = selectedControls.feeds
-                                                    .takeIf { selectedSource != ALL && it.isNotEmpty() }
-                                                val feed = (if (feeds == null) repository.primarySourceFeed(id, kind)
-                                                    else feeds.firstOrNull { it.id == selectedControls.feedId && it.kind == kind }
-                                                        ?: feeds.firstOrNull { it.kind == kind }) ?: return@withTimeout null
-                                                val remembered = if (selectedSource != ALL && selectedControls.feedId == feed.id)
-                                                    selectedControls.options else rememberedOptions["$id:${feed.id}:false"].orEmpty()
-                                                val options = if (kind == SourceFeedKind.RANKING)
-                                                    nativeRankingOptions(feed, value.period, remembered) ?: return@withTimeout null
-                                                else feed.filters.mapIndexed { index, filter -> filter.normalize(remembered.getOrNull(index)) }
-                                                SourceBrowseRequest(feed.id, page, options)
-                                            }
-                                        }
-                                        repository.browseSource(id, page, request)
-                                    }
+                        var coverage = lanes[id]?.coverage
+                        try {
+                            val result = withContext(Dispatchers.IO) { withTimeout(25_000L) {
+                                if (!repository.sourceRequestAllowed(id, adult = true)) return@withTimeout null
+                                val required = when {
+                                    value.isSearch -> SourceFeature.SEARCH
+                                    value.mode == DiscoveryMode.RANKING -> SourceFeature.RANKING
+                                    selectedControls.feeds.any { it.id == selectedControls.feedId && it.kind == SourceFeedKind.CATEGORY } -> SourceFeature.CATEGORIES
+                                    else -> SourceFeature.DISCOVERY
                                 }
-                                currentCoroutineContext().ensureActive()
-                                if (expected != generation || !active || owner != scopeKey()) return
-                                if (result == null) {
-                                    lanes.remove(id)
-                                    rows.removeAll { it.sourceId == id }
-                                    publish()
-                                    return
+                                val capabilities = repository.sourceCapabilities(id)
+                                if (!capabilities.supports(required)) return@withTimeout null
+                                coverage = when (value.searchTarget) {
+                                    SearchTarget.AUTHOR -> capabilities.authorSearch
+                                    SearchTarget.TAG -> capabilities.tagSearch
+                                    else -> null
                                 }
-                                val next = result.nextPage ?: page + 1
-                                require(!result.hasMore || next > page) { "来源返回的下一页无效。" }
-                                if (reset || page == 0) rows.removeAll { it.sourceId == id }
-                                rows.addAll(result.items)
-                                lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, hasMore = result.hasMore,
-                                    nextPage = next.takeIf { result.hasMore }, coverage = coverage)
-                            } catch (failure: Exception) {
-                                if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
-                                if (expected != generation || !active || owner != scopeKey()) return
-                                val stage = if (value.isSearch) SourceStage.SEARCH else SourceStage.CATALOGUE
-                                val message = sourceFailureSummary(stage, failure).message
-                                lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, error = message, failedPage = page,
-                                    coverage = coverage)
+                                if (value.isSearch) {
+                                    val phrase = if (value.searchTarget == SearchTarget.TAG)
+                                        value.selectedTags.firstOrNull()?.name.orEmpty().ifBlank { value.query.trim() }
+                                    else value.query.trim()
+                                    if (phrase.isBlank()) return@withTimeout null
+                                    val found = if (value.searchTarget == SearchTarget.TITLE &&
+                                        value.selectedTags.isEmpty())
+                                        repository.sourceFilteredSearch(id, phrase, page,
+                                            if (selectedSource == ALL) emptyList() else selectedControls.searchFilters.mapIndexed { index, filter ->
+                                                filter.normalize(selectedControls.options.getOrNull(index).takeUnless { filter.id == "target" }) },
+                                            forceRefresh = force, adult = true)
+                                    else repository.sourceTargetSearch(id, phrase, value.searchTarget, page, adult = true)
+                                    if (value.selectedTags.size <= 1) found
+                                    else {
+                                        val names = value.selectedTags.drop(1).map { normalizedBodySourceTitle(it.name) }.toSet()
+                                        found.copy(items = found.items.filter { manga ->
+                                            val actual = (manga.tags + manga.tagPaths.keys)
+                                                .map(::normalizedBodySourceTitle).toSet()
+                                            names.all { it in actual }
+                                        })
+                                    }
+                                } else {
+                                    val request = when (value.mode) {
+                                        DiscoveryMode.RECOMMENDED -> if (selectedSource != ALL) {
+                                            selectedControls.feedId.takeIf(String::isNotEmpty)
+                                                ?.let { SourceBrowseRequest(it, page, selectedControls.options) }
+                                        } else {
+                                            repository.primarySourceFeed(id, SourceFeedKind.EXPLORE)
+                                                ?.let { SourceBrowseRequest(it.id, page, it.filters.map { filter -> filter.normalize() }) }
+                                        }
+                                        DiscoveryMode.RANKING, DiscoveryMode.LATEST -> {
+                                            val kind = if (value.mode == DiscoveryMode.RANKING)
+                                                SourceFeedKind.RANKING else SourceFeedKind.LATEST
+                                            val feeds = selectedControls.feeds
+                                                .takeIf { selectedSource != ALL && it.isNotEmpty() }
+                                            val feed = (if (feeds == null) repository.primarySourceFeed(id, kind)
+                                                else feeds.firstOrNull { it.id == selectedControls.feedId && it.kind == kind }
+                                                    ?: feeds.firstOrNull { it.kind == kind }) ?: return@withTimeout null
+                                            val remembered = if (selectedSource != ALL && selectedControls.feedId == feed.id)
+                                                selectedControls.options else rememberedOptions["$id:${feed.id}:false"].orEmpty()
+                                            val options = if (kind == SourceFeedKind.RANKING)
+                                                nativeRankingOptions(feed, value.period, remembered) ?: return@withTimeout null
+                                            else feed.filters.mapIndexed { index, filter -> filter.normalize(remembered.getOrNull(index)) }
+                                            SourceBrowseRequest(feed.id, page, options)
+                                        }
+                                    }
+                                    repository.browseSource(id, page, request, adult = true)
+                                }
+                            } }
+                            currentCoroutineContext().ensureActive()
+                            if (expected != generation || !active || owner != scopeKey()) return@async
+                            if (result == null || !repository.sourceRequestAllowed(id, adult = true)) {
+                                lanes.remove(id)
+                                rows.removeAll { it.sourceId == id }
+                                publish()
+                                return@async
                             }
-                            publish()
+                            require(result.items.all { it.sourceId == id }) { "作品与当前来源不一致。" }
+                            val next = result.nextPage ?: page + 1
+                            require(!result.hasMore || next > page) { "来源返回的下一页无效。" }
+                            if (reset || page == 0) rows.removeAll { it.sourceId == id }
+                            rows.addAll(result.items)
+                            lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, hasMore = result.hasMore,
+                                nextPage = next.takeIf { result.hasMore }, coverage = coverage)
+                        } catch (failure: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            if (expected != generation || !active || owner != scopeKey()) return@async
+                            if (!repository.sourceRequestAllowed(id, adult = true)) {
+                                lanes.remove(id)
+                                rows.removeAll { it.sourceId == id }
+                                publish()
+                                return@async
+                            }
+                            val stage = if (value.isSearch) SourceStage.SEARCH else SourceStage.CATALOGUE
+                            val message = sourceFailureSummary(stage, failure).message
+                            lanes[id] = FederatedSearchSource(id, infos.getValue(id).name, error = message, failedPage = page,
+                                coverage = coverage)
                         }
-                        if (requestSlots == null) loadSource()
-                        else requestSlots.withPermit { loadSource() }
+                        publish()
                     } }.awaitAll()
                 }
                 if (expected == generation && owner == scopeKey()) { snapshots[selectedKey] = state.value; retainCurrent() }

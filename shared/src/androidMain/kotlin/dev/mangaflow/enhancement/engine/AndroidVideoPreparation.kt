@@ -32,6 +32,7 @@ import dev.mangaflow.enhancement.EnhancedAssetIdentity
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.IntBuffer
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -383,6 +384,9 @@ internal class AndroidRgbVideoProgram(
     private var outputLimit: Size? = null
     private var inputPixels: ByteBuffer? = null
     private var outputPixels: ByteBuffer? = null
+    private var sourceRows: IntBuffer? = null
+    private var resultRows: IntBuffer? = null
+    private var convertedRow = IntArray(0)
     private var texture = 0
     private val inputFramebuffer = IntArray(1)
     private val previousFramebuffer = IntArray(1)
@@ -455,6 +459,8 @@ internal class AndroidRgbVideoProgram(
         if (nextCapacity > pixelCapacity) {
             inputPixels = ByteBuffer.allocateDirect(sourceBytes).order(ByteOrder.LITTLE_ENDIAN)
             outputPixels = ByteBuffer.allocateDirect(resultBytes).order(ByteOrder.LITTLE_ENDIAN)
+            sourceRows = checkNotNull(inputPixels).asIntBuffer()
+            resultRows = checkNotNull(outputPixels).asIntBuffer()
             allocatedPixelBytes = nextAllocated
             pixelCapacity = nextCapacity
         }
@@ -462,6 +468,7 @@ internal class AndroidRgbVideoProgram(
         height = inputHeight
         outputWidth = Math.multiplyExact(width, scale)
         outputHeight = Math.multiplyExact(height, scale)
+        if (convertedRow.size < outputWidth) convertedRow = IntArray(outputWidth)
         renderer = newRenderer
         if (texture != 0) {
             GlUtil.deleteTexture(texture)
@@ -498,18 +505,23 @@ internal class AndroidRgbVideoProgram(
         } finally {
             GlUtil.focusFramebufferUsingCurrentContext(previousFramebuffer[0], outputWidth, outputHeight)
         }
-        val inputColors = input.asIntBuffer()
-        output.rewind()
-        val outputColors = output.asIntBuffer()
+        val inputColors = checkNotNull(sourceRows)
+        val outputColors = checkNotNull(resultRows)
         // GL stores rows bottom-up; inference sees the same top-down orientation as a still image.
         render({ left, top, regionWidth, regionHeight, pixels ->
             for (y in 0 until regionHeight) {
                 val row = (height - 1 - top - y) * width + left
-                for (x in 0 until regionWidth) pixels[y * regionWidth + x] = swapRedBlue(inputColors.get(row + x)) or (255 shl 24)
+                val start = y * regionWidth
+                inputColors.position(row)
+                inputColors.get(pixels, start, regionWidth)
+                for (i in start until start + regionWidth) pixels[i] = swapRedBlue(pixels[i]) or (255 shl 24)
             }
         }, { y, row ->
             val offset = (outputHeight - 1 - y) * outputWidth
-            row.forEachIndexed { x, pixel -> outputColors.put(offset + x, swapRedBlue(pixel)) }
+            val rgba = convertedRow
+            for (x in row.indices) rgba[x] = swapRedBlue(row[x])
+            outputColors.position(offset)
+            outputColors.put(rgba, 0, row.size)
         })
         output.rewind()
         capture?.invoke(presentationTimeUs, input.asReadOnlyBuffer().apply { rewind() },
@@ -545,6 +557,9 @@ internal class AndroidRgbVideoProgram(
         renderer = null
         inputPixels = null
         outputPixels = null
+        sourceRows = null
+        resultRows = null
+        convertedRow = IntArray(0)
         try {
             releaseOutput.getOrThrow()
             releaseProgram.getOrThrow()

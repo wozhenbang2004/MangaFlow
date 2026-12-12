@@ -316,6 +316,7 @@ internal fun AnimePlayerPane(
     var queuedLine by remember { mutableStateOf<AnimeEpisode?>(null) }
     var readingsVisible by rememberSaveable { mutableStateOf(false) }
     var holdingFast by remember { mutableStateOf(false) }
+    var settingsStart by remember { mutableStateOf(AnimePlayerPanel.GENERAL) }
     var settingsVisible by remember { mutableStateOf(false) }
     var settingsPresent by remember { mutableStateOf(false) }
     var hadBrowseVisit by remember { mutableStateOf(false) }
@@ -442,12 +443,14 @@ internal fun AnimePlayerPane(
         return true
     }
     fun showSources() { interact(); onSources(episode) }
-    fun showSettings() {
+    fun openSettings(start: AnimePlayerPanel) {
+        settingsStart = start
         interact()
         if (desktop || headerFocused || transportFocused) focusChromeOnReveal = settingsFocus
         settingsPresent = true
         settingsVisible = true
     }
+    fun showSettings() = openSettings(AnimePlayerPanel.GENERAL)
     fun toggleFullscreen() { interact(); onFullscreenChange(!fullscreen) }
     fun openWatching() {
         queuedEpisode = null
@@ -1129,6 +1132,13 @@ internal fun AnimePlayerPane(
                                         AnimeGlassIcon(Icons.Outlined.ViewSidebar, label, Modifier.size(20.dp))
                                     }
                                 }
+                                if (platformKind == PlatformKind.ANDROID && canControl && playback.supportsEnhancement &&
+                                    playback.hasVideoTracks != false) {
+                                    MotionIconButton(onClick = { openSettings(AnimePlayerPanel.VIDEO) },
+                                        modifier = Modifier.size(44.dp), tooltip = "画质与补帧") {
+                                        AnimeGlassIcon(Icons.Outlined.AutoAwesome, "画质与补帧", Modifier.size(20.dp))
+                                    }
+                                }
                                 if (!desktop) MotionIconButton(onClick = ::showSettings, modifier = Modifier.size(44.dp).focusRequester(settingsFocus),
                                     tooltip = "播放设置") {
                                     AnimeGlassIcon(Icons.Outlined.MoreHoriz, "播放设置", Modifier.size(22.dp))
@@ -1255,7 +1265,7 @@ internal fun AnimePlayerPane(
             }
         }
         if (settingsPresent && !playback.inPictureInPicture) AnimePlaybackObservation(observations) { current ->
-            AnimePlayerSettings(settingsVisible, AnimePlayerPanel.GENERAL, controller, state, current, backdrop,
+            AnimePlayerSettings(settingsVisible, settingsStart, controller, state, current, backdrop,
                 artwork = controlBackdrop.takeIf { headerOverVideo }, overVideo = headerOverVideo,
                 pictureInPictureFullscreen = fullscreen.takeIf { active && !obscured },
                 onDismiss = { settingsVisible = false; interact() }, onClosed = { settingsPresent = false },

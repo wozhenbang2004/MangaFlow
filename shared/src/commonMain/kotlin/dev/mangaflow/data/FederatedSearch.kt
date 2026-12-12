@@ -16,6 +16,8 @@ data class FederatedSearchSource(
 data class FederatedSearchPage(
     val hits: List<Manga>,
     val sources: Map<String, FederatedSearchSource>,
+    /** Highest completed logical page in a deep refresh. Provider cursors can be sparse. */
+    val lastRound: Int = 0,
 )
 
 data class FederatedSearchGroup(

@@ -201,6 +201,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "输出与策略",
         listOfNotNull(when {
             policy.scale !in supportedScales -> "${policy.scale}× · 当前不可用"
+            anime && policy.adaptiveVideoScale -> "自适应 · 最高 2×"
             policy.scale == 1 -> "1× 原尺寸修复"
             else -> "${policy.scale}×"
         },
@@ -216,9 +217,11 @@ internal fun EnhancementQualityOptions(content: EnhancementContent, policy: Enha
     val anime = content == EnhancementContent.ANIME
     val supported = enhancementOutputScales(content, policy, inventory)
     Text("输出倍率", style = MaterialTheme.typography.titleSmall)
-    if (supported.isNotEmpty()) EnhancementChoices(supported, policy.scale,
+    val adaptive = anime && policy.adaptiveVideoScale
+    if (adaptive) EnhancementQuiet("正在按片源和播放负载选择倍率，选择下方倍率可改为固定输出。")
+    if (supported.isNotEmpty()) EnhancementChoices(supported, if (adaptive) 0 else policy.scale,
         label = { if (it == 1) "1× 修复" else "$it×" },
-        onSelect = { onChange(policy.copy(scale = it)) }, description = "模型支持的输出倍率")
+        onSelect = { onChange(policy.copy(scale = it, adaptiveVideoScale = false)) }, description = "模型支持的输出倍率")
     if (policy.scale !in supported) EnhancementQuiet(when {
         supported.isEmpty() -> "已保留 ${policy.scale}× 设置；当前模型与运行组件没有可用倍率，请返回画质模型检查安装或重新选择。"
         else -> "已保留 ${policy.scale}× 设置，当前不支持；请选择上方可用倍率。"
@@ -264,12 +267,14 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     val ready = inventory.engines.filter { it.isFrameInterpolationEngine() &&
         it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
     val desktopRife = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.DESKTOP_REALTIME_RIFE }
-    val missingDesktopRuntime = desktopRife?.canInstall == true
+    val androidRife = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.ANDROID_RIFE_VULKAN }
+    val missingRuntime = desktopRife?.canInstall == true || androidRife?.canInstall == true
     val realtimeModel = inventory.realtimePlaybackFrameModel(policy.frameQuality)
     EnhancementQuiet(when {
         policy.frameMode == FrameMode.ORIGINAL -> "按文件原始帧率播放。"
-        missingDesktopRuntime && policy.frameQuality.supportsRealtimePlayback() && realtimeModel == null ->
+        missingRuntime && policy.frameQuality.supportsRealtimePlayback() && realtimeModel == null ->
             "当前档位的实时补帧模型尚未就绪，目标已保留。"
+        androidRife?.readiness == EngineReadiness.UNSUPPORTED -> androidRife.detail
         ready.isEmpty() -> "补帧组件尚未就绪，目标已保留。"
         ready.none { it.realtime && it.videoOutput == null } -> "当前支持离线补帧，可从离线任务打开处理后的版本。"
         !policy.frameQuality.supportsRealtimePlayback() -> if (platformKind == PlatformKind.DESKTOP)
@@ -288,6 +293,17 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     Spacer(Modifier.height(8.dp))
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "补帧质量", policy.frameQuality.label,
         onClick = onOpenQuality)
+    if (androidRife != null && androidRife.canInstall) {
+        EnhancementQuiet(androidRife.detail)
+        EnhancementEngineInstall(androidRife, progress[androidRife.id], "准备实时补帧组件") { onInstallEngine(androidRife.id) }
+    }
+    if (platformKind == PlatformKind.ANDROID && policy.frameMode != FrameMode.ORIGINAL &&
+        !policy.frameQuality.supportsRealtimePlayback() && inventory.realtimePlaybackFrameModel(FrameQuality.BALANCED) != null) {
+        MotionTextButton(onClick = { onChange(policy.copy(frameQuality = FrameQuality.BALANCED,
+            realtimeInterpolationEnabled = true, preparation = policy.preparation + PreparationMode.IMMEDIATE)) }) {
+            Text("切到均衡档并开启实时补帧")
+        }
+    }
     val pending = desktopRife?.let { progress[it.id] }
     if (desktopRife != null && (desktopRife.canInstall || pending?.stage == EngineStage.COMPLETE)) {
         if (desktopRife.canInstall) {
@@ -297,7 +313,7 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
         EnhancementEngineInstall(desktopRife, pending, "安装实时补帧组件") { onInstallEngine(desktopRife.id) }
     }
     AnimeEnhancementNavigation(Icons.Outlined.Memory, "补帧组件",
-        if (ready.isEmpty() || missingDesktopRuntime) "查看安装与支持情况" else ready.joinToString(" · ") { it.title },
+        if (ready.isEmpty() || missingRuntime) "查看安装与支持情况" else ready.joinToString(" · ") { it.title },
         onClick = onOpenEngines)
 }
 

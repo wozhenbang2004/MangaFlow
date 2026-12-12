@@ -725,7 +725,7 @@ private val emptyArtwork = ColorPainter(Color.Transparent)
 /** Text, selection ink and cached jackets update immediately. Only the larger decode waits
  * for a rapidly changing selection to settle. The first visible work starts immediately. */
 @Composable
-private fun allowSelectedArtwork(workId: String, visible: Boolean): Boolean {
+internal fun allowSelectedArtwork(workId: String, visible: Boolean): Boolean {
     var admitted by remember { mutableStateOf(workId.takeIf { visible }) }
     LaunchedEffect(workId, visible) {
         if (visible && admitted != workId) {
@@ -737,7 +737,7 @@ private fun allowSelectedArtwork(workId: String, visible: Boolean): Boolean {
 }
 
 @Composable
-private fun rememberArtworkArrival(art: FeaturedArtwork?, visible: Boolean): State<Float> {
+internal fun rememberArtworkArrival(art: FeaturedArtwork?, visible: Boolean): State<Float> {
     val motion = LocalMotionEnabled.current
     val arrival = remember { Animatable(0f) }
     LaunchedEffect(art?.ready, art?.immediateArrival, visible, motion) {
@@ -1220,7 +1220,7 @@ private fun EditorialWorkIndex(
 
 /** A bounded horizontal strip can live inside the vertical catalogue without a second vertical scroller. */
 @Composable
-private fun DiscoverArtworkStrip(
+internal fun DiscoverArtworkStrip(
     works: List<Manga>,
     selectedId: String,
     repository: MangaRepository,
@@ -1230,6 +1230,7 @@ private fun DiscoverArtworkStrip(
     onOpen: (Manga) -> Unit,
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     onArtwork: Boolean,
+    gap: Dp? = null,
 ) {
     val input = LocalInputModeManager.current
     val colors = MaterialTheme.colorScheme
@@ -1251,10 +1252,14 @@ private fun DiscoverArtworkStrip(
         }
     }
     val keyOrder = remember(works) { works.map(Manga::id) }
-    LaunchedEffect(selectedId, keyOrder) {
+    LaunchedEffect(selectedId, keyOrder, gap) {
         val index = keyOrder.indexOf(selectedId)
-        if (index >= 0 && state.layoutInfo.visibleItemsInfo.none { it.key == selectedId }) {
-            if (motion && state.layoutInfo.visibleItemsInfo.isNotEmpty()) state.animateScrollToItem(index)
+        val info = state.layoutInfo
+        if (index >= 0 && info.visibleItemsInfo.none {
+                it.key == selectedId && (gap == null ||
+                    (it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset))
+            }) {
+            if (motion && info.visibleItemsInfo.isNotEmpty()) state.animateScrollToItem(index)
             else state.scrollToItem(index)
         }
     }
@@ -1272,7 +1277,8 @@ private fun DiscoverArtworkStrip(
             }.focusGroup(),
         state = state,
         userScrollEnabled = active,
-        horizontalArrangement = Arrangement.spacedBy(if (desktop) 11.dp else 9.dp),
+        horizontalArrangement = if (gap != null) Arrangement.spacedBy(gap, Alignment.CenterHorizontally)
+            else Arrangement.spacedBy(if (desktop) 11.dp else 9.dp),
         contentPadding = PaddingValues(bottom = 5.dp),
     ) {
         items(works, key = Manga::id) { work ->

@@ -26,3 +26,14 @@ internal fun animeAutomaticCadence(
     val aligned = displayRefreshHz / refreshIntervals
     return (aligned / speed).takeIf { aligned > sourceAtDisplay * 1.01 }
 }
+
+/** Work per wall-clock second. Restore-only shaders see decoded frames before RIFE,
+ * while the upscaler sees the resolved cadence only when interpolation is running. */
+internal fun AnimePlayerState.androidPictureRate(restoreFirst: Boolean, fallback: Double? = null): Double? {
+    val source = sourceFps?.takeIf { it.isFinite() && it > 0.0 } ?: fallback
+    val motion = realtimeMotion
+    val interpolated = if (restoreFirst || motion?.phase != AnimeVideoEnhancementPhase.ACTIVE) null
+        else motion.targetFps?.takeIf { it.isFinite() && it > 0.0 && (motion.generationFps ?: 0.0) > 0.0 }
+    val rate = maxOf(source ?: 0.0, interpolated ?: 0.0)
+    return (rate * speed).takeIf { it.isFinite() && it > 0.0 }
+}

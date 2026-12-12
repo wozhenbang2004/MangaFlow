@@ -23,6 +23,7 @@ internal class AndroidLiveRifeProgram(
     private val onSynthesizedFrame: (generation: Long, pts: Long) -> Unit,
     private val onReset: (generation: Long) -> Unit,
     private val onRelease: () -> Unit,
+    private val displayRefreshRate: () -> Double? = { null },
     private val report: (RifeSample) -> Unit,
 ) : GlShaderProgram {
     private var inputListener: GlShaderProgram.InputListener = object : GlShaderProgram.InputListener {}
@@ -70,6 +71,7 @@ internal class AndroidLiveRifeProgram(
     private var intervalCount = 0
     private var intervalIndex = 0
     private var observedInputFps: Double? = null
+    private var observedDisplayHz: Double? = null
     private var resolvedTargetFps: Double? = if (automatic) null else targetFps
     private var emptyIntervals = 0
     private var detachReason: String? = null
@@ -102,7 +104,7 @@ internal class AndroidLiveRifeProgram(
                 configureOutput(provider)
                 null
             } catch (_: LinkageError) {
-                "请更新签名 Vulkan 组件至 1.3.0，已保留源帧率"
+                "请更新签名 Vulkan 组件至 1.3.1，已保留源帧率"
             } catch (error: Exception) {
                 error.message?.takeIf { it.contains("GPU") || it.contains("1080p") }
                     ?: "本机未能建立共享视频纹理，已保留源帧率"
@@ -152,13 +154,11 @@ internal class AndroidLiveRifeProgram(
             return@guard
         }
         interopFailure?.let { fallback(it); return@guard }
-        val wasLimited = displayLimited
         pairWorkNanos = 0
         pairBudgetNanos = 0L
-        if (!wasLimited && !stage(input)) return@guard
         if (previousPts == NONE || currentPts - previousPts !in 1L..MAX_INTERVAL_US) {
             resetCadence()
-            if (wasLimited && !stage(input)) return@guard
+            if (!automatic && !stage(input)) return@guard
             originPts = currentPts
             gridIndex = 1
             commitInput()
@@ -172,15 +172,20 @@ internal class AndroidLiveRifeProgram(
             fallback(checkNotNull(detachReason))
             return@guard
         }
-        if (wasLimited && !displayLimited) {
-            // This frame starts a fresh RIFE pair after a display-limited stretch.
-            if (!stage(input)) return@guard
+        if (automatic && resolvedTargetFps == null) {
+            // AUTO can first interpolate on interval eight. Only its immediate predecessor
+            // needs a GPU slot. Earlier full-size copies, fences and comparisons had no reader.
+            if (!displayLimited && intervalCount == inputIntervals.lastIndex && !stage(input)) return@guard
             commitInput()
             emit(previousPts, false)
             return@guard
         }
-        if (automatic && resolvedTargetFps == null) {
-            // Only timestamps arriving before interpolation determine AUTO's cadence.
+        if (!stage(input)) return@guard
+        if (!previousInputCaptured) {
+            // The previous original was passed through during a display-limited stretch.
+            // Its slot can contain unrelated pixels, including a frame from before a seek.
+            originPts = currentPts
+            gridIndex = 1L
             commitInput()
             emit(previousPts, false)
             return@guard
@@ -449,6 +454,8 @@ internal class AndroidLiveRifeProgram(
         intervalCount = 0
         intervalIndex = 0
         observedInputFps = null
+        observedDisplayHz = null
+        emptyIntervals = 0
         displayLimited = false
         resolvedTargetFps = if (automatic) null else targetFps
     }
@@ -458,8 +465,9 @@ internal class AndroidLiveRifeProgram(
         intervalIndex = (intervalIndex + 1) % inputIntervals.size
         intervalCount = (intervalCount + 1).coerceAtMost(inputIntervals.size)
         if (intervalCount < inputIntervals.size || intervalIndex != 0) return
-        val sorted = inputIntervals.sorted()
-        val medianInterval = (sorted[3] + sorted[4]) / 2.0
+        // All eight slots are replaced before the next estimate. Sort the primitive array in place.
+        inputIntervals.sort()
+        val medianInterval = (inputIntervals[3] + inputIntervals[4]) / 2.0
         val sourceRate = 1_000_000.0 / medianInterval
         observedInputFps = sourceRate
         if (sourceRate > 60.5) {
@@ -468,18 +476,25 @@ internal class AndroidLiveRifeProgram(
             return
         }
         if (!automatic) return
-        val nextTarget = animeAutomaticCadence(sourceRate, speed, checkNotNull(targetFps),
+        val displayHz = displayRefreshRate()?.takeIf { it.isFinite() && it in 20.0..480.0 }
+            ?: checkNotNull(targetFps)
+        val displayChanged = observedDisplayHz != displayHz
+        observedDisplayHz = displayHz
+        val nextTarget = animeAutomaticCadence(sourceRate, speed, displayHz,
             maximumTimelineFps = minOf(sourceRate * 2.0, 120.0))
         // A display or speed limit is not a model failure. Keep sampling
         // source PTS without copying frames to the interpolation buffers.
         displayLimited = nextTarget == null
         if (nextTarget == null) {
             resolvedTargetFps = null
+            emptyIntervals = 0
             return
         }
         val previousTarget = resolvedTargetFps
-        if (previousTarget == null || abs(nextTarget - previousTarget) / previousTarget > 0.1) {
+        if (previousTarget == null || (displayChanged && previousTarget != nextTarget) ||
+            abs(nextTarget - previousTarget) / previousTarget > 0.1) {
             resolvedTargetFps = nextTarget
+            emptyIntervals = 0
             // Re-anchor only at an input boundary; never generate behind the last output.
             originPts = previousPts
             gridIndex = 1L

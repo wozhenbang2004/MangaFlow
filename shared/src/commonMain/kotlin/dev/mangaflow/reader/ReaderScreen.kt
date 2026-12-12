@@ -655,14 +655,15 @@ fun ReaderScreen(
         if (!compareEnhancement && comparisonTarget == comparisonSnapshot) comparisonTarget = null
     }
     BackHandler(enabled = active && compareEnhancement) { comparisonTarget = null }
+    val standbyAttached = standbyAvailability.workId == manga.id && standbyAvailability.chapterId == chapter.id
     LaunchedEffect(sourceIdentity, chapter, pageIndex, pages, standbyActive, loading, error,
-        sourcePickerBlocking, chapterChangeRequested, experienceBudget.standbySources, preparationWindow.direction) {
+        sourcePickerBlocking, standbyAttached, experienceBudget.standbySources, preparationWindow.direction) {
         // A stalled or failed visible image is exactly when spare sources matter. Do not
         // gate standby preparation on the visible image reaching READY.
-        if (!standbyActive || pages.isEmpty() ||
-            sourcePickerBlocking || chapterChangeRequested) return@LaunchedEffect
-        // A finite intent delay follows the actual cursor; rapid paging replaces stale work.
-        delay(350)
+        if (!standbyActive || pages.isEmpty() || localImport) return@LaunchedEffect
+        // The standby owner already applies the user's hedge delay. Attach a new chapter or
+        // a newly configured source immediately, and coalesce only subsequent cursor motion.
+        if (standbyAttached && !sourcePickerBlocking) delay(90L)
         warmSourceStandbys(chapter, pageIndex.coerceIn(pages.indices), pages.size, preparationWindow.direction)
     }
     val chapterDownload = remember(downloadStore, manga.id, chapterId) { downloadStore.observeChapter(manga.id, chapterId) }
@@ -1733,6 +1734,10 @@ fun ReaderScreen(
         }
         val openQuality: () -> Unit = { showEnhancement = true; controlsVisible = true }
         val repairActions = statusPlacement == ReaderStatusPlacement.HIDDEN && repairState.replacements.containsKey(pageIndex)
+        // Keep the title, chapter and enhancement shortcut intact. Rare editing tools
+        // use the existing overflow on phones, including when the font is enlarged.
+        val compactPhone = platformKind == PlatformKind.ANDROID && readerPaneWidth < 460.dp * readerFontScale
+        val moreReadingTools = compactPhone && (canToggleSpread || repairActions)
         ReaderToolPresence(toolsPresence, top = true, modifier = Modifier.align(Alignment.TopCenter)
             .onSizeChanged { topControlsHeightPx = it.height }) { interactive ->
             ReaderHeadingBar(desktop, readerBackdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
@@ -1746,12 +1751,13 @@ fun ReaderScreen(
                         buttonSize = if (desktop) 40.dp else 48.dp, onClick = leaveReader)
                     Column(Modifier.weight(1f, fill = !desktop)
                         .padding(start = if (desktop) 4.dp else 3.dp, end = if (desktop) 12.dp else 4.dp, top = 5.dp, bottom = 5.dp)) {
-                        Text(if (desktop) chapter.title else manga.title,
+                        Text(if (desktop || compactPhone) chapter.title.ifBlank { manga.title } else manga.title,
                             fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = colors.onSurface,
                             fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(listOfNotNull(manga.title.takeIf { desktop }, chapter.group.takeIf { hasMultipleGroups },
-                            chapter.title.takeUnless { desktop },
+                        Text(listOfNotNull(manga.title.takeIf { desktop || compactPhone && chapter.title.isNotBlank() },
+                            chapter.group.takeIf { hasMultipleGroups },
+                            chapter.title.takeUnless { desktop || compactPhone },
                             repairState.replacements[pageIndex]?.let {
                                 "补页 · ${it.variant.sourceName} ${it.page.index + 1}"
                             },
@@ -1761,12 +1767,12 @@ fun ReaderScreen(
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }, tools = {
-                    if (!desktop && canToggleSpread) {
+                    if (!desktop && !compactPhone && canToggleSpread) {
                         TextButton(enabled = readerToolsVisible, onClick = toggleSpread, contentPadding = PaddingValues(horizontal = 8.dp)) {
                             Text(if (preferences.doublePage) "双页" else "单页", color = colors.onSurface, fontSize = 12.sp)
                         }
                     }
-                    if (!desktop && repairActions) {
+                    if (!desktop && !compactPhone && repairActions) {
                         ReaderIcon(Icons.Rounded.Refresh, "恢复本页原图", interactive = readerToolsVisible,
                             onClick = { repairs.undo(pageIndex) })
                         ReaderIcon(Icons.Rounded.Tune, "调整本页备用来源与对齐", interactive = readerToolsVisible,
@@ -1891,7 +1897,7 @@ fun ReaderScreen(
                             val buttonSlots = with(LocalDensity.current) {
                                 constraints.maxWidth / ReaderDockActionSize.roundToPx().coerceAtLeast(1)
                             }
-                            val reserveSecondarySlot = desktop || buttonSlots < 6 || canCorrectSpread ||
+                            val reserveSecondarySlot = desktop || moreReadingTools || buttonSlots < 6 || canCorrectSpread ||
                                 returnLocation != null || (canChooseSource && pages.isEmpty())
                             val finalSlots = if (reserveSecondarySlot) 2 else 1
                             val chapterGroupSlots = if (desktop) 2 else 3
@@ -1936,7 +1942,7 @@ fun ReaderScreen(
                                 activeDownload?.status == DownloadStatus.FAILED -> "重试下载"
                                 else -> "保存本章"
                             }
-                            val secondaryActions = desktop || !inlineChapterNavigation || (!inlineCatalog && !desktop) ||
+                            val secondaryActions = desktop || moreReadingTools || !inlineChapterNavigation || (!inlineCatalog && !desktop) ||
                                 (!inlinePicture && currentSpread != null) ||
                                 (!inlineComments && pages.isNotEmpty() && commentsAvailable) ||
                                 (canChooseSource && pages.isEmpty()) || canCorrectSpread || returnLocation != null
@@ -2014,7 +2020,7 @@ fun ReaderScreen(
                                                     fullscreen.setActive(!immersive)
                                                 }
                                             }
-                                            if (desktop && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
+                                            if ((desktop || compactPhone) && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
                                                 if (preferences.doublePage) "切换到单页" else "切换到双页", enabled = showReaderActions) {
                                                 showReaderActions = false
                                                 toggleSpread()
@@ -2067,7 +2073,7 @@ fun ReaderScreen(
                                                     showSpreadAdjustment = true
                                                 }
                                             }
-                                            if (desktop && repairActions) {
+                                            if ((desktop || compactPhone) && repairActions) {
                                                 CompactMenuAction(Icons.Rounded.Refresh, "恢复本页原图", enabled = showReaderActions) {
                                                     showReaderActions = false
                                                     repairs.undo(pageIndex)
@@ -3421,6 +3427,7 @@ internal fun AdjacentPagePrefetch(
         var speed = 0f
         var direction = 1
         var budgetOwner: Set<Int> = emptySet()
+        var carriedWindow = false
         var budgetLimit = -1L
         var byteWindow = PrefetchByteBudget(0L)
         val accountedOriginals = mutableSetOf<Int>()
@@ -3671,8 +3678,10 @@ internal fun AdjacentPagePrefetch(
                     window.first, window.last, pages.size, 1, direction, groups, completeSpreads = true)
                     .filterTo(mutableSetOf()) { it in memoryWindow }
                 rewarmedNextPreviews.retainAll(nextPreviewPages)
-                // Near previews get their resolve/check turns before distant header inspections.
-                val desired = memoryWindow + networkDesired
+                // Resolve the next original(s) before cache-only preview work on the other
+                // side. Keep nearby previews ahead of distant, speculative originals.
+                val leadingOriginals = networkDesired.take(window.parallel.coerceAtLeast(1))
+                val desired = leadingOriginals.toSet() + memoryWindow + networkDesired
                 // Saved pages live outside Coil. Their exact local owner can be read even
                 // when the current policy permits neither another GET nor a warmed preview.
                 val savedCandidates = if (hasSavedPages) aheadTargets + behindTargets else emptyList()
@@ -3746,15 +3755,25 @@ internal fun AdjacentPagePrefetch(
                 if (window.bytes < budgetLimit) {
                     transfers().filter { it !in foreground && it !in promoted }.forEach(::stop)
                 }
-                if ((networkDesired != budgetOwner || window.bytes != budgetLimit) &&
-                    transfers().none { it !in foreground && it !in promoted }) {
+                val liveTransfers = transfers().any { it !in foreground && it !in promoted }
+                val movingWindow = networkDesired != budgetOwner
+                val resetWindow = (movingWindow || window.bytes != budgetLimit || carriedWindow) && !liveTransfers
+                if (resetWindow) {
                     budgetOwner = networkDesired
                     budgetLimit = window.bytes
                     byteWindow = PrefetchByteBudget(window.bytes)
+                    carriedWindow = false
                     accountedOriginals.clear()
-                    for (index in networkDesired.filter { it in originalFinished && it in retainedPages }) {
+                } else if (movingWindow && window.bytes == budgetLimit) {
+                    // One slow overlapping request must not idle every free transfer slot.
+                    // Keep charging the same receipt, including departed pages, until all
+                    // optional transfers settle. Never grant another allowance on a turn.
+                    budgetOwner = networkDesired
+                    carriedWindow = true
+                }
+                if (movingWindow || resetWindow) {
+                    for (index in budgetOwner) if (index in originalFinished && index in retainedPages)
                         accountCachedOriginal(index, originalBytes[index])
-                    }
                 }
                 val waitingForOriginal = networkDesired.any {
                     it !in originalFinished || it in budgetDeferred || (it to PrefetchStage.DOWNLOADING) in retryAfter
@@ -3916,11 +3935,11 @@ internal fun AdjacentPagePrefetch(
                 val currentWindow = budgetOwner == networkDesired && budgetLimit == window.bytes
                 val transferTargets = if (replay == null) networkDesired else setOf(replay)
                 for (index in transferTargets) {
-                    // Let the previous window finish before more requests borrow its receipt.
+                    // A changed capacity still waits for the preceding receipt to settle.
                     if (!writable || !currentWindow || windowReplayPage != null ||
                         replay != null && optionalTransfers.isNotEmpty()) break
                     val resource = resolvedPages[index] ?: continue
-                    if (index in transfers() || index in originalFinished) continue
+                    if (transferring(index) || index in originalFinished) continue
                     // A due retry may have waited for a request slot after clearing finished.
                     // Keep its demand authoritative until this actual dispatch, not just the timer.
                     if (capacityDeferred[index to PrefetchStage.DOWNLOADING]?.let {
@@ -3928,7 +3947,7 @@ internal fun AdjacentPagePrefetch(
                         } == true) continue
                     if (pageLimits[index to PrefetchStage.DOWNLOADING]?.limitRaised(window.runtime) == false ||
                         budgetDeferred[index]?.fits(byteWindow) == false) continue
-                    if (transfers().size >= window.parallel) break
+                    if (requests.size + scriptRequests.size >= window.parallel) break
                     // An estimate cannot prove this page exceeds the remaining window.
                     // Transport admission and real body bytes bound the attempted transfer.
                     if (byteWindow.remaining <= 0L) break

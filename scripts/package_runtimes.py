@@ -36,7 +36,7 @@ SPECS = (
         "licenses": ("Tapline-MPL-2.0.txt", "Steam-Component-ThirdPartyNotices.txt"),
     },
     {
-        "id": "CUGAN", "version": "1.3.0-ncnn20261020", "aar": "mangaflow-cugan-1.3.0.aar",
+        "id": "CUGAN", "version": "1.3.1-ncnn20261020", "aar": "mangaflow-cugan-1.3.1.aar",
         "libraries": ("libmangaflow_cugan.so",),
         "licenses": ("ncnn-BSD-3-Clause.txt", "glslang-LICENSE.txt", "Real-CUGAN-ncnn-MIT.txt", "Real-CUGAN-MIT.txt",
                      "RIFE-ncnn-MIT.txt", "RIFE-MIT.txt"),

@@ -61,7 +61,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
     }
 
     suspend fun open(expected: EngineModel): Long {
-        check(!ready.requiresUpdate) { "组件需要更新至 1.3.0；请在补帧组件中更新，已下载的 RIFE 权重会保留" }
+        check(!ready.requiresUpdate) { "组件需要更新至 1.3.1；请在补帧组件中更新，已下载的 RIFE 权重会保留" }
         check(hardware && ready.installed && !ready.pendingRemoval) { "签名 Vulkan 组件尚未准备好" }
         require(model() == expected) { "RIFE 4.6 Vulkan 参数或权重尚未通过本机校验" }
         runtime.ensureLoaded(PanelRuntimeId.CUGAN)
@@ -72,7 +72,7 @@ internal class AndroidRifeVulkanModels(context: Context) {
 
     companion object {
         private const val UPSTREAM = "a7532fc3f9f8f008cd6eecd6f2ffe2a9698e0cf7"
-        private const val VERSION = "ncnn-20261020 / RIFE 4.6 a7532fc / 3"
+        private const val VERSION = "ncnn-20261020 / RIFE 4.6 a7532fc / 4"
         private const val SOURCE = "https://github.com/nihui/rife-ncnn-vulkan/tree/$UPSTREAM"
         private const val MODEL_URL = "https://raw.githubusercontent.com/nihui/rife-ncnn-vulkan/$UPSTREAM/models/rife-v4.6"
         private const val MODEL_BYTES = 10_630_852L

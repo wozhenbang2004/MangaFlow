@@ -221,7 +221,8 @@ private fun RecentReadingList(
         }
         groups.forEach { (date, books) ->
             item(key = "date:$date", contentType = "date") {
-                Text(readingHistoryDay(date, today), Modifier.padding(top = 8.dp, bottom = 3.dp).semantics { heading() },
+                if (platformKind == PlatformKind.ANDROID) PhoneHistoryDate(readingHistoryDay(date, today), books.size)
+                else Text(readingHistoryDay(date, today), Modifier.padding(top = 8.dp, bottom = 3.dp).semantics { heading() },
                     style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(books, key = { "work:" + it.historyBookKey() }, contentType = { "book" }) { record ->
@@ -229,10 +230,12 @@ private fun RecentReadingList(
                     modifier = Modifier.animateItem(fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {
-                    ContinueRow(record, repository, onContinue, onHistory = {
+                    val showHistory = {
                         feedback.perform(FeelEvent.Selection)
                         onSelect(record.historyBookKey())
-                    }, namedHistory = true)
+                    }
+                    if (platformKind == PlatformKind.ANDROID) PhoneReadingRow(record, repository, onContinue, showHistory)
+                    else ContinueRow(record, repository, onContinue, onHistory = showHistory, namedHistory = true)
                 }
             }
         }

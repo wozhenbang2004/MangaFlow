@@ -197,9 +197,13 @@ internal class AndroidAnimePlayer(
     private var inspectedAfterParserError = false
     @Volatile private var enhancementRevision = 0L
     private var enhancementEffect: AndroidAnime4KEffect? = null
+    private var appliedPictureScale = 1
+    private var limitedScaleIntent: Long? = null
     private var realtimeLoading: Job? = null
     private var realtimeModel: AndroidRealtimeVideoModel? = null
     private var realtimeRetirement: Job? = null
+    // The picture policy can change without changing the interpolator or its GPU reservation.
+    @Volatile private var motionRevision = 0L
     private var motionLoading: Job? = null
     private data class FailedMotion(val session: Long, val intent: Long, val request: AnimeRealtimeFrameRequest,
         val state: AnimeRealtimeMotionState)
@@ -1071,12 +1075,28 @@ internal class AndroidAnimePlayer(
         }
     }
 
-    private fun applyVideoEnhancement(generation: Long, exo: ExoPlayer) {
+    private fun pictureScale(exo: ExoPlayer): Int {
+        if (!options.adaptiveVideoScale) return options.enhancementScale
+        if (limitedScaleIntent == options.realtimeMotionIntent) return 1
+        val input = exo.videoFormat ?: return 1
+        return if (input.width > 0 && input.height > 0 && input.width.toLong() * input.height <= 1280L * 720) 2 else 1
+    }
+
+    private fun applyVideoEnhancement(generation: Long, exo: ExoPlayer, retainMotion: Boolean = false) {
         val revision = ++enhancementRevision
+        appliedPictureScale = pictureScale(exo)
         frameWindow.reset()
         lastEnhancementSubmissionAt = null
         clearRealtimeVideoModel()
-        clearRealtimeMotion()
+        if (retainMotion) {
+            // A replacement GL program owns its own receipts. Do not retire a program
+            // Media3 can keep, or mix evidence from before and after a graph change.
+            motionOutputs.seek()
+            lastMotionSample = null
+            lastMotionSampleAt = null
+            motionObservedEpoch = null
+            resetMotionProgress()
+        } else clearRealtimeMotion()
         val mode = options.videoEnhancement
         val shaderProfile = options.enhancementModel?.takeIf { Anime4KOptionalModels.supports(it.engineId) }
         val phase = when {
@@ -1084,17 +1104,26 @@ internal class AndroidAnimePlayer(
             nativeVideoOnly || nativeVideoRecoveryPending || nativeVideoRecoveryFailed -> nativeVideoFallbackPhase
             else -> AnimeVideoEnhancementPhase.WAITING
         }
-        publish(generation) { it.copy(realtimeMotion = null, videoEnhancement = AnimeVideoEnhancementState(
-            mode = mode, phase = phase,
-            detail = if (mode != AnimeVideoEnhancementMode.OFF &&
-                (nativeVideoOnly || nativeVideoRecoveryPending || nativeVideoRecoveryFailed)) {
-                if (nativeVideoRestored || nativeVideoRecoveryFailed) nativeVideoFallbackDetail
-                else "正在恢复原生画面，等待首帧"
-            } else null,
-            // Audio-only recovery can settle as ready without rendering a video frame.
-            renderedOriginalFallback = nativeVideoOnly && nativeVideoRestored &&
-                it.firstFrameRendered == true && it.hasVideoTracks != false,
-        )) }
+        publish(generation) { it.copy(
+            frameMetrics = null,
+            realtimeMotion = when {
+                !retainMotion -> null
+                motionModel == null -> it.realtimeMotion
+                else -> it.realtimeMotion?.withoutTimelineSamples()?.copy(
+                    phase = AnimeVideoEnhancementPhase.CONFIGURED, detail = "正在切换画质，等待补帧输出")
+            },
+            videoEnhancement = AnimeVideoEnhancementState(
+                mode = mode, phase = phase,
+                detail = if (mode != AnimeVideoEnhancementMode.OFF &&
+                    (nativeVideoOnly || nativeVideoRecoveryPending || nativeVideoRecoveryFailed)) {
+                    if (nativeVideoRestored || nativeVideoRecoveryFailed) nativeVideoFallbackDetail
+                    else "正在恢复原生画面，等待首帧"
+                } else null,
+                // Audio-only recovery can settle as ready without rendering a video frame.
+                renderedOriginalFallback = nativeVideoOnly && nativeVideoRestored &&
+                    it.firstFrameRendered == true && it.hasVideoTracks != false,
+            ),
+        ) }
         // Once a VideoGraph itself fails, an empty effect list still retains that GL graph.
         // This replacement backend deliberately never enables it again during this attempt.
         if (nativeVideoOnly || nativeVideoRecoveryPending || nativeVideoRecoveryFailed) return
@@ -1103,7 +1132,7 @@ internal class AndroidAnimePlayer(
             enhancementEffect = null
             if (mode == AnimeVideoEnhancementMode.MODEL && shaderProfile == null) {
                 applyRealtimeVideoModel(generation, exo, revision)
-                applyRealtimeMotion(generation, exo, revision)
+                applyRealtimeMotion(generation, exo)
                 return
             }
             val preparedModel = options.preparedVideoModel
@@ -1154,7 +1183,7 @@ internal class AndroidAnimePlayer(
                     })
                 }.orEmpty()
             } else listOf(
-                AndroidAnime4KEffect(mode, options.enhancementScale, shaderProfile,
+                AndroidAnime4KEffect(mode, appliedPictureScale, shaderProfile,
                     prepared = preparedFrames, onPreparedFrame = reportPrepared) { observation, programIsCurrent ->
                     val observedAt = SystemClock.elapsedRealtime()
                     // The callback originates on Media3's GL thread. Both backend and mode
@@ -1183,7 +1212,7 @@ internal class AndroidAnimePlayer(
             // supplies output dimensions automatically in Media3 1.11.1.
             baseVideoEffects = effects
             updateVideoEffects(exo)
-            applyRealtimeMotion(generation, exo, revision)
+            applyRealtimeMotion(generation, exo)
         } catch (failure: Exception) {
             recoverNativeVideo(generation, exo, AnimeVideoEnhancementPhase.FAILED,
                 "Anime4K 未能启用，本次播放已退回原画；重新打开媒体可重试")
@@ -1219,7 +1248,7 @@ internal class AndroidAnimePlayer(
     private fun updateVideoEffects(exo: ExoPlayer) {
         // Restore-only models process each decoded input once. Upscaling before
         // interpolation would multiply the RIFE working set and exceed its input limit.
-        val restoreFirst = options.preparedVideoModel == null && options.enhancementScale == 1 &&
+        val restoreFirst = options.preparedVideoModel == null && appliedPictureScale == 1 &&
             (enhancementEffect != null || realtimeModel != null && options.enhancementModel?.nativeScale == 1)
         val motion = listOfNotNull(motionEffect)
         val effects = if (restoreFirst) baseVideoEffects + motion else motion + baseVideoEffects
@@ -1230,6 +1259,7 @@ internal class AndroidAnimePlayer(
     }
 
     private fun clearRealtimeMotion() {
+        motionRevision++
         val loading = motionLoading
         loading?.cancel()
         motionLoading = null
@@ -1258,20 +1288,21 @@ internal class AndroidAnimePlayer(
         return dimensions.takeIf { current() && !ended(it) }
     }
 
-    private fun applyRealtimeMotion(generation: Long, exo: ExoPlayer, revision: Long) {
+    private fun applyRealtimeMotion(generation: Long, exo: ExoPlayer) {
+        val revision = motionRevision
         val wanted = options.realtimeFrames ?: return
         if (state.value.hasVideoTracks == false ||
             state.value.phase in setOf(AnimePlayerPhase.ERROR, AnimePlayerPhase.ENDED, AnimePlayerPhase.RELEASED)) return
+        if (motionLoading?.isActive == true || motionModel != null ||
+            !foreground && !state.value.inPictureInPicture) return
         val motionSession = state.value.sessionGeneration
         val intent = options.realtimeMotionIntent
         failedMotion?.takeIf { it.session == motionSession && it.intent == intent && it.request == wanted }?.let { failure ->
             publish(generation) { it.copy(realtimeMotion = failure.state) }
             return
         }
-        if (motionLoading?.isActive == true || motionModel != null ||
-            !foreground && !state.value.inPictureInPicture) return
-        fun current() = isCurrent(generation) && engine.value === exo && revision == enhancementRevision &&
-            options.realtimeFrames == wanted && options.realtimeMotionIntent == intent &&
+        fun current() = isCurrent(generation) && engine.value === exo && revision == motionRevision &&
+            state.value.sessionGeneration == motionSession && options.realtimeFrames == wanted &&
             !nativeVideoOnly && !nativeVideoRecoveryPending &&
             (foreground || state.value.inPictureInPicture)
         fun motionState(phase: AnimeVideoEnhancementPhase, detail: String, sample: AndroidLiveRifeProgram.RifeSample?,
@@ -1289,14 +1320,14 @@ internal class AndroidAnimePlayer(
             if (!current()) return
             // Releasing a GPU reservation updates resources.usage, which reapplies foreground
             // policy. Latch before releasing so that refresh cannot reopen this failed request.
-            failedMotion = FailedMotion(motionSession, intent, wanted,
-                motionState(AnimeVideoEnhancementPhase.UNAVAILABLE, detail, sample, outputFrames))
+            val rejected = motionState(AnimeVideoEnhancementPhase.UNAVAILABLE, detail, sample, outputFrames)
+            failedMotion = FailedMotion(motionSession, options.realtimeMotionIntent, wanted, rejected)
+            publish(generation) { it.copy(realtimeMotion = rejected) }
             motionReject = null
             motionEffect = null
             try { updateVideoEffects(exo) }
             catch (_: Exception) { recoverNativeVideo(generation, exo) }
             finally { clearRealtimeMotion() }
-            publishMotion(AnimeVideoEnhancementPhase.UNAVAILABLE, detail, sample, outputFrames)
         }
         val previousPictureRetirement = realtimeRetirement
         val previousMotionRetirement = motionRetirement
@@ -1362,6 +1393,7 @@ internal class AndroidAnimePlayer(
                     } else AndroidLiveRifeProgram(active, target, automatic = wanted.automatic,
                         seekGeneration = { motionOutputs.seekGeneration },
                         playbackSpeed = { state.value.speed },
+                        displayRefreshRate = { state.value.displayRefreshHz },
                         onSynthesizedFrame = { epoch, pts -> motionOutputs.queue(outputToken, epoch, pts) },
                         onReset = { epoch -> motionOutputs.reset(outputToken, epoch) },
                         onRelease = { motionOutputs.retire(outputToken) }) report@{ sample ->
@@ -1449,9 +1481,13 @@ internal class AndroidAnimePlayer(
                 opening = null
                 val fps = video.sourceFps?.takeIf { it.isFinite() && it > 0 } ?: 30.0
                 val restoreFirst = model.nativeScale == 1 && options.enhancementScale == 1
-                val motionTarget = if (restoreFirst) fps else options.realtimeFrames?.let { it.targetFps ?: fps * 2 } ?: fps
-                val frameBudget = 1_000_000_000.0 / (motionTarget * video.speed) * .85
-                baseVideoEffects = listOf(active.effect(frameBudget) { frame ->
+                // The upscaler sees RIFE output only after interpolation starts. Use the
+                // current speed and resolved timeline cadence, including a return to source.
+                fun frameBudget(): Double {
+                    val live = state.value
+                    return 850_000_000.0 / (live.androidPictureRate(restoreFirst, fps) ?: fps)
+                }
+                baseVideoEffects = listOf(active.effect(::frameBudget) { frame ->
                     playerScope.launch(Dispatchers.Main.immediate) {
                         if (!current() || realtimeModel !== active || !active.ownsFrame(frame) ||
                             frame.originalReason == null && !canReportLiveEnhancement(exo) ||
@@ -1872,6 +1908,14 @@ internal class AndroidAnimePlayer(
             )
         }
         if (exo.playbackState == Player.STATE_READY) recoveryNotice = null
+        // Reconsider the source size on adaptive-stream changes, never the size of the
+        // effect output. A pressure downshift remains in place across ABR oscillations.
+        if (options.adaptiveVideoScale && !nativeVideoOnly && !nativeVideoRecoveryPending &&
+            !nativeVideoRecoveryFailed && exo.videoFormat != null && appliedPictureScale != pictureScale(exo) &&
+            isCurrent(generation) && engine.value === exo) {
+            applyVideoEnhancement(generation, exo, retainMotion = motionModel != null || motionLoading?.isActive == true)
+            return
+        }
         checkRealtimeMotionProgress(exo, now)
     }
 
@@ -1925,14 +1969,24 @@ internal class AndroidAnimePlayer(
         } else motionNoOutputSince = null
         val sourceRate = snapshot.sourceFps?.takeIf { it.isFinite() && it > 0.0 }
             ?: sample?.inputFps?.takeIf { it.isFinite() && it > 0.0 }
+        val canReduceScale = options.adaptiveVideoScale && appliedPictureScale == 2 &&
+            snapshot.videoEnhancement.phase == AnimeVideoEnhancementPhase.ACTIVE
+        // A held drawing legitimately produces fewer frames. Require both real decoder
+        // drops and missed target cadence before reducing scale above the original rate.
+        val speed = exo.playbackParameters.speed
+        val missingTarget = canReduceScale && generating && (metrics.recentDroppedFrames ?: 0L) >= 3L &&
+            sample?.targetFps?.let { output < it * speed * .85 } == true
         if (now - stableSince < 4_000L || metrics.windowDurationMs < 4_000L || sourceRate == null ||
-            output >= sourceRate * exo.playbackParameters.speed * 0.90) {
+            (!missingTarget && output >= sourceRate * speed * .90)) {
             motionLowOutputSince = null
             return
         }
         val lowSince = motionLowOutputSince ?: now.also { motionLowOutputSince = it }
-        if (now - lowSince >= 2_500L)
-            reject?.invoke("当前输出跟不上源帧率，已恢复源帧率")
+        if (now - lowSince < 2_500L) return
+        if (canReduceScale) {
+            limitedScaleIntent = options.realtimeMotionIntent
+            applyVideoEnhancement(nativeGeneration, exo, retainMotion = true)
+        } else reject?.invoke("当前输出跟不上源帧率，已恢复源帧率")
     }
 
     private fun displayRefreshHz(): Double? =
@@ -2136,12 +2190,20 @@ internal class AndroidAnimePlayer(
             }
         }
         if (previous.videoEnhancement != next.videoEnhancement || previous.enhancementScale != next.enhancementScale ||
+            previous.adaptiveVideoScale != next.adaptiveVideoScale ||
             previous.preparedVideoModel != next.preparedVideoModel || previous.enhancementModel != next.enhancementModel ||
             previous.realtimeFrames != next.realtimeFrames || previous.realtimeMotionIntent != next.realtimeMotionIntent) {
             discardPreparedVideo(retainReusable = true)
             val exo = engine.value
-            if (exo != null) applyVideoEnhancement(nativeGeneration, exo)
-            else mutableState.value = mutableState.value.copy(videoEnhancement = AnimeVideoEnhancementState(
+            if (exo != null) {
+                val keepMotion = previous.realtimeFrames != null && previous.realtimeFrames == next.realtimeFrames &&
+                    previous.enhancementSessionGeneration == next.enhancementSessionGeneration &&
+                    next.enhancementSessionGeneration == state.value.sessionGeneration &&
+                    motionModel != null && motionEffect != null && !nativeVideoOnly &&
+                    !nativeVideoRecoveryPending && !nativeVideoRecoveryFailed &&
+                    (foreground || state.value.inPictureInPicture)
+                applyVideoEnhancement(nativeGeneration, exo, retainMotion = keepMotion)
+            } else mutableState.value = mutableState.value.copy(videoEnhancement = AnimeVideoEnhancementState(
                 next.videoEnhancement, if (next.videoEnhancement == AnimeVideoEnhancementMode.OFF)
                     AnimeVideoEnhancementPhase.OFF else AnimeVideoEnhancementPhase.WAITING,
             ))
@@ -2167,7 +2229,7 @@ internal class AndroidAnimePlayer(
                 graphFps = null, generationFps = null, inferenceNanos = null)) }
         } else if (foreground && options.realtimeFrames != null && motionLoading == null && motionModel == null &&
             !nativeVideoOnly && !nativeVideoRecoveryPending) {
-            applyRealtimeMotion(nativeGeneration, exo, enhancementRevision)
+            applyRealtimeMotion(nativeGeneration, exo)
         }
         val videoDisabled = !foreground && backgroundAudio
         if ((C.TRACK_TYPE_VIDEO in exo.trackSelectionParameters.disabledTrackTypes) != videoDisabled) {
@@ -2282,6 +2344,7 @@ internal class AndroidAnimePlayer(
         enhancementRevision++
         lastEnhancementSubmissionAt = null
         enhancementRecoveryUsed = false
+        limitedScaleIntent = null
         nativeVideoRecoveryPending = false
         nativeVideoRecoveryFailed = false
         nativeVideoOnly = false

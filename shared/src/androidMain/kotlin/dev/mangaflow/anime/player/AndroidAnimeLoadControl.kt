@@ -47,6 +47,9 @@ internal class AndroidAnimeLoadControl(
     // Only the ExoPlayer playback thread reads/writes this hysteresis state.
     private var loading = false
     private var selectedBitrate = 0L
+    private var appliedTarget = 0
+    private var trimFromBytes = 0
+    private var parked = false
     val effectiveForwardBytes: Long get() = configuration.target.toLong()
 
     // Media3's Java default methods are not a safe Kotlin `by` delegation surface:
@@ -55,6 +58,9 @@ internal class AndroidAnimeLoadControl(
     override fun onPrepared(playerId: PlayerId) {
         loading = false
         selectedBitrate = 0L
+        appliedTarget = 0
+        trimFromBytes = 0
+        parked = false
         reevaluate.set(true)
         delegate.onPrepared(playerId)
     }
@@ -77,7 +83,21 @@ internal class AndroidAnimeLoadControl(
             bitrate += highest
         }
         selectedBitrate = bitrate
-        allocator.setTargetBufferSize(configuration.target)
+        // The delegate can replace the configured target on track selection.
+        appliedTarget = 0
+        applyAllocatorTarget(configuration.target)
+    }
+
+    private fun applyAllocatorTarget(target: Int, allocated: Int = allocator.totalBytesAllocated) {
+        val changed = target != appliedTarget
+        if (changed) {
+            allocator.setTargetBufferSize(target)
+            appliedTarget = target
+        }
+        // A smaller budget cannot reclaim samples that are still in use. Trim again as
+        // those samples return, including a segment that crossed the target in one read.
+        if (changed || allocated < trimFromBytes) allocator.trim()
+        trimFromBytes = if (allocated > target) allocated else 0
     }
 
     override fun onStopped(playerId: PlayerId) {
@@ -153,15 +173,23 @@ internal class AndroidAnimeLoadControl(
         val current = configuration
         val options = current.options
         val target = current.target
-        // DefaultLoadControl can reset the allocator target on track changes. Reapply
-        // the current value on the playback thread before each loading decision.
-        allocator.setTargetBufferSize(target)
-        allocator.trim()
         if (gate?.allowsLoading == false) {
+            if (!parked) {
+                // Drop spare segments only after a real first frame is parked. Active samples
+                // and the user's forward target survive, and no media request is restarted.
+                applyAllocatorTarget(minOf(target, allocator.totalBytesAllocated.coerceAtLeast(1)))
+                parked = true
+            }
             loading = false
             return false
         }
+        if (parked) {
+            parked = false
+            reevaluate.set(true)
+        }
+        // Avoid taking the allocator's monitor twice on every steady-state playback tick.
         val allocated = allocator.totalBytesAllocated
+        applyAllocatorTarget(target, allocated)
         // Leave room for forward reads before a high-bitrate or long-GOP back buffer
         // fills the shared pool. At low forward runway unlock that reserve. At the real
         // ceiling Media3 can discard the back buffer and reevaluate this same callback.

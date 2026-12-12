@@ -178,6 +178,8 @@ internal fun AnimePlayerSettings(
         error = null
     }
     val enhancementParent = enhancementNavigation.parent
+    val atEnhancementRoot = section == AnimePlayerPanel.VIDEO && initialSection == AnimePlayerPanel.VIDEO &&
+        enhancementParent == null && videoReturnSection == AnimePlayerPanel.GENERAL
     val backLabel = when {
         section in setOf(AnimePlayerPanel.BUFFER, AnimePlayerPanel.NEXT_PREPARATION) -> "返回播放准备"
         section == AnimePlayerPanel.VIDEO_SOURCE && sourceReturnSection == AnimePlayerPanel.VIDEO -> "返回画质"
@@ -196,6 +198,7 @@ internal fun AnimePlayerSettings(
             section == AnimePlayerPanel.VIDEO_PREFERENCE -> show(AnimePlayerPanel.VIDEO_SOURCE)
             section == AnimePlayerPanel.VIDEO_SOURCE -> show(sourceReturnSection)
             section == AnimePlayerPanel.VIDEO && enhancementParent != null -> { enhancementNavigation.back(); error = null }
+            atEnhancementRoot -> onDismiss()
             section == AnimePlayerPanel.VIDEO -> show(videoReturnSection)
             section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.DOWNLOADS,
                 AnimePlayerPanel.PREPARATION) -> show(AnimePlayerPanel.ADVANCED)
@@ -237,14 +240,18 @@ internal fun AnimePlayerSettings(
             Column(Modifier.fillMaxWidth().height(window.height)) {
                 Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 3.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (section != AnimePlayerPanel.GENERAL) MotionIconButton(onClick = ::back,
+                    if (section != AnimePlayerPanel.GENERAL && !atEnhancementRoot) MotionIconButton(onClick = ::back,
                         modifier = Modifier.size(44.dp), tooltip = backLabel) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, backLabel, Modifier.size(20.dp))
                     }
                     val panelTitle = when (section) {
                         AnimePlayerPanel.GENERAL -> "播放设置"
                         AnimePlayerPanel.ADVANCED -> "更多播放设置"
-                        AnimePlayerPanel.VIDEO -> if (enhancementPage in enhancementTabs) "番剧体验策略" else enhancementPage.title
+                        AnimePlayerPanel.VIDEO -> when {
+                            enhancementPage !in enhancementTabs -> enhancementPage.title
+                            platformKind == PlatformKind.ANDROID -> "画质与补帧"
+                            else -> "番剧体验策略"
+                        }
                         AnimePlayerPanel.VIDEO_SOURCE -> "片源与显示"
                         AnimePlayerPanel.VIDEO_PREFERENCE -> "开播清晰度偏好"
                         AnimePlayerPanel.AUDIO -> "声音"
@@ -261,7 +268,7 @@ internal fun AnimePlayerSettings(
                         AnimePlayerPanel.DANMAKU_DISPLAY -> "弹幕显示与时间"
                         AnimePlayerPanel.DANMAKU_ACCESS -> "弹幕服务配置"
                     }
-                    Text(panelTitle, Modifier.weight(1f).padding(start = if (section == AnimePlayerPanel.GENERAL) 8.dp else 0.dp)
+                    Text(panelTitle, Modifier.weight(1f).padding(start = if (section == AnimePlayerPanel.GENERAL || atEnhancementRoot) 8.dp else 0.dp)
                         .semantics { heading() }, style = MaterialTheme.typography.titleLarge,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "关闭播放设置") {

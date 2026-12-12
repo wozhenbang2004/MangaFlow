@@ -150,16 +150,17 @@ internal fun AnimeFeaturedCarousel(
         val motion = LocalMotionEnabled.current
         val window = LocalMangaWindow.current
         val desktop = platformKind == PlatformKind.DESKTOP
+        val phone = platformKind == PlatformKind.ANDROID && !wide
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val bodyHeight = (viewportHeight - navigationInset).coerceAtLeast(1.dp)
         val stageControls = if (entries.size > 1) 48.dp else 0.dp
         val fullStage = if (wide) bodyHeight >= 242.dp * fontScale + stageControls
-            else maxWidth >= 300.dp * fontScale && bodyHeight >= 418.dp * fontScale + stageControls
+            else !phone && maxWidth >= 300.dp * fontScale && bodyHeight >= 418.dp * fontScale + stageControls
         // A short landscape has space for a complete work and its controls side by side.
         // Budget the controls before picking the stage, rather than making it as tall as a portrait poster.
         val shortWideStage = wide && !fullStage && bodyHeight >= 156.dp * fontScale + stageControls
         val stage = fullStage || shortWideStage
-        val edgeToEdge = wide || stage
+        val edgeToEdge = wide || stage || phone
         val accessibility = LocalGlassAccessibilitySettings.current
         val upperStripHeight = 106.dp
         val upperStrip = wide && fullStage && entries.size in 2..6 &&
@@ -176,6 +177,9 @@ internal fun AnimeFeaturedCarousel(
             else -> 10.dp
         }
         val itemHeight = when {
+            // Budget the recommendation, pager targets and the next viewing action together.
+            // The image can crop. The title and the score still need room at large font scales.
+            phone -> maxOf(86.dp + 100.dp * fontScale, minOf(bodyHeight * .35f, preferredWidth * .72f, 286.dp))
             shortWideStage -> navigationInset + bodyHeight - footerHeight - 8.dp
             stage -> navigationInset + minOf(bodyHeight - footerHeight - 22.dp, preferredWidth * 1.65f)
             wide && desktop -> {
@@ -318,7 +322,7 @@ internal fun AnimeFeaturedCarousel(
             val step = if (edgeToEdge) 128 else 64
             ((size.roundToPx().coerceAtLeast(1) + step - 1) / step) * step
         }
-        val imageWidthPx = decodePixels(preferredWidth).let { if (desktop || stage) it.coerceAtMost(2048) else it }
+        val imageWidthPx = decodePixels(preferredWidth).coerceAtMost(if (phone) 1280 else 2048)
         val imageHeightPx = decodePixels(if (wide && !stage) itemHeight * 1.7f else itemHeight)
             .let { if (stage) it.coerceAtMost(2048) else it }
         var stripHasFocus by remember { mutableStateOf(false) }
@@ -374,6 +378,7 @@ internal fun AnimeFeaturedCarousel(
                         scaleX = scale
                         scaleY = scale
                     }.then(when {
+                        phone -> Modifier.clip(RoundedCornerShape(20.dp))
                         stage -> Modifier.clipToBounds()
                         wide -> Modifier.clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
                         else -> Modifier.mangaCoverCard(if (desktop) 17.dp else 20.dp, shadowRadius = if (desktop) 4.dp else 11.dp)
@@ -412,9 +417,9 @@ internal fun AnimeFeaturedCarousel(
                             fun x(index: Float) = (if (rtl) entries.lastIndex - index else index) * slot + slot / 2f
                             repeat(entries.size) { i ->
                                 val center = x(i.toFloat())
-                                val half = if (desktop) minOf(slot * .25f, 7.dp.toPx()) else size.height / 2f
+                                val half = if (desktop || phone) minOf(slot * .25f, 7.dp.toPx()) else size.height / 2f
                                 val alpha = if (desktop) { if (contrast) .65f else .34f }
-                                    else if (contrast) .56f else .28f
+                                    else if (contrast) .56f else if (phone) .38f else .28f
                                 drawRoundRect(color.copy(alpha = alpha),
                                     Offset(center - half, 0f), Size(half * 2f, size.height),
                                     CornerRadius(size.height / 2f))
@@ -552,7 +557,8 @@ private fun AnimeFeaturedCard(
     val accessibility = LocalGlassAccessibilitySettings.current
     val solidCaption = accessibility.reduceTransparency || accessibility.increaseContrast
     val desktopSpread = platformKind == PlatformKind.DESKTOP && !stacked
-    val decodeScale = if (desktopSpread && !solidCaption && !stage) ContentScale.Crop else ContentScale.Fit
+    val phone = platformKind == PlatformKind.ANDROID && !wide
+    val decodeScale = if (phone || desktopSpread && !solidCaption && !stage) ContentScale.Crop else ContentScale.Fit
     val interaction = remember(entry.key) { MutableInteractionSource() }
     val latestOnReady by rememberUpdatedState(onReady)
     var decoded by remember(entry.sourceId, entry.coverUrl) { mutableStateOf<CoilImage?>(null) }
@@ -612,6 +618,55 @@ private fun AnimeFeaturedCard(
         drawRect(paper.value, alpha = if (sharedGlass) .10f else 1f)
     }.then(cardAction)) {
         val textScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        if (phone) {
+            // Keep one painter and one click target as the user drags. A local scrim follows
+            // the measured caption, so a two-line title gets the same contrast as a short one.
+            val ink = if (solidCaption) colors.onSurface else Color.White
+            val media: @Composable (Modifier) -> Unit = { area ->
+                Box(area.clipToBounds().drawBehind { drawRect(imageGround.value) }, contentAlignment = Alignment.Center) {
+                    if (showPlaceholder) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
+                    Image(artwork, null, Modifier.matchParentSize().graphicsLayer {
+                        alpha = artworkAlpha.value
+                        if (motion && !solidCaption) {
+                            val distance = offset()
+                            scaleX = 1f + .045f * abs(distance)
+                            scaleY = scaleX
+                            translationX = -distance * size.width * .02f
+                        }
+                    }, alignment = BiasAlignment(0f, if (landscape) -.1f else -.46f), contentScale = ContentScale.Crop)
+                }
+            }
+            if (!solidCaption) media(Modifier.matchParentSize())
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Bottom) {
+                if (solidCaption) media(Modifier.weight(1f).fillMaxWidth())
+                val caption = if (solidCaption) Modifier.background(colors.surface).padding(top = 8.dp)
+                    else Modifier.drawWithCache {
+                        val base = lerp(Color.Black, paper.value, .065f)
+                        val shade = Brush.verticalGradient(0f to Color.Transparent,
+                            .35f to base.copy(alpha = .66f), 1f to base.copy(alpha = .94f))
+                        onDrawBehind { drawRect(shade) }
+                    }.padding(top = 54.dp * textScale)
+                Column(caption.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Text(entry.title, Modifier.clearAndSetSemantics { }, color = ink,
+                        style = animeWorkTitleStyle(large = true).copy(fontSize = 24.sp, lineHeight = 29.sp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(entry.caption.ifBlank { actionLabel }, Modifier.weight(1f).clearAndSetSemantics { },
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (primaryScore != null) Box(Modifier.clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = scoresEnabled, role = Role.Button, onClickLabel = "查看全部来源评分") {
+                                onOpenScores(entry.copy(discoveryItem = item.copy(sourceScores = scores)))
+                            }.sizeIn(minWidth = 48.dp, minHeight = 48.dp), contentAlignment = Alignment.Center) {
+                            AnimeDiscoveryPrimaryScore(primaryScore, foreground = ink, onScores = null)
+                        }
+                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(18.dp), tint = ink)
+                    }
+                }
+            }
+            return@BoxWithConstraints
+        }
         if (stage) {
             val sideBySide = shortWideStage || wide && maxWidth >= maxHeight * .95f
             val frameAspect = maxWidth.value / maxHeight.value

@@ -5,6 +5,10 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.snapping.SnapPosition
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -62,6 +66,7 @@ import dev.mangaflow.ui.motion.motionPress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: LazyListState, active: Boolean,
     onOpenHistory: () -> Unit, continuationLabel: (AnimeLibraryEntry) -> String,
@@ -104,10 +109,13 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wide = maxWidth >= 600.dp * scale
+        val phone = !wide && platformKind == PlatformKind.ANDROID
         val gap = if (wide) 14.dp else 10.dp
         val targetWidth = (if (wide) 200.dp else 264.dp) * scale
         val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
         val cardWidth = when {
+            phone && entries.size == 1 -> maxWidth
+            phone -> (maxWidth - 40.dp).coerceAtLeast(minOf(maxWidth, 236.dp * scale)).coerceAtMost(354.dp * scale)
             entries.size == 1 -> minOf(maxWidth, (if (wide) 260.dp else 344.dp) * scale)
             across > 1 -> (maxWidth - gap * (across - 1)) / across
             else -> (maxWidth - 64.dp).coerceAtLeast(targetWidth).coerceAtMost(344.dp * scale).coerceAtMost(maxWidth)
@@ -127,7 +135,8 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
         }
         Column {
             Row(Modifier.fillMaxWidth().heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("继续观看", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge,
+                Text("继续观看", Modifier.weight(1f).semantics { heading() },
+                    style = if (phone) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (paged && !separateControls) pageControls()
                 if (useHistoryIcon) {
@@ -142,6 +151,8 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 pageControls()
             }
             LazyRow(state = scroll, modifier = Modifier.fillMaxWidth(), userScrollEnabled = active,
+                flingBehavior = if (phone && motion && entries.size > 1)
+                    rememberSnapFlingBehavior(scroll, SnapPosition.Start) else ScrollableDefaults.flingBehavior(),
                 horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
@@ -170,6 +181,38 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         .clickable(interactionSource = interaction, indication = LocalIndication.current,
             enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
+    if (!wide && platformKind == PlatformKind.ANDROID) {
+        val savedEpisode = animeWatchedEpisodeName(entry, progress)
+        val position = animeWatchPosition(progress)
+        Row(click.background(colors.surfaceContainerLow).semantics(mergeDescendants = true) {
+            stateDescription = "$savedEpisode，$position"
+        }.padding(10.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AnimeResumePoster(entry, title, Modifier.width(if (reflow) 40.dp else 52.dp).aspectRatio(2f / 3f), wide = false)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = animeWorkTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(if (progress.completed) action else savedEpisode, Modifier.clearAndSetSemantics { },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (progress.completed) colors.primary else colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (!progress.completed) {
+                    Text(position, Modifier.clearAndSetSemantics { }, color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    animeWatchFraction(progress)?.let { fraction ->
+                        key(progress.episodeId) { AnimeWatchProgressLine(fraction, Modifier.padding(top = 3.dp)) }
+                    }
+                } else if (!reflow) Text("$savedEpisode · $position", Modifier.clearAndSetSemantics { },
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Box(Modifier.size(if (reflow) 26.dp else 34.dp)
+                .background(colors.primaryContainer, RoundedCornerShape(50)), contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
+            }
+        }
+        return
+    }
     if (wide) {
         val hovered by interaction.collectIsHoveredAsState()
         val focused by interaction.collectIsFocusedAsState()

@@ -1,5 +1,6 @@
 package dev.mangaflow.anime.sources
 
+import dev.mangaflow.anime.AnimeLibraryStore
 import dev.mangaflow.anime.AnimeSourceCatalog
 import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.experience.ContentCacheKind
@@ -10,6 +11,7 @@ import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -18,6 +20,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal val AnimeSourceException.stopsAutomaticDiscovery: Boolean
+    get() = retryAfterSeconds > 0 || httpStatus == 401 || httpStatus == 403 || httpStatus == 429
 
 /** Reuse raw source evidence only. Media resolution and parser authorization remain provider-owned. */
 internal class AnimeSourceReadCache(
@@ -25,30 +31,65 @@ internal class AnimeSourceReadCache(
     private val currentRevision: (String) -> String?,
 ) {
     private val metadata = AnimeMetadataCache.get(context)
+    private val library by lazy { AnimeLibraryStore.get(context) }
+    private val laneLock = SynchronizedObject()
+    private class SourceLane(val mutex: Mutex = Mutex(), var retryAt: Long = 0L)
+    private val sourceLanes = mutableMapOf<String, SourceLane>()
+    val restoreEpoch get() = library.state.value.restoreEpoch
     private val diskCatalogues = AnimeSourceCatalogueCache(metadata)
     private val searches = Reads<List<AnimeSourceTitle>>(context, ContentCacheKind.SEARCH)
     private val catalogues = Reads<AnimeSourceCatalog>(context, ContentCacheKind.DETAILS)
 
     private data class Owner(val sourceId: String, val revision: String,
-        val route: DownloadRouteSnapshot, val generation: Long)
+        val route: DownloadRouteSnapshot, val generation: Long, val restoreEpoch: Long)
     private data class Key(val owner: Owner, val query: String? = null, val page: Int? = null,
         val catalogId: String? = null, val catalogUrl: String? = null)
 
     private fun owner(provider: AnimeProvider) = Owner(provider.id, provider.revision,
-        DownloadRoutingStore.activeSourceSnapshot(provider.id, DownloadCategory.ANIME), metadata.generation)
+        DownloadRoutingStore.activeSourceSnapshot(provider.id, DownloadCategory.ANIME), metadata.generation, restoreEpoch)
 
     private fun checkCurrent(owner: Owner) {
         check(currentRevision(owner.sourceId) == owner.revision) { "来源已更新或停用，请重新读取。" }
         if (DownloadRoutingStore.activeSourceSnapshot(owner.sourceId, DownloadCategory.ANIME) != owner.route)
             throw DownloadRouteException("来源网络线路已变化，请重新读取。")
+        check(restoreEpoch == owner.restoreEpoch) { "追番记录已恢复，请重新读取。" }
         check(metadata.generation == owner.generation) { "番剧资料缓存已更新，请重新读取。" }
     }
 
+    // Only actual network reads occupy the provider lane. Cache hits and callers
+    // joining an identical read do not consume permits, and playback never enters it.
+    private suspend fun <T> fetch(owner: Owner, request: suspend () -> T): T {
+        val lane = synchronized(laneLock) { sourceLanes.getOrPut(owner.sourceId) { SourceLane() } }
+        return lane.mutex.withLock {
+            checkCurrent(owner)
+            val remaining = lane.retryAt - monotonicTimeMillis()
+            if (remaining > 0L) throw AnimeSourceException(owner.sourceId, AnimeSourceStage.SEARCH,
+                "来源暂时繁忙，请稍后再试。", retryAfterSeconds = (remaining + 999) / 1000)
+            try {
+                request().also { checkCurrent(owner) }
+            } catch (failure: AnimeSourceException) {
+                val wait = failure.retryAfterSeconds.takeIf { it > 0L } ?: 60L.takeIf { failure.httpStatus == 429 }
+                if (wait != null) lane.retryAt = monotonicTimeMillis() + wait.coerceAtMost(86_400L) * 1000
+                throw failure
+            }
+        }
+    }
+
+    suspend fun latest(provider: AnimeProvider, page: Int): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
+        fetch(owner(provider)) { provider.latest(page) }
+    }
+
     suspend fun search(provider: AnimeProvider, query: String, page: Int,
-        forceRefresh: Boolean): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
+        forceRefresh: Boolean, timeoutMillis: Long): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
         val key = Key(owner(provider), query = query, page = page)
-        searches.read(key, forceRefresh, { checkCurrent(key.owner) }, { rows -> rows.sumOf(::titleBytes) }) {
-            provider.search(query, page).also { rows ->
+        searches.read(key, forceRefresh, { checkCurrent(key.owner) }, { rows ->
+            // An empty response can be transient. Share it with concurrent readers only.
+            if (rows.isEmpty()) null else rows.sumOf(::titleBytes)
+        }) {
+            fetch(key.owner) {
+                withTimeoutOrNull(timeoutMillis) { provider.search(query, page) }
+                    ?: error("来源搜索超时，请重试。")
+            }.also { rows ->
                 check(rows.all { it.sourceId == provider.id &&
                     (it.sourceRevision == null || it.sourceRevision == key.owner.revision) }) {
                     "来源搜索身份已变化，请重新读取。"
@@ -80,7 +121,7 @@ internal class AnimeSourceReadCache(
                         episode.group.length + episode.edition.length + (episode.playbackData?.length ?: 0))
                 }
         }) {
-            provider.catalog(requested).also { catalog ->
+            fetch(owner) { provider.catalog(requested) }.also { catalog ->
                 check(catalog.title.sourceId == provider.id && catalog.title.id == title.id && catalog.title.url == title.url &&
                     (catalog.title.sourceRevision == null || catalog.title.sourceRevision == key.owner.revision)) {
                     "来源目录身份已变化，请重新读取。"
@@ -106,10 +147,11 @@ internal class AnimeSourceReadCache(
     /** Like manga's source search cache, concurrent readers share a completed read without detached jobs. */
     private class Reads<T>(private val context: PlatformContext, private val kind: ContentCacheKind) {
         private data class Entry<T>(val value: T, val savedAt: Long, val version: Long, val bytes: Long)
-        private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
+        private class Gate<T>(val mutex: Mutex = Mutex(), var users: Int = 0,
+            var completed: Long = 0L, var outcome: Result<T>? = null)
         private val lock = SynchronizedObject()
         private val entries = LinkedHashMap<Key, Entry<T>>()
-        private val gates = mutableMapOf<Key, Gate>()
+        private val gates = mutableMapOf<Key, Gate<T>>()
         private var generation = -1L
         private var version = 0L
 
@@ -130,6 +172,10 @@ internal class AnimeSourceReadCache(
             try {
                 return gate.mutex.withLock {
                     checkCurrent()
+                    // The joining reader may outlive a disabled, full or invalidated LRU.
+                    // A cancellation never publishes a result: the next live reader takes over.
+                    val joined = synchronized(lock) { gate.outcome?.takeIf { gate.completed > requestedVersion } }
+                    if (joined != null) return@withLock joined.getOrThrow()
                     val cached = synchronized(lock) {
                         val policy = contentCachePreferences(context)
                         if (!policy.enabled) entries.clear()
@@ -142,15 +188,25 @@ internal class AnimeSourceReadCache(
                         checkCurrent()
                         return@withLock cached
                     }
-                    val result = fetch()
+                    val result = try { fetch() }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (failure: Exception) {
+                        synchronized(lock) {
+                            gate.completed = ++version
+                            gate.outcome = Result.failure(failure)
+                        }
+                        throw failure
+                    }
                     checkCurrent()
                     val bytes = cacheBytes(result)
                     synchronized(lock) {
                         val policy = contentCachePreferences(context)
                         // Search and catalogue each own half of the configured metadata memory allowance.
                         val maxBytes = ExperiencePolicyStore.get(context).state.value.runtime.catalogMemoryMiB * 512L * 1024L
+                        gate.completed = ++version
+                        gate.outcome = Result.success(result)
                         if (bytes != null && bytes <= maxBytes && policy.enabled && generation == key.owner.generation) {
-                            val entry = Entry(result, wallTimeMillis(), ++version, bytes)
+                            val entry = Entry(result, wallTimeMillis(), gate.completed, bytes)
                             entries.remove(key)
                             entries[key] = entry
                             while (entries.size > policy.snapshotMemoryEntries || entries.values.sumOf { it.bytes } > maxBytes) {

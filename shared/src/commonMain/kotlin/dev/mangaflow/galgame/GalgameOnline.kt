@@ -5,8 +5,11 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class GalSourceKind(val title: String) {
@@ -128,21 +131,28 @@ internal fun galProviderPage(source: GalSource, url: String): String? {
     return parsed.toString().takeIf { safe }
 }
 
+// Each catalogue has one request lane shared by discovery, metadata search and related works.
+// A site waiting for its own timeout must never hold up an unrelated provider.
+private val galSourceRequests = GalSource.entries.associateWith { Mutex() }
+
+internal suspend fun <T> withGalSourceRequest(source: GalSource, read: suspend () -> T): T =
+    withContext(Dispatchers.IO) { galSourceRequests.getValue(source).withLock { read() } }
+
 internal suspend fun browseGalSources(
     context: PlatformContext,
     sources: List<GalSource>,
     query: String,
     onResult: (GalSource, GalSourceResults) -> Unit,
 ) = coroutineScope {
-    val permits = Semaphore(4)
     sources.distinct().forEach { source ->
-        launch {
-            onResult(source, permits.withPermit { browseGalSource(context, source, query) })
-        }
+        launch { onResult(source, browseGalSource(context, source, query)) }
     }
 }
 
-internal suspend fun browseGalSource(context: PlatformContext, source: GalSource, query: String): GalSourceResults = try {
+internal suspend fun browseGalSource(context: PlatformContext, source: GalSource, query: String): GalSourceResults =
+    withGalSourceRequest(source) { readGalCatalogPage(context, source, query) }
+
+private suspend fun readGalCatalogPage(context: PlatformContext, source: GalSource, query: String): GalSourceResults = try {
     val rows = withTimeoutOrNull(18_000L) {
         when (source) {
             GalSource.AUTHOR -> browseGalAuthorReleases(query)

@@ -1,6 +1,8 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -71,6 +73,7 @@ internal fun AnimeEpisodeTile(
     listRow: Boolean = false,
     onMore: (() -> Unit)? = null,
     titleFirst: Boolean = false,
+    mobileDirectory: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
@@ -86,7 +89,7 @@ internal fun AnimeEpisodeTile(
     val showNumber = !listRow && episode.kind == AnimeEpisodeKind.MAIN && !episode.subjectId.startsWith("native:")
     val subtitle = animeEpisodeSubtitle(episode)
     val desktopRow = listRow && platformKind == PlatformKind.DESKTOP
-    val ordinal = if (desktopRow && subtitle != null && episode.kind == AnimeEpisodeKind.MAIN &&
+    val ordinal = if ((desktopRow || mobileDirectory && listRow) && subtitle != null && episode.kind == AnimeEpisodeKind.MAIN &&
         !episode.subjectId.startsWith("native:") && episode.number.isFinite() && episode.number > 0)
         animeEpisodeNumber(episode.number) else null
     val sourceState = when (availability) {
@@ -97,7 +100,16 @@ internal fun AnimeEpisodeTile(
         AnimeEpisodeAvailability.MATCHED -> null
     }
     val headline = if (titleFirst || ordinal != null) subtitle ?: label else if (showNumber) animeEpisodeNumber(episode.number) else label
-    val caption = if (ordinal != null) {
+    val caption = if (mobileDirectory && listRow) {
+        val position = progress?.takeIf { !watched && !it.completed && it.positionMs > 0 }?.let { "看至 " + animeTime(it.positionMs) }
+        val identity = label.takeIf { subtitle != null && ordinal == null }
+        val availabilityNote = when (availability) {
+            AnimeEpisodeAvailability.CHECKING -> null
+            AnimeEpisodeAvailability.RECENTLY_FAILED -> "上次播放失败"
+            else -> sourceState
+        }
+        listOfNotNull(identity, selectionLabel, position, availabilityNote).joinToString(" · ").takeIf(String::isNotEmpty)
+    } else if (ordinal != null) {
         val position = progress?.takeIf { !watched && !it.completed && it.positionMs > 0 }?.let { "看至 " + animeTime(it.positionMs) }
         listOfNotNull(selectionLabel, sourceState, position).joinToString(" · ").takeIf(String::isNotEmpty)
     } else if (titleFirst && subtitle != null) listOfNotNull(label, sourceState ?: selectionLabel).joinToString(" · ")
@@ -119,7 +131,7 @@ internal fun AnimeEpisodeTile(
         else -> colors.onSurface
     }
     val shape = RoundedCornerShape(12.dp)
-    val surface = if (listRow) Color.Transparent else lerp(colors.surface, colors.onSurface, .035f)
+    val surface = if (listRow) Color.Transparent else lerp(colors.surface, colors.onSurface, if (mobileDirectory) .055f else .035f)
     val selectedSurface = if (desktopRow) lerp(colors.surface, colors.primary, .105f) else colors.primaryContainer
     val playMark: @Composable (Dp) -> Unit = { side ->
         if (showPlayMark) Icon(Icons.Filled.PlayArrow, null, Modifier.size(side).graphicsLayer {
@@ -157,7 +169,7 @@ internal fun AnimeEpisodeTile(
                         sourceState).joinToString("，")
                     if (enabled) customActions = listOf(CustomAccessibilityAction(sourcesLabel) { onSources(); true })
                 }
-                .heightIn(min = if (desktopRow) 58.dp else if (listRow) 52.dp else 48.dp)
+                .heightIn(min = if (desktopRow || mobileDirectory && listRow) 58.dp else if (listRow) 52.dp else 48.dp)
                 .padding(horizontal = if (listRow) 12.dp else 8.dp, vertical = 6.dp),
                 contentAlignment = Alignment.CenterStart) {
                 val hasProgress = watched || progress != null
@@ -167,7 +179,8 @@ internal fun AnimeEpisodeTile(
                             horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(headline, Modifier.weight(1f),
                                 style = if (showNumber) mangaMetricValueStyle(19.sp, 24.sp)
-                                    else if (desktopRow) MaterialTheme.typography.titleSmall else MaterialTheme.typography.labelLarge,
+                                    else if (desktopRow || mobileDirectory && listRow) MaterialTheme.typography.titleSmall
+                                    else MaterialTheme.typography.labelLarge,
                                 fontWeight = if (selectedEpisode) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = if (titleFirst || ordinal != null || episode.subjectId.startsWith("native:")) 2 else 1,
                                 color = ink, overflow = TextOverflow.Ellipsis)
@@ -187,7 +200,27 @@ internal fun AnimeEpisodeTile(
                         }
                     }
                 }
-                if (ordinal != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                if (mobileDirectory && !listRow && showNumber) {
+                    // Give numbers a stable centre. Long titles stay available in list view and
+                    // the long-press menu, instead of leaving one truncated character per tile.
+                    Box(Modifier.fillMaxWidth().heightIn(min = 38.dp), contentAlignment = Alignment.Center) {
+                        Text(headline, style = mangaMetricValueStyle(if (headline.length > 3) 15.sp else 18.sp, 23.sp),
+                            fontWeight = if (selectedEpisode) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (!selectedEpisode && availability == AnimeEpisodeAvailability.UPCOMING)
+                                colors.onSurfaceVariant else ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Box(Modifier.align(Alignment.TopEnd)) {
+                            when {
+                                selectedEpisode -> playMark(11.dp)
+                                availability == AnimeEpisodeAvailability.UPCOMING ->
+                                    Icon(Icons.Outlined.Schedule, null, Modifier.size(11.dp), tint = colors.onSurfaceVariant)
+                                availability == AnimeEpisodeAvailability.RECENTLY_FAILED ->
+                                    Icon(Icons.Outlined.Refresh, null, Modifier.size(11.dp), tint = colors.error)
+                            }
+                        }
+                        if (hasProgress) AnimeWatchProgressMark(progress, watched,
+                            Modifier.align(Alignment.BottomEnd).clearAndSetSemantics { }, size = 11.dp)
+                    }
+                } else if (ordinal != null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                     Text(ordinal, Modifier.widthIn(min = 35.dp, max = 66.dp).clearAndSetSemantics { },
                         style = mangaMetricValueStyle(20.sp, 26.sp), fontWeight = FontWeight.Medium,

@@ -46,7 +46,7 @@ internal class AndroidRealtimeVideoModel private constructor(
     fun ownsFrame(sample: AndroidRealtimeFrameStream.Sample): Boolean =
         activeFrames?.window === sample.window
 
-    fun effect(frameBudgetNanos: Double, onSample: (AndroidRealtimeFrameStream.Sample) -> Unit): GlEffect = GlEffect { _, hdr ->
+    fun effect(frameBudgetNanos: () -> Double, onSample: (AndroidRealtimeFrameStream.Sample) -> Unit): GlEffect = GlEffect { _, hdr ->
         val frames = AndroidRealtimeFrameStream(maximumInputPixels(scale), frameBudgetNanos, firstModelFrame, onSample)
         synchronized(lock) {
             check(!retired) { "实时模型会话已结束" }
@@ -160,7 +160,7 @@ internal class AndroidRealtimeVideoModel private constructor(
 /** A seek or GL flush replaces the window. An in-flight draw can only update the window it captured. */
 internal class AndroidRealtimeFrameStream(
     val maximumInputPixels: Int,
-    private val frameBudgetNanos: Double,
+    private val frameBudgetNanos: () -> Double,
     private val firstModelFrame: AtomicBoolean,
     private val onSample: (Sample) -> Unit,
 ) {
@@ -168,6 +168,7 @@ internal class AndroidRealtimeFrameStream(
     class Window {
         var submitted = 0L
         var consecutiveSlow = 0
+        var lastBudgetNanos = 0.0
         var lastReportNanos = 0L
     }
     data class Sample(val window: Window, val submitted: Long, val elapsedNanos: Long, val completedAtMillis: Long,
@@ -193,7 +194,10 @@ internal class AndroidRealtimeFrameStream(
         val completed = SystemClock.elapsedRealtimeNanos()
         val elapsed = completed - startedAtNanos
         owner.submitted++
-        owner.consecutiveSlow = if (elapsed > frameBudgetNanos) owner.consecutiveSlow + 1 else 0
+        val budget = frameBudgetNanos()
+        if (kotlin.math.abs(budget - owner.lastBudgetNanos) > budget * .05) owner.consecutiveSlow = 0
+        owner.lastBudgetNanos = budget
+        owner.consecutiveSlow = if (elapsed > budget) owner.consecutiveSlow + 1 else 0
         val first = owner.submitted == 1L && firstModelFrame.compareAndSet(true, false)
         val tooSlow = first && elapsed > 120_000_000L || owner.consecutiveSlow >= 3
         if (tooSlow || owner.submitted == 1L || completed - owner.lastReportNanos >= 350_000_000L) {

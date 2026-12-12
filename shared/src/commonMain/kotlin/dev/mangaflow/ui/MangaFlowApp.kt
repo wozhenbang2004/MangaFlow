@@ -2698,6 +2698,8 @@ private fun MangaFlowContent(
                                                 !sourceControls.loading) scopedBrowse::refresh else null
                                             DiscoverScreen(
                                                 state = browse, repository = model.repository,
+                                                history = if (restrictedMode || desktop) emptyList() else ordinaryHistory,
+                                                onContinue = { model.continueReading(it) },
                                                 discoverColumns = if (platformKind == PlatformKind.DESKTOP)
                                                     preferences.desktopDiscoverColumns else preferences.discoverColumns,
                                                 updateColumns = if (platformKind == PlatformKind.DESKTOP)

@@ -1246,8 +1246,13 @@ private fun HeroBookInformation(
     val titleInteraction = remember(manga.id) { MutableInteractionSource() }
     val titleDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f
     val editorial = platformKind == PlatformKind.ANDROID && !adultProfile
-    val titleStyle = if (compact) browseTitleStyle(23.sp, 30.sp) else browseTitleStyle(27.sp, 34.sp)
-    val contentGap = if (compact) 14.dp else 18.dp
+    val phone = platformKind == PlatformKind.ANDROID && LocalMangaWindow.current.width < 600.dp
+    val titleStyle = when {
+        compact || phone && density.fontScale > 1.15f -> browseTitleStyle(23.sp, 30.sp)
+        phone -> browseTitleStyle(24.sp, 31.sp)
+        else -> browseTitleStyle(27.sp, 34.sp)
+    }
+    val contentGap = if (compact || phone) 14.dp else 18.dp
     val headerGap = if (editorial) 8.dp else 12.dp
     BoxWithConstraints(modifier.fillMaxWidth().wrapContentHeight(unbounded = true)
         .padding(horizontal = 20.dp).padding(top = headerGap + artworkHeadroom, bottom = if (editorial) 6.dp else 2.dp)
@@ -1258,13 +1263,18 @@ private fun HeroBookInformation(
             editorial -> .40f
             else -> .38f
         }
+        val posterLimit = if (phone) {
+            // A tall artwork or a wide phone should still leave room to choose a chapter.
+            val maxHeight = (LocalMangaWindow.current.height * .255f).coerceIn(136.dp, 232.dp)
+            (maxHeight * posterAspect).coerceIn(56.dp, 164.dp)
+        } else if (editorial) 260.dp else 224.dp
         val posterWidth = if (shortArtwork) 76.dp else
-            minOf(contentWidth * posterShare, if (editorial) 260.dp else 224.dp,
-                (contentWidth - 136.dp).coerceAtLeast(72.dp))
+            minOf(contentWidth * posterShare, posterLimit, (contentWidth - 136.dp).coerceAtLeast(72.dp))
         val infoWidth = with(density) {
             (contentWidth.roundToPx() - posterWidth.roundToPx() - contentGap.roundToPx()).coerceAtLeast(1).toDp()
         }
-        val stacked = if (shortArtwork) false else remember(manga.title, titleStyle, infoWidth, density) {
+        val stacked = if (shortArtwork) false else if (phone) infoWidth < 112.dp * density.fontScale.coerceIn(1f, 1.5f)
+        else remember(manga.title, titleStyle, infoWidth, density) {
             val lines = measurer.measure(manga.title, style = titleStyle,
                 constraints = Constraints(maxWidth = with(density) { infoWidth.roundToPx() }))
                 .lineCount
@@ -1302,8 +1312,8 @@ private fun HeroBookInformation(
                     verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     if (adultProfile) MangaBrowseSource(manga, foreground = ink.copy(alpha = .75f))
                     Text(manga.title, color = ink, style = titleStyle,
-                        maxLines = if (shortArtwork) 2 else Int.MAX_VALUE,
-                        overflow = if (shortArtwork) TextOverflow.Ellipsis else TextOverflow.Clip,
+                        maxLines = when { shortArtwork -> 2; phone -> 3; else -> Int.MAX_VALUE },
+                        overflow = if (shortArtwork || phone) TextOverflow.Ellipsis else TextOverflow.Clip,
                         modifier = Modifier.fillMaxWidth().clickable(enabled = infoVisible,
                             interactionSource = titleInteraction, indication = null,
                             role = Role.Button, onClickLabel = "查看完整作品信息", onClick = onIntroduction)
@@ -1322,10 +1332,10 @@ private fun HeroBookInformation(
                 }
             }
             if (!shortArtwork) {
-                HeroSynopsis(manga, ink, infoVisible, onIntroduction)
+                HeroSynopsis(manga, ink, infoVisible, onIntroduction, lines = if (phone && compact) 1 else 2)
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(0.dp)) {
                     DetailTags(manga, includeState = false, enabled = infoVisible, onTag = onTag,
-                        largeTouchTarget = adultProfile,
+                        largeTouchTarget = adultProfile || phone,
                         maximumVisible = if (editorial) 4 else if (adultProfile) 6 else Int.MAX_VALUE,
                         onMore = if (adultProfile || editorial) onIntroduction else null)
                     if (onRatings != null) DetailRatingStrip(manga, ink.copy(alpha = .86f), enabled = infoVisible,
@@ -1697,13 +1707,14 @@ private fun DetailSections(
     val labels = if (commentsAvailable) listOf("章节", "评论") else listOf("章节")
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
-    val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp)
+    val mobile = platformKind == PlatformKind.ANDROID
+    val countStyle = MaterialTheme.typography.labelSmall.copy(fontSize = if (mobile) 12.sp else 10.sp)
     BoxWithConstraints(Modifier.fillMaxWidth().motionInputGate(active).padding(horizontal = 16.dp).padding(bottom = 2.dp)) {
         val availableWidth = maxWidth
         val scale = density.fontScale.coerceAtLeast(1f)
         val desktopLabels = platformKind == PlatformKind.DESKTOP && availableWidth >= 425.dp * scale
         val sourceLabel = if (pendingSourceCount > 0) "待确认 $pendingSourceCount"
-            else if (desktopLabels) "来源 $sourceCount" else sourceCount.toString()
+            else if (desktopLabels || mobile && availableWidth >= 294.dp * scale) "来源 $sourceCount" else sourceCount.toString()
         val sourceLabelWidth = with(density) {
             measurer.measure(sourceLabel, countStyle, maxLines = 1).size.width.toDp()
         }
@@ -1820,7 +1831,8 @@ private fun DetailSourceAction(
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         BodySourceMark(sourceId, sourceName, Modifier.size(17.dp), muted = true)
         Text(label,
-            Modifier.weight(1f), color = color, fontSize = 10.sp,
+            Modifier.weight(1f), color = color, style = MaterialTheme.typography.labelSmall,
+            fontSize = if (platformKind == PlatformKind.ANDROID) 12.sp else 10.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(Modifier.size(13.dp), contentAlignment = Alignment.Center) {
             when {

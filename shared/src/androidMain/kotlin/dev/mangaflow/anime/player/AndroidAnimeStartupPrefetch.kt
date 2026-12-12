@@ -86,6 +86,14 @@ private class StartupCacheReader(
     private val asset = request.asset
     private var remaining = minOf(request.maximumBytes, owner.targetBytes).coerceAtLeast(0L)
     private val manifestLimit = minOf(256 * 1024L, remaining / 4L).toInt()
+    // One reader interleaves tracks sequentially. The parser consumes the manifest before any
+    // segment reads, so the entire preparation can share two bounded scratch buffers.
+    private val inputBuffer = ByteArray(maxOf(manifestLimit, 32 * 1024))
+    private val prefixBuffer by lazy(LazyThreadSafetyMode.NONE) {
+        val limit = if (usesImagePrefixedAnimeHls(asset.sourceId)) ANIME_HLS_IMAGE_INSPECTION_LIMIT
+            else ANIME_STARTUP_MEDIA_PREFIX_BYTES
+        ByteArray(minOf(request.maximumBytes, limit.toLong()).toInt())
+    }
     private val stored = mutableListOf<StartupStoredRange>()
     private val completed = mutableSetOf<StartupStoredRange>()
     private var verifiedDurationMs: Long? = null
@@ -236,7 +244,7 @@ private class StartupCacheReader(
         val checked = checkedUri(uri)
         val source = upstream.createDataSource()
         DataSourceInputStream(source, DataSpec(checked)).use { input ->
-            val bytes = ByteArray(limit)
+            val bytes = inputBuffer
             var size = 0
             while (size < limit) {
                 checkActive()
@@ -259,26 +267,41 @@ private class StartupCacheReader(
         val known = declaredLength.takeIf { it > 0L }
         val completedRange = StartupStoredRange(key, offset, known ?: C.LENGTH_UNSET.toLong())
         if (completedRange in completed) return StartupStoreResult(true)
-        val allowance = minOf(known ?: remaining, remaining)
-        if (allowance <= 0L) return StartupStoreResult(false, "原片预读达到字节预算")
+        var fullLength = ContentMetadata.getContentLength(owner.cache.getContentMetadata(key))
+            .takeIf { it > offset }?.minus(offset)
+        val expectedLength = known ?: fullLength
+        val allowance = minOf(expectedLength ?: remaining, remaining)
+        if (allowance <= 0L || offset > Long.MAX_VALUE - allowance)
+            return StartupStoreResult(false, "原片预读达到字节预算或分段范围无效")
         val imagePrefixedTransport = !mp4Only && usesImagePrefixedAnimeHls(asset.sourceId)
         val prefixLimit = if (imagePrefixedTransport) ANIME_HLS_IMAGE_INSPECTION_LIMIT else ANIME_STARTUP_MEDIA_PREFIX_BYTES
-        val prefixLength = minOf(prefixLimit.toLong(), known ?: allowance, allowance).toInt()
-        val cachedPrefix = cachedPrefixIsValid(key, checked, offset, prefixLength, audio, mp4Only, imagePrefixedTransport)
-        if (!cachedPrefix && owner.cache.isCached(key, offset, prefixLength.toLong()))
-            return StartupStoreResult(false, "已有媒体片段的开头无法核对，交由播放器继续准备")
+        // The asset lease protects these contiguous spans. Validate the media at the declared
+        // start, charge resident bytes to the same budget and open only the missing suffix.
+        val resident = owner.cache.getCachedLength(key, offset, allowance).coerceIn(0L, allowance)
+        if (resident > 0L) {
+            val prefixLength = minOf(prefixLimit.toLong(), resident).toInt()
+            if (!cachedPrefixIsValid(key, checked, offset, prefixLength, audio, mp4Only, imagePrefixedTransport))
+                return StartupStoreResult(false, "已有媒体片段的开头无法核对，交由播放器继续准备")
+            if (resident == allowance) {
+                remaining -= resident
+                stored += StartupStoredRange(key, offset, resident)
+                // A byte ceiling or file prefix alone cannot certify a full HLS segment.
+                val complete = expectedLength == resident && owner.cache.isCached(key, offset, resident)
+                if (complete) completed += completedRange
+                return StartupStoreResult(complete)
+            }
+        }
+        checkActive()
         val verified = DataSource.Factory {
-            VerifiedStartupMediaSource(upstream.createDataSource(), offset, cachedPrefix, audio, mp4Only,
-                imagePrefixedTransport, prefixLimit)
+            VerifiedStartupMediaSource(upstream.createDataSource(), offset, resident > 0L, audio, mp4Only,
+                imagePrefixedTransport, prefixBuffer, prefixLimit)
         }
         val source = animeCacheDataSource(asset, owner, verified).createDataSource()
-        val spec = DataSpec.Builder().setUri(checked).setPosition(offset).setLength(allowance)
+        val spec = DataSpec.Builder().setUri(checked).setPosition(offset + resident).setLength(allowance - resident)
             .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION).build()
-        var consumed = 0L
+        var consumed = resident
         var reachedEnd = false
         var failure: String? = null
-        var fullLength = ContentMetadata.getContentLength(owner.cache.getContentMetadata(key))
-            .takeIf { it >= offset }?.minus(offset)
         // Reserve before open(), which may read a format prefix. On an I/O failure
         // keep the reservation; uncertain bytes are never refunded for more work.
         remaining -= allowance
@@ -287,14 +310,13 @@ private class StartupCacheReader(
             val headers = source.responseHeaders
             val contentRange = headers.entries.firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull()
             val resourceSize = contentRange?.substringAfterLast('/')?.toLongOrNull()
-                ?: if (contentRange == null) headers.entries
+                ?: if (contentRange == null && spec.position == 0L) headers.entries
                     .firstOrNull { it.key.equals("Content-Length", true) }?.value?.firstOrNull()?.toLongOrNull()
                 else null
             if (resourceSize != null && resourceSize >= offset) fullLength = resourceSize - offset
-            val buffer = ByteArray(32 * 1024)
             while (consumed < allowance) {
                 checkActive()
-                val count = source.read(buffer, 0, minOf(buffer.size.toLong(), allowance - consumed).toInt())
+                val count = source.read(inputBuffer, 0, minOf(inputBuffer.size.toLong(), allowance - consumed).toInt())
                 if (count == C.RESULT_END_OF_INPUT) {
                     reachedEnd = true
                     break
@@ -322,11 +344,10 @@ private class StartupCacheReader(
     private fun cachedPrefixIsValid(key: String, uri: Uri, offset: Long, size: Int,
         audio: Boolean, mp4Only: Boolean, imagePrefixedTransport: Boolean): Boolean {
         if (size <= 0) return false
-        val available = owner.cache.getCachedLength(key, offset, size.toLong()).coerceAtLeast(0L).toInt()
-        if (available <= 0) return false
+        val available = size
         val source = CacheDataSource.Factory().setCache(owner.cache).setCacheKeyFactory { key }.createDataSource()
         return try {
-            val bytes = ByteArray(available)
+            val bytes = prefixBuffer
             source.open(DataSpec.Builder().setUri(uri).setPosition(offset).setLength(available.toLong()).build())
             var read = 0
             while (read < available) {
@@ -351,10 +372,20 @@ private class StartupCacheReader(
                     merged[merged.lastIndex] = previous.first..maxOf(previous.last, end)
                 } else merged += range.offset..end
             }
+            // Media3 returns ordered, non-overlapping spans. A shared BYTERANGE file
+            // can contain hundreds of segments; advance both lists monotonically.
+            var cursor = 0
             for (span in owner.cache.getCachedSpans(key)) {
                 val end = boundedEnd(span.position, span.length)
-                for (range in merged)
+                while (cursor < merged.size && merged[cursor].last <= span.position) cursor++
+                while (cursor < merged.size) {
+                    val range = merged[cursor]
+                    if (range.first >= end) break
                     total += (minOf(end, range.last) - maxOf(span.position, range.first)).coerceAtLeast(0L)
+                    if (range.last > end) break
+                    cursor++
+                }
+                if (cursor == merged.size) break
             }
         }
         return total
@@ -370,13 +401,13 @@ private class StartupCacheReader(
 private class VerifiedStartupMediaSource(
     private val source: DataSource,
     private val expectedOffset: Long,
-    private val cachedPrefix: Boolean,
+    private var verifiedStart: Boolean,
     private val audio: Boolean,
     private val mp4Only: Boolean,
     private val imagePrefixedTransport: Boolean,
-    prefixLimit: Int,
+    private val prefix: ByteArray,
+    private val prefixLimit: Int,
 ) : DataSource by source {
-    private val prefix = ByteArray(prefixLimit)
     private var size = 0
     private var position = 0
 
@@ -389,10 +420,10 @@ private class VerifiedStartupMediaSource(
         if (mime?.startsWith("text/") == true || mime == "application/json")
             throw IOException("来源返回了非媒体内容，未写入预读缓存")
         if (dataSpec.position != expectedOffset) {
-            if (!cachedPrefix) throw IOException("已有片段的开头尚不可核对，交由播放器继续准备")
+            if (!verifiedStart) throw IOException("已有片段的开头尚不可核对，交由播放器继续准备")
             return length
         }
-        val limit = minOf(prefix.size.toLong(), dataSpec.length.takeIf { it > 0L } ?: Long.MAX_VALUE).toInt()
+        val limit = minOf(prefixLimit.toLong(), prefix.size.toLong(), dataSpec.length.takeIf { it > 0L } ?: Long.MAX_VALUE).toInt()
         while (size < limit) {
             val count = source.read(prefix, size, limit - size)
             if (count == C.RESULT_END_OF_INPUT) break
@@ -400,6 +431,7 @@ private class VerifiedStartupMediaSource(
         }
         if (!isAnimeStartupMediaPrefix(prefix, size, audio, mp4Only, imagePrefixedTransport))
             throw IOException("未识别到可预读的媒体片段，保留正常播放")
+        verifiedStart = true
         return length
     }
 

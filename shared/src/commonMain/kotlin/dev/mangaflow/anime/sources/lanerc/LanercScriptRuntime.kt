@@ -22,6 +22,7 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -32,6 +33,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** A user-requested check has its own per-provider admission, separate from passive sampling. */
+internal class ManualAnimeMeasurement : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ManualAnimeMeasurement>
+}
 
 internal data class LanercInvocation(
     val value: Any?, val route: DownloadRouteSnapshot, val revision: String, val digest: String,
@@ -41,10 +49,11 @@ internal data class LanercInvocation(
 internal class LanercScriptRuntime(private val context: PlatformContext, private val store: LanercSourceStore) {
     private val lock = SynchronizedObject()
     private val sourceLocks = mutableMapOf<String, Mutex>()
+    private val discoveryLocks = mutableMapOf<String, Mutex>()
     private val running = mutableMapOf<String, () -> Unit>()
     private val playbackParsers = LanercPlaybackParsers()
     private val slots = Semaphore(if (platformKind == PlatformKind.DESKTOP) 10 else 4)
-    // Catalogue work cannot occupy every slot needed to resolve a playback candidate.
+    // Keep independent capacity for playback, validation and non-discovery operations.
     private val backgroundSlots = Semaphore(if (platformKind == PlatformKind.DESKTOP) 8 else 2)
 
     fun invalidate(id: String) {
@@ -69,9 +78,16 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                 throw LanercCapabilityException("来源版本或参数已改变，请刷新剧集后重新选择。")
             execute(bundle, store.descriptor(id), method, args, true, expectedRoute = expectedRoute)
         }
-        // An operation waiting for a shared background slot must not hold this
-        // source's session lock ahead of an explicit playback request.
-        return if (method == "play") invokeCurrent() else backgroundSlots.withPermit { invokeCurrent() }
+        // Each installed source gets one independent discovery lane. A backlog of
+        // pages/aliases waits outside the session mutex so playback can enter next.
+        return when (method) {
+            "play" -> invokeCurrent()
+            in DISCOVERY_METHODS -> {
+                val discovery = synchronized(lock) { discoveryLocks.getOrPut(id) { Mutex() } }
+                discovery.withLock { invokeCurrent() }
+            }
+            else -> backgroundSlots.withPermit { invokeCurrent() }
+        }
     }
 
     suspend fun play(id: String, catalogId: String, group: String, flag: String, expectedRevision: String): LanercInvocation {
@@ -100,12 +116,24 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
         }
     }
 
+    // Discovery and manual measurements are already bounded by the enabled source
+    // registry and its per-source locks. Never borrow engine slots reserved for playback.
+    private suspend fun independentRead(method: String) = method in DISCOVERY_METHODS ||
+        method == "play" && currentCoroutineContext()[ManualAnimeMeasurement] != null
+
+    private suspend fun engineDispatcher(method: String) =
+        if (independentRead(method)) Dispatchers.IO else Dispatchers.Default
+
+    private suspend fun <T> withEngineSlot(method: String, work: suspend () -> T): T =
+        if (independentRead(method)) work() else slots.withPermit { work() }
+
     private suspend fun execute(bundle: LanercInstalledPackage, descriptor: LanercSourceDescriptor,
         method: String, args: JSONArray, networkAllowed: Boolean,
-        playbackSelection: LanercPlaybackSelection? = null, expectedRoute: DownloadRouteSnapshot? = null): LanercInvocation = withContext(Dispatchers.Default) {
+        playbackSelection: LanercPlaybackSelection? = null, expectedRoute: DownloadRouteSnapshot? = null): LanercInvocation =
+        withContext(engineDispatcher(method)) {
         try {
             withTimeout(60_000L) {
-                slots.withPermit {
+                withEngineSlot(method) {
                 prepareJavascriptEngine(context)
                 val operationContext = currentCoroutineContext()
                 operationContext.ensureActive()
@@ -115,7 +143,9 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
                 val cleartextEndpoints = lanercCleartextEndpoints(bundle.id, bundle.digest, method)
                 val parserGrants = if (networkAllowed && method == "play")
                     playbackParsers.forPlay(bundle, route, args.optString(0), playbackSelection) else emptyList()
-                val js = QuickJs.create(Dispatchers.Default)
+                // These callbacks synchronously wait for HTTP. Keep the compute pool
+                // available for episode matching, playback resolution and rendering.
+                val js = QuickJs.create(engineDispatcher(method))
                 val escapePlaybackQueryPipes = method == "play" && bundle.id == "anime-lanerc-07" &&
                     bundle.digest == descriptor.observedDigest
                 val network = JavascriptHttpSession(networkAllowed, route, 8 * 1024 * 1024,
@@ -385,7 +415,8 @@ internal class LanercScriptRuntime(private val context: PlatformContext, private
 
     private companion object {
         val RAW_BYTE_ENCODINGS = setOf("iso-8859-1", "iso8859-1", "latin-1", "latin1", "binary")
-        val METHODS = setOf("config", "search", "detail", "play", "homeSections", "categories", "searchFiltered", "related", "danmu")
+        val DISCOVERY_METHODS = setOf("search", "detail", "homeSections", "categories", "searchFiltered", "related")
+        val METHODS = DISCOVERY_METHODS + setOf("config", "play", "danmu")
         fun argument(values: Array<Any?>): String = (values.singleOrNull() as? String)
             ?.also { require(it.length <= 2 * 1024 * 1024) }
             ?: throw IllegalArgumentException("来源宿主参数无效。")

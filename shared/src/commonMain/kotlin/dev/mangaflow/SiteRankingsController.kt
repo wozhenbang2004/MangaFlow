@@ -1,9 +1,12 @@
 package dev.mangaflow
 
 import dev.mangaflow.data.*
+import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.platform.wallTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +63,8 @@ class SiteRankingsController(
             }
             restored = true
             mutable.update { it.copy(restoringSelection = false) }
-            if (visible) load()
+            // A user selection already started its own request while preferences were loading.
+            if (visible && selectionChanges == 0L) load()
         }
     }
 
@@ -119,31 +123,54 @@ class SiteRankingsController(
 
     fun refresh() {
         val current = mutable.value
-        if (!current.loading && !current.refreshing && !current.loadingMore) load()
+        if (!current.loading && !current.refreshing && !current.loadingMore) load(force = true)
     }
     fun retry() {
-        if ((mutable.value.failedPage ?: 0) > 0) more() else load()
+        if ((mutable.value.failedPage ?: 0) > 0) more() else refresh()
     }
 
-    private fun load() {
+    private fun isFresh(state: SiteRankingsState): Boolean {
+        if (state.entries.isEmpty() || state.error != null || state.failedPage != null || state.fetchedAt <= 0L) return false
+        val policy = repository.contentCachePolicy()
+        val ttl = minOf(policy.freshMillis(ContentCacheKind.RANKING), policy.retentionMillis)
+        return wallTimeMillis() - state.fetchedAt in 0L until ttl
+    }
+
+    private fun load(force: Boolean = false) {
         if (!visible || !restored) return
         val token = ++request
         job?.cancel()
-        val selected = mutable.value.selection
-        mutable.update { it.copy(loading = it.entries.isEmpty(), refreshing = it.entries.isNotEmpty(), error = null) }
+        val current = mutable.value
+        val selected = current.selection
+        val reuse = !force && isFresh(current)
+        mutable.update { it.copy(loading = it.entries.isEmpty(), refreshing = !reuse && it.entries.isNotEmpty(), error = null) }
         job = scope.launch {
             try {
+                if (reuse) {
+                    if (checkedEntries !== current.entries) publishLinks(token, current.entries)
+                    return@launch
+                }
                 val epoch = repository.cacheGeneration()
                 if (mutable.value.entries.isEmpty()) {
                     val cached = repository.readCache(selected)
                     if (token != request) return@launch
                     if (cached != null) {
-                        mutable.value = SiteRankingsState(selected, cached.entries, loading = false, refreshing = true,
+                        val restored = SiteRankingsState(selected, cached.entries, loading = false,
                             hasMore = cached.hasMore, page = cached.page, fetchedAt = cached.fetchedAt,
                             preferenceError = mutable.value.preferenceError)
-                        publishLinks(token, cached.entries)
+                        val fresh = !force && isFresh(restored)
+                        mutable.value = restored.copy(refreshing = !fresh)
+                        if (fresh) {
+                            publishLinks(token, cached.entries)
+                            return@launch
+                        }
                     }
                 }
+                val displayed = mutable.value.entries
+                // Local identity checks can run beside page zero. Only the exact displayed list
+                // may publish those links if the network wins the race or selection changes.
+                val hydration = if (displayed.isNotEmpty() && checkedEntries !== displayed)
+                    launch { publishLinks(token, displayed) } else null
                 // Replace a refresh only after its entire retained page range has arrived.
                 val lastPage = mutable.value.page.takeIf { mutable.value.entries.isNotEmpty() } ?: 0
                 val rows = mutableListOf<SiteRankingEntry>()
@@ -157,12 +184,14 @@ class SiteRankingsController(
                     hasMore = result.hasMore
                     receivedPage = page
                 }
-                val snapshot = SiteRankingSnapshot(selected, rows.distinctBy { it.work.key },
-                    receivedPage, hasMore, wallTimeMillis())
+                val unique = withContext(Dispatchers.Default) { rows.distinctBy { it.work.key } }
+                if (token != request) return@launch
+                hydration?.cancel()
+                val snapshot = SiteRankingSnapshot(selected, unique, receivedPage, hasMore, wallTimeMillis())
                 mutable.value = SiteRankingsState(selected, snapshot.entries, loading = false,
                     hasMore = hasMore, page = receivedPage, fetchedAt = snapshot.fetchedAt,
                     preferenceError = mutable.value.preferenceError)
-                save(snapshot, epoch)
+                launch { save(snapshot, epoch) }
                 publishLinks(token, snapshot.entries)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
@@ -184,12 +213,15 @@ class SiteRankingsController(
                 val epoch = repository.cacheGeneration()
                 val result = repository.page(current.selection, current.page + 1)
                 if (token != request) return@launch
-                val snapshot = SiteRankingSnapshot(current.selection,
-                    (current.entries + result.entries).distinctBy { it.work.key },
+                val unique = withContext(Dispatchers.Default) {
+                    (current.entries + result.entries).distinctBy { it.work.key }
+                }
+                if (token != request) return@launch
+                val snapshot = SiteRankingSnapshot(current.selection, unique,
                     current.page + 1, result.hasMore, current.fetchedAt)
                 mutable.update { it.copy(entries = snapshot.entries, page = snapshot.page,
                     hasMore = result.hasMore, loadingMore = false, error = null, failedPage = null) }
-                save(snapshot, epoch)
+                launch { save(snapshot, epoch) }
                 publishLinks(token, snapshot.entries, previous = current.entries)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
@@ -226,7 +258,7 @@ class SiteRankingsController(
         editsDuringLinkRead = edits
         try {
             val links = repository.linkedEntries(changed)
-            if (token != request) return
+            if (token != request || mutable.value.entries !== rows) return
             val visible = if (prefix == null) mutableSetOf<String>() else mutable.value.linkedIds.toMutableSet()
             for (row in changed) {
                 val key = row.work.key
@@ -238,6 +270,10 @@ class SiteRankingsController(
             }
             checkedEntries = rows
             mutable.update { it.copy(linkedIds = visible) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // A failed optional local link lookup never discards or cancels the native ranking.
         } finally {
             if (editsDuringLinkRead === edits) editsDuringLinkRead = null
         }

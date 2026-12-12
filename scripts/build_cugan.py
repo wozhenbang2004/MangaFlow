@@ -23,7 +23,7 @@ def build():
     strip = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
     source = ROOT / "native/enhancement"
     scratch = source / "build"
-    destination = ROOT / "app/build/outputs/inference-aars/mangaflow-cugan-1.3.0.aar"
+    destination = ROOT / "app/build/outputs/inference-aars/mangaflow-cugan-1.3.1.aar"
     destination.parent.mkdir(parents=True, exist_ok=True)
     jobs = str(min(4, os.cpu_count() or 2))
     temporary = destination.with_suffix(".tmp")

@@ -8,6 +8,7 @@ internal class AndroidLiveRifeStageProbe {
     private val publish = TimingWindow()
     private var nativeAvailable = true
     private var observed = false
+    private var observedComparison = false
     private var repetitions = 0L
     private var cuts = 0L
 
@@ -17,9 +18,14 @@ internal class AndroidLiveRifeStageProbe {
         if (successful) {
             observed = true
             capture.record(values[2], values[3])
-            if (comparablePair) when (values[6]) {
-                1L -> repetitions++
-                2L -> cuts++
+            // AUTO may have captured just one reference while measuring the display cadence.
+            // Publish a zero count only after native actually classified a comparable pair.
+            if (comparablePair && values[6] in 0L..2L) {
+                observedComparison = true
+                when (values[6]) {
+                    1L -> repetitions++
+                    2L -> cuts++
+                }
             }
         }
         return values[7] != 0L
@@ -45,8 +51,8 @@ internal class AndroidLiveRifeStageProbe {
             inferenceSubmitWaitNanos = inference.meanWait(),
             publishSubmitNanos = publish.meanSubmit(),
             publishWaitNanos = publish.meanWait(),
-            repeatedInputPairs = repetitions,
-            hardCutInputPairs = cuts,
+            repeatedInputPairs = repetitions.takeIf { observedComparison },
+            hardCutInputPairs = cuts.takeIf { observedComparison },
         ).also { clearWindow() }
     }
 
@@ -58,6 +64,7 @@ internal class AndroidLiveRifeStageProbe {
 
     fun reset() {
         observed = false
+        observedComparison = false
         repetitions = 0L
         cuts = 0L
         clearWindow()

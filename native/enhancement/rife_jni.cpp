@@ -102,7 +102,8 @@ ncnn::Layer* create_warp(void*) {
 
 struct Frames {
     explicit Frames(const ncnn::VulkanDevice* device)
-        : unpack(device), decide(device), time(device), pack(device), bridge(device, unpack, decide) {}
+        : unpack(device), decide(device), time(device), pack(device), bridge(device, unpack, decide),
+          timeConstants(3), packConstants(4) {}
 
     static bool compile(ncnn::Pipeline& pipeline, const char* shader, const ncnn::Option& options,
         bool scalar = false) {
@@ -119,6 +120,11 @@ struct Frames {
             !bridge.configure(width, height, output)) return false;
         const int paddedWidth = (width + 31) & ~31;
         const int paddedHeight = (height + 31) & ~31;
+        timeConstants[0].i = paddedWidth;
+        timeConstants[1].i = paddedHeight;
+        packConstants[0].i = width;
+        packConstants[1].i = height;
+        packConstants[2].i = paddedWidth;
         auto* allocator = options.blob_vkallocator;
         for (auto& frame : rgb)
             frame.create(paddedWidth, paddedHeight, 3, size_t{4}, 1, allocator);
@@ -128,9 +134,6 @@ struct Frames {
         // 20261020 VkStagingAllocator allocates mapped STORAGE_BUFFERs with
         // HOST_VISIBLE | HOST_COHERENT. No image, tensor or counter is staged.
         decision.create(1, size_t{4}, 1, options.staging_vkallocator);
-        const int dx = std::max(1, width / 48);
-        const int dy = std::max(1, height / 48);
-        samples = ((width + dx - 1) / dx) * ((height + dy - 1) / dy);
         return !rgb[0].empty() && !rgb[1].empty() && !timestep.empty() && !packed.empty() && !stats.empty() &&
             !decision.empty() && decision.allocator->mappable && decision.allocator->coherent &&
             decision.data->mapped_ptr != nullptr;
@@ -139,8 +142,9 @@ struct Frames {
     ncnn::Pipeline unpack, decide, time, pack;
     ncnn::VkMat rgb[2], packed, timestep, stats, decision;
     rife::Interop bridge;
+    std::vector<ncnn::vk_constant_type> timeConstants, packConstants;
+    float completedFraction = -1.f;
     bool valid[2]{};
-    unsigned samples = 0;
 };
 
 struct Model {
@@ -227,7 +231,7 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_pushTexture(
     auto& f = *model.frames;
     f.valid[slot] = false;
     const int other = 1 - slot;
-    const rife::Capture pair{f.rgb[slot], f.rgb[other], f.stats, f.decision, f.samples, f.valid[other]};
+    const rife::Capture pair{f.rgb[slot], f.rgb[other], f.stats, f.decision, f.valid[other]};
     if (!f.bridge.capture(inputTexture, f.packed, pair, lastStage.handoff)) return -2;
     f.valid[slot] = true;
     if (!pair.compare) return 0;
@@ -254,11 +258,16 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
         // Drain an original kept past the GL input lease. Never count it as synthesis.
         output = f.rgb[previousSlot];
     } else {
-        std::vector<ncnn::vk_constant_type> time(3);
-        time[0].i = f.timestep.w;
-        time[1].i = f.timestep.h;
-        time[2].f = fraction;
-        commands.record_pipeline(&f.time, std::vector<ncnn::VkMat>{f.timestep}, time, f.timestep);
+        // The full padded plane is constant at a repeated midpoint. Only trust an
+        // exact match from a completed submission whose last tensor access was read-only.
+        // Keep a failed extraction or submission from priming a subsequent seek.
+        const bool reuseTime = fraction == f.completedFraction &&
+            f.timestep.data->access_flags == VK_ACCESS_SHADER_READ_BIT;
+        f.completedFraction = -1.f;
+        if (!reuseTime) {
+            f.timeConstants[2].f = fraction;
+            commands.record_pipeline(&f.time, std::vector<ncnn::VkMat>{f.timestep}, f.timeConstants, f.timestep);
+        }
         extractor.set_blob_vkallocator(model.blob);
         extractor.set_workspace_vkallocator(model.blob);
         extractor.set_staging_vkallocator(model.staging);
@@ -269,12 +278,8 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
     }
     if (output.empty() || output.dims != 3 || output.c != 3 || output.elempack != 1 ||
         output.elemsize != 4u || output.w != f.timestep.w || output.h != f.timestep.h) return -4;
-    std::vector<ncnn::vk_constant_type> shape(4);
-    shape[0].i = f.packed.w;
-    shape[1].i = f.packed.h;
-    shape[2].i = output.w;
-    shape[3].i = output.cstep;
-    commands.record_pipeline(&f.pack, std::vector<ncnn::VkMat>{output, f.packed}, shape, f.packed);
+    f.packConstants[3].i = output.cstep;
+    commands.record_pipeline(&f.pack, std::vector<ncnn::VkMat>{output, f.packed}, f.packConstants, f.packed);
     const auto submitStarted = Clock::now();
     const auto recordNanos = elapsedNanos(recordStarted);
     const auto submitted = commands.submit_and_wait();
@@ -287,6 +292,7 @@ Java_dev_mangaflow_enhancement_engine_AndroidRifeVulkanJni_inferTexture(
         lastStage.handoff.waitNanos = submitWaitNanos;
     }
     if (submitted != 0) return -3;
+    if (fraction > 0.f) f.completedFraction = fraction;
     return f.bridge.publish(f.packed, lastStage.handoff) ? 0 : -2;
 }
 

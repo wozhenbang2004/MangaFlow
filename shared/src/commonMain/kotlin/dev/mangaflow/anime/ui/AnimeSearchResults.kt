@@ -2,6 +2,7 @@ package dev.mangaflow.anime.ui
 
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -25,12 +26,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
@@ -42,6 +47,8 @@ import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.AnimeUnifiedSearchState
 import dev.mangaflow.anime.canLoadMoreSearch
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.motion.BottomPullLoadIndicator
@@ -50,6 +57,8 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
 
 internal val AnimeUnifiedSearchState.canPageSearch: Boolean
@@ -136,15 +145,58 @@ internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
     onOpenGroup: (AnimeSearchGroup) -> Unit, onManage: (AnimeSubject) -> Unit,
     onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
+    onBrowseVersions: ((AnimeSearchGroup) -> Unit)? = null,
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
     val failureCount = search.sources.count { it.error != null } + if (search.index.error == null) 0 else 1
-    val looking = search.grouping || search.searchLoadingFirst
+    val phone = platformKind == PlatformKind.ANDROID
+    val looking = search.grouping || search.searchLoadingFirst || phone && search.sources.any { it.queued }
     val loading = looking || search.searchLoadingMore
     val waiting = search.index.page == 0 && search.index.error == null ||
         search.sources.any { it.page == 0 && it.error == null }
     item(key = "search-overview", contentType = "anime-search-overview") {
+        if (phone) {
+            // Source completion is separate from title count. A failed response has finished,
+            // but is never counted as a successful match or advertised as a playable stream.
+            val total = search.sources.size + 1
+            val pending = search.sources.count { it.queued || it.loading || it.loadingMore } + if (search.index.loading) 1 else 0
+            val returned = search.sources.count { !it.queued && !it.loading && !it.loadingMore &&
+                (it.page > 0 || it.error != null) } + if (!search.index.loading &&
+                (search.index.page > 0 || search.index.error != null)) 1 else 0
+            val colors = MaterialTheme.colorScheme
+            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (loading) MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
+                    Text(when {
+                        groups.isNotEmpty() -> "找到 ${groups.size} 部"
+                        search.grouping && pending == 0 -> "正在整理结果"
+                        loading -> "正在找番"
+                        failureCount > 0 || waiting -> "搜索未完成"
+                        else -> "搜索结果"
+                    }, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    MotionTextButton(onClick = onShowSources, enabled = active,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp)) {
+                        Text(when {
+                            pending > 0 && search.searchLoadingMore -> "加载更多"
+                            pending > 0 -> "来源 $returned/$total"
+                            failureCount > 0 -> "$failureCount 个来源需重试"
+                            else -> "搜索来源"
+                        }, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
+                    }
+                }
+                if (looking && pending > 0) AnimeProgressTrack(returned.toFloat() / total, Modifier.semantics {
+                    contentDescription = "已完成 $returned 个来源，共 $total 个"
+                    progressBarRangeInfo = ProgressBarRangeInfo(returned.toFloat(), 0f..total.toFloat())
+                })
+            }
+            return@item
+        }
         Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (loading) MotionBusyIndicator(Modifier.size(12.dp), MaterialTheme.colorScheme.onSurfaceVariant, 1.5.dp)
@@ -197,12 +249,15 @@ internal fun LazyListScope.animeSearchResults(
                 canonical?.tags.orEmpty().asSequence().map(String::trim).filter(String::isNotBlank).distinct().take(2).toList())
                 .joinToString(" · ")
         }
-        val sources = remember(group.sources, providerNames) {
-            group.sources.mapNotNull { hit -> providerNames[hit.sourceId]?.let { hit.sourceId to it } }.distinctBy { it.first }
+        val versions = if (onBrowseVersions == null) group.sources else controller.currentVideoCandidates(group.sources)
+        val sources = remember(versions, providerNames) {
+            versions.mapNotNull { hit -> providerNames[hit.sourceId]?.let { hit.sourceId to it } }.distinctBy { it.first }
         }
         DesktopContextMenuArea(manage?.let { listOf(DesktopMenuAction("番剧操作", icon = Icons.Outlined.MoreHoriz, onClick = it)) }.orEmpty()) {
             AnimeSearchWorkRow(subject, facts, original, sources, active, { onOpenGroup(group) },
-                if (matchingReference) "选择这部番剧" else "查看番剧详情", manage, ratings, showSourceNames = twoColumns)
+                if (matchingReference) "选择这部番剧" else "查看番剧详情", manage, ratings, showSourceNames = twoColumns,
+                versionCount = versions.size, mobileResult = phone,
+                onVersions = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) }))
         }
     }
     if (twoColumns) {
@@ -241,6 +296,9 @@ internal fun AnimeSearchWorkRow(
     active: Boolean, onOpen: () -> Unit, openLabel: String, onLongClick: (() -> Unit)? = null,
     ratings: (@Composable () -> Unit)? = null,
     showSourceNames: Boolean = false,
+    versionCount: Int = 0,
+    mobileResult: Boolean = false,
+    onVersions: (() -> Unit)? = null,
 ) {
     val interaction = remember(subject.id) { MutableInteractionSource() }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -251,7 +309,8 @@ internal fun AnimeSearchWorkRow(
             onLongClickLabel = if (onLongClick == null) null else "番剧操作")
         .padding(horizontal = 4.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-        AnimePoster(subject, Modifier.size(54.dp, 81.dp))
+        AnimePoster(subject, if (mobileResult && LocalDensity.current.fontScale <= 1.4f)
+            Modifier.size(74.dp, 111.dp).align(Alignment.Top) else Modifier.size(54.dp, 81.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(subject.title, style = animeWorkTitleStyle(), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (original != null) Text(original, style = MaterialTheme.typography.labelSmall,
@@ -259,7 +318,25 @@ internal fun AnimeSearchWorkRow(
             if (facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelSmall,
                 color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             ratings?.invoke()
-            if (sources.isNotEmpty()) Row(Modifier.semantics { contentDescription = "收录来源：" + sources.joinToString("、") { it.second } },
+            if (onVersions != null) {
+                val label = when {
+                    sources.size == 1 && versionCount == 1 -> sources.single().second + " · 查看版本"
+                    sources.size > 1 && sources.size != versionCount -> "${sources.size} 个来源 · $versionCount 个版本"
+                    else -> "查看 $versionCount 个版本"
+                }
+                Row(Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = active,
+                    role = Role.Button, onClickLabel = "选择番剧版本", onClick = onVersions)
+                    .heightIn(min = 48.dp).semantics(mergeDescendants = true) {
+                        contentDescription = label + "，" + sources.joinToString("、") { it.second }
+                    }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    sources.take(if (LocalDensity.current.fontScale > 1.3f) 1 else 2).forEach { (id, name) ->
+                        AnimeSourceMark(id, name, size = 16.dp)
+                    }
+                    Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                }
+            } else if (sources.isNotEmpty()) Row(Modifier.semantics { contentDescription = "收录来源：" + sources.joinToString("、") { it.second } },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (showSourceNames) {
                     AnimeSourceMark(sources.first().first, sources.first().second, size = 13.dp)
@@ -306,12 +383,20 @@ internal fun AnimeSearchProgressSheet(
     MotionBottomSheet(onDismissRequest = onDismiss, backdrop = backdrop, desktopWidth = 780.dp) { dismiss ->
         AnimeSearchSheetHeading("搜索来源", "「${search.query}」", dismiss)
         AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), minimumWidth = 600.dp, selectionKey = filter,
-            showSidebar = search.sources.isNotEmpty(), sidebar = {
+            showSidebar = search.sources.isNotEmpty(), compactHeader = {
+                if (platformKind == PlatformKind.ANDROID && search.sources.isNotEmpty()) {
+                    val showCounts = LocalDensity.current.fontScale <= 1.2f
+                    MotionTabs(filter, if (showCounts) listOf("全部", "查找中 $pending", "需重试 $failed")
+                        else listOf("全部", "查找中", "需重试"), onSelect = { filter = it },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), compact = true,
+                        controlHeight = 48.dp, treatment = MotionTabTreatment.Soft)
+                }
+            }, sidebar = {
                 AnimePaneChoice("全部来源", filter == 0, { filter = 0 }, Icons.Outlined.Public, (search.sources.size + 1).toString())
                 AnimePaneChoice("查询中", filter == 1, { filter = 1 }, Icons.Outlined.Schedule, pending.toString())
                 AnimePaneChoice("需重试", filter == 2, { filter = 2 }, Icons.Outlined.Refresh, failed.toString())
             }) { wide ->
-            val category = if (wide) filter else 0
+            val category = if (wide || platformKind == PlatformKind.ANDROID && search.sources.isNotEmpty()) filter else 0
             fun matches(working: Boolean, error: String?): Boolean = when (category) {
                 1 -> working
                 2 -> error != null && !working
@@ -405,24 +490,44 @@ internal fun AnimeSearchVersionSheet(
 ) {
     var selected by remember { mutableStateOf<AnimeSourceTitle?>(null) }
     var currentSource by remember { mutableStateOf<String?>(null) }
-    val groups = versions.groupBy { it.sourceId }
+    val groups = remember(versions) { versions.groupBy { it.sourceId } }
     val activeSource = currentSource?.takeIf(groups::containsKey)
+    val browseByProvider = platformKind == PlatformKind.ANDROID && groups.size > 1 && versions.size > 4
     MotionBottomSheet(onDismissRequest = {
         val chosen = selected
         selected = null
         onDismiss()
         chosen?.let(onChoose)
     }, containerColor = MaterialTheme.colorScheme.background, backdrop = backdrop, desktopWidth = 824.dp) { dismiss ->
-        AnimeSearchSheetHeading("选择要打开的版本", null, dismiss)
-        AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), showSidebar = groups.size > 1, selectionKey = activeSource, sidebar = {
-            AnimeScrollableList(Modifier.fillMaxWidth()) {
-                item { AnimePaneChoice("全部版本", activeSource == null, { currentSource = null }, count = versions.size.toString()) }
-                groups.forEach { (id, choices) ->
-                    item(key = id) { AnimePaneChoice(sourceName(id), currentSource == id, { currentSource = id }, count = choices.size.toString()) }
+        AnimeSearchSheetHeading("选择要打开的版本", if (browseByProvider) "${groups.size} 个来源 · ${versions.size} 个版本" else null, dismiss)
+        AnimePaneLayout(Modifier.fillMaxWidth().heightIn(max = 460.dp), showSidebar = groups.size > 1,
+            selectionKey = activeSource, compactHeader = {
+                if (browseByProvider) LazyRow(Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val providers = listOf<String?>(null) + groups.keys
+                    items(providers, key = { it?.let { provider -> "provider:$provider" } ?: "all-versions" }) { id ->
+                        val name = id?.let(sourceName) ?: "全部"
+                        val current = activeSource == id
+                        MotionTextButton(onClick = { currentSource = id }, enabled = selected == null,
+                            modifier = Modifier.heightIn(min = 48.dp).semantics { this.selected = current },
+                            colors = ButtonDefaults.textButtonColors(contentColor = if (current) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                containerColor = if (current) MaterialTheme.colorScheme.primaryContainer
+                                    else androidx.compose.ui.graphics.Color.Transparent)) {
+                            Text(name, style = if (current) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
-            }
-        }) { wide ->
-            val scope = activeSource.takeIf { wide }
+            }, sidebar = {
+                AnimeScrollableList(Modifier.fillMaxWidth()) {
+                    item { AnimePaneChoice("全部版本", activeSource == null, { currentSource = null }, count = versions.size.toString()) }
+                    groups.forEach { (id, choices) ->
+                        item(key = id) { AnimePaneChoice(sourceName(id), currentSource == id, { currentSource = id }, count = choices.size.toString()) }
+                    }
+                }
+            }) { wide ->
+            val scope = activeSource.takeIf { wide || browseByProvider }
             key(scope) {
                 AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false),
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
@@ -432,8 +537,8 @@ internal fun AnimeSearchVersionSheet(
                             version.episodeCount?.takeIf { it > 0 }?.let { "$it 集" },
                             version.updateText.takeIf(String::isNotBlank)).joinToString(" · ")
                         AnimeSearchWorkRow(controller.sourceSubject(version), subtitle, null,
-                            listOf(version.sourceId to sourceName(version.sourceId)), true, showSourceNames = wide,
-                            onOpen = { selected = version; dismiss() }, openLabel = "打开此版本")
+                            listOf(version.sourceId to sourceName(version.sourceId)), selected == null, showSourceNames = wide,
+                            onOpen = { if (selected == null) { selected = version; dismiss() } }, openLabel = "打开此版本")
                     }
                 }
             }

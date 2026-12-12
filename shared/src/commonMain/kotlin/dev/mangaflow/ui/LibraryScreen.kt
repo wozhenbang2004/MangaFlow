@@ -557,7 +557,8 @@ fun LibraryScreen(
                         dates.forEach { (date, books) ->
                             item(key = "reading-date:$date", contentType = "history-day") {
                                 val day = readingHistoryDay(date, today)
-                                Text(mangaNumberText(day), style = MaterialTheme.typography.titleMedium,
+                                if (androidManga) PhoneHistoryDate(day, books.size)
+                                else Text(mangaNumberText(day), style = MaterialTheme.typography.titleMedium,
                                     modifier = Modifier.padding(top = 10.dp, bottom = 2.dp).semantics { heading() })
                             }
                             items(books, key = { "history-${it.manga.id}" }, contentType = { "reading-history" }) { progress ->
@@ -575,7 +576,11 @@ fun LibraryScreen(
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {
                                     Box(Modifier.padding(end = if (desktop) 40.dp else 0.dp)) {
-                                    ContinueRow(progress, repository, onContinue,
+                                    if (androidManga) PhoneReadingRow(progress, repository, onContinue,
+                                        active = active && showHistory,
+                                        onManage = { onCancelOpen(); managedBook = bookKey },
+                                        onHistory = { onCancelOpen(); managedBook = null; chapterHistoryManga = progress.manga })
+                                    else ContinueRow(progress, repository, onContinue,
                                         onManage = { onCancelOpen(); managedBook = bookKey },
                                         onHistory = { onCancelOpen(); managedBook = null; chapterHistoryManga = progress.manga },
                                         namedHistory = adultProfile)
@@ -604,8 +609,8 @@ fun LibraryScreen(
                         val maximum = if (maxWidth >= 840.dp) 6 else if (maxWidth >= 600.dp) 4 else 3
                         val perShelf = if (desktop) MangaLayout.columns(maxWidth, 8, 150.dp * fontScale, gap, shelfInset)
                             else MangaLayout.columns(maxWidth, maximum, minimumWidth, gap, 16.dp)
-                        val decodeSize = if (desktop) density.coverDecodeSize(
-                            (maxWidth - shelfInset * 2 - gap * (perShelf - 1)) / perShelf, .7f) else null
+                        val bookWidth = (maxWidth - shelfInset * 2 - gap * (perShelf - 1)) / perShelf
+                        val decodeSize = if (desktop) density.coverDecodeSize(bookWidth, .7f) else null
                         BrowseCoverWarmup(visibleFavorites, repository, warmCovers && !showHistory,
                             favoritesPosition, perShelf) { it.sourceId + ":" + it.id }
                         LazyVerticalGrid(
@@ -617,12 +622,17 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(gap),
                             verticalArrangement = Arrangement.spacedBy(if (desktop) 14.dp else 8.dp),
                         ) {
-                            val recent = visibleHistory.take(if (desktop) 3 else 1)
+                            val recent = visibleHistory.take(if (desktop || androidManga) 3 else 1)
                             if (!findBooks && shelfScope == UnifiedShelfScope.LOCAL && recent.isNotEmpty()) item(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
-                                Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                                if (androidManga) Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                                    PhoneResumeShelf(recent, repository, active && !showHistory,
+                                        onAll = { onCancelOpen(); showHistory = true },
+                                        onContinue = onContinue,
+                                        onHistory = { onCancelOpen(); chapterHistoryManga = it })
+                                } else Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text("继续阅读", Modifier.weight(1f).padding(bottom = if (desktop) 10.dp else 0.dp)
                                             .semantics { heading() }, style = if (desktop) browseTitleStyle(24.sp, 31.sp)
@@ -655,7 +665,9 @@ fun LibraryScreen(
                                         desktop && shelfScope == UnifiedShelfScope.COPY -> "拷贝收藏"
                                         else -> "我的收藏"
                                     }, Modifier.weight(1f, fill = false).semantics { heading() },
-                                        style = if (desktop) browseTitleStyle(22.sp, 29.sp) else MaterialTheme.typography.titleLarge,
+                                        style = if (desktop) browseTitleStyle(22.sp, 29.sp)
+                                            else if (androidManga) browseTitleStyle(20.sp, 26.sp)
+                                            else MaterialTheme.typography.titleLarge,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(visibleFavorites.size.toString() + if (siteShelf?.nextPage != null) "+" else "",
                                         style = mangaMetricValueStyle(),
@@ -877,7 +889,8 @@ fun LibraryScreen(
                                                     if (it.pageCount > 0) " · ${it.pageIndex + 1}/${it.pageCount}" else ""
                                             } ?: cloudMetadata[manga.id]?.chapterTitle
                                                 ?.takeIf { fromCopy && it.isNotBlank() }?.let { "拷贝 · $it" } ?: "未读"
-                                            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                                            if (androidManga && preferred == null && saved != null) PhoneShelfProgress(saved, bookWidth, fontScale)
+                                            else Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 if (preferred == null && saved != null) ChapterReadMark(saved, size = 12.dp)
                                                 Text(mangaNumberText(progressText), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -966,7 +979,8 @@ fun LibraryScreen(
                 }, partial, findActive, focusFind, { focusFind = false }, ::closeFind, backdrop,
                 Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
                     .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
-                    .padding(horizontal = if (desktop) 20.dp else 8.dp, vertical = if (desktop) 8.dp else 2.dp))
+                    .padding(horizontal = if (desktop) 20.dp else 8.dp, vertical = if (desktop) 8.dp else 2.dp),
+                phone = androidManga)
         } else if (desktop) {
             val stackedTools = maxWidth < 728.dp * density.fontScale.coerceAtLeast(1f)
             val readingStatsAction: @Composable () -> Unit = {

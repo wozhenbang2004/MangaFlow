@@ -25,6 +25,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.anime.AnimeDiscoveryFeed
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.platform.localDateAt
 import dev.mangaflow.ui.platform.minusDays
@@ -38,31 +40,35 @@ internal fun AnimeHomeDiscoveryShortcuts(calendar: AnimeDiscoveryFeed?, today: L
     if (onSchedule == null && onRanking == null) return
     val weekday = today.dayOfWeek.isoDayNumber
     val monday = today.minusDays((weekday - 1).toLong())
-    val scheduleCaption = remember(calendar, today) {
+    val todayItems = remember(calendar, today) {
         val loadedDate = calendar?.fetchedAt?.let(::localDateAt)
         val eligible = calendar?.query?.calendar == true && loadedDate != null && loadedDate in monday..today
-        val todayItems = if (!eligible) emptyList() else calendar?.items.orEmpty().filter { work ->
+        if (!eligible) emptyList() else calendar?.items.orEmpty().filter { work ->
             work.airWeekday == weekday || (work.airWeekday == null && calendar?.query?.weekday == weekday)
         }.distinctBy { it.key }
-        when {
-            todayItems.size == 1 -> "今日 · ${todayItems.first().title}"
-            todayItems.size > 1 -> "今日放送 · ${todayItems.size} 部"
-            else -> "周历与季度"
-        }
+    }
+    val scheduleCaption = when {
+        todayItems.size == 1 -> "今日 · ${todayItems.first().title}"
+        todayItems.size > 1 -> "今日放送 · ${todayItems.size} 部"
+        else -> "周历与季度"
     }
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
     val solid = accessibility.increaseContrast || accessibility.reduceTransparency
     BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        val phone = platformKind == PlatformKind.ANDROID && maxWidth < 580.dp
+        val short = phone && maxWidth < 370.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val links: @Composable (Modifier) -> Unit = { item ->
             val surface = if (solid) item.background(colors.surface, RoundedCornerShape(14.dp)) else item
             onSchedule?.let {
-                AnimeHomeShortcut("放送", scheduleCaption, Icons.Outlined.CalendarMonth,
+                val concise = short && todayItems.isEmpty()
+                AnimeHomeShortcut(if (concise) "放送日历" else "放送",
+                    if (concise) "" else scheduleCaption, Icons.Outlined.CalendarMonth,
                     if (solid) colors.onPrimaryContainer else colors.primary,
                     if (solid) colors.primaryContainer else colors.primary.copy(alpha = .11f), surface, active, it)
             }
             onRanking?.let {
-                AnimeHomeShortcut("榜单", "热门 · 高分", Icons.Outlined.Leaderboard,
+                AnimeHomeShortcut(if (short) "番剧榜单" else "榜单", if (short) "" else "热门 · 高分", Icons.Outlined.Leaderboard,
                     if (solid) colors.onTertiaryContainer else colors.tertiary,
                     if (solid) colors.tertiaryContainer else colors.tertiary.copy(alpha = .11f), surface, active, it)
             }
@@ -84,14 +90,14 @@ private fun AnimeHomeShortcut(title: String, supporting: String, icon: ImageVect
         .clickable(interactionSource = interaction, indication = null, enabled = active, role = Role.Button,
             onClickLabel = "查看$title", onClick = onClick)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
-        .heightIn(min = 54.dp).padding(horizontal = 6.dp, vertical = 6.dp),
+        .heightIn(min = if (supporting.isEmpty()) 48.dp else 54.dp).padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Box(Modifier.size(32.dp).background(tile, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
             Icon(icon, null, Modifier.size(19.dp), tint = ink)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(title, style = MaterialTheme.typography.titleSmall, color = colors.onSurface, fontWeight = FontWeight.SemiBold)
-            Text(supporting, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+            if (supporting.isNotEmpty()) Text(supporting, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }

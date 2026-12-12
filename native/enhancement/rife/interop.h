@@ -18,7 +18,6 @@ struct Capture {
     ncnn::VkMat& previous;
     ncnn::VkMat& stats;
     ncnn::VkMat& decision;
-    uint32_t samples;
     bool compare;
 };
 
@@ -63,6 +62,8 @@ private:
     GLuint input = 0;
     GLuint readFbo = 0;
     VkExtent3D extent{};
+    int32_t sampleStepX = 1, sampleStepY = 1;
+    uint32_t sampleCount = 0;
     Image fromGL, toGL;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     VkDescriptorSet sets[2]{};
@@ -73,5 +74,6 @@ private:
     PFNEGLCLIENTWAITSYNCKHRPROC waitGlFence = nullptr;
     PFNEGLDESTROYSYNCKHRPROC destroyGlFence = nullptr;
     bool es3 = false;
+    bool outputCoveredByCapture = false;
 };
 }

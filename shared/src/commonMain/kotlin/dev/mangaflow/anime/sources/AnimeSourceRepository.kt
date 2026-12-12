@@ -54,8 +54,14 @@ class AnimeSourceRepository(context: PlatformContext) {
     fun provider(id: String): AnimeProvider? = nativeProviders.firstOrNull { it.id == id }
         ?: extensions.state.value.firstOrNull { it.id == id }?.let(::extensionProvider)
 
+    internal val restoreEpoch get() = reads.restoreEpoch
+
+    internal suspend fun latest(provider: AnimeProvider, page: Int): List<AnimeSourceTitle> =
+        reads.latest(provider, page)
+
     internal suspend fun search(provider: AnimeProvider, query: String, page: Int = 1,
-        forceRefresh: Boolean = false): List<AnimeSourceTitle> = reads.search(provider, query, page, forceRefresh)
+        forceRefresh: Boolean = false, timeoutMillis: Long = 15_000L): List<AnimeSourceTitle> =
+        reads.search(provider, query, page, forceRefresh, timeoutMillis)
 
     internal suspend fun catalog(provider: AnimeProvider, title: AnimeSourceTitle,
         forceRefresh: Boolean = false): AnimeSourceCatalog = reads.catalog(provider, title, forceRefresh)

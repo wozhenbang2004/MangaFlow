@@ -12,6 +12,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** The visible workspace owns catalogue operations. Each source owns its own cursor and request. */
@@ -30,6 +32,7 @@ internal class NovelCatalogue(
     private var lifetime = 0L
     private var rowRevision = 0L
     private var publishedRevision = 0L
+    private val projection = Mutex()
 
     var state by mutableStateOf(NovelBrowseState(pending = sources.mapTo(linkedSetOf(), NovelSource::id)))
         private set
@@ -127,13 +130,20 @@ internal class NovelCatalogue(
         started.forEach { it.start() }
     }
 
-    private suspend fun projectRows() {
+    // Network requests remain independent. Concurrent replies share one projection of
+    // the newest per-site pages instead of allocating a copy of every row per reply.
+    private suspend fun projectRows(): Unit = projection.withLock {
         val revision = rowRevision
-        if (revision == publishedRevision) return
+        if (revision == publishedRevision) return@withLock
         val owner = lifetime
         val lists = sources.map { pages[it.id]?.rows.orEmpty() }
-        val formerRepresentatives = state.groups.mapIndexed { index, group -> group.first().key to index }.toMap()
-        val groups = withContext(Dispatchers.Default) { groupNovelResults(lists, formerRepresentatives) }
+        val previous = state.groups
+        val groups = withContext(Dispatchers.Default) {
+            val anchors = buildMap<NovelBookKey, Int> {
+                previous.forEachIndexed { index, group -> put(group.first().key, index) }
+            }
+            groupNovelResults(lists, anchors)
+        }
         if (owner == lifetime && revision == rowRevision && publishedRevision != revision) {
             publishedRevision = revision
             publish(groups)
@@ -163,11 +173,11 @@ private fun groupNovelResults(
         for (list in lists) {
             val candidate = list.getOrNull(index) ?: continue
             val groups = byTitle.getOrPut(candidate.title) { mutableListOf() }
-            val matches = groups.filter { group ->
+            val match = groups.singleOrNull { group ->
                 group.none { it.book.sourceId == candidate.book.sourceId } &&
                     (candidate.author.isBlank() || group.all { it.author.isBlank() || it.author == candidate.author })
             }
-            if (matches.size == 1) matches.single().add(candidate) else groups += mutableListOf(candidate)
+            if (match != null) match.add(candidate) else groups += mutableListOf(candidate)
         }
     }
     return byTitle.values.flatMap { groups ->

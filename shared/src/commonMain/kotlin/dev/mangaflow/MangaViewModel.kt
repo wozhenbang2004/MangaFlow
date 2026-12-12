@@ -79,6 +79,7 @@ import dev.mangaflow.data.SourceDiscoveryIdentity
 import dev.mangaflow.data.SourceDiscoveryResult
 import dev.mangaflow.data.SourceDiscoveryStatus
 import dev.mangaflow.data.FederatedSearchSource
+import dev.mangaflow.data.FederatedSearchPage
 import dev.mangaflow.data.FederatedSearchGroup
 import dev.mangaflow.data.FederatedSearchGrouper
 import dev.mangaflow.data.MangaGenreDirectory
@@ -130,15 +131,11 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import dev.mangaflow.platform.ConcurrentSet
 import dev.mangaflow.platform.PlatformContext
-import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.applicationContext
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.preferences
 import kotlin.concurrent.Volatile
@@ -508,8 +505,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 cancelNextChapterPrefetch(clearIntent = false)
                 if (services.sourceConfiguration.value == scope && repository.sourceConfigurationKey() == scope)
                     resumeNextChapterIntent(intent)
-                listOfNotNull(_detail.value?.manga, _reading.value?.manga)
-                    .distinctBy { it.id }.filter { isAdultSource(it.sourceId) }.forEach { discoverWorkSources(it) }
+                if (services.sourceConfiguration.value == scope && repository.sourceConfigurationKey() == scope) {
+                    // Registry changes invalidate discovery for both profiles, including an
+                    // ordinary reader whose existing chapter and cursor have not changed.
+                    listOfNotNull(_reading.value?.takeIf { it.collection == null }?.manga, _detail.value?.manga)
+                        .distinctBy { it.id }.filter { it.sourceUrl != LOCAL_SOURCE_URL }
+                        .forEach { discoverWorkSources(it) }
+                }
                 if ((current.isFederatedSearch || current.searchTarget == SearchTarget.TRANSLATION_GROUP) &&
                     current.sourceScope != ordinaryScope) showBrowse(current.copy(
                     items = emptyList(), sourceMatches = emptyMap(), sourceChoiceIds = emptySet(),
@@ -948,6 +950,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         if (configured.searchTarget == SearchTarget.TAG) loadSearchTagDirectories()
         if (awaitingInput) return
         val submit = if (debounce) CompletableDeferred<Unit>() else null
+        val typingStarted = monotonicTimeMillis()
         typingDelay = submit
         browseJob = viewModelScope.launch {
             val snapshot = memory ?: browseCache.read(configured.cacheKey, generation)
@@ -973,7 +976,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 }
             }
             // IME Search/Enter releases this selection immediately without starting a second lookup.
-            if (submit != null) withTimeoutOrNull(320L) { submit.await() }
+            if (submit != null) {
+                // Disk hydration and the typing window overlap. Never add a second full
+                // wait after a slow cache read, and Enter still releases the wait early.
+                val left = 320L - (monotonicTimeMillis() - typingStarted).coerceAtLeast(0L)
+                if (left > 0L) withTimeoutOrNull(left) { submit.await() }
+            }
             if (requestId != browseRequestId) return@launch
             typingDelay = null
             _browse.update { it.copy(loading = snapshot == null, refreshing = snapshot != null) }
@@ -1223,75 +1231,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private fun BrowseState.searchVersions(): List<Manga> =
         items.flatMap { manga -> sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) } }
 
-    /** Revalidate a restored deep result as one range; never splice fresh page zero into old pages. */
+    /** Replace each source's full retained range only after it finishes its independent refresh. */
     private suspend fun refreshFederatedRange(state: BrowseState, requestId: Long, generation: Long,
-        forceRefresh: Boolean, onlySources: Set<String>? = null) {
-        fun current() = requestId == browseRequestId && generation == browseCache.generation &&
-            _browse.value.cacheKey == state.cacheKey
-        try {
-            val hits = linkedMapOf<Pair<String, String>, Manga>()
-            val sources = state.searchSources.filterKeys { onlySources != null && it !in onlySources }.toMutableMap()
-            val failed = mutableSetOf<String>()
-            val queried = mutableSetOf<String>()
-            var requested: Map<String, Int>? = onlySources?.associateWith { 0 }
-            var loadedRound = 0
-            for (round in 0..state.page) {
-                if (!current()) throw CancellationException("Superseded browse")
-                val result = repository.searchAll(state.searchKeyword, requested, forceRefresh = forceRefresh,
-                    target = state.searchTarget, selectedTags = state.selectedTags)
-                if (!current()) throw CancellationException("Superseded browse")
-                queried += result.sources.keys
-                failed += result.sources.values.filter { it.error != null }.map { it.sourceId }
-                result.hits.forEach { hits[dev.mangaflow.data.federatedMangaIdentity(it)] = it }
-                sources.putAll(result.sources)
-                loadedRound = round
-                requested = result.sources.values.filter { it.error == null && it.hasMore && it.nextPage != null }
-                    .associate { it.sourceId to it.nextPage!! }
-                if (requested.isEmpty()) break
-            }
-            // A failed source keeps its complete previous range. Unaffected sources keep
-            // their own cursors. Index retained sources once instead of scanning for every hit.
-            val (groups, keptFailedRange) = withContext(Dispatchers.Default) {
-                val retained = state.searchVersions().filter {
-                    val source = federatedMangaIdentity(it).first
-                    source in failed || source !in queried
-                }
-                val held = retained.mapTo(mutableSetOf()) { federatedMangaIdentity(it).first }
-                val replacements = hits.filterKeys { it.first !in held }.values
-                val sorted = FederatedSearchGrouper(state.searchKeyword, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
-                    .group(retained + replacements, state.sourceMatches)
-                sorted to held.any { it in failed }
-            }
-            if (!current()) return
-            val next = sources.values.filter { it.error == null && it.hasMore && it.nextPage != null }
-                .associate { it.sourceId to it.nextPage!! }
-            val unavailable = groups.isEmpty() && next.isEmpty() && failed.isNotEmpty()
-            val refreshed = _browse.value.copy(items = groups.map { it.manga },
-                sourceMatches = groups.associate { it.manga.id to it.matches },
-                sourceChoiceIds = groups.filter { it.needsChoice }.map { it.manga.id }.toSet(),
-                searchSources = sources.toMap(), sourceNextPages = next, hasMore = next.isNotEmpty(),
-                page = if (onlySources == null && !keptFailedRange) loadedRound else maxOf(state.page, loadedRound),
-                loading = false, refreshing = false, loadingMore = false,
-                error = if (unavailable) "部分来源未能更新，已返回的来源没有匹配作品。" else null,
-                failedPage = if (unavailable) 0 else null,
-                updatedAt = if (keptFailedRange) state.updatedAt else wallTimeMillis(), fromCache = keptFailedRange)
-            _browse.value = refreshed
-            val snapshot = BrowseSnapshot(refreshed.cacheKey, refreshed.items, refreshed.page, refreshed.hasMore,
-                refreshed.updatedAt, refreshed.sourceMatches, refreshed.sourceNextPages,
-                refreshed.sourceChoiceIds, refreshed.searchSources)
-            browseCache.remember(snapshot, generation)
-            browseCache.write(snapshot, generation)
-        } catch (cancel: CancellationException) { throw cancel
-        } catch (failure: Exception) {
-            if (current()) _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
-                error = "更新未完成，保留此前列表。" + (failure.message ?: "请重试。"), failedPage = 0,
-                fromCache = it.items.isNotEmpty()) }
-        }
-    }
+        forceRefresh: Boolean, onlySources: Set<String>? = null) =
+        loadFederatedBrowse(state, 0, requestId, generation, requestedPages = onlySources?.associateWith { 0 },
+            retain = onlySources != null, forceRefresh = forceRefresh, revalidateThrough = state.page)
 
     private suspend fun loadFederatedBrowse(state: BrowseState, page: Int, requestId: Long, generation: Long,
         requestedPages: Map<String, Int>? = if (page == 0) null else state.sourceNextPages,
-        retain: Boolean = page > 0, forceRefresh: Boolean = false) {
+        retain: Boolean = page > 0, forceRefresh: Boolean = false, revalidateThrough: Int = 0) {
         val (previousHits, grouper) = withContext(Dispatchers.Default) {
             val hits = state.searchVersions()
             hits.groupBy { federatedMangaIdentity(it).first } to
@@ -1300,9 +1248,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         var groupedHits: List<Manga>? = null
         var groups: List<FederatedSearchGroup> = emptyList()
         try {
-            repository.searchAll(state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
-                target = state.searchTarget, selectedTags = state.selectedTags) { partial ->
-                if (requestId != browseRequestId || generation != browseCache.generation) return@searchAll
+            fun publish(partial: FederatedSearchPage) {
+                if (requestId != browseRequestId || generation != browseCache.generation) return
                 val statuses = (if (retain) state.searchSources else emptyMap()) + partial.sources
                 val pending = partial.sources.values.any { it.loading }
                 // Page zero replaces only sources that actually answered. Keep results for
@@ -1319,11 +1266,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     val lane = statuses[id]
                     // Appending a failed page does not make the preceding pages stale.
                     val replacing = (requestedPages?.get(id) ?: page) == 0
-                    lane?.error != null && (state.fromCache || lane.failedPage == 0) ||
+                    lane?.error != null && (revalidateThrough > 0 || state.fromCache || lane.failedPage == 0) ||
                         lane?.loading == true && replacing
                 }
-                val hits = held.values.flatten() + partial.hits
-                // Source callbacks are serialized on IO. Never regroup inside StateFlow.update.
+                // Never splice the first pages of a failed range into the old complete result.
+                val fresh = if (revalidateThrough <= 0) partial.hits else partial.hits.filterNot {
+                    it.sourceId in held && partial.sources[it.sourceId]?.error != null
+                }
+                val hits = held.values.flatten() + fresh
+                // Only one consumer owns the grouper. Never regroup inside StateFlow.update.
                 if (hits != groupedHits) {
                     groups = grouper.group(hits, _browse.value.sourceMatches)
                     groupedHits = hits
@@ -1336,6 +1287,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     .associate { it.sourceId to it.nextPage!! }
                 val failedEmpty = !pending && noHits && next.isEmpty() && statuses.values.any { it.error != null }
                 val updatedAt = if (!pending && !stale) wallTimeMillis() else state.updatedAt
+                val visiblePage = when {
+                    revalidateThrough <= 0 -> page
+                    pending || stale || retain -> maxOf(state.page, partial.lastRound)
+                    else -> partial.lastRound
+                }
                 _browse.update { current ->
                     if (current.cacheKey != state.cacheKey || requestId != browseRequestId ||
                         generation != browseCache.generation) current else {
@@ -1343,7 +1299,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             searchSources = statuses, sourceNextPages = next, hasMore = next.isNotEmpty(),
                             loading = pending && noHits,
                             refreshing = pending && !noHits && page == 0,
-                            loadingMore = pending && page > 0, page = page,
+                            loadingMore = pending && page > 0, page = visiblePage,
                             fromCache = stale,
                             error = if (failedEmpty)
                                 "部分来源暂时不可用，重试后再查看结果。" else null,
@@ -1352,6 +1308,22 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     }
                 }
             }
+            // Cumulative snapshots can supersede one another. Never hold the repository's
+            // publication lock across title normalization, identity grouping or UI updates.
+            coroutineScope {
+                val snapshots = Channel<FederatedSearchPage>(Channel.CONFLATED)
+                launch(Dispatchers.Default) {
+                    for (partial in snapshots) {
+                        currentCoroutineContext().ensureActive()
+                        publish(partial)
+                    }
+                }
+                try {
+                    repository.searchAll(state.searchKeyword, requestedPages, forceRefresh = forceRefresh,
+                        target = state.searchTarget, selectedTags = state.selectedTags,
+                        revalidateThrough = revalidateThrough) { snapshots.trySend(it) }
+                } finally { snapshots.close() }
+            }
             if (requestId != browseRequestId || generation != browseCache.generation) return
             val current = _browse.value
             val snapshot = BrowseSnapshot(current.cacheKey, current.items, current.page, current.hasMore, current.updatedAt,
@@ -1359,8 +1331,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 sourceChoiceIds = current.sourceChoiceIds, searchSources = current.searchSources)
             browseCache.remember(snapshot, generation)
             browseCache.write(snapshot, generation)
-        } catch (cancel: CancellationException) { throw cancel
         } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
             _browse.update { if (requestId != browseRequestId) it else it.copy(loading = false,
                 refreshing = false, loadingMore = false, error = failure.message ?: "来源搜索失败，请重试。", failedPage = page) }
         }
@@ -1592,15 +1564,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 if (connectRankedSource(work, saved, token, confirmed = saved)) return@launch
                 if (!rankedWorkCurrent(token, work)) return@launch
             }
-            val enriched = try { withTimeout(8_000L) { siteRankingsRepository.enrich(work) } }
-            catch (cancel: CancellationException) {
-                if (cancel is kotlinx.coroutines.TimeoutCancellationException) work else throw cancel
-            }
-            catch (_: Exception) { work }
-            if (!rankedWorkCurrent(token, work)) return@launch
-            _detail.update { current -> if (current?.rankedWork?.key == work.key)
-                current.copy(manga = enriched.manga, rankedWork = enriched, rankedSourcesLoading = true) else current }
-            findRankedSources(enriched, enriched.manga.title.take(120), token)
+            findRankedSources(work, work.manga.title.take(120), token, enrich = true)
         }
     }
 
@@ -1618,75 +1582,95 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private fun rankedWorkCurrent(token: Long, work: SiteRankedWork): Boolean =
         token == rankedWorkRequest && _detail.value?.rankedWork?.key == work.key
 
-    private suspend fun findRankedSources(work: SiteRankedWork, query: String, token: Long) {
-        val enabled = bodySources.enabledSourceIds
+    private suspend fun findRankedSources(initial: SiteRankedWork, query: String, token: Long, enrich: Boolean = false) {
         val sources = bodySources.entries.value.filter {
-            it.source.id in enabled && it.isInstalled && !it.adult && !it.removed
+            it.enabled && it.isInstalled && !it.adult && !it.removed && repository.sourceRequestAllowed(it.source.id, adult = false)
         }
-        if (sources.isEmpty()) {
-            if (rankedWorkCurrent(token, work)) _detail.update { it?.copy(rankedSourcesLoading = false,
-                rankedSourcesError = "请先在设置中启用阅读来源。") }
-            return
-        }
-        val slots = if (platformKind == PlatformKind.DESKTOP) null else Semaphore(2)
-        val failures = mutableListOf<String>()
-        val failureLock = Mutex()
-        withContext(Dispatchers.IO) {
+        val failures = withContext(Dispatchers.IO) {
             supervisorScope {
+                // The public title is ready now. Start its provider searches alongside identity
+                // enrichment, but validate every candidate against the final evidence before use.
+                val identity = async {
+                    val work = if (!enrich) initial else try {
+                        withTimeoutOrNull(8_000L) { siteRankingsRepository.enrich(initial) } ?: initial
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        initial
+                    }
+                    if (enrich) _detail.update { current ->
+                        if (current?.rankedWork?.key == initial.key && token == rankedWorkRequest)
+                            current.copy(manga = work.manga, rankedWork = work) else current
+                    }
+                    work
+                }
+                val aliases = async {
+                    val work = identity.await()
+                    bodySourceSearchTerms(if (enrich) work.manga.title.take(120) else query, work.manga.alternativeTitles)
+                }
                 sources.map { source -> async {
-                    suspend fun loadSource() {
-                        if (!rankedWorkCurrent(token, work) || source.source.id !in bodySources.enabledSourceIds)
-                            return
-                        // Keep successful earlier attempts even when a later alias times out.
-                        val collected = mutableListOf<Manga>()
+                    val id = source.source.id
+                    fun current() = rankedWorkCurrent(token, initial) && repository.sourceRequestAllowed(id, adult = false)
+                    if (!current()) return@async null
+                    val collected = mutableListOf<Manga>()
+                    val term = query.trim()
+                    val started = monotonicTimeMillis()
+                    var error: String? = null
+                    suspend fun search(phrase: String, remaining: Long) {
+                        if (!current()) return
                         try {
-                            withTimeout(8_000L) {
-                                val terms = bodySourceSearchTerms(query, work.manga.alternativeTitles).take(3)
-                                for (term in terms) {
-                                    val found = repository.searchSource(source.source.id, term, 0).items
-                                    collected.addAll(found)
-                                    val queryIdentity = work.manga.copy(title = term, alternativeTitles = emptyList())
-                                    if (found.any {
-                                            SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles) ||
-                                                SourceDiscoveryIdentity.titleMatches(queryIdentity, it, emptyList())
-                                        }) break
-                                }
-                            }
-                        } catch (cancel: CancellationException) {
-                            if (cancel !is kotlinx.coroutines.TimeoutCancellationException) throw cancel
-                            failureLock.withLock { failures.add(source.source.name + if (collected.isNotEmpty()) "搜索超时，可继续选择已找到的结果" else "搜索超时，请重试") }
+                            val page = withTimeout(remaining) { repository.searchSource(id, phrase, adult = false) }
+                            collected.addAll(page.items.filter { it.sourceId == id })
                         } catch (failure: Exception) {
-                            val reason = (failure as? SourceException)?.message?.take(160)
-                                ?: "暂时无法完成搜索"
-                            failureLock.withLock { failures.add(source.source.name + "：" + reason) }
-                        }
-                        if (!rankedWorkCurrent(token, work) || source.source.id !in bodySources.enabledSourceIds)
-                            return
-                        val candidates = collected.distinctBy(Manga::id)
-                            .filter { it.sourceId == source.source.id && siteRankingsRepository.acceptsSource(work, it) }
-                            .sortedByDescending {
-                                SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles)
-                            }.take(12).map { it.copy(sourceName = source.source.name) }
-                        val exact = candidates.filter {
-                            SourceDiscoveryIdentity.workMatches(work.manga, it,
-                                work.manga.alternativeTitles, sameChapterSystem = false)
-                        }
-                        // Several editions remain explicit choices; query spelling alone is never identity proof.
-                        val confirmed = exact.singleOrNull()?.id
-                        val rows = candidates.map { RankedReadingSource(it, it.id == confirmed,
-                            it.id == confirmed || rankedCandidateRelevant(work, query, it)) }
-                        if (rows.isNotEmpty()) _detail.update { current ->
-                            if (current?.rankedWork?.key != work.key || token != rankedWorkRequest) current
-                            else current.copy(rankedSources = (current.rankedSources + rows).distinctBy { it.manga.id })
+                            currentCoroutineContext().ensureActive()
+                            error = source.source.name + "：" + when (failure) {
+                                is kotlinx.coroutines.TimeoutCancellationException ->
+                                    if (collected.isEmpty()) "搜索超时，请重试" else "搜索超时，可继续选择已找到的结果"
+                                is SourceException -> failure.message?.take(160) ?: "暂时无法完成搜索"
+                                else -> "暂时无法完成搜索"
+                            }
                         }
                     }
-                    if (slots == null) loadSource() else slots.withPermit { loadSource() }
-                } }.forEach { it.await() }
+                    if (term.isNotEmpty()) search(term, 8_000L)
+                    val primaryMillis = (monotonicTimeMillis() - started).coerceAtLeast(0L)
+                    val work = identity.await()
+                    if (!current()) return@async null
+                    val terms = (listOf(term) + aliases.await()).filter(String::isNotBlank).distinct().take(3)
+                    val queryIdentity = work.manga.copy(title = term, alternativeTitles = emptyList())
+                    val fallbackStarted = monotonicTimeMillis()
+                    for (alias in terms) {
+                        if (alias == term) continue
+                        if (error != null || !current() || collected.any {
+                                SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles) ||
+                                    SourceDiscoveryIdentity.titleMatches(queryIdentity, it, emptyList())
+                            }) break
+                        search(alias, 8_000L - primaryMillis - (monotonicTimeMillis() - fallbackStarted))
+                    }
+                    if (!current()) return@async null
+                    val candidates = collected.distinctBy(Manga::id)
+                        .filter { siteRankingsRepository.acceptsSource(work, it) }
+                        .sortedByDescending { SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles) }
+                        .take(12).map { it.copy(sourceName = source.source.name) }
+                    val exact = candidates.filter {
+                        SourceDiscoveryIdentity.workMatches(work.manga, it, work.manga.alternativeTitles, sameChapterSystem = false)
+                    }
+                    // Several editions remain explicit choices; query spelling alone is never identity proof.
+                    val confirmed = exact.singleOrNull()?.id
+                    val rows = candidates.map { RankedReadingSource(it, it.id == confirmed,
+                        it.id == confirmed || rankedCandidateRelevant(work, query, it)) }
+                    if (rows.isNotEmpty()) _detail.update { state ->
+                        if (state?.rankedWork?.key != work.key || !current()) state
+                        else state.copy(rankedSources = (state.rankedSources + rows).distinctBy { it.manga.id })
+                    }
+                    error
+                } }.mapNotNull { it.await() }
             }
         }
-        if (!rankedWorkCurrent(token, work)) return
-        _detail.update { it?.copy(rankedSourcesLoading = false,
-            rankedSourcesError = failures.takeIf { list -> list.isNotEmpty() }?.joinToString("；")) }
+        if (!rankedWorkCurrent(token, initial)) return
+        _detail.update { it?.copy(rankedSourcesLoading = false, rankedSourcesError = when {
+            sources.isEmpty() -> "请先在设置中启用阅读来源。"
+            failures.isNotEmpty() -> failures.joinToString("；")
+            else -> null
+        }) }
     }
 
     /** Work identity is supplied by the displayed pane, never inferred from a newer global route. */
@@ -2520,7 +2504,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     for (term in bodySourceSearchTerms(query, aliases)) {
                         require(repository.sourceConfigurationKey() == configuration &&
                             repository.canAssociateWorkSource(state.work, sourceId)) { "来源设置已变化，请重新选择。" }
-                        found = repository.searchSource(sourceId, term)
+                        found = repository.searchSource(sourceId, term, adult = isAdultSource(state.work.sourceId))
                         if (found.items.isNotEmpty()) break
                     }
                     require(repository.sourceConfigurationKey() == configuration &&
@@ -4210,11 +4194,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     /** Called after a visible image succeeds; public reading never awaits this side channel. */
     fun onChapterVisible(manga: Manga, chapter: Chapter) {
-        if (_reading.value?.manga?.id != manga.id) return
+        val session = _reading.value?.takeIf { it.manga.id == manga.id } ?: return
         if (visibleReading?.second?.id != chapter.id) {
             if (visibleReading != null) {
                 cancelSourceSelection()
                 cancelReaderSourceStandbys()
+                // A long reading session can outlive the source directory. A genuine chapter
+                // turn rechecks only missing or expired providers and joins a running scan.
+                if (session.collection == null && manga.sourceUrl != LOCAL_SOURCE_URL)
+                    discoverWorkSources(session.manga)
             }
             cancelNextChapterPrefetch()
         }

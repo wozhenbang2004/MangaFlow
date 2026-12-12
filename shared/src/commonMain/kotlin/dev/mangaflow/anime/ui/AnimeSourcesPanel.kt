@@ -40,6 +40,8 @@ import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.net.DownloadRouteMode
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.motion.*
 
@@ -177,6 +179,7 @@ internal fun AnimeSourcesPanel(
     }
     val matchedSources = linesBySource.keys
     val rankedSources = remember(rankedLines) { rankedLines.mapTo(mutableSetOf()) { it.sourceId } }
+    var showOtherProviders by remember(subjectId, focusId) { mutableStateOf(false) }
     val pinnedSources = listOfNotNull(activeLine?.sourceId?.takeUnless { recovering },
         openingSourceId, fixedSourceId, recommendedLine?.sourceId).distinct()
     // Keep the remaining providers in catalogue order as individual line measurements arrive.
@@ -267,6 +270,7 @@ internal fun AnimeSourcesPanel(
             expandedSource = null
             sourceDetails = null
             tools = null
+            showOtherProviders = false
             coverageExpanded = false
             searchDiagnosticsExpanded = false
             websiteError = null
@@ -279,6 +283,14 @@ internal fun AnimeSourcesPanel(
             }
         }) {
             val window = LocalMangaWindow.current
+            val phone = platformKind == PlatformKind.ANDROID && window.width < 650.dp
+            // Only the controller's current ranked lines are confirmed and retry-free. Keep
+            // active, fixed and expanded providers visible even if their status changes.
+            val quickSources = if (phone && focusId != null && rankedSources.isNotEmpty())
+                rankedSources + pinnedSources + listOfNotNull(sourceDetails, expandedSource, activeLine?.sourceId) else emptySet()
+            val eligibleBindings = if (quickSources.isEmpty()) orderedBindings
+                else orderedBindings.filter { it.catalog.sourceId in quickSources }
+            val otherCount = orderedBindings.size - eligibleBindings.size
             val page = cloudPage
             if (page != null && state.detail != null && controller.cloud != null) {
                 val frame = when {
@@ -306,6 +318,7 @@ internal fun AnimeSourcesPanel(
                         Text(when {
                             previewLinked || openAsNative || state.previewLoading || failedPreview != null -> "来源目录"
                             previewing -> "确认作品关联"
+                            focusEpisode != null && phone && overVideo -> "切换片源"
                             focusEpisode != null -> "播放来源"
                             else -> "作品来源"
                         }, style = MaterialTheme.typography.titleLarge)
@@ -564,7 +577,17 @@ internal fun AnimeSourcesPanel(
                             AnimeQuietLabel(if (state.sourceAggregationRunning) "正在核对片源" else "暂无已关联的片源",
                                 Modifier.padding(8.dp))
                         }
-                        items(if (overview) orderedBindings else emptyList(), key = { "bound:" + it.catalog.sourceId }) { binding ->
+                        if (overview && phone && focusId != null && bindings.isNotEmpty()) item(key = "source-matches") {
+                            val message = when {
+                                rankedSources.isNotEmpty() -> "本集可选 ${rankedSources.size} 个在线片源 · ${rankedLines.size} 条线路"
+                                associating -> "正在核对本集片源"
+                                matchedSources.isNotEmpty() -> "本集暂无可自动播放的线路"
+                                else -> "还没匹配到在线片源，可展开目录手动选择"
+                            }
+                            AnimeQuietLabel(message, Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        }
+                        val shownBindings = if (showOtherProviders) orderedBindings else eligibleBindings
+                        items(if (overview) shownBindings else emptyList(), key = { "bound:" + it.catalog.sourceId }) { binding ->
                             val title = binding.catalog
                             val sourceId = title.sourceId
                             val name = animeSourceName(sourceId, state)
@@ -862,6 +885,12 @@ internal fun AnimeSourcesPanel(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if (overview && otherCount > 0) item(key = "other-providers") {
+                            AnimeSourceDisclosure(showOtherProviders,
+                                if (showOtherProviders) "收起其他来源" else "查看其他 $otherCount 个来源及目录") {
+                                showOtherProviders = !showOtherProviders
                             }
                         }
                         if (overview && state.sourceAggregationTotal > 0) item(key = "source-coverage") {
@@ -1167,12 +1196,19 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
                     identity()
                     metrics()
                 }
+                if (onSelect != null && platformKind == PlatformKind.ANDROID && window.width < 650.dp &&
+                    signal != AnimeBoundSourceMark.CURRENT) {
+                    Text(if (signal == AnimeBoundSourceMark.ISSUE) "重试" else "播放",
+                        Modifier.padding(start = 6.dp).clearAndSetSemantics { },
+                        style = MaterialTheme.typography.labelMedium, color = colors.primary, maxLines = 1)
+                }
                 if (onSelect == null) Box(Modifier.width(44.dp), contentAlignment = Alignment.Center) {
                     Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null,
                         Modifier.size(18.dp), tint = colors.onSurfaceVariant)
                 }
             }
-            if (onSelect != null) MotionIconButton(onClick = onExpand, modifier = Modifier.size(44.dp)
+            if (onSelect != null) MotionIconButton(onClick = onExpand, modifier = Modifier.size(
+                if (platformKind == PlatformKind.ANDROID) 48.dp else 44.dp)
                 .semantics { stateDescription = if (expanded) "已展开" else "已收起" }, tooltip = detailLabel) {
                 Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.MoreHoriz, detailLabel,
                     Modifier.size(19.dp), tint = colors.onSurfaceVariant)

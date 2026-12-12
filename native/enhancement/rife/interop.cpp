@@ -3,6 +3,7 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -142,6 +143,9 @@ bool Interop::configure(int width, int height, GLuint output) {
         destroyGlFence = extension<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
     }
     extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
+    sampleStepX = std::max(1, width / 48);
+    sampleStepY = std::max(1, height / 48);
+    sampleCount = ((width + sampleStepX - 1) / sampleStepX) * ((height + sampleStepY - 1) / sampleStepY);
     glGenTextures(1, &input);
     glGenFramebuffers(1, &readFbo);
     if (!input || !readFbo || !allocate(fromGL, input, VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
@@ -254,17 +258,19 @@ void Interop::classify(ncnn::VkMat& packed, const Capture& pair) {
     transition(cmd, pair.stats, compute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     bindBuffers<4>(cmd, unpack, sets[0], {&packed, &pair.current, &pair.previous, &pair.stats});
     const int32_t shape[] = {packed.w, packed.h, pair.current.w, pair.current.h,
-        static_cast<int32_t>(pair.current.cstep), pair.compare ? 1 : 0};
+        static_cast<int32_t>(pair.current.cstep), pair.compare ? 1 : 0, sampleStepX, sampleStepY};
     ncnn::vkCmdPushConstants(cmd, unpack.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shape), shape);
     const uint32_t x = unpack.local_size_x(), y = unpack.local_size_y();
-    ncnn::vkCmdDispatch(cmd, (pair.current.w + x - 1) / x, (pair.current.h + y - 1) / y, 1);
+    // unpack.comp consumes two rows per invocation with a single workgroup motion vote.
+    const uint32_t rows = y * 2;
+    ncnn::vkCmdDispatch(cmd, (pair.current.w + x - 1) / x, (pair.current.h + rows - 1) / rows, 1);
     if (!pair.compare) return;
 
     transition(cmd, pair.stats, compute, VK_ACCESS_SHADER_READ_BIT);
     transition(cmd, pair.decision, compute, VK_ACCESS_SHADER_WRITE_BIT);
     bindBuffers<2>(cmd, decide, sets[1], {&pair.stats, &pair.decision});
     ncnn::vkCmdPushConstants(cmd, decide.pipeline_layout(), VK_SHADER_STAGE_COMPUTE_BIT,
-        0, sizeof(pair.samples), &pair.samples);
+        0, sizeof(sampleCount), &sampleCount);
     ncnn::vkCmdDispatch(cmd, 1, 1, 1);
     transition(cmd, pair.decision, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
@@ -293,18 +299,25 @@ bool Interop::waitForGl(HandoffTiming& timing) {
 }
 
 bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair, HandoffTiming& timing) {
-    // The GL producer or previous output consumer must finish before the
-    // foreign-family acquire. No video pixels are mapped to the CPU.
-    const auto glWaitStarted = Clock::now();
-    const bool glReady = waitForGl(timing);
-    timing.waitNanos += elapsedNanos(glWaitStarted);
+    // Media3 returns the preceding output before accepting a new input. Its draws and
+    // the new input copy are ordered in this GL context, so the capture fence covers
+    // both. No new consumer can see toGL until the first publish returns. Subsequent
+    // ticks in the same pair must still fence each use of that shared output texture.
+    const bool capture = pair != nullptr;
+    const bool wait = capture || !outputCoveredByCapture;
+    outputCoveredByCapture = false;
+    if (wait) {
+        const auto glWaitStarted = Clock::now();
+        const bool glReady = waitForGl(timing);
+        timing.waitNanos += elapsedNanos(glWaitStarted);
+        if (!glReady) return false;
+    }
     const auto submitStarted = Clock::now();
-    if (!glReady || glGetError() != GL_NO_ERROR || ncnn::vkResetCommandPool(logical, pool, 0) != VK_SUCCESS ||
+    if (glGetError() != GL_NO_ERROR || ncnn::vkResetCommandPool(logical, pool, 0) != VK_SUCCESS ||
         ncnn::vkResetFences(logical, 1, &fence) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (ncnn::vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
-    const bool capture = pair != nullptr;
     const VkImageLayout layout = capture ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkAccessFlags imageAccess = capture ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
     VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -325,8 +338,10 @@ bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair, HandoffTiming& 
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = extent;
     if (capture) {
-        transition(cmd, pair->stats, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        ncnn::vkCmdFillBuffer(cmd, pair->stats.buffer(), pair->stats.buffer_offset(), 8, 0);
+        if (pair->compare) {
+            transition(cmd, pair->stats, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            ncnn::vkCmdFillBuffer(cmd, pair->stats.buffer(), pair->stats.buffer_offset(), 8, 0);
+        }
         ncnn::vkCmdCopyImageToBuffer(cmd, image.image, layout, packed.buffer(), 1, &region);
     } else {
         ncnn::vkCmdCopyBufferToImage(cmd, packed.buffer(), image.image, layout, 1, &region);
@@ -353,6 +368,7 @@ bool Interop::transfer(ncnn::VkMat& packed, const Capture* pair, HandoffTiming& 
     const auto vkWaitStarted = Clock::now();
     const auto result = ncnn::vkWaitForFences(logical, 1, &fence, VK_TRUE, UINT64_MAX);
     timing.waitNanos += elapsedNanos(vkWaitStarted);
+    outputCoveredByCapture = capture && result == VK_SUCCESS;
     return result == VK_SUCCESS;
 }
 }

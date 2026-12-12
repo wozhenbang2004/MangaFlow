@@ -5,8 +5,8 @@ import dev.mangaflow.platform.PlatformContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class GalCatalogGroup(val id: String, val origins: List<GalOnlineGame>) {
@@ -71,10 +71,10 @@ internal suspend fun browseRelatedGalSources(
     sources: List<GalSource>,
     onResult: (GalSource, GalRelatedResults) -> Unit,
 ) = coroutineScope {
-    val permits = Semaphore(4)
     sources.distinct().filterNot { it == game.source }.forEach { source ->
         launch {
-            onResult(source, permits.withPermit { readRelatedGalSource(context, game, source) })
+            val result = withContext(Dispatchers.Default) { readRelatedGalSource(context, game, source) }
+            onResult(source, result)
         }
     }
 }
@@ -83,8 +83,10 @@ private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnli
     val vndb = normalizedGalVndbId(game.vndbId)
     if (source in setOf(GalSource.NEXTMOE, GalSource.SHIONLIB) && vndb != null) {
         val exact = try {
-            withTimeoutOrNull(10_000L) {
-                if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb) else readGalShionlibGame(context, vndb)
+            withGalSourceRequest(source) {
+                withTimeoutOrNull(10_000L) {
+                    if (source == GalSource.NEXTMOE) readGalNextMoeGame(context, vndb) else readGalShionlibGame(context, vndb)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -114,7 +116,9 @@ private suspend fun readRelatedGalSource(context: PlatformContext, game: GalOnli
     val enriched = if (source == GalSource.KUNGAL && (vndb != null || game.bangumiId != null)) {
         matches.values.take(3).map { candidate ->
             try {
-                withTimeoutOrNull(8_000L) { loadGalKungalDetail(context, candidate) } ?: candidate
+                withGalSourceRequest(source) {
+                    withTimeoutOrNull(8_000L) { loadGalKungalDetail(context, candidate) }
+                } ?: candidate
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

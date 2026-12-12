@@ -4,6 +4,7 @@ package dev.mangaflow.anime.player
 
 import android.content.Context
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.os.Debug
 import android.os.SystemClock
 import androidx.media3.common.VideoFrameProcessingException
@@ -117,8 +118,12 @@ private class Anime4KGlProgram(
     private val report: (AnimeVideoEnhancementState, () -> Boolean) -> Unit,
 ) : BaseGlShaderProgram(false, 1) {
     private data class Scratch(val texture: Int, val framebuffer: Int)
+    private class SourceBinding(val program: GlProgram, val name: String, val unit: Int)
 
     private val scratch = mutableListOf<Scratch>()
+    private val sourceBindings = mutableListOf<SourceBinding>()
+    private var boundSource = -1
+    private val scratchColor = intArrayOf(GLES20.GL_COLOR_ATTACHMENT0)
     private var inputWidth = 0
     private var inputHeight = 0
     private var enhancing = false
@@ -134,6 +139,7 @@ private class Anime4KGlProgram(
     private val savedViewport = IntArray(4)
     private val gpuTimer = AndroidAnimeGpuTimer()
     private val preparedFrames = prepared?.let { AndroidPreparedFrameRenderer(it) }
+    private val drawPreparedTexture = ::copyTexture
     private var reusingPrepared = false
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
@@ -177,6 +183,18 @@ private class Anime4KGlProgram(
                     throw failure
                 }
             }
+            // GlProgram retains uniform values until bindAttributesAndUniforms(). Each pass has
+            // its own program and its scratch textures live for the full configured frame size.
+            plan.passes.forEachIndexed { index, pass ->
+                val program = programs[index]
+                program.setFloatsUniformIfPresent("uInputSize", dimensions)
+                pass.bindings.forEachIndexed { unit, binding ->
+                    val name = "uTexture$unit"
+                    val slot = binding.slot
+                    if (slot == null) sourceBindings += SourceBinding(program, name, unit)
+                    else program.setSamplerTexIdUniform(name, scratch[slot].texture, unit)
+                }
+            }
             enhancing = true
             publishObservation(AnimeVideoEnhancementPhase.CONFIGURED, "Anime4K 已配置，等待视频帧")
             return Size(inputWidth * scale, inputHeight * scale)
@@ -205,18 +223,17 @@ private class Anime4KGlProgram(
         }
         val sampleSubmission = enhancing && (sampleStart == null || startedAt - sampleStart >= ANIME4K_SAMPLE_MS)
         var cpuStartedAt = -1L
-        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, savedFramebuffer, 0)
-        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, savedViewport, 0)
+        var scratchBound = false
         val blend = GLES20.glIsEnabled(GLES20.GL_BLEND)
         val scissor = GLES20.glIsEnabled(GLES20.GL_SCISSOR_TEST)
         try {
-            GLES20.glDisable(GLES20.GL_BLEND)
-            GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+            if (blend) GLES20.glDisable(GLES20.GL_BLEND)
+            if (scissor) GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
             if (!enhancing) {
                 copyTexture(inputTexId)
                 return
             }
-            val preparedWindow = preparedFrames?.draw(inputTexId, presentationTimeUs, ::copyTexture)
+            val preparedWindow = preparedFrames?.draw(inputTexId, presentationTimeUs, drawPreparedTexture)
             if (preparedWindow != null) {
                 // Cached frames are already enhanced. Keep the original frame identity check
                 // before the CNN, and do not count the copy as a CNN submission or GPU sample.
@@ -238,19 +255,32 @@ private class Anime4KGlProgram(
                 cpuStartedAt = Debug.threadCpuTimeNanos()
                 gpuTimer.begin()
             }
-            plan.passes.forEachIndexed { index, pass ->
-                val destination = pass.outputSlot
-                if (destination == null) restoreOutput()
-                else GlUtil.focusFramebufferUsingCurrentContext(
-                    scratch[destination].framebuffer, inputWidth, inputHeight,
-                )
+            if (boundSource != inputTexId) {
+                for (index in sourceBindings.indices) {
+                    val binding = sourceBindings[index]
+                    binding.program.setSamplerTexIdUniform(binding.name, inputTexId, binding.unit)
+                }
+                boundSource = inputTexId
+            }
+            GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, savedFramebuffer, 0)
+            GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, savedViewport, 0)
+            for (index in programs.indices) {
+                val destination = plan.passes[index].outputSlot
+                if (destination == null) {
+                    restoreOutput()
+                    scratchBound = false
+                } else {
+                    // All intermediate passes use the input size and overwrite the whole color
+                    // attachment. Discard only the slot whose last reader has already drawn.
+                    val fbo = scratch[destination].framebuffer
+                    if (!scratchBound) {
+                        scratchBound = true
+                        GlUtil.focusFramebufferUsingCurrentContext(fbo, inputWidth, inputHeight)
+                    } else GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+                    GLES30.glInvalidateFramebuffer(GLES20.GL_FRAMEBUFFER, 1, scratchColor, 0)
+                }
                 val program = programs[index]
                 program.use()
-                program.setFloatsUniformIfPresent("uInputSize", dimensions)
-                pass.bindings.forEachIndexed { unit, binding ->
-                    val texture = binding.slot?.let { scratch[it].texture } ?: inputTexId
-                    program.setSamplerTexIdUniform("uTexture$unit", texture, unit)
-                }
                 program.bindAttributesAndUniforms()
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GlUtil.checkGlError()
@@ -262,9 +292,9 @@ private class Anime4KGlProgram(
             throw VideoFrameProcessingException.from(failure)
         } finally {
             gpuTimer.end()
-            restoreOutput()
-            if (blend) GLES20.glEnable(GLES20.GL_BLEND) else GLES20.glDisable(GLES20.GL_BLEND)
-            if (scissor) GLES20.glEnable(GLES20.GL_SCISSOR_TEST) else GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+            if (scratchBound) restoreOutput()
+            if (blend) GLES20.glEnable(GLES20.GL_BLEND)
+            if (scissor) GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
         }
         // Count successful submissions of the complete CNN chain. Counting does not
         // wait for the GPU or read back pixels, and it is not a display signal.
@@ -317,6 +347,8 @@ private class Anime4KGlProgram(
     }
 
     private fun releaseScratch() {
+        sourceBindings.clear()
+        boundSource = -1
         // Keep releasing after one driver error; a partially created chain must not leak all
         // its remaining textures. A subsequent draw/processor error owns playback recovery.
         scratch.forEach { target ->

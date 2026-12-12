@@ -111,7 +111,7 @@ internal fun LibraryFindToolbar(
     scope: String, history: Boolean, query: String, onQuery: (String) -> Unit,
     selected: Int, onSelect: (Int) -> Unit, count: Int?, partial: Boolean,
     active: Boolean, requestFocus: Boolean, onFocused: () -> Unit, onClose: () -> Unit,
-    backdrop: HazeState, modifier: Modifier,
+    backdrop: HazeState, modifier: Modifier, phone: Boolean = false,
 ) {
     val requester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -120,7 +120,21 @@ internal fun LibraryFindToolbar(
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val inline = maxWidth >= 640.dp * scale
         val countWidth = maxWidth * if (inline) .22f else .32f
+        val besideFilters = phone && !inline && maxWidth >= (if (history) 216.dp else 264.dp) * scale
         val options = if (history) listOf("全部", "本机收藏") else listOf("全部", "可续读", "从头读")
+        val resultCount: @Composable () -> Unit = {
+            if (count != null) {
+                val label = when {
+                    !partial -> "$count 部"
+                    besideFilters -> "已载入\n$count 部"
+                    else -> "$count 部 · 已载入"
+                }
+                Text(mangaNumberText(label), Modifier.padding(start = 4.dp, end = 12.dp).widthIn(max = countWidth)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (besideFilters) 2 else 1, overflow = TextOverflow.Ellipsis)
+            } else if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.padding(end = 12.dp).size(14.dp), strokeWidth = 1.5.dp)
+        }
         val filters: @Composable (Modifier) -> Unit = { placement ->
             MotionTabs(selected, options, onSelect, modifier = placement,
                 treatment = MotionTabTreatment.Soft, controlHeight = if (desktop) 36.dp else 44.dp,
@@ -133,7 +147,8 @@ internal fun LibraryFindToolbar(
                         tooltip = "返回$scope") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回$scope", Modifier.size(20.dp))
                     }
-                    ReadingQueryField(query, onQuery, "查找$scope · 书名、作者或章节", requester, Modifier.weight(1f), active)
+                    val hint = if (phone && !inline && !besideFilters) "查找$scope" else "查找$scope · 书名、作者或章节"
+                    ReadingQueryField(query, onQuery, hint, requester, Modifier.weight(1f), active)
                     LaunchedEffect(requestFocus, active) {
                         if (requestFocus && active) {
                             requester.requestFocus()
@@ -141,15 +156,14 @@ internal fun LibraryFindToolbar(
                             onFocused()
                         }
                     }
-                    if (count != null) Text(mangaNumberText("$count 部" + if (partial) " · 已载入" else ""),
-                        Modifier.padding(start = 4.dp, end = 12.dp).widthIn(max = countWidth)
-                            .semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    else if (rememberDelayedBusy(true)) MotionBusyIndicator(Modifier.padding(end = 12.dp).size(14.dp), strokeWidth = 1.5.dp)
+                    if (!besideFilters) resultCount()
                     if (inline) filters(Modifier.width((options.size * 88).dp * scale))
                 }
-                if (!inline) filters(Modifier.fillMaxWidth().padding(bottom = 4.dp))
+                if (besideFilters) Row(Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    filters(Modifier.weight(1f))
+                    Box(Modifier.width(72.dp * scale), contentAlignment = Alignment.CenterEnd) { resultCount() }
+                } else if (!inline) filters(Modifier.fillMaxWidth().padding(bottom = 4.dp))
             }
         }
     }

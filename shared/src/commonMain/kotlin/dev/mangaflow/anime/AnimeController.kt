@@ -24,6 +24,7 @@ import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
 import dev.mangaflow.anime.downloads.sniffAnimeVideo
 import dev.mangaflow.platform.sha256
 import dev.mangaflow.storage.localDocumentFile
+import dev.mangaflow.anime.player.androidPictureRate
 import dev.mangaflow.anime.player.createAnimePlayer
 import dev.mangaflow.anime.player.isNearAnimeEpisodeEnd
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
@@ -37,6 +38,7 @@ import dev.mangaflow.anime.sources.AnimeTagDirectoryRepository
 import dev.mangaflow.anime.sources.AnimeDiscussionController
 import dev.mangaflow.anime.sources.AnimeSourceBrowseController
 import dev.mangaflow.anime.sources.AnimeSourceException
+import dev.mangaflow.anime.sources.stopsAutomaticDiscovery
 import dev.mangaflow.anime.sources.AnimeSourceRepository
 import dev.mangaflow.anime.sources.AnimeSourceStage
 import dev.mangaflow.anime.sources.AnimeTrackingRepository
@@ -49,6 +51,7 @@ import dev.mangaflow.anime.sources.sourceEpisodeKind
 import dev.mangaflow.anime.sources.lanerc.LanercCapabilityException
 import dev.mangaflow.anime.sources.lanerc.LanercMediaSniffingUnsupported
 import dev.mangaflow.anime.sources.lanerc.LanercProvider
+import dev.mangaflow.anime.sources.lanerc.ManualAnimeMeasurement
 import dev.mangaflow.anime.sources.lanerc.LanercSourceKind
 import dev.mangaflow.anime.sources.lanerc.readRelated
 import dev.mangaflow.net.DownloadCategory
@@ -124,13 +127,11 @@ private val RANGE_NON_REGULAR_CAPTION = Regex(
 )
 private const val ONLINE_ANIME_SOURCE_BYTES = 24L * 1024 * 1024
 private const val ONLINE_ANIME_RESULT_BYTES = 64L * 1024 * 1024
-private const val ANIME_SOURCE_PARALLELISM = 4
 private const val ANIME_STARTUP_RESOLVE_PARALLELISM = 2
 private const val ANIME_STARTUP_HEDGE_DELAY_MS = 650L
 private const val ANIME_READY_QUALITY_GRACE_MS = 120L
 private const val ANIME_RESUME_ALIGNMENT_WINDOW_MS = 15_000L
 private const val ANIME_DRIVE_LOOKUP_MS = 35_000L
-private const val ANIME_AUTO_LINE_LIMIT = 10
 private const val ANIME_EARLY_PLAYBACK_MS = 10_000L
 private const val ANIME_SUSTAINED_PLAYBACK_MS = 60_000L
 private const val ANIME_SUSTAINED_STALL_MS = 6_000L
@@ -321,6 +322,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private var associationEvidenceVersion = 0L
     private var detailSearchTerm = ""
     private val associationJobs = mutableMapOf<String, Job>()
+    private var playbackDiscoveryJob: Job? = null
+    private data class PlaybackLookup(val revision: String?, val route: DownloadRouteSnapshot?,
+        val cacheGeneration: Long, val missingEpisode: String?)
+    private val playbackLookups = mutableMapOf<String, PlaybackLookup>()
+    private val blockedDiscovery = mutableSetOf<String>()
     private data class AssociationSignature(
         val subjectId: String,
         val title: String,
@@ -346,11 +352,6 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     private var cataloguePriority = emptyList<String>()
     private var catalogueJob: Job? = null
     private var catalogueRebuildRequested = false
-    private val associationPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 12 else 4)
-    private val associationScriptPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 8 else 2)
-    // Leave capacity for a discovered work's catalogue while other sources are still searching.
-    private val associationSearchPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 10 else 3)
-    private val associationScriptSearchPermits = Semaphore(if (platformKind == PlatformKind.DESKTOP) 6 else 1)
     private var boundCatalogJob: Job? = null
     private var relatedJob: Job? = null
     private data class DetailRelatedRequest(val subjectId: String, val referenceId: String,
@@ -929,6 +930,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     previousBindings = stored.bindings
                     if (stored.restoreEpoch != restoreEpoch) {
                         restoreEpoch = stored.restoreEpoch
+                        unifiedSearch.reconcile()
                         pendingPlaybackSourcePreferences.clear()
                         ++detailGeneration
                         cancelPendingResume()
@@ -1027,6 +1029,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     changed.forEach {
                         associationJobs.remove(it)?.cancel()
                         associationSignatures.remove(it)
+                        playbackLookups.remove(it)
+                        blockedDiscovery.remove(it)
                         catalogRequests[it] = ++catalogGeneration
                         sourceSearchRequests[it] = ++sourceSearchSequence
                         sourceSearchJobs.remove(it)?.cancel()
@@ -2638,14 +2642,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (mutableState.value.detail == null) return
         val keyword = query.trim()
         if (keyword.isBlank()) return
-        ++searchGeneration
-        sourceQuery = keyword
-        sourceJob?.cancel()
-        sourceSearchJobs.values.forEach { it.cancel() }
-        sourceSearchJobs.clear()
+        val sameQuery = keyword == sourceQuery
+        if (!sameQuery) {
+            ++searchGeneration
+            sourceQuery = keyword
+            sourceJob?.cancel()
+            sourceSearchJobs.values.forEach { it.cancel() }
+            sourceSearchJobs.clear()
+        }
+        val enabled = sources.providers
+        val retained = if (sameQuery) mutableState.value.sourceResults.associateBy { it.providerId } else emptyMap()
         mutableState.update { it.copy(sourceError = null, sourceResults =
-            sources.providers.map { source -> AnimeSourceResult(source.id, source.name) }) }
-        sources.providers.forEach { requestSourceSearch(it.id, append = false) }
+            enabled.map { source -> retained[source.id] ?: AnimeSourceResult(source.id, source.name) }) }
+        enabled.forEach { requestSourceSearch(it.id, append = false) }
     }
 
     fun retrySourceSearch(sourceId: String) = requestSourceSearch(sourceId, append = false, forceRefresh = true)
@@ -2657,11 +2666,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         if (sourceQuery.isBlank()) sourceQuery = detail.subject.title
         val previous = mutableState.value.sourceResults.firstOrNull { it.providerId == sourceId }
             ?: AnimeSourceResult(sourceId, provider.name)
-        if (append && (!previous.hasMore || previous.loading || previous.loadingMore)) return
+        if (sourceSearchJobs[sourceId]?.isActive == true || append && !previous.hasMore) return
         val page = if (append) previous.page + 1 else 1
         val keyword = sourceQuery
         val owner = detailGeneration
         val generation = searchGeneration
+        val epoch = library.state.value.restoreEpoch
         val request = ++sourceSearchSequence
         sourceSearchRequests[sourceId] = request
         sourceSearchJobs.remove(sourceId)?.cancel()
@@ -2671,12 +2681,18 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         updateSourceResult(previous.copy(loading = !append, loadingMore = append, error = null))
         sourceSearchJobs[sourceId] = scope.launch {
             fun current() = generation == searchGeneration && sourceSearchRequests[sourceId] == request &&
-                currentDetail(owner, detail.subject.id)
+                currentDetail(owner, detail.subject.id) && epoch == library.state.value.restoreEpoch
             try {
                 val items = sources.search(provider, keyword, page, forceRefresh).distinctBy { it.id to it.url }
                 check(items.all { it.sourceId == sourceId }) { "来源搜索返回了不同来源的条目。" }
                 if (!current()) return@launch
-                val added = if (append) items.filter { item -> previous.items.none { it.id == item.id && it.url == item.url } } else items
+                if (!append && items.isEmpty() && previous.items.isNotEmpty()) {
+                    updateSourceResult(previous.copy(loading = false, loadingMore = false,
+                        error = "这次没有返回条目，已保留上次结果。"))
+                    return@launch
+                }
+                val seen = if (append) previous.items.mapTo(hashSetOf()) { it.id to it.url } else emptySet()
+                val added = if (append) items.filter { (it.id to it.url) !in seen } else items
                 updateSourceResult(AnimeSourceResult(provider.id, provider.name,
                     items = if (append) previous.items + added else items, page = page,
                     hasMore = provider.supportsSearchPagination && added.isNotEmpty()))
@@ -3531,6 +3547,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         detailSearchTerm = ""
         associationJobs.values.forEach { it.cancel() }
         associationJobs.clear()
+        playbackDiscoveryJob?.cancel()
+        playbackDiscoveryJob = null
+        playbackLookups.clear()
+        blockedDiscovery.clear()
         associationSignatures.clear()
         associationCandidates.clear()
         catalogueJob?.cancel()
@@ -3549,12 +3569,48 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val keep = owner.localMedia == null && settings.automaticSourceRecovery && settings.automaticRecoveryAttempts > 0
         val previous = owner.keepRecoveryPreparation
         if (previous == keep) return
-        if (previous == null) unifiedSearch.pauseSourceRequests()
+        if (previous == null && owner.localMedia == null) supplementPlaybackSources(owner)
         owner.keepRecoveryPreparation = keep
         if (keep) {
             if (previous == false) prepareDetailOpeningAddresses()
         } else if (owner.localMedia != null || settings.automaticRecoveryAttempts <= 0) {
             releaseOpeningAddresses()
+        }
+    }
+
+    /** One event-driven follow-up for empty/failed work searches and a missing episode.
+     * Finish each provider independently, even when the player opened before its first reply. */
+    private fun supplementPlaybackSources(owner: ActivePlayback) {
+        playbackDiscoveryJob?.cancel()
+        val subjectId = owner.detail.subject.id
+        val episodeId = owner.episode.id
+        val visit = detailGeneration
+        val initial = associationJobs.toMap()
+        fun current() = active === owner && currentDetail(visit, subjectId) &&
+            library.state.value.restoreEpoch == owner.libraryEpoch && mutableState.value.playbackTarget == null &&
+            !mutableState.value.resolving
+        playbackDiscoveryJob = scope.launch {
+            yield()
+            for ((id, firstRead) in initial) {
+                if (id == owner.option.sourceId) continue
+                launch checkSource@{
+                    firstRead.join()
+                    if (!current() || associationJobs[id] !== firstRead) return@checkSource
+                    val screen = state.first { !it.episodeOptionsLoading || !current() }
+                    if (!current() || associationJobs[id] !== firstRead || id in blockedDiscovery) return@checkSource
+                    val detail = screen.detail?.takeIf { it.ownsResumeEpisode(subjectId, episodeId) } ?: return@checkSource
+                    val phase = screen.sourceAggregation[id]?.phase
+                    if (phase != AnimeAssociationPhase.NO_MATCH && phase != AnimeAssociationPhase.UNAVAILABLE &&
+                        phase != AnimeAssociationPhase.LINKED) return@checkSource
+                    if (confirmedPlaybackLines(episodeId, screen).any { it.sourceId == id }) return@checkSource
+                    val previous = associationSignatures[id] ?: return@checkSource
+                    val lookup = PlaybackLookup(previous.revision, previous.route, previous.cacheGeneration,
+                        episodeId.takeIf { phase == AnimeAssociationPhase.LINKED })
+                    if (playbackLookups[id] == lookup) return@checkSource
+                    playbackLookups[id] = lookup
+                    startSourceAggregation(detail, force = true, onlySourceId = id, supplement = true)
+                }
+            }
         }
     }
 
@@ -3728,6 +3784,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         retryFailed: Boolean = false,
         episodeId: String? = null,
         onlySourceId: String? = null,
+        supplement: Boolean = false,
     ) {
         // Awaiting library/extension readiness can outlive a metadata refresh. The visible
         // current detail, not the caller's older title/year snapshot, owns discovery evidence.
@@ -3746,7 +3803,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 ?: continuationEpisode(value.subject.id)
                 ?: value.episodes.firstOrNull { it.kind == AnimeEpisodeKind.MAIN && it.number.isFinite() && it.number > 0.0 }
         }
-        val focus = focusFor(detail)
+        val focus = if (supplement) null else focusFor(detail)
+        val entryTerm = detailSearchTerm
+        val sharedKeywords = lazy { autoPlaySearchKeywords(detail.subject) }
         if (associationEvidenceEpisodes !== detail.episodes) {
             if (!sameAssociationEpisodes(associationEvidenceEpisodes, detail.episodes)) ++associationEvidenceVersion
             associationEvidenceEpisodes = detail.episodes
@@ -3777,8 +3836,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     }
             }, savedBindings)
         } else null
-        val sourceOrder = availableProviders.associate { it.id to searchSourceOrder(it.id) }
-        val providers = availableProviders
+        val sourceOrder = if (supplement) emptyMap() else availableProviders.associate { it.id to searchSourceOrder(it.id) }
+        val providers = if (supplement) availableProviders.filter { it.id == onlySourceId } else availableProviders
             .sortedWith(compareBy<dev.mangaflow.anime.sources.AnimeProvider> { provider ->
                 when {
                     // The first catalogue stored an implicit preference for display. It
@@ -3791,15 +3850,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     else -> 5
                 }
             }.thenBy { sourceOrder.getValue(it.id) })
-        cataloguePriority = providers.map { it.id }
-        val eligible = providers.map { it.id }.toSet()
-        associationJobs.keys.filter { it !in eligible }.forEach { id ->
-            associationJobs.remove(id)?.cancel(); associationSignatures.remove(id)
-        }
-        mutableState.update { state ->
-            state.withAssociationRows(providers.associate { provider ->
-                provider.id to (state.sourceAggregation[provider.id] ?: AnimeAssociationProgress(AnimeAssociationPhase.QUEUED))
-            })
+        if (!supplement) {
+            cataloguePriority = providers.map { it.id }
+            val eligible = providers.map { it.id }.toSet()
+            associationJobs.keys.filter { it !in eligible }.forEach { id ->
+                associationJobs.remove(id)?.cancel(); associationSignatures.remove(id)
+            }
+            mutableState.update { state ->
+                state.withAssociationRows(providers.associate { provider ->
+                    provider.id to (state.sourceAggregation[provider.id] ?: AnimeAssociationProgress(AnimeAssociationPhase.QUEUED))
+                })
+            }
         }
         for (provider in providers) {
             val sourceId = provider.id
@@ -3815,7 +3876,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
             val phase = mutableState.value.sourceAggregation[sourceId]?.phase
             if (sourceId == nativeOrigin && (!bound || mutableState.value.detailLoading)) continue
-            val retrySource = requested && retryFailed && phase == AnimeAssociationPhase.UNAVAILABLE
+            val retrySource = requested && retryFailed && phase == AnimeAssociationPhase.UNAVAILABLE &&
+                sourceId !in blockedDiscovery
             val sameWork = oldSignature?.copy(catalogueVersion = signature.catalogueVersion) == signature
             if (sameWork && associationJobs[sourceId]?.isActive == true) continue
             if (!refresh && !retrySource && sameWork && when (phase) {
@@ -3824,7 +3886,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }) continue
             associationJobs.remove(sourceId)?.cancel()
             associationSignatures[sourceId] = signature
-            // Allocate at scheduling, before the permit wait: an older queued discovery
+            if (!sameWork || refresh) blockedDiscovery.remove(sourceId)
+            // Allocate at scheduling, before the provider wait: an older queued discovery
             // must not regain ownership after an explicit refresh has started.
             val catalogRequest = ++catalogGeneration
             catalogRequests[sourceId] = catalogRequest
@@ -3847,8 +3910,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
             report(AnimeAssociationPhase.QUEUED)
             val lead = startupLead?.takeIf { it.sourceId == sourceId && it.revision == revision && it.route == route }
-            // Start this contender's first read before the ordinary FIFO acquires. It still
-            // needs the existing global/search/script permits and never preempts live reads.
+            // Admit every enabled source on this pass. The repository serializes only
+            // that provider's own reads and joins duplicate requests from the search list.
             associationJobs[sourceId] = scope.launch(start = if (lead != null) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
                 try {
                     library.awaitLoaded()
@@ -3857,20 +3920,21 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         report(AnimeAssociationPhase.EXCLUDED, "已按你的选择解除，不会自动重新关联。")
                         return@launch
                     }
+                    var declined: AnimeSourceException? = null
                     suspend fun <T> readSource(searching: Boolean = false, read: suspend () -> T): T? {
-                        suspend fun admitted(): T? = associationPermits.withPermit {
-                            if (!current()) return@withPermit null
+                        if (!current()) return null
+                        declined?.let { throw it }
+                        if (mutableState.value.sourceAggregation[sourceId]?.phase != AnimeAssociationPhase.SEARCHING)
                             report(AnimeAssociationPhase.SEARCHING)
-                            withTimeoutOrNull(15_000L) { read() }
+                        return try {
+                            if (searching) read() else withTimeoutOrNull(15_000L) { read() }
+                        } catch (failure: AnimeSourceException) {
+                            if (failure.stopsAutomaticDiscovery && current()) {
+                                declined = failure
+                                blockedDiscovery += sourceId
+                            }
+                            throw failure
                         }
-                        // Each request rejoins the queue; one slow source cannot own
-                        // a slot while searching every alias/page and then its catalogue.
-                        suspend fun sourceSlot(): T? = if (provider is LanercProvider)
-                            associationScriptPermits.withPermit { admitted() } else admitted()
-                        return if (!searching) sourceSlot()
-                            else if (provider is LanercProvider) associationScriptSearchPermits.withPermit {
-                                associationSearchPermits.withPermit { sourceSlot() }
-                            } else associationSearchPermits.withPermit { sourceSlot() }
                     }
                     suspend fun findCatalogues() {
                         if (!current()) return
@@ -3910,6 +3974,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                 check(catalog.title.sourceId == sourceId && catalog.title.id == existing.catalog.id &&
                                     catalog.title.url == existing.catalog.url) { "来源目录身份不一致。" }
                                 if (!current() || !stillBound(detail.subject.id, existing.catalog)) return@aggregation false
+                                check(catalog.episodes.isNotEmpty()) {
+                                    catalog.notice ?: "来源暂未返回选集，已保留现有目录。"
+                                }
                                 mutableState.update { state -> state.copy(sourceCatalogs = state.sourceCatalogs.filterNot {
                                     it.title.sourceId == sourceId
                                 } + retainPartialCatalog(state.sourceCatalogs.firstOrNull { it.title.sourceId == sourceId }, catalog),
@@ -3932,8 +3999,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                 sources.persistCatalog(provider, catalog, route, cacheGeneration)
                                 return@aggregation true
                             }
-                            val keywords = (listOfNotNull(detailSearchTerm.takeIf(String::isNotBlank)) +
-                                autoPlaySearchKeywords(detail.subject)).distinct()
+                            val keywords = withContext(Dispatchers.Default) {
+                                val terms = sharedKeywords.value
+                                if (supplement) terms.take(2) else
+                                    (listOfNotNull(entryTerm.takeIf(String::isNotBlank)) + terms).distinct()
+                            }
                             val rows = if (refresh) mutableListOf<AnimeSourceTitle>() else knownTitles(sourceId).toMutableList()
                             var searchSucceeded = false
                             var searchFailure: String? = null
@@ -3962,31 +4032,35 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             }
                             suspend fun readyToVerify(): Boolean {
                                 val best = tiers().firstOrNull() ?: return false
-                                if (best.any { autoPlaySubjectHasSharedId(detail.subject, it) }) return true
-                                val title = best.singleOrNull() ?: return false
-                                if (autoPlaySubjectMatches(detail.subject, title) ||
-                                    animeAnnualCatalogueCandidate(detail.subject, title)) return true
-                                // Let the source see the named season and an alternate query before its
-                                // series-wide hit consumes a slot. Its directory must still prove the season.
-                                val family = !autoPlayNamedSubjectCandidate(detail.subject, title)
-                                if (family && searched.size < minOf(2, keywords.size)) return false
-                                if (inspectedEarly) return false
-                                inspectedEarly = true
+                                val title = best.singleOrNull()
+                                    ?: return best.any { autoPlaySubjectHasSharedId(detail.subject, it) }
+                                val strong = autoPlaySubjectMatches(detail.subject, title) ||
+                                    animeAnnualCatalogueCandidate(detail.subject, title)
+                                if (!strong) {
+                                    // Let the source see the scoped title and an alternate first.
+                                    val family = !autoPlayNamedSubjectCandidate(detail.subject, title)
+                                    if (family && searched.size < minOf(2, keywords.size)) return false
+                                    if (inspectedEarly) return false
+                                    inspectedEarly = true
+                                }
+                                // A matching card with an unavailable or empty catalogue must not
+                                // terminate recall. The final decision reuses this exact read.
                                 val catalog = readCandidate(title).getOrNull() ?: return false
-                                if (!current() || catalog.notice != null) return false
-                                rows.indexOfFirst { it.id == title.id && it.url == title.url }.takeIf { it >= 0 }
+                                if (!current() || catalog.episodes.isEmpty()) return false
+                                if (!strong) rows.indexOfFirst { it.id == title.id && it.url == title.url }.takeIf { it >= 0 }
                                     ?.let { rows[it] = catalog.title }
                                 val live = mutableState.value.detail ?: return false
                                 return withContext(Dispatchers.Default) { animeCatalogIdentityIssue(live, catalog) == null }
                             }
                             // Recall only. Round-robin keywords so extra title pages cannot
                             // starve the original-title first page. Leave time to read catalogues.
-                            val lastPage = if (provider.supportsSearchPagination) 3 else 1
+                            val lastPage = if (!supplement && provider.supportsSearchPagination) 3 else 1
                             run recall@ {
                                 for (pageNumber in 1..lastPage) {
                                     for (keyword in keywords) {
                                         // A confirmed search hit can go straight to catalogue verification.
                                         if (readyToVerify()) return@recall true
+                                        declined?.let { throw it }
                                         if (keyword in finishedKeywords) continue
                                         if (!current()) return@recall false
                                         searched += keyword
@@ -4000,6 +4074,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                             }
                                         } catch (cancel: CancellationException) { throw cancel }
                                         catch (failure: Exception) {
+                                            if (declined != null) throw failure
                                             searchFailure = failure.message ?: "来源搜索失败，本次搜索尚未完成。"
                                             null
                                         }
@@ -4053,8 +4128,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                         null to AnimeAssociationCandidateCheck(title, AnimeAssociationPhase.UNAVAILABLE,
                                             (failure as? AnimeSourceException)?.httpStatus?.let { "HTTP $it · 目录读取失败" }
                                                 ?: failure?.message ?: "来源目录暂未取得，请重试。")
-                                    } else if (catalog.notice != null && catalog.episodes.isEmpty()) {
-                                        null to AnimeAssociationCandidateCheck(catalog.title, AnimeAssociationPhase.UNAVAILABLE, catalog.notice)
+                                    } else if (catalog.episodes.isEmpty()) {
+                                        null to AnimeAssociationCandidateCheck(catalog.title, AnimeAssociationPhase.UNAVAILABLE,
+                                            catalog.notice ?: "来源暂未返回选集，请稍后重试。")
                                     } else {
                                         val issue = withContext(Dispatchers.Default) { animeCatalogIdentityIssue(live, catalog) }
                                         if (issue == null) catalog to null else null to AnimeAssociationCandidateCheck(
@@ -4562,7 +4638,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             }
             try {
                 coroutineScope {
-                    val permits = Semaphore(if (force) ANIME_SOURCE_PARALLELISM else 1)
+                    // Late-arriving lines from one source join its existing lane.
+                    // Passive sampling keeps its single shared slot and busy checks.
+                    val passiveSlot = Semaphore(1)
+                    val manualSlots = mutableMapOf<String, Semaphore>()
+                    val manualCheck = if (force) ManualAnimeMeasurement() else kotlin.coroutines.EmptyCoroutineContext
+                    val limited = mutableSetOf<String>()
                     val scheduled = mutableMapOf<String, MutableSet<String>>()
                     fun enqueue() {
                         if (!current()) return
@@ -4637,20 +4718,24 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             detail.subject.id, episodeId, running = true, sources = progress, manual = force)) }
                         pending.forEach { (sourceId, target) ->
                             scheduled.getOrPut(sourceId) { mutableSetOf() }.addAll(target.lines.map(::optionKey))
-                            launch {
+                            val permits = if (force) manualSlots.getOrPut(sourceId) { Semaphore(1) } else passiveSlot
+                            launch(manualCheck) {
                                 val measured = mutableListOf<AnimeEpisodeOption>()
                                 var best = AnimeSourceMeasurementPhase.UNAVAILABLE
                                 var outcomeReason: String? = null
                                 for (option in target.lines) {
                                     if (!current()) return@launch
-                                    // Release between lines so queued sources get their first sample before a fallback.
                                     val (probe, reason) = permits.withPermit {
                                         if (!current()) return@withPermit null to "此线路检查已停止。"
+                                        if (sourceId in limited) return@withPermit null to "来源暂时限制了请求，请稍后重试。"
                                         if (checkEveryLine) reportLine(sourceId, option,
                                             AnimeSourceLineMeasurement(AnimeSourceMeasurementPhase.RUNNING))
                                         else report(sourceId, AnimeSourceMeasurementPhase.RUNNING)
-                                        try { measureLine(target, option) }
-                                        catch (cancel: CancellationException) {
+                                        try {
+                                            measureLine(target, option).also { result ->
+                                                if (force && result.first?.media?.httpStatus == 429) limited += sourceId
+                                            }
+                                        } catch (cancel: CancellationException) {
                                             currentCoroutineContext().ensureActive()
                                             null to "此线路检查已中止，可重新测速。"
                                         } catch (_: Exception) { null to "此线路检查未完成，可重新测速。" }
@@ -5112,13 +5197,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             val failed = if (spare != null && key != null && !lineCooling(key, currentPlaybackMeasurements(key, spare)))
                 ranked.firstOrNull(::justFailedInPreparation) else null
             val ordered = if (failed == null) ranked else ranked.filterNot { it == failed } + failed
-            val admitted = ordered.take(ANIME_AUTO_LINE_LIMIT)
-            // A directory can have more mirrors than the whole bounded queue. Reserve one
-            // candidate for an allowed external fallback even when all top slots are siblings.
-            val other = if (preferredSourceId != null && canFallback && admitted.all { it.sourceId == preferredSourceId } &&
-                (requestedSourceId == null || currentEpisodeVideo(detail.subject.id, episodeId) == null))
-                ordered.firstOrNull { it.sourceId != preferredSourceId } else null
-            return if (other == null) admitted else admitted.dropLast(1) + other
+            // Retain the entire fair ordering. The race caps simultaneous resolutions
+            // and elapsed time; a failed mirror must leave later providers eligible.
+            return ordered
         }
         val options = openingOrder(automaticPlaybackLines(episodeId))
         val selected = if (option == null) options.firstOrNull { requestedSourceId == null || it.sourceId == requestedSourceId }
@@ -5129,7 +5210,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             if (stalledStartup != null) return
             if ((manualOption != null || requestedSourceId != null) && startupRefresh == null &&
                 keepCurrentEpisodeAfterFailedSwitch(detail.subject.id, episodeId, sourceChoice = requestedSourceId != null)) return
-            if (canFallback) {
+            if (canFallback && monotonicTimeMillis() < autoPlaybackDeadline) {
                 autoAssociateAndPlay(episodeId, attempted = attempted, recoverySourceId = preferredSourceId, lastFailure = startupRefresh?.let { previous ->
                     refreshSnapshot?.error?.let {
                         AnimePlaybackFailure(previous.option.sourceId, previous.option.sourceName, "播放视频", it)
@@ -5654,7 +5735,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (stalledStartup != null && !startupStillWaiting(stalledStartup)) return@launch
                     if (!resolutionCompleted && requestedSourceId != null &&
                         keepCurrentEpisodeAfterFailedSwitch(detail.subject.id, episodeId, sourceChoice = true)) return@launch
-                    if (stalledStartup == null && !resolutionCompleted && canFallback && stillCanFallback) {
+                    if (stalledStartup == null && !resolutionCompleted && canFallback && stillCanFallback &&
+                        monotonicTimeMillis() < autoPlaybackDeadline) {
                         autoAssociateAndPlay(episodeId, attempted = tried + rejected, lastFailure = incident,
                             recoverySourceId = preferredSourceId ?: selected.sourceId)
                         return@launch
@@ -6329,6 +6411,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         cancelPlaybackResolution()
         clearPreparation()
         rollback = null
+        playbackDiscoveryJob?.cancel()
+        playbackDiscoveryJob = null
         active = null
         mutableResumeOffer.value = null
         danmaku.setContext(null)
@@ -7053,7 +7137,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private fun hasRetryableAssociation(snapshot: AnimeScreenState, sourceId: String? = null) =
         snapshot.sourceAggregation.any { (id, progress) ->
-            (sourceId == null || id == sourceId) &&
+            (sourceId == null || id == sourceId) && id !in blockedDiscovery &&
                 progress.phase == AnimeAssociationPhase.UNAVAILABLE
         }
 
@@ -7379,11 +7463,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val framesB = b.realtimeInterpolationEnabled && b.frameMode != FrameMode.ORIGINAL
         val inventory = enhancementCenter.inventory.value
         return pictureA == pictureB && framesA == framesB &&
-            (!pictureA || a.tier == b.tier && a.scale == b.scale &&
+            (!pictureA || a.tier == b.tier && a.scale == b.scale && a.adaptiveVideoScale == b.adaptiveVideoScale &&
                 a.forAnimePlayback(inventory).modelId == b.forAnimePlayback(inventory).modelId) &&
             (!framesA || a.frameMode == b.frameMode && a.frameQuality == b.frameQuality &&
                 a.customFps == b.customFps && a.detectScenes == b.detectScenes)
     }
+
+    private fun AnimePlayerState.pictureRate(policy: EnhancementPolicy): Double? =
+        if (platformKind == PlatformKind.ANDROID) androidPictureRate(restoreFirst = policy.scale == 1) else sourceFps
 
     private fun playerOptions(settings: AnimePlaybackSettings): AnimePlayerOptions {
         val snapshot = playerInstance?.state?.value?.takeIf { value -> active?.let { belongsTo(it, value) } != false }
@@ -7402,7 +7489,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         val p95 = key?.let { enhancementCenter.telemetry.state.value.sessions[it]?.gpuP95Millis }
         val resources = enhancementCenter.resources.usage.value.resources
-        val selected = selectRealtimeEnhancement(policy, resources, snapshot?.sourceFps, p95,
+        val selected = selectRealtimeEnhancement(policy, resources, snapshot?.pictureRate(policy), p95,
             preferredRealtimeModel(policy, snapshot), retainLightMode = key != null && reducedAutoEnhancementSession == key)
         if (selected.protection == AnimeEnhancementProtectionCause.GPU_BUDGET) reducedAutoEnhancementSession = key
         val realtimeEnabled = active?.localMedia?.enhancedVersion != true
@@ -7432,6 +7519,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         automaticRecoveryAttempts = settings.automaticRecoveryAttempts,
         videoEnhancement = if (realtimeEnabled) selected.mode else AnimeVideoEnhancementMode.OFF,
         enhancementScale = if (realtimeEnabled) selected.scale else 1,
+        adaptiveVideoScale = platformKind == PlatformKind.ANDROID && policy.adaptiveVideoScale &&
+            selected.mode == AnimeVideoEnhancementMode.FAST && realtimeFrames?.automatic == true && selected.scale == 2,
         enhancementModel = selected.model.takeIf { realtimeEnabled },
         // The saved scale can request a desktop shader even when the window is smaller.
         enhanceAtNativeSize = platformKind == PlatformKind.DESKTOP && realtimeEnabled &&
@@ -7719,8 +7808,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             observedEnhancementTimeline = snapshot.timelineGeneration
         }
         if (key == null) return
-        val policy = center.settings.policy(EnhancementContent.ANIME, key)
-        val selection = selectRealtimeEnhancement(policy, center.resources.usage.value.resources, snapshot.sourceFps,
+        val policy = center.settings.policy(EnhancementContent.ANIME, key).forAnimePlayback(center.inventory.value)
+        val selection = selectRealtimeEnhancement(policy, center.resources.usage.value.resources, snapshot.pictureRate(policy),
             center.telemetry.state.value.sessions[key]?.gpuP95Millis, preferredRealtimeModel(policy, snapshot),
             retainLightMode = reducedAutoEnhancementSession == key)
         val adjustment = snapshot.enhancementProtection?.description ?: selection.reason?.takeIf {
@@ -7770,6 +7859,14 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             gpuCompletionObservedAtNanos = observation?.gpuCompletionObservedAtNanos,
             presentedAtNanos = observation?.presentedAtNanos)
         adjustment?.let { center.telemetry.noteAdjustment(key, EnhancementContent.ANIME, it) }
+        // GPU samples arrive independently of settings/resource changes. Apply a one-way
+        // AUTO reduction to this session only, without waiting for the next user action.
+        if (platformKind == PlatformKind.ANDROID && processingPicture && !snapshot.preEnhanced &&
+            effect.mode == AnimeVideoEnhancementMode.QUALITY && reducedAutoEnhancementSession != key &&
+            selection.protection == AnimeEnhancementProtectionCause.GPU_BUDGET &&
+            active?.let { belongsTo(it, snapshot) } == true) {
+            playerInstance?.configure(playerOptions(mutableState.value.settings))
+        }
     }
 
     fun setSleepTimer(minutes: Int?, atEpisodeEnd: Boolean = false) {

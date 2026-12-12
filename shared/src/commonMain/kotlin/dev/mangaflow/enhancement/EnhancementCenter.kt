@@ -148,12 +148,17 @@ class EnhancementCenter private constructor(context: PlatformContext) {
                     val backgroundOnnx = id in setOf(EnhancementEngineIds.ANDROID_ONNX,
                         EnhancementEngineIds.ANDROID_VIDEO_ONNX, EnhancementEngineIds.ANDROID_RIFE)
                     val runtime = if (backgroundOnnx) PanelRuntimeStore.get(app).states.value[PanelRuntimeId.ONNX] else null
-                    val installed = if (backgroundOnnx) runtime?.installed == true else readiness in setOf(
-                        EngineReadiness.BUILT_IN, EngineReadiness.NEEDS_MODELS, EngineReadiness.READY_FOR_TRIAL)
+                    val installed = when {
+                        backgroundOnnx -> runtime?.installed == true
+                        id == EnhancementEngineIds.ANDROID_RIFE_VULKAN -> inventory.readyRealtimeFrameModel(id) != null
+                        else -> readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.NEEDS_MODELS, EngineReadiness.READY_FOR_TRIAL)
+                    }
                     val status = when {
                         installed -> EngineProgress(EngineStage.COMPLETE, detail = when (id) {
                             EnhancementEngineIds.DESKTOP_REALTIME ->
                                 "模型与播放内核已安装。首次安装后重新打开应用。"
+                            EnhancementEngineIds.ANDROID_RIFE_VULKAN ->
+                                "Vulkan 组件和 RIFE 4.6 模型已准备，可在当前番剧开启自动补帧。"
                             EnhancementEngineIds.DESKTOP_REALTIME_RIFE ->
                                 "RIFE v4.22、Lite 与播放内核已就绪。首次安装内核后重新打开应用。"
                             else -> "运行库已准备；仍须选择模型并通过设备试用。"

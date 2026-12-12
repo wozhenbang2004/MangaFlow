@@ -200,6 +200,8 @@ internal fun EnhancementSettingsContent(
     val activeKey = sessionKey.takeIf { editSession }
     var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
     var revision by remember(content, activeKey) { mutableLongStateOf(0L) }
+    var manualVideoSettings by rememberSaveable(content, activeKey) { mutableStateOf(false) }
+    var beforeCombined by remember(content, activeKey) { mutableStateOf<EnhancementPolicy?>(null) }
     var pending by remember(content, activeKey) { mutableIntStateOf(0) }
     var notice by remember(content, activeKey) { mutableStateOf<String?>(null) }
     var cacheUsage by remember(content) { mutableStateOf<EnhancedAssetUsage?>(null) }
@@ -226,7 +228,13 @@ internal fun EnhancementSettingsContent(
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { cacheUsage = null }
     }
-    fun change(next: EnhancementPolicy) {
+    fun change(request: EnhancementPolicy) {
+        val manual = draft.adaptiveVideoScale && (request.tier != draft.tier || request.modelId != draft.modelId ||
+            request.scale != draft.scale || request.frameMode != draft.frameMode || request.frameQuality != draft.frameQuality ||
+            request.realtimeEnhancementEnabled != draft.realtimeEnhancementEnabled ||
+            request.realtimeInterpolationEnabled != draft.realtimeInterpolationEnabled ||
+            request.animePresetModels != draft.animePresetModels)
+        val next = if (manual) request.copy(adaptiveVideoScale = false) else request
         draft = next
         val currentRevision = ++revision
         pending++
@@ -275,7 +283,28 @@ internal fun EnhancementSettingsContent(
                 else "选用模型后开启增强，按模型支持的倍率处理。")
         when (page) {
             EnhancementPage.QUALITY -> {
-                EnhancementQuality(content, draft, inventory, ::change,
+                val mobileVideo = animePlayback?.takeIf { current ->
+                    anime && platformKind == PlatformKind.ANDROID && activeKey != null && current.assetKey != null &&
+                        activeKey == animeEnhancementSessionKey(current)
+                }
+                if (mobileVideo != null) {
+                    AndroidCombinedPlayback(mobileVideo, draft, inventory, progress, pending == 0, beforeCombined,
+                        onInstall = { center.installEngine(it) },
+                        onApply = { choice ->
+                            beforeCombined = draft
+                            change(choice)
+                        },
+                        onRestore = { previous -> beforeCombined = null; change(previous) })
+                    val mode = when {
+                        !draft.realtimeEnhancementEnabled || draft.tier == QualityTier.ORIGINAL -> "原画"
+                        draft.adaptiveVideoScale -> "自适应"
+                        draft.modelId != null -> "自选模型"
+                        else -> draft.tier.label
+                    }
+                    EnhancementDetailToggle(manualVideoSettings, { manualVideoSettings = !manualVideoSettings },
+                        "手动调整画质 · $mode")
+                }
+                if (mobileVideo == null || manualVideoSettings) EnhancementQuality(content, draft, inventory, ::change,
                     onOpenModels = { editingAnimePreset = null; onPageChange(EnhancementPage.MODELS) },
                     onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
                     onEditAnimePreset = { editingAnimePreset = it.name; onPageChange(EnhancementPage.MODELS) })
@@ -351,6 +380,7 @@ internal fun EnhancementSettingsContent(
                 qualityFooter?.invoke()
                 if (editSession && sessionKey != null && sessions[sessionKey]?.content == content)
                     AnimeEnhancementNavigation(Icons.Outlined.RestartAlt, "恢复跟随默认设置", onClick = {
+                        beforeCombined = null
                         val currentRevision = ++revision
                         pending++
                         val receipt = center.resetSessionPolicy(sessionKey)
@@ -380,7 +410,10 @@ internal fun EnhancementSettingsContent(
                         Box(Modifier.weight(1f)) { AnimeTextField(fpsDraft, { fpsDraft = it }, "自定义 FPS") }
                         MotionTextButton(onClick = {
                             val fps = fpsDraft.toIntOrNull()
+                            val ceiling = if (platformKind == PlatformKind.ANDROID) 120 else 240
                             if (fps == null || fps <= 0) notice = "帧率须为大于零的整数。"
+                            else if (draft.realtimeInterpolationEnabled && fps > ceiling)
+                                notice = "实时补帧最高支持 $ceiling FPS。仅离线处理可关闭播放时补帧后保存。"
                             else change(draft.copy(customFps = fps))
                         }) { Text("保存") }
                     }
@@ -397,18 +430,7 @@ internal fun EnhancementSettingsContent(
                         !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
                         currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
                         platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
-                        motion?.phase == AnimeVideoEnhancementPhase.FAILED -> "未成功"
-                        motion?.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "使用原帧率"
-                        motion?.phase == AnimeVideoEnhancementPhase.WAITING -> "正在准备"
-                        motion?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "已配置，等待输出"
-                        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && !flowing -> "已接通，等待播放"
-                        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.graphFps ?: 0.0) > 0.0 &&
-                            (motion.synthesizedFrames == 0L || motion.generationFps == 0.0) -> "保留原帧"
-                        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.outputInterpolatedFrames ?: 0L) > 0L -> "正在补帧"
-                        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L &&
-                            motion.outputInterpolatedFrames == 0L -> "已生成，等待视频输出"
-                        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L -> "已生成插值帧"
-                        else -> "尚无运行回执"
+                        else -> current.mobileMotionStatus()
                     })
                     motion?.detail?.takeIf { detail ->
                         detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP ||
@@ -423,7 +445,7 @@ internal fun EnhancementSettingsContent(
                         EnhancementValue("补帧输入", "${motion.inputWidth} × ${motion.inputHeight}")
                         current.currentPictureSubmission()?.dimensions?.let { EnhancementValue("画质提交尺寸", it) }
                         if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(
-                            "同时开启时，先按原分辨率补帧，再做画质增强。1080p 是补帧输入范围；增强需要处理补帧后的更多画面，实际速度取决于设备与组合负载。")
+                            "1× 先修复原帧再补帧。2× 先按原尺寸补帧再放大。实时补帧支持最高 1080p SDR 输入。")
                     }
                     motion?.targetFps?.takeIf { it.isFinite() && it > 0.0 }?.let {
                         EnhancementValue("补帧目标", formatDecimal(it, 1) + " FPS")
@@ -702,4 +724,104 @@ private suspend fun readEnhancementUsage(context: PlatformContext, content: Enha
     val media = checkNotNull(video) { "视频增强缓存尚未就绪" }.usage()
     return EnhancedAssetUsage(image.completedBytes + media.completedBytes,
         image.temporaryBytes + media.temporaryBytes, image.entries + media.entries, image.leasedEntries + media.leasedEntries)
+}
+
+private fun AnimePlayerState.mobileMotionStatus(): String {
+    val motion = realtimeMotion
+    val flowing = isPlaying && !isBuffering && !playbackSuppressed && hasVideoTracks != false && firstFrameRendered != false
+    return when {
+        currentEnhancementProtection()?.motion == true -> "保护中，使用原帧率"
+        motion?.phase == AnimeVideoEnhancementPhase.FAILED -> "未成功"
+        motion?.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> "使用原帧率"
+        motion?.phase == AnimeVideoEnhancementPhase.WAITING -> "正在准备"
+        motion?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "已配置，等待输出"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && !flowing -> "已接通，等待播放"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.graphFps ?: 0.0) > 0.0 &&
+            (motion.synthesizedFrames == 0L || motion.generationFps == 0.0) -> "保留原帧"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.outputInterpolatedFrames ?: 0L) > 0L -> "正在补帧"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L &&
+            motion.outputInterpolatedFrames == 0L -> "已生成，等待视频输出"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L -> "已生成插值帧"
+        else -> "尚无运行回执"
+    }
+}
+
+/** This action changes only the active title. Installing a component never silently changes the policy. */
+@Composable
+private fun AndroidCombinedPlayback(
+    playback: AnimePlayerState,
+    policy: EnhancementPolicy,
+    inventory: EngineInventory,
+    progress: Map<String, EngineProgress>,
+    canSave: Boolean,
+    previous: EnhancementPolicy?,
+    onInstall: (String) -> Unit,
+    onApply: (EnhancementPolicy) -> Unit,
+    onRestore: (EnhancementPolicy) -> Unit,
+) {
+    val width = playback.videoWidth
+    val height = playback.videoHeight
+    val limitation = when {
+        playback.preEnhanced -> "正在播放离线增强版。切回原片可使用实时增强。"
+        playback.hasVideoTracks == false -> "当前没有视频轨道"
+        playback.videoEnhancement.renderedOriginalFallback -> "本次已恢复原画，重新打开视频后可再试。"
+        width == null || height == null || width <= 0 || height <= 0 -> "等待片源尺寸，视频可继续播放"
+        maxOf(width, height) > 1920 || width.toLong() * height > 1920L * 1080 -> "片源超过 1080p，换成较低清晰度可开启实时补帧。"
+        (playback.sourceFps ?: 0.0) > 60.5 -> "片源超过 60 FPS，保留原帧率。"
+        else -> null
+    }
+    if (limitation != null) {
+        EnhancementQuiet(limitation)
+        return
+    }
+    val engine = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.ANDROID_RIFE_VULKAN } ?: return
+    if (inventory.realtimePlaybackFrameModel(FrameQuality.BALANCED) == null) {
+        EnhancementQuiet(engine.detail)
+        if (engine.canInstall) EnhancementEngineInstall(engine, progress[engine.id], "准备实时补帧组件") {
+            onInstall(engine.id)
+        }
+        return
+    }
+    val choice = remember(policy) {
+        policy.copy(
+            tier = QualityTier.LIGHT, scale = 2, adaptiveVideoScale = true,
+            modelId = EnhancementEngineIds.ANIME4K_SMALL.takeIf { QualityTier.LIGHT in policy.animePresetModels },
+            frameMode = FrameMode.AUTO, frameQuality = FrameQuality.BALANCED, detectScenes = true,
+            realtimeEnhancementEnabled = true, realtimeInterpolationEnabled = true,
+            preparation = policy.preparation + PreparationMode.IMMEDIATE,
+        )
+    }
+    val scales = remember(choice, inventory) { enhancementOutputScales(EnhancementContent.ANIME, choice, inventory) }
+    if (choice.scale !in scales || 1 !in scales) return
+    if (policy == choice) {
+        val submitted = playback.currentPictureSubmission()
+        val picture = when {
+            submitted != null -> listOfNotNull("画质增强中", submitted.dimensions).joinToString(" ")
+            playback.currentEnhancementProtection()?.picture == true -> "画质保护中"
+            playback.videoEnhancement.phase in setOf(AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED) -> "原画"
+            else -> "等待增强帧"
+        }
+        val fps = playback.frameMetrics?.outputFps?.takeIf {
+            playback.isPlaying && !playback.playbackSuppressed && it.isFinite() && it > 0.0
+        }?.let { "视频输出 " + formatDecimal(it, 1) + " FPS" }
+        EnhancementQuiet(listOfNotNull(picture, playback.mobileMotionStatus(), fps).joinToString(" · "))
+        if (submitted?.dimensions != null && playback.videoEnhancement.outputWidth == playback.videoEnhancement.inputWidth) {
+            EnhancementQuiet("当前按原尺寸修复，优先保持播放流畅。")
+        }
+        playback.realtimeMotion?.takeIf { it.phase == AnimeVideoEnhancementPhase.UNAVAILABLE ||
+            it.phase == AnimeVideoEnhancementPhase.FAILED }?.let { EnhancementQuiet(it.detail) }
+        MotionTextButton(onClick = {
+            onRestore(previous ?: policy.copy(tier = QualityTier.ORIGINAL, modelId = null, frameMode = FrameMode.ORIGINAL,
+                adaptiveVideoScale = false,
+                realtimeEnhancementEnabled = false, realtimeInterpolationEnabled = false))
+        }, enabled = canSave) { Text(if (previous == null) "恢复原画和原帧率" else "撤销组合设置") }
+    } else {
+        MotionButton(onClick = { onApply(choice) }, enabled = canSave, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("清晰 + 流畅")
+        }
+        EnhancementQuiet("本番自动补帧。720p 及以下尝试放大 2×，更高清或持续掉帧时改为原尺寸修复。")
+    }
+    EnhancementDivider()
 }

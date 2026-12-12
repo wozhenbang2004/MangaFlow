@@ -11,6 +11,8 @@ layout(push_constant) uniform parameter {
     int paddedHeight;
     int plane;
     int compare;
+    int sampleStepX;
+    int sampleStepY;
 } p;
 
 shared uint changed;
@@ -20,8 +22,11 @@ void main()
     if (gl_LocalInvocationIndex == 0u) changed = 0u;
     barrier();
     int x = int(gl_GlobalInvocationID.x);
-    int y = int(gl_GlobalInvocationID.y);
-    if (x < p.stride && y < p.paddedHeight) {
+    int firstY = int(gl_GlobalInvocationID.y) * 2;
+    bool different = false;
+    // Neighboring lanes still read neighboring pixels. Combine two rows in registers
+    // before touching the shared flag, including when the entire scene has changed.
+    for (int y = firstY; y < firstY + 2 && y < p.paddedHeight && x < p.stride; ++y) {
         int at = y * p.stride + x;
         vec3 color = vec3(0.0);
         if (x < p.width && y < p.height) {
@@ -29,8 +34,8 @@ void main()
             color = unpackUnorm4x8(rgba[(p.height - 1 - y) * p.width + x]).rgb;
             if (p.compare != 0) {
                 vec3 before = vec3(previous[at], previous[at + p.plane], previous[at + 2 * p.plane]);
-                if (any(notEqual(color, before))) atomicOr(changed, 1u);
-                if (x % max(1, p.width / 48) == 0 && y % max(1, p.height / 48) == 0) {
+                different = different || any(notEqual(color, before));
+                if (y % p.sampleStepY == 0 && x % p.sampleStepX == 0) {
                     vec3 weights = vec3(77., 150., 29.) * (255. / 256.);
                     atomicAdd(delta, uint(abs(floor(dot(color, weights)) - floor(dot(before, weights)))));
                 }
@@ -40,6 +45,7 @@ void main()
         rgb[at + p.plane] = color.g;
         rgb[at + 2 * p.plane] = color.b;
     }
+    if (different) atomicOr(changed, 1u);
     barrier();
     if (gl_LocalInvocationIndex == 0u && changed != 0u) atomicOr(motion, 1u);
 }

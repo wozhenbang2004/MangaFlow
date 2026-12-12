@@ -55,6 +55,8 @@ data class EnhancementPolicy(
     val realtimeInterpolationEnabled: Boolean = true,
     /** Optional model overrides for the named anime tiers. A direct model choice still takes priority. */
     val animePresetModels: Map<QualityTier, String> = emptyMap(),
+    /** Opt-in for the Android combined preset. Manual scales remain fixed. */
+    val adaptiveVideoScale: Boolean = false,
 ) {
     fun checked(): EnhancementPolicy = apply {
         require(scale > 0) { "放大倍率须大于零" }
@@ -300,6 +302,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
         .put("customFps", p.customFps).put("detectScenes", p.detectScenes)
         .put("realtimeEnhancementEnabled", p.realtimeEnhancementEnabled)
         .put("realtimeInterpolationEnabled", p.realtimeInterpolationEnabled)
+        .put("adaptiveVideoScale", p.adaptiveVideoScale)
         .put("animePresetModels", JSONObject().apply { p.animePresetModels.forEach { (tier, id) -> put(tier.name, id) } })
         .put("enhanceAfterDownload", p.enhanceAfterDownload).put("cacheMiB", p.cacheMiB).toString()
 
@@ -323,6 +326,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
             enhanceAfterDownload = j.optBoolean("enhanceAfterDownload"), cacheMiB = j.optInt("cacheMiB", 1024),
             realtimeEnhancementEnabled = j.optBoolean("realtimeEnhancementEnabled", PreparationMode.IMMEDIATE in preparation),
             realtimeInterpolationEnabled = j.optBoolean("realtimeInterpolationEnabled", PreparationMode.IMMEDIATE in preparation),
+            adaptiveVideoScale = j.optBoolean("adaptiveVideoScale", false),
             animePresetModels = j.optJSONObject("animePresetModels")?.let { models ->
                 QualityTier.entries.filter { it != QualityTier.ORIGINAL }.mapNotNull { tier ->
                     models.optString(tier.name).takeIf { it.length in 1..256 }?.let { tier to it }

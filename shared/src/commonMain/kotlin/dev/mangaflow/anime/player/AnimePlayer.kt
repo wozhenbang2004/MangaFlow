@@ -233,6 +233,8 @@ data class AnimePlayerOptions(
     val enhancementProtection: AnimeEnhancementProtection? = null,
     /** The desktop player may switch the built-in medium shader to the light one under load. */
     val allowLightAnime4kFallback: Boolean = false,
+    /** Android may restore originals at 1× when the combined preset cannot sustain 2×. */
+    val adaptiveVideoScale: Boolean = false,
 ) {
     /** A small refill band preserves the saved low/high watermarks and bounds request churn. */
     val effectiveBufferRefillMs: Int get() = if (!bufferRefillNearTarget) bufferMinMs else
@@ -550,11 +552,13 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
             val protection = applicableProtection(previous, options, mutableState.value)
             this.options = options
             if (previous.videoEnhancement != options.videoEnhancement || previous.enhancementScale != options.enhancementScale ||
+                previous.adaptiveVideoScale != options.adaptiveVideoScale ||
                 previous.enhancementModel != options.enhancementModel || previous.realtimeFrames != options.realtimeFrames ||
                 previous.preparedVideoModel != options.preparedVideoModel ||
                 previous.realtimeMotionIntent != options.realtimeMotionIntent)
                 mutableState.value = mutableState.value.copy(frameMetrics = null)
             if (previous.videoEnhancement != options.videoEnhancement || previous.enhancementScale != options.enhancementScale ||
+                previous.adaptiveVideoScale != options.adaptiveVideoScale ||
                 previous.enhancementModel != options.enhancementModel) {
                 mutableState.value = mutableState.value.copy(videoEnhancement = AnimeVideoEnhancementState(
                     options.videoEnhancement,

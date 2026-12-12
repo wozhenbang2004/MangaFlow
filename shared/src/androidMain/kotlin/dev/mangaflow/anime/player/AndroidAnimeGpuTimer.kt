@@ -12,36 +12,34 @@ internal class AndroidAnimeGpuTimer {
         ?.contains("GL_EXT_disjoint_timer_query") == true
     private val free = ArrayDeque<Int>()
     private val pending = ArrayDeque<Pending>()
+    // Queries are read serially on the owning GL thread, never concurrently with draw or reset.
+    private val value = IntArray(1)
     private var active: Pending? = null
     private var counterChecked = false
     private var sequence = 0L
     var latest: Sample? = null
         private set
 
+    /** The draw path polls once before measuring submission time, including on sampled frames. */
     fun begin() {
         if (!available || active != null) return
         runCatching {
-            poll()
-            if (!available) return
             if (!counterChecked) {
-                val bits = IntArray(1)
-                GLES30.glGetQueryiv(TIME_ELAPSED, QUERY_COUNTER_BITS, bits, 0)
+                GLES30.glGetQueryiv(TIME_ELAPSED, QUERY_COUNTER_BITS, value, 0)
                 // A zero-bit query is allowed by EXT. Keep the accepted observation
                 // interval below 2^30 ns so neither the GPU counter nor this 32-bit
                 // Java result can wrap during a recorded sample.
-                if (GLES20.glGetError() != GLES20.GL_NO_ERROR || bits[0] < 30) { disable(); return }
+                if (GLES20.glGetError() != GLES20.GL_NO_ERROR || value[0] < 30) { disable(); return }
                 counterChecked = true
             }
-            val current = IntArray(1)
-            GLES30.glGetQueryiv(TIME_ELAPSED, CURRENT_QUERY, current, 0)
+            GLES30.glGetQueryiv(TIME_ELAPSED, CURRENT_QUERY, value, 0)
             if (GLES20.glGetError() != GLES20.GL_NO_ERROR) { disable(); return }
-            if (current[0] != 0) return // Never disturb another renderer's timing scope.
+            if (value[0] != 0) return // Never disturb another renderer's timing scope.
             if (free.isEmpty()) {
                 if (pending.size >= 4) return
-                val id = IntArray(1)
-                GLES30.glGenQueries(1, id, 0)
-                if (GLES20.glGetError() != GLES20.GL_NO_ERROR || id[0] == 0) { disable(); return }
-                free.addLast(id[0])
+                GLES30.glGenQueries(1, value, 0)
+                if (GLES20.glGetError() != GLES20.GL_NO_ERROR || value[0] == 0) { disable(); return }
+                free.addLast(value[0])
             }
             val next = Pending(free.removeFirst(), SystemClock.elapsedRealtimeNanos())
             GLES30.glBeginQuery(TIME_ELAPSED, next.id)
@@ -63,17 +61,15 @@ internal class AndroidAnimeGpuTimer {
     fun poll() {
         if (!available || pending.isEmpty()) return
         runCatching {
-            val disjoint = IntArray(1)
-            GLES20.glGetIntegerv(GPU_DISJOINT, disjoint, 0)
+            GLES20.glGetIntegerv(GPU_DISJOINT, value, 0)
             if (GLES20.glGetError() != GLES20.GL_NO_ERROR) { available = false; latest = null; return }
-            if (disjoint[0] != 0) {
+            if (value[0] != 0) {
                 latest = null
                 while (pending.isNotEmpty()) free.addLast(pending.removeFirst().id)
                 return
             }
             while (pending.isNotEmpty()) {
                 val query = pending.first()
-                val value = IntArray(1)
                 GLES30.glGetQueryObjectuiv(query.id, GLES30.GL_QUERY_RESULT_AVAILABLE, value, 0)
                 if (GLES20.glGetError() != GLES20.GL_NO_ERROR) { available = false; latest = null; return }
                 if (value[0] == 0) return // Do not stall the GPU or call glFinish.

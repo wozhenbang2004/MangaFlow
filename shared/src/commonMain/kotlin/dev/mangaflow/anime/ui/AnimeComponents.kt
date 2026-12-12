@@ -58,6 +58,7 @@ import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.normalizeNfkc
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.FeaturedCoverColors
@@ -82,6 +83,27 @@ internal fun animeEpisodeNumber(value: Double): String =
 
 private val episodeOrdinalTitle = Regex("""(?:第|EP(?:ISODE)?\.?)?([0-9]+(?:\.[0-9]+)?)(?:集|话|話)?""",
     RegexOption.IGNORE_CASE)
+
+private val namedEpisodeNumber = Regex("""(?:第|ep(?:isode)?\.?|特别篇|片头|片尾|预告|其他|^#?)([0-9]+(?:\.[0-9]+)?)(?=$|[集话話:·、(-])""")
+
+/** A numeric lookup uses the displayed number, never the provider's synthetic row index. */
+internal class AnimeEpisodeLookup(episodes: List<AnimeEpisode>) {
+    private class Row(val episode: AnimeEpisode, val text: String, val number: Double?)
+    private fun compact(text: String) = normalizeNfkc(text).filterNot(Char::isWhitespace).lowercase()
+    private val rows = episodes.map { episode ->
+        val label = compact(animeEpisodeLabel(episode))
+        val title = compact(episode.title)
+        val number = namedEpisodeNumber.find(label)?.groupValues?.get(1)?.toDoubleOrNull()
+        Row(episode, "$label\n$title", number)
+    }
+    fun find(query: String): List<AnimeEpisode> {
+        val term = compact(query)
+        val number = episodeOrdinalTitle.matchEntire(term)?.groupValues?.get(1)?.toDoubleOrNull()
+        return rows.mapNotNull { row ->
+            row.episode.takeIf { if (number == null) term in row.text else number == row.number }
+        }
+    }
+}
 
 /** Discard an ordinal alias only when it describes this exact numbered episode. */
 internal fun animeEpisodeSubtitle(episode: AnimeEpisode): String? {
@@ -420,10 +442,11 @@ internal fun AnimeTextField(
     onSubmit: (() -> Unit)? = null,
     emptyHint: String? = null,
     inputModifier: Modifier = Modifier,
+    showLabel: Boolean = true,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(placeholder, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+        if (showLabel) Text(placeholder, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
         BasicTextField(value = value, onValueChange = onValueChange, enabled = enabled, singleLine = true,
         textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
         visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
@@ -436,7 +459,8 @@ internal fun AnimeTextField(
         decorationBox = { field ->
             Box {
                 if (value.isEmpty() && emptyHint != null) Text(emptyHint,
-                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+                    maxLines = if (showLabel) Int.MAX_VALUE else 1, overflow = if (showLabel) TextOverflow.Clip else TextOverflow.Ellipsis)
                 field()
             }
         })
