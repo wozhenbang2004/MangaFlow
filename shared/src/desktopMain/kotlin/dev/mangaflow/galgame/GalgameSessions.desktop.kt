@@ -3,7 +3,8 @@ package dev.mangaflow.galgame
 import kotlinx.coroutines.CompletableDeferred
 import kotlin.time.TimeSource
 
-internal fun desktopGalRunningSession(process: Process): GalRunningSession {
+internal fun desktopGalRunningSession(viewport: GameViewport): GalRunningSession {
+    val process = viewport.process
     val started = TimeSource.Monotonic.markNow()
     val completion = CompletableDeferred<Long>()
     process.onExit().whenComplete { _, failure ->
@@ -11,6 +12,6 @@ internal fun desktopGalRunningSession(process: Process): GalRunningSession {
         else completion.completeExceptionally(failure)
     }
     return GalRunningSession({ started.elapsedNow().inWholeMilliseconds }, completion) { title, release ->
-        WindowsGameStage(process, title, release)
+        WindowsGameStage(viewport, title, release)
     }
 }

@@ -44,7 +44,7 @@ private val sourceTechnicalSuffix = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-private fun sourceWorkName(title: String) = normalizeNfkc(title).trim().replace(sourceTechnicalSuffix, "").trim()
+internal fun sourceWorkName(title: String) = normalizeNfkc(title).trim().replace(sourceTechnicalSuffix, "").trim()
 
 private fun seasonTitleText(title: String): String {
     val text = sourceWorkName(title)

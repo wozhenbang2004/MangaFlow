@@ -55,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -145,7 +146,7 @@ internal val LocalDesktopWindowDragArea =
     staticCompositionLocalOf<(@Composable (Modifier, @Composable () -> Unit) -> Unit)?> { null }
 
 @Composable
-private fun DesktopWindowDragArea(modifier: Modifier, content: @Composable () -> Unit = {}) {
+internal fun DesktopWindowDragArea(modifier: Modifier, content: @Composable () -> Unit = {}) {
     val dragArea = LocalDesktopWindowDragArea.current
     if (dragArea == null) Box(modifier) { content() }
     else dragArea(modifier, content)
@@ -957,7 +958,23 @@ internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modif
             }
         }
         val scrollable = if (overflow) Modifier.fillMaxWidth().horizontalScroll(scroll, enabled = enabled) else Modifier
-        Box(scrollable.focusGroup()) {
+        val hint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha =
+            if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .85f else .40f)
+        val track = if (!overflow) Modifier else Modifier.drawWithContent {
+            drawContent()
+            // The viewport owns this mark. Its travel follows real scroll, including RTL.
+            val distance = scroll.maxValue
+            if (distance > 0 && distance != Int.MAX_VALUE && size.width > 0f) {
+                val width = (size.width * size.width / (size.width + distance))
+                    .coerceIn(minOf(18.dp.toPx(), size.width), size.width)
+                val travel = size.width - width
+                val x = travel * (scroll.value.toFloat() / distance).coerceIn(0f, 1f)
+                val h = 1.5.dp.toPx()
+                drawRoundRect(hint, Offset(if (layoutDirection == LayoutDirection.Rtl) travel - x else x, size.height - h),
+                    Size(width, h), cornerRadius = CornerRadius(h / 2f))
+            }
+        }
+        Box(track.then(scrollable).focusGroup()) {
             content(rail)
         }
     }

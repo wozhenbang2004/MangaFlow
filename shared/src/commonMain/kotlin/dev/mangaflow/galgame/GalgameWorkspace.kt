@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -329,7 +330,7 @@ internal fun GalgameWorkspace(
             }
         }
     }
-    var playingId by remember(library) { mutableStateOf<String?>(null) }
+    var playingId by rememberSaveable(library) { mutableStateOf<String?>(null) }
     val playingGame = playingId?.let { id -> items.firstOrNull { it.id == id } }
     val playingSession = playingGame?.let { library.runningGame(it.id) }
     val gameSurface = playingSession?.display
@@ -1121,7 +1122,8 @@ internal fun GalgameWorkspace(
                 }
             },
             onRemove = {
-                if (!working) {
+                if (current.game.id in library.activeSessions) notify("请先退出游戏，再移出游戏库。")
+                else if (!working) {
                     working = true
                     scope.launch {
                         try {
@@ -1289,6 +1291,7 @@ private fun GalgameEditor(
     var deleteConfirmation by remember(draft.game.id) { mutableStateOf(false) }
     var coverUrl by remember(draft.game.id) { mutableStateOf("") }
     var artworkUrl by remember(draft.game.id) { mutableStateOf("") }
+    var editingUrls by remember(draft.game.id) { mutableStateOf(false) }
     var urlError by remember(draft.game.id) { mutableStateOf(false) }
     val device = currentGalDownloadPlatform
     val preview = draft.game.copy(runner = draft.runner, steamId = draft.steam.trim().toIntOrNull(),
@@ -1298,33 +1301,56 @@ private fun GalgameEditor(
     val executableValid = draft.executable.isBlank() || galRelativePath(draft.executable)?.endsWith(".exe", ignoreCase = true) == true
     val canSave = !busy && draft.title.isNotBlank() && executableValid &&
         (stored || preview.folderUri != null || availableRunners.isNotEmpty() || preview.onlinePage != null)
+    val urlsPending = coverUrl.isNotBlank() || artworkUrl.isNotBlank()
+    fun withImageUrls(): GalEditor? {
+        if (!urlsPending) return draft
+        val cover = galGameArt(coverUrl)
+        val artwork = galGameArt(artworkUrl)
+        urlError = (coverUrl.isNotBlank() && cover == null) || (artworkUrl.isNotBlank() && artwork == null)
+        return if (urlError) null else draft.copy(cover = cover ?: draft.cover, artwork = artwork ?: draft.artwork)
+    }
+    fun closeUrls() {
+        editingUrls = false
+        urlError = false
+        coverUrl = ""
+        artworkUrl = ""
+    }
 
     @Composable
     fun RecordDetails() {
         if (saves != null) CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) { saves() }
         HorizontalDivider()
-        Text("封面与横版原画", style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionTextButton(onClick = { onPickArt(ArtTarget.COVER) }) { Text(if (draft.cover == null) "选择封面" else "更换封面") }
-            MotionTextButton(onClick = { onPickArt(ArtTarget.BACKDROP) }) { Text(if (draft.artwork == null) "选择横版原画" else "更换横版原画") }
-            if (draft.cover != null) MotionTextButton(onClick = { onChange(draft.copy(cover = null)) }) { Text("移除封面") }
-            if (draft.artwork != null) MotionTextButton(onClick = { onChange(draft.copy(artwork = null)) }) { Text("移除原画") }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("封面与原画", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            if (!editingUrls) MotionTextButton(onClick = { editingUrls = true }) { Text("通过网址换图") }
         }
-        OutlinedTextField(coverUrl, { coverUrl = it.take(2048); urlError = false }, label = { Text("封面图片网址") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(artworkUrl, { artworkUrl = it.take(2048); urlError = false }, label = { Text("横版图片网址") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        if (urlError) Text("请输入完整的 HTTPS 图片网址。", color = MaterialTheme.colorScheme.error)
-        if (coverUrl.isNotBlank() || artworkUrl.isNotBlank()) MotionTextButton(onClick = {
-            val cover = galGameArt(coverUrl)
-            val artwork = galGameArt(artworkUrl)
-            urlError = (coverUrl.isNotBlank() && cover == null) || (artworkUrl.isNotBlank() && artwork == null)
-            if (!urlError) {
-                onChange(draft.copy(cover = cover ?: draft.cover, artwork = artwork ?: draft.artwork))
-                coverUrl = ""
-                artworkUrl = ""
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GalRecordPreview(draft.cover, "当前封面", Modifier.weight(.31f).height(112.dp))
+            GalRecordPreview(draft.artwork, "当前横版原画", Modifier.weight(.69f).height(112.dp))
+        }
+        if (editingUrls) {
+            OutlinedTextField(coverUrl, { coverUrl = it.take(2048); urlError = false }, label = { Text("封面图片网址") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(artworkUrl, { artworkUrl = it.take(2048); urlError = false }, label = { Text("横版图片网址") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            if (urlError) Text("请输入完整的 HTTPS 图片网址。", color = MaterialTheme.colorScheme.error)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton(onClick = {
+                    withImageUrls()?.let { updated ->
+                        onChange(updated)
+                        closeUrls()
+                    }
+                }, enabled = urlsPending) { Text("预览图片") }
+                MotionTextButton(onClick = ::closeUrls) { Text("取消换图") }
             }
-        }) { Text("使用图片网址") }
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton(onClick = { onPickArt(ArtTarget.COVER) }) { Text(if (draft.cover == null) "选择封面" else "更换封面") }
+                MotionTextButton(onClick = { onPickArt(ArtTarget.BACKDROP) }) { Text(if (draft.artwork == null) "选择横版原画" else "更换横版原画") }
+                if (draft.cover != null) MotionTextButton(onClick = { onChange(draft.copy(cover = null)) }) { Text("移除封面") }
+                if (draft.artwork != null) MotionTextButton(onClick = { onChange(draft.copy(artwork = null)) }) { Text("移除原画") }
+            }
+        }
 
         HorizontalDivider()
         Text("作品资料", style = MaterialTheme.typography.titleSmall)
@@ -1364,11 +1390,21 @@ private fun GalgameEditor(
     }
 
     GalPanel(if (stored) "作品详情" else "确认导入", onDismiss, dismissEnabled = !busy,
+        maximumWidth = if (deleteConfirmation) 500.dp else 960.dp,
         supportingContent = if (deleteConfirmation) null else ({ RecordDetails() }),
         footerInHeader = !deleteConfirmation,
         footer = {
             if (!deleteConfirmation) {
-                MotionButton(onClick = { onSave(draft) }, enabled = canSave) { Text("保存到游戏库") }
+                MotionButton(onClick = {
+                    val changed = withImageUrls()
+                    if (changed != null) onSave(changed) else PlatformNotices.show("图片网址无效，请修正或取消换图。")
+                }, enabled = canSave) {
+                    Text(when {
+                        busy -> "处理中…"
+                        stored -> "保存修改"
+                        else -> "加入游戏库"
+                    }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }) {
         if (deleteConfirmation) {
@@ -1440,7 +1476,7 @@ private fun GalgameEditor(
         }
         if (selectedRunner == GalRunner.WINDOWS && preview.hasWindowsFolder) {
             val inside = draft.game.preferEmbeddedWindow
-            GalSourceChoice("在漫流窗口内游玩", if (inside) "不兼容时保留独立窗口" else "启动时使用独立窗口",
+            GalSourceChoice("在漫流窗口内游玩", if (inside) "切区时隐藏画面，回到游戏后继续。部分游戏只能独立运行。" else "启动时使用独立窗口",
                 inside, !busy, Modifier.fillMaxWidth()) {
                 onChange(draft.copy(game = draft.game.copy(preferEmbeddedWindow = !inside)))
             }
@@ -1497,7 +1533,8 @@ internal fun GalPanel(
         properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val compact = isCompactLandscapeViewport(maxWidth, maxHeight)
-            val split = supportingContent != null && maxWidth >= 480.dp && maxWidth >= maxHeight * 1.15f
+            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val split = supportingContent != null && maxWidth >= (if (compact) 596.dp else 724.dp) * fontScale
             val inlineFooter = footerInHeader && compact && maxWidth >= 480.dp && LocalDensity.current.fontScale <= 1.6f
             val mainScroll = rememberScrollState()
             val secondaryScroll = rememberScrollState()

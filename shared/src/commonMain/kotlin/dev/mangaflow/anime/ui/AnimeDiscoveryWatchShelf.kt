@@ -114,7 +114,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
         val targetWidth = (if (wide) 200.dp else 264.dp) * scale
         val across = ((maxWidth + gap) / (targetWidth + gap)).toInt().coerceAtLeast(1)
         val cardWidth = when {
-            phone && entries.size == 1 -> maxWidth
+            (phone || wide) && entries.size == 1 -> maxWidth
             phone -> (maxWidth - 40.dp).coerceAtLeast(minOf(maxWidth, 236.dp * scale)).coerceAtMost(354.dp * scale)
             entries.size == 1 -> minOf(maxWidth, (if (wide) 260.dp else 344.dp) * scale)
             across > 1 -> (maxWidth - gap * (across - 1)) / across
@@ -156,7 +156,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
                 horizontalArrangement = Arrangement.spacedBy(gap), contentPadding = PaddingValues(bottom = 3.dp)) {
                 items(entries, key = { it.subject.id }) { entry ->
                     Box(Modifier.width(cardWidth)) {
-                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide,
+                        AnimeDiscoveryResumeCard(entry, continuationLabel(entry), active, wide, solo = wide && entries.size == 1,
                             reflow = cardWidth < 205.dp * scale, onResume = { onResume(entry) })
                     }
                 }
@@ -168,7 +168,7 @@ internal fun AnimeDiscoveryWatchShelf(entries: List<AnimeLibraryEntry>, scroll: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, active: Boolean,
-    wide: Boolean, reflow: Boolean, onResume: () -> Unit) {
+    wide: Boolean, solo: Boolean, reflow: Boolean, onResume: () -> Unit) {
     val progress = entry.resume ?: return
     val colors = MaterialTheme.colorScheme
     val accessibility = LocalGlassAccessibilitySettings.current
@@ -181,6 +181,32 @@ private fun AnimeDiscoveryResumeCard(entry: AnimeLibraryEntry, action: String, a
         .clickable(interactionSource = interaction, indication = LocalIndication.current,
             enabled = active, role = Role.Button, onClickLabel = action, onClick = onResume)
         .motionPress(interaction, enabled = active, pressedScale = .985f)
+    if (solo) {
+        val position = animeWatchLocation(entry, progress)
+        Row(click.background(colors.surfaceContainerLow).semantics(mergeDescendants = true) {
+            stateDescription = position
+        }.padding(start = 10.dp, end = 18.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            AnimeResumePoster(entry, title, Modifier.width(144.dp).aspectRatio(16f / 9f), wide = true)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(position, Modifier.clearAndSetSemantics { }, color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (!progress.completed) animeWatchFraction(progress)?.let { fraction ->
+                    key(progress.episodeId) { AnimeWatchProgressLine(fraction, Modifier.widthIn(max = 340.dp)) }
+                }
+            }
+            Row(Modifier.widthIn(max = 188.dp * LocalDensity.current.fontScale.coerceAtLeast(1f))
+                .background(colors.primaryContainer, RoundedCornerShape(50)).padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
+                Text(action, color = colors.onPrimaryContainer, style = MaterialTheme.typography.labelLarge,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        return
+    }
     if (!wide && platformKind == PlatformKind.ANDROID) {
         val savedEpisode = animeWatchedEpisodeName(entry, progress)
         val position = animeWatchPosition(progress)

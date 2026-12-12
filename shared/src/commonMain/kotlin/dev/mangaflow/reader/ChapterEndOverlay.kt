@@ -159,6 +159,7 @@ internal fun ChapterEndComments(
     touchExploration: Boolean,
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
+    buttonModifier: Modifier = Modifier,
 ) {
     val motion = LocalMotionEnabled.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -230,7 +231,7 @@ internal fun ChapterEndComments(
             modifier = Modifier.align(Alignment.BottomStart).size(48.dp),
             cornerRadius = 24.dp,
         ) {
-            MotionIconButton(onClick = onOpen, modifier = Modifier.size(48.dp)) {
+            MotionIconButton(onClick = onOpen, modifier = buttonModifier.size(48.dp), tooltip = "本章评论") {
                 Icon(Icons.Outlined.Forum, count?.let { "评论，$it 条" } ?: "评论",
                     Modifier.size(22.dp), tint = colors.onSurface)
             }

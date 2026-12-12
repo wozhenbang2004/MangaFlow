@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -66,15 +67,19 @@ internal fun <T> EnhancementChoices(
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { contentDescription = description }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val availableColumns = (maxWidth / (88.dp * scale)).toInt().coerceIn(1, columns)
-        val cellCount = if (values.size == 4 && availableColumns == 3) 2 else availableColumns
+        val availableColumns = ((maxWidth - 8.dp) / (84.dp * scale)).toInt().coerceIn(1, columns)
+        val cellCount = when {
+            values.size == 4 && availableColumns == 3 -> 2
+            values.size == 6 && availableColumns in 4..5 -> 3
+            else -> availableColumns
+        }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .035f)).padding(4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             values.chunked(cellCount).forEach { row ->
                 val index = row.indexOf(selected)
                 MotionTabs(index.coerceAtLeast(0), row.map(label), onSelect = { onSelect(row[it]) },
-                    modifier = Modifier.fillMaxWidth(row.size.toFloat() / cellCount), controlHeight = 48.dp,
+                    modifier = Modifier.fillMaxWidth(row.size.toFloat() / cellCount), controlHeight = maxOf(46.dp, 30.dp * scale),
                     treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
                     selectionVisible = index >= 0, role = Role.RadioButton,
                     selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
@@ -85,7 +90,8 @@ internal fun <T> EnhancementChoices(
 
 @Composable
 internal fun EnhancementDetailToggle(expanded: Boolean, onClick: () -> Unit, label: String = "详情") {
-    MotionTextButton(onClick, contentPadding = PaddingValues(horizontal = 6.dp)) {
+    MotionTextButton(onClick, contentPadding = PaddingValues(horizontal = 6.dp),
+        modifier = Modifier.heightIn(min = 44.dp).semantics { stateDescription = if (expanded) "已展开" else "已收起" }) {
         Text(if (expanded) "收起" else label, style = MaterialTheme.typography.labelMedium)
         Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(16.dp))
     }

@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,7 +17,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -26,7 +30,9 @@ import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadCommandResult
 import dev.mangaflow.storage.DownloadStatus
+import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -38,12 +44,14 @@ import kotlinx.coroutines.flow.first
 
 internal enum class QueueCommand(val label: String) { PAUSE("暂停"), RESUME("继续"), RETRY("重试") }
 
-private data class QueueAcknowledgement(val pending: Int, val accepted: Int = 0, val saved: Int = 0,
+internal data class QueueAcknowledgement(val pending: Int, val accepted: Int = 0, val saved: Int = 0,
     val failed: Int = 0, val removed: Int = 0, val cancelled: Int = 0)
 
 internal class DownloadQueueRequest(val command: QueueCommand, private val targets: List<DownloadEntry>,
     preparations: List<ChapterPreparationState>, val unavailable: Int,
     val commands: Map<String, Deferred<DownloadCommandResult>>) {
+    // Keep the terminal receipt on this explicit command across a temporary pane change.
+    internal var terminalReceipt: QueueAcknowledgement? = null
     val total = targets.size + unavailable
     val needsStoreObservation = targets.any { it.id !in commands }
     private val priorPreparations = preparations.filter { it.refreshingEntryId != null }.associateBy { it.refreshingEntryId }
@@ -93,7 +101,9 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
     val pointer = remember { MutableInteractionSource() }
     val hovered by pointer.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
-    var result by remember(request) { mutableStateOf(QueueAcknowledgement(request.total - request.unavailable, removed = request.unavailable)) }
+    var result by remember(request) {
+        mutableStateOf(request.terminalReceipt ?: QueueAcknowledgement(request.total - request.unavailable, removed = request.unavailable))
+    }
     var waitingDetails by remember(request) { mutableStateOf(false) }
     LaunchedEffect(request, result.pending > 0) {
         if (result.pending > 0) {
@@ -102,6 +112,7 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
         }
     }
     LaunchedEffect(request) {
+        if (request.terminalReceipt != null) return@LaunchedEffect
         val completed = mutableStateMapOf<String, DownloadCommandResult>()
         request.commands.forEach { (id, command) ->
             launch {
@@ -126,8 +137,16 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
                 outcomes.count { it == DownloadCommandResult.CANCELLED })
             result.pending == 0
         }
+        request.terminalReceipt = result
     }
-    val settledCleanly = result.pending == 0 && result.failed == 0 && result.removed == 0 && result.cancelled == 0
+    val completed = result.pending == 0
+    val motion = LocalMotionEnabled.current
+    val receipt = remember(request) { Animatable(if (completed) 1f else 0f) }
+    LaunchedEffect(request, completed, motion) {
+        if (completed && motion) receipt.animateTo(1f, tween(MangaMotion.Enter))
+        else receipt.snapTo(if (completed) 1f else 0f)
+    }
+    val settledCleanly = completed && result.failed == 0 && result.removed == 0 && result.cancelled == 0
     LaunchedEffect(request, settledCleanly, hovered, focused, access.touchExploration) {
         if (settledCleanly && !hovered && !focused && !access.touchExploration) {
             delay(4_500L)
@@ -163,6 +182,11 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
             else -> "等待队列确认 ${result.pending} 话"
         })
     }.joinToString(" · ")
+    val outcome = when {
+        result.pending > 0 -> "等待确认"
+        result.failed > 0 || result.removed > 0 || result.cancelled > 0 -> "请核对"
+        else -> "队列已确认"
+    }
     val announcement = when {
         result.pending == 0 -> detail
         result.failed > 0 -> "部分操作失败，其余等待确认"
@@ -174,18 +198,29 @@ internal fun DownloadQueueFeedback(request: DownloadQueueRequest, entries: Map<S
         color = colors.surfaceContainerHigh, tonalElevation = 0.dp, shadowElevation = 4.dp) {
         Row(Modifier.padding(start = 14.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ManagementStatusMark(signal)
+            Box(Modifier.size(36.dp).drawBehind {
+                val radius = size.minDimension / 2f
+                drawCircle(accent.copy(alpha = .11f), radius * .84f)
+                if (motion && completed) {
+                    val amount = receipt.value
+                    drawCircle(accent.copy(alpha = .54f * (1f - amount)), radius * (.52f + .42f * amount),
+                        style = Stroke(2.dp.toPx()))
+                }
+            }, contentAlignment = Alignment.Center) {
+                if (settledCleanly) DownloadCheckMark({ if (motion) receipt.value else 1f }, accent, Modifier.size(22.dp))
+                else ManagementStatusMark(signal)
+            }
             Column(Modifier.weight(1f, fill = false).padding(vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("${request.command.label} $total 话", Modifier.semantics {
+                Text(mangaNumberText("${request.command.label} $total 话 · $outcome"), Modifier.semantics {
                     liveRegion = LiveRegionMode.Polite
                     stateDescription = announcement
                 }, style = MaterialTheme.typography.labelLarge)
-                Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                if (total > 1) ManagementProgressTrack(done.toFloat() / total, "队列已回应",
+                Text(mangaNumberText(detail), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                if (total > 1 && result.pending > 0) ManagementProgressTrack(done.toFloat() / total, "已核对的操作",
                     accent, Modifier.fillMaxWidth().height(2.dp))
             }
-            MotionIconButton(onClick = onDismiss, modifier = Modifier.size(38.dp), tooltip = "收起操作结果") {
+            MotionIconButton(onClick = onDismiss, modifier = Modifier.size(48.dp), tooltip = "收起操作结果") {
                 Icon(Icons.Outlined.Close, "收起操作结果", Modifier.size(15.dp))
             }
         }

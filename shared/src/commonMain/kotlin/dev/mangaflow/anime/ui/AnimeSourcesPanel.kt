@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -92,7 +93,6 @@ internal fun AnimeSourcesPanel(
     var tools by remember(subject?.id, focusEpisode?.id) { mutableStateOf<AnimeSourceTools?>(null) }
     val manageExpanded = tools == AnimeSourceTools.SEARCH
     val aggregationExpanded = tools == AnimeSourceTools.DIAGNOSTICS
-    fun toggleTool(tool: AnimeSourceTools) { tools = if (tools == tool) null else tool }
     var searchDiagnosticsExpanded by remember(subject?.id) { mutableStateOf(false) }
     var showOtherSearchResults by remember(subject?.id) { mutableStateOf(false) }
     var episodeQuery by remember(focusEpisode?.id) { mutableStateOf("") }
@@ -115,8 +115,8 @@ internal fun AnimeSourcesPanel(
     }
     val previewKey = preview?.title?.referenceKey()
     var allPreviewEpisodes by remember(previewKey) { mutableStateOf(false) }
-    val sourceScroll = key(subjectId, focusEpisode?.id) { rememberLazyListState() }
-    val desktopScrolls = remember(subjectId, focusEpisode?.id) { mutableMapOf<AnimeSourceTools?, LazyListState>() }
+    // The same tab owns its scroll position in the desktop rail and in the compact player sheet.
+    val pageScrolls = remember(subjectId, focusEpisode?.id) { mutableMapOf<AnimeSourceTools?, LazyListState>() }
     val previewScroll = key(previewKey) { rememberLazyListState() }
     val bindings = remember(presenting, state.sourceBindings, subjectId) {
         if (presenting) state.sourceBindings.filter { it.subjectId == subjectId }.distinctBy { it.catalog.sourceId }
@@ -256,7 +256,11 @@ internal fun AnimeSourcesPanel(
             if (!page.back()) {
                 if (openCloud) onDismiss() else cloudPage = null
             }
-        } else if (previewing) closePreview() else onDismiss()
+        } else when {
+            previewing -> closePreview()
+            tools != null -> tools = null
+            else -> onDismiss()
+        }
     }
     AnimeLinePanel(visible, overVideo, backdrop, onDismiss = ::goBack,
         onClosed = {
@@ -286,7 +290,7 @@ internal fun AnimeSourcesPanel(
             val phone = platformKind == PlatformKind.ANDROID && window.width < 650.dp
             // Only the controller's current ranked lines are confirmed and retry-free. Keep
             // active, fixed and expanded providers visible even if their status changes.
-            val quickSources = if (phone && focusId != null && rankedSources.isNotEmpty())
+            val quickSources = if (focusId != null && rankedSources.isNotEmpty())
                 rankedSources + pinnedSources + listOfNotNull(sourceDetails, expandedSource, activeLine?.sourceId) else emptySet()
             val eligibleBindings = if (quickSources.isEmpty()) orderedBindings
                 else orderedBindings.filter { it.catalog.sourceId in quickSources }
@@ -447,8 +451,19 @@ internal fun AnimeSourcesPanel(
                 } else {
                     val canInspect = focusEpisode != null || associationIssues.isNotEmpty() ||
                         state.sourceAggregationTotal > 0 || state.sourceError != null || state.detailFirstConfirmedLineMs != null
-                    val entries: LazyListScope.(Boolean) -> Unit = { wide ->
-                        val overview = !wide || tools == null
+                    val entries: LazyListScope.() -> Unit = {
+                        val overview = tools == null
+                        if (overview && state.sourceAggregationRunning && state.sourceAggregationTotal > 0) item(key = "source-progress") {
+                            val checked = state.sourceAggregationCompleted
+                            val total = state.sourceAggregationTotal
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("核对来源 $checked/$total", style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                AnimeProgressTrack(checked.toFloat() / total, Modifier.weight(1f))
+                            }
+                        }
                         if (overview && fixedSourceLabel != null) item(key = "fixed-playback-source") {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
@@ -577,7 +592,7 @@ internal fun AnimeSourcesPanel(
                             AnimeQuietLabel(if (state.sourceAggregationRunning) "正在核对片源" else "暂无已关联的片源",
                                 Modifier.padding(8.dp))
                         }
-                        if (overview && phone && focusId != null && bindings.isNotEmpty()) item(key = "source-matches") {
+                        if (overview && focusId != null && bindings.isNotEmpty()) item(key = "source-matches") {
                             val message = when {
                                 rankedSources.isNotEmpty() -> "本集可选 ${rankedSources.size} 个在线片源 · ${rankedLines.size} 条线路"
                                 associating -> "正在核对本集片源"
@@ -903,37 +918,12 @@ internal fun AnimeSourcesPanel(
                         }
                         val candidatesExpanded = tools == AnimeSourceTools.CANDIDATES ||
                             (tools == null && focusEpisode == null && bindings.isEmpty())
-                        if (!wide) item(key = "source-tools") {
-                            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                if (associating && (focusEpisode == null || aggregationExpanded)) {
-                                    val progress = if (aggregationExpanded && state.sourceAggregationRunning)
-                                        "核对 ${state.sourceAggregationCompleted}/${state.sourceAggregationTotal}"
-                                    else "核对来源中"
-                                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        MotionBusyIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                                        Text(progress, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                } else Spacer(Modifier.weight(1f))
-                                if (pending.isNotEmpty() && (focusEpisode != null || bindings.isNotEmpty())) AnimeSourceTool(Icons.Outlined.Link,
-                                    "候选片源，${pending.size} 个", selected = candidatesExpanded, count = pending.size,
-                                    onClick = { toggleTool(AnimeSourceTools.CANDIDATES) })
-                                AnimeSourceTool(Icons.Outlined.Search, "手动查找片源", selected = manageExpanded,
-                                    onClick = { toggleTool(AnimeSourceTools.SEARCH) })
-                                if (canInspect) AnimeSourceTool(Icons.Outlined.Info, "核对详情", selected = aggregationExpanded,
-                                    onClick = { toggleTool(AnimeSourceTools.DIAGNOSTICS) })
-                                if (state.canUndo) MotionIconButton(onClick = controller::undo, modifier = Modifier.size(44.dp),
-                                    tooltip = "撤销上次改动") { Icon(Icons.Outlined.Undo, "撤销上次改动", Modifier.size(18.dp)) }
-                            }
-                        }
                         val visibleCandidates = when {
                             candidatesExpanded -> pending
                             overview && coverageExpanded -> pending
                             else -> emptyList()
                         }
-                        if (wide && tools == AnimeSourceTools.CANDIDATES && visibleCandidates.isEmpty()) {
+                        if (tools == AnimeSourceTools.CANDIDATES && visibleCandidates.isEmpty()) {
                             item { AnimeMessage("暂时没有待核对的候选", action = "查找片源", icon = Icons.Outlined.Search,
                                 onAction = { tools = AnimeSourceTools.SEARCH }) }
                         }
@@ -964,7 +954,7 @@ internal fun AnimeSourcesPanel(
                             }
                         }
                         val showDiagnostics = canInspect && aggregationExpanded
-                        if (wide && aggregationExpanded && !canInspect) item {
+                        if (aggregationExpanded && !canInspect) item {
                             AnimeMessage("暂无来源核对记录", icon = Icons.Outlined.Info)
                         }
                         if (showDiagnostics) {
@@ -1055,7 +1045,7 @@ internal fun AnimeSourcesPanel(
                                 !result.loading && !result.loadingMore && rows.isEmpty() && !result.hasMore &&
                                     (result.error != null || (result.page > 0 && result.items.isEmpty()))
                             }.map { it.first }
-                            if (wide && searching == 0 && results.isEmpty() && searchIssues.isEmpty()) item {
+                            if (searching == 0 && results.isEmpty() && searchIssues.isEmpty()) item {
                                 AnimeMessage("没有其他候选片源", "可更换作品原名或别名再查找。", icon = Icons.Outlined.Search)
                             }
                             if (searching > 0) item(key = "search-progress") { AnimeQuietLabel("$searching 个来源正在搜索") }
@@ -1081,7 +1071,35 @@ internal fun AnimeSourcesPanel(
                         }
                     }
                     AnimePaneLayout(Modifier.weight(1f, fill = false), minimumWidth = 712.dp, selectionKey = tools,
-                        showSidebar = !overVideo && subjectId != null, sidebar = {
+                        showSidebar = !overVideo && subjectId != null,
+                        compactHeader = {
+                            if (subjectId != null) BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                                val pages = buildList<AnimeSourceTools?> {
+                                    add(null)
+                                    if (pending.isNotEmpty() || tools == AnimeSourceTools.CANDIDATES) add(AnimeSourceTools.CANDIDATES)
+                                    add(AnimeSourceTools.SEARCH)
+                                    if (canInspect || aggregationExpanded) add(AnimeSourceTools.DIAGNOSTICS)
+                                }
+                                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                                val undoWidth = if (state.canUndo) 48.dp else 0.dp
+                                val showCount = maxWidth - undoWidth >= 76.dp * pages.size * scale
+                                val labels = pages.map { page -> when (page) {
+                                    null -> if (focusEpisode == null) "来源" else "本集"
+                                    AnimeSourceTools.CANDIDATES -> if (showCount) "候选 ${pending.size}" else "候选"
+                                    AnimeSourceTools.SEARCH -> "查找"
+                                    AnimeSourceTools.DIAGNOSTICS -> "核对"
+                                } }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    MotionTabs(pages.indexOf(tools), labels, onSelect = { tools = pages[it] },
+                                        modifier = Modifier.weight(1f), compact = true, controlHeight = 48.dp,
+                                        enabled = visible, treatment = MotionTabTreatment.Soft)
+                                    if (state.canUndo) MotionIconButton(onClick = controller::undo, enabled = visible,
+                                        modifier = Modifier.size(48.dp), tooltip = "撤销上次改动") {
+                                        Icon(Icons.Outlined.Undo, "撤销上次改动", Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }, sidebar = {
                             AnimeScrollableList(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 item {
                                     AnimePaneChoice(if (focusEpisode == null) "作品来源" else "本集来源",
@@ -1100,13 +1118,21 @@ internal fun AnimeSourcesPanel(
                                         Icons.Outlined.Info, detail = if (state.sourceAggregationRunning)
                                             "${state.sourceAggregationCompleted} / ${state.sourceAggregationTotal}" else null)
                                 }
+                                if (state.canUndo) item {
+                                    MotionTextButton(onClick = controller::undo, enabled = visible,
+                                        modifier = Modifier.heightIn(min = 44.dp)) {
+                                        Icon(Icons.Outlined.Undo, null, Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("撤销改动")
+                                    }
+                                }
                             }
                         }) { wide ->
-                        val listState = if (wide) desktopScrolls.getOrPut(tools) { LazyListState() } else sourceScroll
+                        val listState = pageScrolls.getOrPut(tools) { LazyListState() }
                         AnimeScrollableList(Modifier.weight(1f, fill = false), state = listState,
                             contentPadding = PaddingValues(start = if (wide) 3.dp else 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            entries(wide)
+                            entries()
                         }
                     }
                 }
@@ -1175,7 +1201,8 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val inlineMetrics = maxWidth >= 455.dp * window.fontScale
+        val inlineMetrics = maxWidth >= 480.dp * window.fontScale
+        val roomForAction = maxWidth >= 254.dp * window.fontScale
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(10.dp))
                 .clickable(interactionSource = interaction, indication = null, role = Role.Button,
@@ -1196,8 +1223,7 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
                     identity()
                     metrics()
                 }
-                if (onSelect != null && platformKind == PlatformKind.ANDROID && window.width < 650.dp &&
-                    signal != AnimeBoundSourceMark.CURRENT) {
+                if (onSelect != null && roomForAction && signal != AnimeBoundSourceMark.CURRENT && signal != AnimeBoundSourceMark.LOADING) {
                     Text(if (signal == AnimeBoundSourceMark.ISSUE) "重试" else "播放",
                         Modifier.padding(start = 6.dp).clearAndSetSemantics { },
                         style = MaterialTheme.typography.labelMedium, color = colors.primary, maxLines = 1)
@@ -1227,21 +1253,6 @@ private fun AnimeSourceSignal(signal: AnimeBoundSourceMark) {
         AnimeBoundSourceMark.ISSUE -> Icon(Icons.Outlined.ErrorOutline, "来源或线路暂不可用", Modifier.size(14.dp), tint = palette.waiting)
         AnimeBoundSourceMark.LOADING -> MotionBusyIndicator(Modifier.size(12.dp).semantics { contentDescription = "正在准备来源" },
             color = palette.activity, strokeWidth = 1.5.dp)
-    }
-}
-
-@Composable
-private fun AnimeSourceTool(icon: ImageVector, label: String, selected: Boolean, count: Int? = null, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val ink = if (selected) colors.primary else colors.onSurfaceVariant
-    MotionIconButton(onClick = onClick, modifier = Modifier.size(44.dp).semantics {
-        stateDescription = if (selected) "已展开" else "已收起"
-    }, tooltip = label) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Icon(icon, label, Modifier.size(if (count == null) 18.dp else 16.dp), tint = ink)
-            if (count != null) Text(count.toString(), Modifier.clearAndSetSemantics { },
-                style = MaterialTheme.typography.labelSmall, color = ink, maxLines = 1)
-        }
     }
 }
 

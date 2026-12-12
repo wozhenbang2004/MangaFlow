@@ -114,7 +114,7 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 
 /** The provider can supply a poster or a landscape image. Keep faces clear of the controls in either case. */
 @Composable
-internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, scores: List<AnimeSourceScore>,
+internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, summary: String, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
     play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, onSummary: () -> Unit) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
@@ -141,7 +141,6 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
     val facts = remember(subject, metadata) { animeDetailFacts(subject, metadata) }
     val alternate = listOf(subject.originalTitle, metadata?.originalTitle.orEmpty(), metadata?.title.orEmpty())
         .firstOrNull { it.isNotBlank() && it != subject.title }
-    val summary = remember(subject.description, metadata?.description) { animeChineseSynopsis(subject, metadata) }
     val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     Box(Modifier.fillMaxWidth().heightIn(min = if (expectsArtwork && !opaque) stageHeight else 0.dp).clipToBounds()
         .then(if (collapsed) Modifier.clearAndSetSemantics {} else Modifier)) {
@@ -182,7 +181,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, sc
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
                 top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
-            Text(subject.title, Modifier.semantics { heading() }, color = colors.onSurface,
+            Text(subject.title.ifBlank { subject.originalTitle }, Modifier.semantics { heading() }, color = colors.onSurface,
                 style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 28.sp else 34.sp,
                     lineHeight = if (compact) 34.sp else 41.sp),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)

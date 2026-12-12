@@ -564,6 +564,17 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
         val viewportHeight = maxHeight
         val wideFeature = featured.isNotEmpty() && readableWidth >= 600.dp * fontScale &&
             viewportHeight - contentTopPadding >= 190.dp * fontScale
+        // Reserve a real next action below the recommendation, including on a windowed desktop.
+        // Measure against the space left by the shell. The carousel still owns its navigation inset.
+        val bodyHeight = (viewportHeight - contentBottomPadding - contentTopPadding - 4.dp).coerceAtLeast(1.dp)
+        val nextRow = when {
+            watchShelf != null -> if (wideFeature) 234.dp else 168.dp
+            else -> 126.dp
+        } * fontScale
+        val heroBudget = if (wideFeature || desktop) {
+            val minimum = (if (wideFeature) 230.dp else 206.dp) * fontScale
+            (bodyHeight - nextRow).coerceAtLeast(minimum).coerceAtMost(bodyHeight)
+        } else bodyHeight
         val trailingKeys = remember(works, columns) { works.takeLast(columns * 2).map { it.key }.toSet() }
         AnimeBrowsePagination(key = key to feed?.query, refreshKey = feed?.fetchedAt,
             itemCount = feed?.items?.size ?: 0, enabled = active && pagingAvailable,
@@ -592,8 +603,7 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                     onOpenScores = { entry -> if (active) onScores(entry.discoveryItem) },
                     onOpen = { entry -> if (active) onOpen(entry.discoveryItem) },
                     wide = wideFeature, navigationInset = if (wideFeature) contentTopPadding else 0.dp,
-                    viewportHeight = (viewportHeight - contentBottomPadding -
-                        (if (wideFeature) 0.dp else contentTopPadding + 4.dp)).coerceAtLeast(1.dp))
+                    viewportHeight = heroBudget + if (wideFeature) contentTopPadding else 0.dp)
             }
             if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) { watchShelf() }
             if (catalogueHeader != null || homeShortcuts != null) item(key = "discovery-heading", span = { GridItemSpan(maxLineSpan) }) {

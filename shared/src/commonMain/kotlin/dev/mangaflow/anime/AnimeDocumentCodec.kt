@@ -37,6 +37,9 @@ internal object AnimeDocumentCodec {
             }
             require(!ids.has("bangumi") || ids.getString("bangumi") == nativeId) { "番剧外部身份与主条目不一致。" }
             require(!ids.has("native-source")) { "标准番剧不能冒用原始来源身份。" }
+            // Older documents kept only the exact canonical key. Reconstitute its
+            // redundant field after the consistency checks, never from a title.
+            if (!ids.has("bangumi")) ids.put("bangumi", nativeId)
         }
         return AnimeSubject(id = id, title = json.getString("title"),
             originalTitle = json.optString("original"), coverUrl = json.optString("cover"),

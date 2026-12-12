@@ -11,8 +11,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.ButtonDefaults
@@ -31,17 +32,22 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.sync.LanBackgroundReceiveSetting
 import dev.mangaflow.sync.LanReadingDirection
 import dev.mangaflow.sync.LanReadingInvitation
 import dev.mangaflow.sync.LanReadingSyncController
+import dev.mangaflow.sync.LanReadingSyncState
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.motion.MotionTabTreatment
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LanReadingInvitationDialog(
     invitation: LanReadingInvitation?, answer: (String, LanReadingDirection?) -> Unit,
@@ -72,8 +78,11 @@ internal fun LanReadingInvitationDialog(
                         if (direction == choice) Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
                     }
                 }
-                Text(if (direction == LanReadingDirection.MERGE) "合并两端阅读数据，并允许以后自动同步。"
-                    else "单向只传输一次，由接收端合并进自己的阅读记录。",
+                Text(when (direction) {
+                    LanReadingDirection.MERGE -> "合并两端阅读数据，并允许以后自动同步。"
+                    null -> "选择传输方向后再接受邀请。账号与离线文件留在本机。"
+                    else -> "只传输一次阅读记录，由接收端合并。单向传输不含番剧。"
+                },
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
             if (!request.incoming && request.direction != null && !request.accepted) {
@@ -86,7 +95,7 @@ internal fun LanReadingInvitationDialog(
             if (request.accepted) {
                 QuietLoading(if (request.incoming) "等待另一端确认并处理同步…" else "正在处理同步…")
             } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     MotionTextButton(onClick = close) {
                         Text(if (request.incoming) "拒绝" else "取消邀请")
                     }
@@ -103,6 +112,7 @@ internal fun LanReadingInvitationDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss: () -> Unit) {
     val state by controller.state.collectAsStateWithLifecycle()
@@ -111,17 +121,20 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
     var showScope by remember { mutableStateOf(false) }
     var showConflicts by remember { mutableStateOf(false) }
     val pairing = state.pairing
-    val reviewing = desktop && showConflicts && state.conflicts.isNotEmpty() && pairing == null
+    val reviewing = showConflicts && state.conflicts.isNotEmpty() && pairing == null
     val list = rememberLazyListState()
+    val conflictsList = rememberLazyListState()
     LaunchedEffect(pairing?.session, state.conflicts.isEmpty()) {
         if (pairing != null || state.conflicts.isEmpty()) showConflicts = false
         if (pairing != null) list.scrollToItem(0)
     }
-    var removing by remember { mutableStateOf<String?>(null) }
+    var inspecting by remember { mutableStateOf<String?>(null) }
+    var removing by remember(inspecting) { mutableStateOf(false) }
     var expanded by remember { mutableStateOf<String?>(null) }
     val paired = state.devices.filter { it.trusted }
     val attempt = state.inviteAttempt
-    val problem = if (attempt == null) state.error else attempt.message.takeIf { attempt.failed }
+    val canInvite = state.enabled && state.active && state.foreground && !state.busy &&
+        state.invitation == null && attempt?.failed != false
     val nearby = state.devices.filter {
         !it.trusted && it.online && it.id != attempt?.deviceId && (it.supportsInvitations || state.pairingOpen)
     }
@@ -139,8 +152,17 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(18.dp))
                 }
             }
-            AccountReviewList(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (pairing == null && state.conflicts.isNotEmpty()) {
+                val tabs = listOf("设备", "待确认 ${state.conflicts.size}")
+                val tab = if (reviewing) 1 else 0
+                val select: (Int) -> Unit = { showConflicts = it == 1 }
+                if (desktop) DesktopSectionTabs(tab, tabs, onSelect = select,
+                    modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth())
+                else MotionTabs(tab, tabs, onSelect = select, modifier = Modifier.fillMaxWidth(),
+                    controlHeight = 44.dp, fullWidthIndicator = true, treatment = MotionTabTreatment.Soft)
+            }
+            AccountReviewList(Modifier.fillMaxWidth().weight(1f, fill = false),
+                state = if (reviewing) conflictsList else list, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val pairingCard: LazyListScope.() -> Unit = {
                     if (pairing != null) item(key = "pairing:${pairing.session}") {
                         Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(16.dp))
@@ -153,8 +175,7 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                                 modifier = Modifier.padding(vertical = 4.dp), color = colors.onSurface)
                             if (pairing.confirmedHere) Text("本机已确认，等待另一台设备确认。", fontSize = 12.sp,
                                 color = colors.onSurfaceVariant)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically) {
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 MotionTextButton(onClick = { controller.rejectPairing(pairing.session) }) {
                                     Text("取消", fontSize = 12.sp)
                                 }
@@ -166,53 +187,15 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                     }
                 }
                 pairingCard()
-                if (desktop && pairing == null && state.conflicts.isNotEmpty()) item(key = "device-tabs") {
-                    DesktopSectionTabs(if (reviewing) 1 else 0,
-                        listOf("设备", "待确认 ${state.conflicts.size}"), onSelect = {
-                            showConflicts = it == 1
-                        }, modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth())
-                }
-                if (!reviewing) item(key = "scope") {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (!reviewing && pairing == null) item(key = "connection") {
+                    Column(Modifier.fillMaxWidth()) {
                         SettingsToggle("自动同步阅读数据", state.enabled, Icons.Outlined.Link,
                             enabled = state.supported, onCheckedChange = controller::setEnabled)
-                        if (problem == null && attempt == null && !state.busy && pairing == null &&
-                            state.invitation == null && !state.pairingOpen) Text(when {
-                            !state.supported -> "当前支持 Android 与 Windows 之间同步。"
-                            !state.enabled -> "开启后可邀请同一局域网内的设备，配对后自动同步。"
-                            !state.foreground && !state.backgroundReceiving -> "等待 $APP_DISPLAY_NAME 的窗口恢复。"
-                            !state.active -> "正在启动局域网连接。"
-                            state.conflicts.isNotEmpty() -> "已采用默认结果，${state.conflicts.size} 处差异仍待你确认。"
-                            state.lastPushAt > state.lastSyncAt -> "上次单向推送已完成。"
-                            nearby.isNotEmpty() -> "邀请后，由对方选择单向传输或双向合并。"
-                            paired.isEmpty() -> "正在寻找附近的设备。请在对方设备打开 $APP_DISPLAY_NAME 并开启同步。"
-                            paired.none { it.online } -> "等待已配对设备上线。"
-                            state.lastSyncAt > 0L -> "上次同步已完成。"
-                            else -> "已发现配对设备，等待同步。"
-                        }, fontSize = 12.sp, color = colors.onSurfaceVariant)
+                        LanConnectionStatus(controller, state, nearby.size)
                     }
                 }
-                if (problem != null) item(key = "error") {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(problem, fontSize = 12.sp, color = colors.error)
-                        val retry = when {
-                            attempt?.failed == true -> "重试邀请"
-                            controller.canRetryPairing -> "重试配对"
-                            !state.active -> "重新连接"
-                            paired.any { it.online } -> "重新同步"
-                            else -> null
-                        }
-                        if (retry != null && state.enabled && state.supported) MotionTextButton(
-                            onClick = controller::retryConnection, enabled = !state.busy,
-                            modifier = Modifier.heightIn(min = 44.dp),
-                        ) {
-                            Icon(Icons.Outlined.Refresh, null, Modifier.size(15.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text(retry, fontSize = 12.sp)
-                        }
-                    }
-                } else if (state.invitation == null && pairing == null && (state.busy || attempt != null)) {
-                    item(key = "busy") { QuietLoading(attempt?.message ?: "正在连接设备…") }
+                if (!reviewing && pairing == null && state.active && nearby.isNotEmpty()) item(key = "nearby") {
+                    PreferenceSectionLabel("附近设备")
                 }
                 if (!reviewing && pairing == null && state.active) items(nearby, key = { "nearby:${it.id}" }) { device ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -220,98 +203,89 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         MotionButton(onClick = {
                             if (device.supportsInvitations) controller.invite(device.id) else controller.pair(device.id)
-                        }, enabled = !state.busy && state.invitation == null) {
+                        }, enabled = canInvite) {
                             Text(if (device.supportsInvitations) "邀请同步" else "配对", fontSize = 12.sp)
                         }
                     }
                 }
-                if (!reviewing && paired.isNotEmpty()) item(key = "paired-title") {
+                if (!reviewing && pairing == null && paired.isNotEmpty()) item(key = "paired-title") {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("已配对设备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        if (state.active && paired.any { it.online }) MotionTextButton(
-                            onClick = controller::syncNow, enabled = !state.busy,
-                        ) { Text("立即同步", fontSize = 12.sp) }
+                        PreferenceSectionLabel("已配对设备", Modifier.weight(1f))
+                        if (state.active && state.enabled && paired.any { it.online }) MotionTextButton(
+                            onClick = controller::syncNow,
+                            enabled = !state.busy && attempt?.failed != false && state.invitation == null,
+                        ) { Text("立即同步") }
                     }
                 }
-                if (!reviewing) items(paired, key = { "paired:${it.id}" }) { device ->
-                    Column(Modifier.fillMaxWidth().accountReviewRow(removing == device.id),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(device.name, style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(if (device.online) "已在局域网发现" else "等待设备上线", fontSize = 11.sp,
-                                    color = colors.onSurfaceVariant)
-                                if (device.online) Text(when (device.id) {
-                                    in state.novelSyncedDevices -> "轻小说数据已同步"
-                                    in state.novelCapableDevices -> "等待轻小说互认"
-                                    else -> "轻小说能力待确认"
-                                }, fontSize = 11.sp, color = colors.onSurfaceVariant)
-                                if (device.online && state.animeEnabled) Text(when (device.id) {
-                                    in state.animeSyncedDevices -> "番剧进度已同步"
-                                    in state.animeCapableDevices -> "正在合并番剧记录"
-                                    else -> "等待对端开启番剧同步"
-                                }, fontSize = 11.sp, color = colors.onSurfaceVariant)
-                            }
-                            MotionTextButton(onClick = { removing = if (removing == device.id) null else device.id }) {
-                                Text("移除配对", fontSize = 12.sp)
-                            }
+                if (!reviewing && pairing == null) items(paired, key = { "paired:${it.id}" }) { device ->
+                    val online = state.active && state.enabled && device.online
+                    val summary = when {
+                        !state.enabled -> "同步已关闭"
+                        !online -> "等待上线"
+                        device.id in state.animeSyncedDevices && state.animeEnabled &&
+                            device.id in state.novelSyncedDevices -> "已发现 · 小说和番剧已同步"
+                        else -> "已发现"
+                    }
+                    SettingsDisclosure(device.name, summary, Icons.Outlined.Devices, inspecting == device.id,
+                        onToggle = { inspecting = device.id.takeUnless { inspecting == it } }) {
+                        if (online) {
+                            Text(when (device.id) {
+                                in state.novelSyncedDevices -> "轻小说已同步"
+                                in state.novelCapableDevices -> "轻小说等待双方确认"
+                                else -> "轻小说能力待确认"
+                            }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            if (state.animeEnabled) Text(when (device.id) {
+                                in state.animeSyncedDevices -> "番剧进度已同步"
+                                in state.animeCapableDevices -> "正在合并番剧记录"
+                                else -> "等待对端开启番剧同步"
+                            }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
-                        if (removing == device.id) {
-                            Text("移除后停止与此设备交换数据；已保存的阅读记录会保留。", fontSize = 11.sp,
-                                color = colors.onSurfaceVariant)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                MotionTextButton(onClick = { removing = null }) { Text("取消", fontSize = 12.sp) }
-                                MotionTextButton(onClick = { controller.forgetDevice(device.id); removing = null }) {
-                                    Text("确认移除", fontSize = 12.sp, color = colors.error)
-                                }
+                        if (removing && inspecting == device.id) {
+                            Text("移除后停止与此设备交换数据，已保存的阅读记录会保留。",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                MotionTextButton(onClick = { removing = false }) { Text("取消") }
+                                MotionTextButton(onClick = {
+                                    controller.forgetDevice(device.id)
+                                    inspecting = null
+                                }) { Text("确认移除", color = colors.error) }
                             }
-                        }
+                        } else MotionTextButton(onClick = { removing = true }) { Text("移除配对") }
                     }
                 }
-                if (!reviewing) item(key = "options") {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (!reviewing && pairing == null) item(key = "options") {
+                    val scope = if (state.animeEnabled) "漫画、小说与番剧" else "漫画与小说"
+                    SettingsDisclosure(if (desktop) "同步范围与配对" else "同步范围与接收",
+                        if (state.backgroundReceiving) "$scope · 后台接收" else scope,
+                        Icons.Outlined.Tune, showScope, { showScope = !showScope }) {
+                        Text("同步在线漫画收藏、阅读位置、页码书签、图片收藏，以及支持的轻小说书架和进度。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         LanBackgroundReceiveSetting(controller, state)
-                        if (state.enabled) {
-                            SettingsToggle("同步番剧与网盘选片偏好", state.animeEnabled, Icons.Outlined.Link,
-                                enabled = state.supported, onCheckedChange = controller::setAnimeEnabled)
-                            if (state.animeEnabled) Text(
-                                "两端都开启后，同步追番、已看、续播位置和已选文件标识。网盘需分别登录。",
-                                fontSize = 11.sp, color = colors.onSurfaceVariant)
-                            MotionTextButton(onClick = { showScope = !showScope },
-                                modifier = Modifier.semantics { selected = showScope }) {
-                                Text("同步范围", style = MaterialTheme.typography.labelMedium)
-                                Icon(if (showScope) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                                    null, Modifier.size(16.dp))
-                            }
-                        }
-                        if (!state.enabled || showScope) {
-                            Text("同步在线漫画收藏、阅读位置、页码书签、图片收藏，以及支持的轻小说书架和进度。",
-                                fontSize = 12.sp, color = colors.onSurfaceVariant)
-                            Text("单向推送不含番剧。账号、播放地址、缓存、离线文件与画质设置只在本机保留。",
-                                fontSize = 11.sp, color = colors.onSurfaceVariant)
-                        }
-                        if (state.active && pairing == null) {
-                            if (state.pairingOpen) {
-                                Text("请在旧版设备上打开「添加设备」，任选一端发起配对。此入口将在 2 分钟后关闭。",
-                                    fontSize = 12.sp, color = colors.onSurfaceVariant)
-                                MotionTextButton(onClick = controller::closePairing) { Text("停止旧版配对", fontSize = 12.sp) }
-                            } else MotionTextButton(onClick = controller::beginPairing, enabled = !state.busy) {
-                                Text("与旧版设备配对", fontSize = 12.sp, color = colors.onSurfaceVariant)
-                            }
-                        }
+                        if (state.enabled) SettingsToggle("同步番剧与网盘选片偏好", state.animeEnabled,
+                            Icons.Outlined.Link, enabled = state.supported, onCheckedChange = controller::setAnimeEnabled)
+                        if (state.animeEnabled) Text(
+                            "两端都开启后，同步追番、已看、续播位置和已选文件标识。网盘需分别登录。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Text("单向传输不含番剧。账号、播放地址、缓存、离线文件与画质设置只在本机保留。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        if (state.active && !state.pairingOpen) MotionTextButton(onClick = controller::beginPairing,
+                            enabled = canInvite) { Text("与旧版设备配对") }
+                    }
+                    if (state.pairingOpen) {
+                        Text("请在旧版设备上打开「添加设备」，任选一端发起配对。此入口将在 2 分钟后关闭。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        MotionTextButton(onClick = controller::closePairing) { Text("停止旧版配对") }
                     }
                 }
-                if ((!desktop || reviewing) && state.conflicts.isNotEmpty()) item(key = "conflicts-title") {
+                if (reviewing) item(key = "conflicts-title") {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("${state.conflicts.size} 处差异待确认", style = MaterialTheme.typography.titleSmall)
-                        Text("当前已采用默认结果。继续阅读会更新相应版本，其他候选仍保留；点选一个版本后，才确认这条记录的选择。",
-                            fontSize = 12.sp, color = colors.onSurfaceVariant)
-                        Text("不同设备的阅读位置默认按记录时间选择，删除优先；时间按本机时区显示。章节位置和继续阅读分别确认。",
-                            fontSize = 12.sp, color = colors.onSurfaceVariant)
+                        Text("按记录时间暂选，删除优先。点选版本后才确认，章节位置和续读位置分别处理。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Text("继续阅读会更新当前版本，其他候选仍保留。时间按本机时区显示。",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
-                if (!desktop || reviewing) items(state.conflicts, key = { "conflict:${it.key}" }) { conflict ->
+                if (reviewing) items(state.conflicts, key = { "conflict:${it.key}" }) { conflict ->
                     Column(Modifier.fillMaxWidth().accountReviewRow(expanded == conflict.key), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(conflict.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
                             overflow = TextOverflow.Ellipsis)
@@ -321,15 +295,15 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
                         }
                         if (expanded == conflict.key) conflict.choices.forEach { choice ->
                             MotionTextButton(onClick = { controller.chooseConflict(conflict.key, choice.id) },
-                                colors = if (desktop && choice.selected) ButtonDefaults.textButtonColors(
+                                colors = if (choice.selected) ButtonDefaults.textButtonColors(
                                     containerColor = colors.surface, contentColor = colors.onSurface)
                                     else ButtonDefaults.textButtonColors(),
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
                                     .semantics { selected = choice.selected }) {
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(choice.device + if (choice.selected) " · 当前采用，待确认" else " · 确认此版本", fontSize = 12.sp)
-                                    Text(choice.position, fontSize = 11.sp, color = colors.onSurfaceVariant)
-                                    Text(choice.details, fontSize = 11.sp, color = colors.onSurfaceVariant)
+                                    Text(choice.position, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                    Text(choice.details, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                                 }
                                 if (choice.selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp))
                             }
@@ -339,4 +313,69 @@ internal fun LanReadingSyncSheet(controller: LanReadingSyncController, onDismiss
             }
         }
     }
+}
+
+/** Discovery and transfer receipts have different owners. Only a failed connection can repeat an invitation. */
+@Composable
+private fun LanConnectionStatus(controller: LanReadingSyncController, state: LanReadingSyncState, nearby: Int) {
+    val attempt = state.inviteAttempt
+    val peer = state.devices.firstOrNull { it.id == attempt?.deviceId }
+    val failure = if (attempt == null) state.error else attempt.message.takeIf { attempt.failed }
+    var details by remember(attempt, failure) { mutableStateOf(false) }
+    val pairedOnline = state.devices.any { it.trusted && it.online }
+    val eligible = state.supported && state.enabled && state.foreground && state.invitation == null
+    val retry = when {
+        failure == null || !eligible -> null
+        !state.active -> "重新连接"
+        attempt?.failed == true -> "重试邀请"
+        controller.canRetryPairing -> "重试配对"
+        else -> null
+    }
+    val receipt = maxOf(state.lastSyncAt, state.lastPushAt)
+    val status = when {
+        !state.supported -> PreferenceNotice("局域网同步支持 Android 与 Windows。", PreferenceNoticeKind.INFO)
+        state.invitation != null -> null
+        failure != null -> PreferenceNotice(if (attempt?.failed == true)
+            peer?.let { "未能连接「${it.name}」，邀请未发出" } ?: "设备未接通，邀请未发出"
+            else failure, PreferenceNoticeKind.ERROR)
+        !state.enabled -> PreferenceNotice("与同一局域网的设备确认后同步。账号与离线文件留在本机。", PreferenceNoticeKind.INFO)
+        !state.foreground && !state.backgroundReceiving -> PreferenceNotice("等待 $APP_DISPLAY_NAME 恢复前台", PreferenceNoticeKind.INFO)
+        !state.active -> PreferenceNotice("正在启动局域网连接", PreferenceNoticeKind.WORKING)
+        attempt != null || state.busy -> PreferenceNotice(attempt?.message ?: "正在与设备通信", PreferenceNoticeKind.WORKING)
+        state.pairingOpen -> null
+        nearby > 0 -> PreferenceNotice("邀请后由对方选择单向传输或双向合并。", PreferenceNoticeKind.INFO)
+        receipt > 0L -> {
+            val time = formatInstantMillis(receipt, "MM-dd HH:mm")
+            val action = if (state.lastPushAt > state.lastSyncAt) "单向传输" else "同步"
+            PreferenceNotice("上次${action}完成于 $time", PreferenceNoticeKind.DONE)
+        }
+        pairedOnline -> PreferenceNotice("已发现配对设备，等待同步", PreferenceNoticeKind.INFO)
+        state.devices.any { it.trusted } -> null // Each paired device shows its own availability.
+        else -> PreferenceNotice("请在同一局域网的另一台设备打开 $APP_DISPLAY_NAME 并开启同步。", PreferenceNoticeKind.INFO)
+    }
+    PreferenceOperationFeedback(status) {
+        if (retry != null) Row(verticalAlignment = Alignment.CenterVertically) {
+            if (attempt?.failed == true) {
+                val hint = if (details) "收起连接说明" else "查看连接说明"
+                MotionIconButton(onClick = { details = !details }, tooltip = hint, modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Outlined.Info, hint, Modifier.size(17.dp))
+                }
+            }
+            MotionTextButton(onClick = {
+                // Do not reinterpret a stale invitation button as a manual sync of paired devices.
+                val current = controller.state.value
+                if (current.inviteAttempt == attempt && current.active == state.active && !current.busy) {
+                    if (!current.active) controller.syncNow()
+                    else if (attempt?.failed == true) controller.invite(attempt.deviceId, refresh = true)
+                    else if (controller.canRetryPairing) controller.retryConnection()
+                }
+            }, enabled = !state.busy, modifier = Modifier.heightIn(min = 44.dp)) {
+                Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(retry)
+            }
+        }
+    }
+    if (details && failure != null && attempt?.failed == true)
+        Text(failure, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }

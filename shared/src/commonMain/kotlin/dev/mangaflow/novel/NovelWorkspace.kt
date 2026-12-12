@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -202,7 +203,7 @@ internal fun NovelWorkspace(
     }
     val readingTarget = reading
     val resumableBooks: Map<NovelBookKey, NovelCheckpoint> =
-        if (readingTarget != null || selection == null && tab.feed != null) emptyMap()
+        if (readingTarget != null || library.progress.isEmpty()) emptyMap()
         else remember(services, library.progress, library.downloads, library.readUnavailable) {
             services.homeResumeCheckpoints(library).associateBy { it.book.key }
         }
@@ -628,29 +629,35 @@ internal fun NovelWorkspace(
             }
         } else if (tab.feed != null) {
             saveable.SaveableStateProvider("browse/" + tab.name) {
-                NovelBrowsePane(
-                    tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
-                    sourceOptions = sourceOptions,
-                    selectedSources = selectedSources,
-                    onSelectSource = { id ->
-                        selectedSources = when {
-                            selectedSources.isEmpty() -> sourceOptions.filter(NovelSourceOption::available)
-                                .mapTo(linkedSetOf()) { it.id }.minus(id)
-                            id !in selectedSources -> selectedSources + id
-                            selectedSources.size > 1 -> selectedSources - id
-                            else -> selectedSources
-                        }
-                    },
-                    onResetSources = { selectedSources = emptySet() },
-                    state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
-                    resultQuery = catalogue.query, onOpen = { book, alternatives -> open(book, alternatives) },
-                    onRetry = { id -> scope.launch { catalogue.retry(id) } },
-                    onLoadMore = { scope.launch { catalogue.more() } },
-                    onRefresh = { scope.launch { catalogue.refresh() } },
-                    onNavigation = navigation, searchRequest = pendingBrowseSearch,
-                    onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },
-                    onBrowseBackChange = { browseBack = it }, active = active,
-                )
+                val continueFromFeed by rememberUpdatedState<(NovelBookKey) -> Unit> { key ->
+                    if (active && selection == null && key in resumableBooks) resumeBook(key)
+                }
+                val quickRead = remember(resumableBooks) { NovelBrowseReading(resumableBooks) { continueFromFeed(it) } }
+                CompositionLocalProvider(LocalNovelBrowseReading provides quickRead) {
+                    NovelBrowsePane(
+                        tab = tab, onTab = selectTab, query = query, onQuery = { query = it },
+                        sourceOptions = sourceOptions,
+                        selectedSources = selectedSources,
+                        onSelectSource = { id ->
+                            selectedSources = when {
+                                selectedSources.isEmpty() -> sourceOptions.filter(NovelSourceOption::available)
+                                    .mapTo(linkedSetOf()) { it.id }.minus(id)
+                                id !in selectedSources -> selectedSources + id
+                                selectedSources.size > 1 -> selectedSources - id
+                                else -> selectedSources
+                            }
+                        },
+                        onResetSources = { selectedSources = emptySet() },
+                        state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
+                        resultQuery = catalogue.query, onOpen = { book, alternatives -> open(book, alternatives) },
+                        onRetry = { id -> scope.launch { catalogue.retry(id) } },
+                        onLoadMore = { scope.launch { catalogue.more() } },
+                        onRefresh = { scope.launch { catalogue.refresh() } },
+                        onNavigation = navigation, searchRequest = pendingBrowseSearch,
+                        onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },
+                        onBrowseBackChange = { browseBack = it }, active = active,
+                    )
+                }
             }
         } else saveable.SaveableStateProvider("personal/" + tab.name) {
             NovelPersonalPane(

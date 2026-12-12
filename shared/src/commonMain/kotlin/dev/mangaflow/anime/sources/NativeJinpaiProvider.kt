@@ -84,7 +84,9 @@ internal class NativeJinpaiProvider(override val revision: String) : AnimeProvid
                     )
                 }
                 require(episodes.map { it.id }.distinct().size == episodes.size) { "金牌返回重复剧集标识，请刷新目录。" }
-                if (episodes.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
+                val synopsis = if (data.text("vodId") == title.id || clean(data.text("vodName")) == title.title)
+                    data.workSynopsis("vodContent", "vodBlurb") else ""
+                if (episodes.isEmpty() && synopsis.isBlank()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
                     "金牌未返回实际可选剧集，未按更新文字或总集数补造。")
                 val updated = title.copy(
                     title = clean(data.text("vodName")).ifEmpty { title.title },
@@ -93,8 +95,11 @@ internal class NativeJinpaiProvider(override val revision: String) : AnimeProvid
                     updateText = clean(data.text("vodRemarks")).ifEmpty { title.updateText },
                     sourceRevision = revision,
                 )
-                AnimeSourceCatalog(updated, episodes, notice = if (episodes.size < rows.size)
-                    "部分条目暂未提供播放标识，已保留实际可选剧集。" else null)
+                AnimeSourceCatalog(updated, episodes, description = synopsis, notice = when {
+                    episodes.isEmpty() -> "金牌暂未返回可选剧集。"
+                    episodes.size < rows.size -> "部分条目暂未提供播放标识，已保留实际可选剧集。"
+                    else -> null
+                })
             }
         } finally { http.close() }
     }

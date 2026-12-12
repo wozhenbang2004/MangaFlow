@@ -100,7 +100,7 @@ internal fun ExperienceStrategyPanel(preview: ExperienceBudget, applied: Experie
         val summary = when {
             pending -> "当前 $appliedLabel · " + (if (applying) "正在保存" else "更改尚未生效")
             before != null -> "${experienceModeLabel(before.from)} → $appliedLabel · 已生效"
-            else -> "$appliedLabel 已生效 · ${mode.hint(desktop)}"
+            else -> "${mode.hint(desktop)} · 当前已生效"
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -132,18 +132,13 @@ internal fun ExperienceStrategyPanel(preview: ExperienceBudget, applied: Experie
             decodePaused -> "当前没有可用的预解码额度"
             else -> null
         }
-        val targetTitle = if (previous == null) "模式目标" else "目标变化"
-        HorizontalDivider(color = colors.outlineVariant.copy(alpha = .42f))
-        StrategyLine("阅读", targetTitle, "当前生效", heading = true)
-        StrategyLine("前方原图", pageTarget(previous?.prefetchAhead, goal.prefetchAhead),
-            window(applied.prefetchAhead, saved.ahead), manual && saved.ahead != null)
-        StrategyLine("预解码", pageTarget(previous?.decodedPrefetchPages, goal.decodedPrefetchPages),
-            if (decodePaused) "暂缓" else prefetchPageLabel(applied.decodedPrefetchPages), saved.decodedPrefetchPages != null)
-        StrategyLine("原图额度", byteTarget(previous?.prefetchBytes, goal.prefetchBytes), when {
-            networkOff -> "关闭"
-            applied.prefetchBytes == 0L -> "暂缓"
-            else -> shortSize(applied.prefetchBytes)
-        }, saved.prefetchMiB != null)
+        val ahead = window(applied.prefetchAhead, saved.ahead)
+        val decoded = if (decodePaused) "暂缓" else prefetchPageLabel(applied.decodedPrefetchPages)
+        if (!off && !noWindow) {
+            val original = if (networkOff) "关闭" else ahead
+            Text("当前上限 · 前方 $original · 预解码 $decoded",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
         if (reason != null) Row(Modifier.fillMaxWidth().padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             Icon(if (networkOff) Icons.Outlined.Block else Icons.Outlined.Shield, null, Modifier.size(16.dp),
@@ -157,17 +152,28 @@ internal fun ExperienceStrategyPanel(preview: ExperienceBudget, applied: Experie
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics(mergeDescendants = true) {
                 stateDescription = if (details) "已展开" else "已收起"
             }) {
-            Text(if (details) "收起明细" else "查看明细", style = MaterialTheme.typography.labelLarge)
+            Text(if (details) "收起策略明细" else "策略明细", style = MaterialTheme.typography.labelLarge)
             Text(if (customized.isEmpty()) "跟随模式" else "保留 ${customized.size} 组自定义",
                 Modifier.weight(1f).padding(horizontal = 6.dp), textAlign = TextAlign.End,
                 style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             Icon(Icons.Outlined.ExpandMore, null, Modifier.size(19.dp).graphicsLayer { rotationZ = rotation.value })
         }
         ExperienceReveal(details) {
+            HorizontalDivider(color = colors.outlineVariant.copy(alpha = .42f))
             if (pending) Text("保存后预计 · 前方 ${prefetchPageLabel(preview.prefetchAhead)} · 预解码 ${prefetchPageLabel(preview.decodedPrefetchPages)}",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            StrategyLine("阅读", if (previous == null) "模式目标" else "目标变化", "当前生效", heading = true)
+            StrategyLine("前方原图", pageTarget(previous?.prefetchAhead, goal.prefetchAhead),
+                ahead, manual && saved.ahead != null)
             StrategyLine("回看原图", pageTarget(previous?.prefetchBehind, goal.prefetchBehind),
                 window(applied.prefetchBehind, saved.behind), manual && saved.behind != null)
+            StrategyLine("预解码", pageTarget(previous?.decodedPrefetchPages, goal.decodedPrefetchPages),
+                decoded, saved.decodedPrefetchPages != null)
+            StrategyLine("原图额度", byteTarget(previous?.prefetchBytes, goal.prefetchBytes), when {
+                networkOff -> "关闭"
+                applied.prefetchBytes == 0L -> "暂缓"
+                else -> shortSize(applied.prefetchBytes)
+            }, saved.prefetchMiB != null)
             StrategyLine("预读并发", countTarget(previous?.prefetchRequests, goal.prefetchRequests),
                 "${applied.prefetchRequests} 个", saved.prefetchRequests != null)
             StrategyLine("解码并发", countTarget(previous?.decodeRequests, goal.decodeRequests),

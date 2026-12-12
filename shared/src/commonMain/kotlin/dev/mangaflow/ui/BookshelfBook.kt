@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
@@ -94,8 +95,9 @@ internal fun BookshelfBook(
     val readingState = resumeTarget?.let {
         "已采用拷贝进度，继续至 ${it.chapterTitle.ifBlank { "已保存章节" }}"
     } ?: progress?.let {
-        "读至 ${it.chapterTitle.ifBlank { "已保存章节" }}，第 ${it.pageIndex + 1} 页" +
-            if (it.pageCount > 0) "，共 ${it.pageCount} 页" else ""
+        "读至 ${it.chapterTitle.ifBlank { "已保存章节" }}，" +
+            (detailReadingPage(it)?.let { page -> "第 $page 页，共 ${it.pageCount} 页" }
+                ?: "第 ${it.pageIndex.coerceAtLeast(0).toLong() + 1} 页")
     } ?: "尚未阅读"
 
     Box(modifier.widthIn(min = 48.dp).heightIn(min = 64.dp)
@@ -112,6 +114,12 @@ internal fun BookshelfBook(
             else Modifier.fillMaxSize().mangaSharedCover(manga.id, coverPlacement)
         MangaCover(manga, repository, coverBounds.mangaCoverCard(12.dp, shadowRadius = 8.dp),
             decodeSize = decodeSize, scale = ContentScale.Crop)
+        // A stationary warning also remains visible on the book when movement is disabled.
+        if (dragging && deleteArmed) Canvas(Modifier.fillMaxSize()) {
+            val edge = 3.dp.toPx()
+            if (size.minDimension > edge) drawRoundRect(colors.error, Offset(edge / 2f, edge / 2f),
+                Size(size.width - edge, size.height - edge), CornerRadius(11.dp.toPx()), style = Stroke(edge))
+        }
         if (opening) Box(Modifier.align(Alignment.BottomEnd).padding(7.dp).size(22.dp)
             .background(colors.surface.copy(alpha = .94f), RoundedCornerShape(11.dp)),
             contentAlignment = Alignment.Center) {
@@ -237,11 +245,11 @@ private fun Modifier.shelfBookGesture(
             transformOrigin = grip
             val raised = lift.value.coerceIn(0f, 1f)
             val overTarget = drop.value.coerceIn(0f, 1f)
-            scaleX = 1f + .035f * raised - .105f * overTarget
+            scaleX = 1f + .072f * raised - .16f * overTarget
             scaleY = scaleX
-            rotationZ = (offset.x / size.width.coerceAtLeast(1f)).coerceIn(-1f, 1f) * 2.6f * raised
+            rotationZ = (offset.x / size.width.coerceAtLeast(1f)).coerceIn(-1f, 1f) * 4.8f * raised
             shape = artworkShape
-            shadowElevation = 8.dp.toPx() * raised
+            shadowElevation = 12.dp.toPx() * raised
             alpha = 1f - .14f * overTarget
         }
         .motionPress(interaction, enabled = !dragging && !returning && !releasedAtTarget)

@@ -39,21 +39,27 @@ private val catalogueScope = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+/** Compare complete season designations in their observed scripts. S2, Season 2
+ * and 第二季 can match, but an unqualified series name cannot stand for any of them. */
+private fun scopedCatalogueKeys(names: List<String>): Set<String> = names
+    .filter { catalogueScope.containsMatchIn(normalizeNfkc(it)) || animeWrittenSeasonNumber(it) != null }
+    .flatMap(::animeWorkDisplayKeys).toSet()
+
 /** Native catalogues often omit format and report an update number rather than a total episode count. */
 internal fun animeNativeMetadataSubjectCandidate(primary: AnimeSubject, candidate: AnimeSubject): Boolean {
     if (primary.externalIds["native-source"].isNullOrBlank() || candidate.canonicalBangumiId() == null) return false
     if (primary.year != null && candidate.year != null && primary.year != candidate.year) return false
     if (primary.format != null && candidate.format != null && primary.format != candidate.format) return false
     if (conflictingAnimeIds(animeAuthoritativeIds(primary.externalIds), animeAuthoritativeIds(candidate.externalIds))) return false
-    val left = animeCatalogueNames(primary)
+    val left = animeCatalogueNames(primary).map(::sourceWorkName)
     val right = animeCatalogueNames(candidate)
     if (animeWorkTitlesConflict(left, right, requireMatchingEdition = true)) return false
-    // Exact complete names only: removing a part/cour suffix would confuse a sequel with its predecessor.
-    val primaryKeys = listOf(primary.title, primary.originalTitle).filter(String::isNotBlank)
-        .map(::animeWorkTitleKey).filter(String::isNotBlank).toSet()
-    if (primaryKeys.intersect(right.map(::animeWorkTitleKey).toSet()).isEmpty()) return false
-    val leftScoped = left.filter { catalogueScope.containsMatchIn(normalizeNfkc(it)) }.map(::animeWorkTitleKey).toSet()
-    val rightScoped = right.filter { catalogueScope.containsMatchIn(normalizeNfkc(it)) }.map(::animeWorkTitleKey).toSet()
+    // Strip technical tags only. A part/cour suffix is still part of the work identity.
+    val primaryKeys = listOf(primary.title, primary.originalTitle).map(::sourceWorkName)
+        .flatMap(::animeWorkDisplayKeys).toSet()
+    if (primaryKeys.intersect(right.flatMap(::animeWorkDisplayKeys).toSet()).isEmpty()) return false
+    val leftScoped = scopedCatalogueKeys(left)
+    val rightScoped = scopedCatalogueKeys(right)
     if ((leftScoped.isNotEmpty() || rightScoped.isNotEmpty()) && leftScoped.intersect(rightScoped).isEmpty()) return false
     return true
 }
@@ -111,12 +117,9 @@ internal fun animeMetadataSubjectsMatch(primary: AnimeSubject, candidate: AnimeS
     val rightPrimary = listOf(candidate.title, candidate.originalTitle).filter(String::isNotBlank).flatMap(::animeWorkDisplayKeys).toSet()
     if (leftPrimary.intersect(rightKeys).isEmpty() || rightPrimary.intersect(leftKeys).isEmpty()) return false
     // A shared generic alias must not hide a named cour/chapter/season on either side.
-    val leftScoped = left.filter { catalogueScope.containsMatchIn(normalizeNfkc(it)) }
-    val rightScoped = right.filter { catalogueScope.containsMatchIn(normalizeNfkc(it)) }
-    if (leftScoped.isNotEmpty() || rightScoped.isNotEmpty()) {
-        if (leftScoped.flatMap(::animeWorkDisplayKeys).toSet()
-                .intersect(rightScoped.flatMap(::animeWorkDisplayKeys).toSet()).isEmpty()) return false
-    }
+    val leftScoped = scopedCatalogueKeys(left)
+    val rightScoped = scopedCatalogueKeys(right)
+    if ((leftScoped.isNotEmpty() || rightScoped.isNotEmpty()) && leftScoped.intersect(rightScoped).isEmpty()) return false
     return true
 }
 

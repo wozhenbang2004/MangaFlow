@@ -105,6 +105,16 @@ internal class AnimeEpisodeLookup(episodes: List<AnimeEpisode>) {
     }
 }
 
+/** Build only on demand and keep the same catalogue identity during query edits or width changes. */
+@Composable
+internal fun rememberAnimeEpisodeLookup(episodes: List<AnimeEpisode>, enabled: Boolean): AnimeEpisodeLookup? {
+    var lookup by remember(episodes) { mutableStateOf<AnimeEpisodeLookup?>(null) }
+    if (enabled && lookup == null && episodes.isNotEmpty()) LaunchedEffect(episodes) {
+        lookup = withContext(Dispatchers.Default) { AnimeEpisodeLookup(episodes) }
+    }
+    return lookup
+}
+
 /** Discard an ordinal alias only when it describes this exact numbered episode. */
 internal fun animeEpisodeSubtitle(episode: AnimeEpisode): String? {
     val title = episode.title.trim().ifEmpty { return null }

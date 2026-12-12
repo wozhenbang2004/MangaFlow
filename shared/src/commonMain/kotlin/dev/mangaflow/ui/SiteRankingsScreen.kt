@@ -66,6 +66,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -73,6 +74,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
@@ -190,6 +192,7 @@ internal fun SiteRankingsScreen(
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
     val indexed = fitsDesktopIndex(maxWidth, 900.dp)
+    val compactRows = maxWidth < 154.dp + 190.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
     RankingPageFrame(Modifier.fillMaxSize().background(colors.background.copy(alpha = .97f))
         .semantics { paneTitle = "漫画榜单" }, header = {
         Column {
@@ -228,7 +231,7 @@ internal fun SiteRankingsScreen(
                     colors = ButtonDefaults.textButtonColors(
                         containerColor = colors.onSurface.copy(alpha = if (conditionCount == 0) .06f else .11f),
                         contentColor = colors.onSurface),
-                    modifier = Modifier.heightIn(min = 44.dp).semantics {
+                    modifier = Modifier.heightIn(min = 48.dp).semantics {
                         contentDescription = "筛选与排序"
                         stateDescription = if (state.restoringSelection) "正在恢复筛选"
                             else "$orderLabel，${selection.scopeLabel}，${conditionCount} 项附加条件"
@@ -245,12 +248,15 @@ internal fun SiteRankingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Column(Modifier.weight(1f).padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("$orderLabel · ${selection.scopeLabel}", style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("$orderLabel · ${selection.scopeLabel}", Modifier.semantics { heading() },
+                        style = browseTitleStyle(17.sp, 22.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (conditionCount > 0) Text(selection.filterSummary, maxLines = 2, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant)
                 }
+                if (conditionCount == 0 && !compactRows && state.entries.isNotEmpty())
+                    Text(mangaNumberText("已载入 ${state.entries.size} 部"), style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant, maxLines = 1)
                 if (conditionCount > 0) MotionTextButton(onClick = {
                     controller.applySelection(selection.copy(filters = SiteRankingFilters()))
                 }, enabled = contentReady, modifier = Modifier.heightIn(min = 44.dp).semantics {
@@ -276,6 +282,7 @@ internal fun SiteRankingsScreen(
             positions.SaveableStateProvider(pane.selection.key) {
                 RankingPane(pane, backdrop, 0.dp, indexed,
                     active = contentReady && pane.selection == state.selection,
+                    compactRows = compactRows, onFilters = openFilters,
                     onRetry = controller::retry, onMore = controller::more, onOpen = onOpen, onInspect = onInspect)
             }
         }
@@ -464,10 +471,27 @@ internal fun RankingPageFrame(
 
 @Composable
 private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
-    top: Dp, indexed: Boolean, active: Boolean, onRetry: () -> Unit, onMore: () -> Unit,
+    top: Dp, indexed: Boolean, active: Boolean, compactRows: Boolean, onFilters: () -> Unit,
+    onRetry: () -> Unit, onMore: () -> Unit,
     onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit,
 ) {
     val selectionKey = remember(state.selection) { state.selection.key }
+    var lastWork by rememberSaveable(selectionKey) { mutableStateOf<String?>(null) }
+    val enter: (SiteRankedWork) -> Unit = { work ->
+        if (active) {
+            lastWork = work.key
+            onOpen(work)
+        }
+    }
+    val inspect: (SiteRankedWork) -> Unit = { work ->
+        if (active) {
+            lastWork = work.key
+            onInspect(work)
+        }
+    }
+    val observed = remember(state.fetchedAt) {
+        state.fetchedAt.takeIf { it > 0 }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
+    }
     val savedGrid = rememberLazyGridState()
     val grid = if (state.entries.isEmpty()) remember(selectionKey) { LazyGridState() } else savedGrid
     val motion = LocalMotionEnabled.current
@@ -498,9 +522,13 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
                     DesktopIndexNote(selection.scopeLabel)
                     val order = if (selection.site == RankingSite.BANGUMI && selection.filters.query.isNotBlank())
                         "搜索匹配" else selection.kind.label + "榜"
-                    Text(selection.site.title + " · " + order, style = browseTitleStyle(25.sp, 32.sp))
+                    Text(selection.site.title + " · " + order, Modifier.semantics { heading() },
+                        style = browseTitleStyle(25.sp, 32.sp))
                 }
-                if (!empty) DesktopIndexNote("已载入 ${state.entries.size} 部")
+                if (!empty) Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    DesktopIndexNote("已载入 ${state.entries.size} 部")
+                    if (observed != null && firstError == null && !state.refreshing) DesktopIndexNote("$observed 获取")
+                }
             }
             DesktopIndexLabels(rankingValueLabel(selection.kind),
                 if (selection.kind == SiteRankingKind.NEWEST) "站点评分" else "首发日期", ordinalWidth)
@@ -511,10 +539,9 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             state = grid, modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = if (indexed) 20.dp else 16.dp, end = if (indexed) 26.dp else if (desktop) 24.dp else 16.dp,
                 top = if (indexed) top else top + 6.dp, bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
-            horizontalArrangement = Arrangement.spacedBy(28.dp), verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else 14.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(28.dp), verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else 6.dp)) {
             if (empty || state.refreshing || firstError != null) item(key = "rank-status", span = { GridItemSpan(maxLineSpan) }) {
                 val site = state.selection.site.title
-                val observed = state.fetchedAt.takeIf { it > 0 }?.let { formatInstantMillis(it, "MM-dd HH:mm") }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 9.dp)
                     .semantics { liveRegion = LiveRegionMode.Polite }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -535,17 +562,20 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
                         MotionTextButton(onClick = onRetry, enabled = active) { Text("重试") }
                     } else if (empty && !fetching && !state.loadingMore) {
                         if (state.hasMore) MotionTextButton(onClick = onMore, enabled = active) { Text("继续读取") }
-                        else Text("可调整筛选或切换站点。", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        else MotionTextButton(onClick = onFilters, enabled = active, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Icon(Icons.Outlined.FilterList, null, Modifier.size(18.dp))
+                            Text("调整筛选", Modifier.padding(start = 6.dp))
+                        }
                     }
                 }
             }
             items(state.entries, key = { it.work.key }, contentType = { "native-ranking" }) { entry ->
                 val item = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = placement)
+                val marked = lastWork == entry.work.key
                 if (indexed) DesktopRankingRow(entry, selection.kind, selectionKey, entry.work.key in state.linkedIds, ordinalWidth,
-                    onOpen, onInspect, item)
+                    marked, enter, inspect, item)
                 else SiteRankingRow(entry, selection.kind, entry.work.key in state.linkedIds, ordinalWidth,
-                    selectionKey, onOpen, onInspect, modifier = item)
+                    selectionKey, marked, compactRows, enter, inspect, modifier = item)
             }
             if (!empty && (state.loadingMore || state.error != null && firstError == null ||
                     state.hasMore && firstError == null)) item(
@@ -569,7 +599,8 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
 
 @Composable
 private fun DesktopRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, selectionKey: String, linked: Boolean,
-    ordinalWidth: Dp, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
+    ordinalWidth: Dp, marked: Boolean,
+    onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
     val work = entry.work
     val colors = MaterialTheme.colorScheme
     val interaction = remember(work.key) { MutableInteractionSource() }
@@ -594,11 +625,16 @@ private fun DesktopRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, se
     Column(modifier.fillMaxWidth()) {
         DesktopContextMenuArea(listOf(DesktopMenuAction("打开作品", onClick = open),
             DesktopMenuAction("作品资料与阅读来源", onClick = inspect))) {
-            DesktopIndexColumns(Modifier.combinedClickable(role = Role.Button, interactionSource = interaction,
+            DesktopIndexColumns(Modifier.catalogueRowFeedback(interaction, chosen = marked)
+                .then(if (marked) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
+                .combinedClickable(role = Role.Button, interactionSource = interaction,
                 indication = null, onClickLabel = "打开${work.manga.title}", onLongClickLabel = "作品资料与阅读来源",
                 onLongClick = inspect, onClick = open).motionPress(interaction, pressedScale = .997f).padding(vertical = 7.dp),
                 ordinalWidth = ordinalWidth,
-                ordinal = { Text(entry.position.toString().padStart(2, '0'), style = mangaMetricValueStyle(16.sp, 22.sp),
+                ordinal = { Text(entry.position.toString().padStart(2, '0'),
+                    Modifier.fillMaxWidth().padding(end = 9.dp).semantics { contentDescription = "第${entry.position}位" },
+                    textAlign = TextAlign.End, style = mangaMetricValueStyle(16.sp, 22.sp), maxLines = 1,
+                    fontWeight = if (entry.position in 1..3) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (entry.position in 1..3) colors.primary else colors.onSurfaceVariant) },
                 work = { DesktopIndexWork(work.manga, cover = { frame ->
                     CatalogueCover(work.manga, frame.mangaSharedCover(work.manga.id, placement).mangaCoverCard(5.dp))
@@ -631,14 +667,15 @@ private fun rankingValueLabel(kind: SiteRankingKind): String = when (kind) {
 
 @Composable
 private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linked: Boolean, ordinalWidth: Dp,
-    selectionKey: String, onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
+    selectionKey: String, marked: Boolean, compact: Boolean,
+    onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
     val w = entry.work
     val colors = MaterialTheme.colorScheme
     val lead = entry.position == 1
     val coverEmphasis by animateFloatAsState(if (lead) 1f else 0f, if (LocalMotionEnabled.current)
         spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap(), label = "rank-cover-size")
-    val coverHeight = 96.dp + 16.dp * coverEmphasis
-    val coverWidth = 66.dp + 12.dp * coverEmphasis
+    val coverHeight = if (compact) 90.dp + 12.dp * coverEmphasis else 102.dp + 30.dp * coverEmphasis
+    val coverWidth = coverHeight * (2f / 3f)
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
     val placement = "ranking-site-" + selectionKey
@@ -646,67 +683,68 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
         transition?.select?.invoke(MangaCoverKey(w.manga.id, placement))
         onInspect(w)
     }
-    Row(modifier.fillMaxWidth().combinedClickable(role = Role.Button, interactionSource = interaction,
-        indication = null, onLongClickLabel = "查看作品与更换阅读来源", onLongClick = inspect, onClick = {
-            transition?.select?.invoke(if (linked) null else MangaCoverKey(w.manga.id, placement))
-            onOpen(w)
-        }).motionPress(interaction, pressedScale = .985f).padding(vertical = 3.dp),
-        verticalAlignment = Alignment.Top) {
-        Text(entry.position.toString().padStart(2, '0'),
-            Modifier.width(ordinalWidth).padding(end = 4.dp, top = 2.dp),
-            style = mangaMetricValueStyle(16.sp, 22.sp), maxLines = 1,
-            fontWeight = if (entry.position <= 3) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (entry.position <= 3) colors.primary else colors.onSurfaceVariant)
-        CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
-            .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
-        Column(Modifier.weight(1f).padding(start = 13.dp).heightIn(min = coverHeight),
-            verticalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(w.manga.title, style = if (lead) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(17.sp, 22.sp),
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (w.manga.authors.isNotEmpty()) Text(w.manga.authors.take(2).joinToString(" / "),
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = colors.onSurfaceVariant)
+    val data = when (kind) {
+        SiteRankingKind.SCORE -> w.score?.toString()?.removeSuffix(".0")
+        SiteRankingKind.POPULARITY -> w.popularity?.let(::rankingCount)
+        SiteRankingKind.TRENDING -> w.trending?.let(::rankingCount)
+        SiteRankingKind.FAVOURITES -> w.favourites?.let(::rankingCount)
+        SiteRankingKind.NEWEST -> w.publishedDate
+    }
+    val caption = when {
+        data == null -> if (kind == SiteRankingKind.SCORE) "暂无评分" else "暂无数据"
+        kind == SiteRankingKind.SCORE -> "/ ${w.scoreScale}"
+        else -> rankingValueLabel(kind)
+    }
+    val figures: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (data != null) Text(mangaNumberText(data), Modifier.alignByBaseline(),
+                    style = mangaMetricValueStyle(if (lead && kind != SiteRankingKind.NEWEST) 18.sp else 15.sp, 22.sp),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(caption, Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (kind == SiteRankingKind.SCORE && w.ratingCount != null)
+                    Text(rankingCount(w.ratingCount.toLong()) + " 人评分", Modifier.alignByBaseline(),
+                        style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1)
             }
-            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                FlowRow(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val value = when (kind) {
-                        SiteRankingKind.SCORE -> w.score?.toString()?.removeSuffix(".0")
-                        SiteRankingKind.POPULARITY -> w.popularity?.let(::rankingCount)
-                        SiteRankingKind.TRENDING -> w.trending?.let(::rankingCount)
-                        SiteRankingKind.FAVOURITES -> w.favourites?.let(::rankingCount)
-                        SiteRankingKind.NEWEST -> w.publishedDate
-                    }
-                    if (value != null && kind == SiteRankingKind.NEWEST) {
-                        Text(value, Modifier.alignByBaseline(), style = mangaMetricValueStyle(13.sp, 19.sp), maxLines = 1)
-                        Text("首发", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant, maxLines = 1)
-                    } else if (value != null) {
-                        Row(Modifier.alignByBaseline(), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(value, style = mangaMetricValueStyle(14.sp, 20.sp), maxLines = 1)
-                            Text(if (kind == SiteRankingKind.SCORE) "/${w.scoreScale}" else when (kind) {
-                                SiteRankingKind.POPULARITY -> "书单"
-                                SiteRankingKind.NEWEST -> "首发"
-                                else -> kind.label
-                            }, style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant, maxLines = 1)
-                        }
-                    } else Text(if (kind == SiteRankingKind.SCORE) "暂无评分" else "暂无数据",
-                        Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant)
-                    if (kind == SiteRankingKind.SCORE && w.ratingCount != null)
-                        Text(rankingCount(w.ratingCount.toLong()) + "人评分", Modifier.alignByBaseline(),
-                            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1)
-                }
-                if (linked) MotionIconButton(onClick = inspect, modifier = Modifier.size(44.dp),
-                    tooltip = "已关联阅读来源，点击更换") {
-                    Icon(Icons.Outlined.Link, "已关联阅读来源，点击更换", Modifier.size(17.dp),
-                        tint = colors.onSurfaceVariant)
-                }
+            val hint = if (linked) "已关联 · 查看或更换阅读来源" else "作品资料与阅读来源"
+            MotionIconButton(onClick = inspect, modifier = Modifier.size(48.dp), tooltip = hint) {
+                Icon(if (linked) Icons.Outlined.Link else Icons.Outlined.Info, hint, Modifier.size(19.dp),
+                    tint = if (linked) colors.primary else colors.onSurfaceVariant)
             }
         }
+    }
+    Column(modifier.fillMaxWidth().catalogueRowFeedback(interaction, chosen = marked, rule = true)
+        .then(if (marked) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
+        .combinedClickable(role = Role.Button, interactionSource = interaction, indication = null,
+            onClickLabel = "打开${w.manga.title}", onLongClickLabel = "作品资料与阅读来源",
+            onLongClick = inspect, onClick = {
+                transition?.select?.invoke(if (linked) null else MangaCoverKey(w.manga.id, placement))
+                onOpen(w)
+            }).motionPress(interaction, pressedScale = .985f).padding(vertical = 8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Text(entry.position.toString().padStart(2, '0'),
+                Modifier.width(ordinalWidth).padding(end = 7.dp, top = 2.dp)
+                    .semantics { contentDescription = "第${entry.position}位" },
+                style = mangaMetricValueStyle(16.sp, 22.sp), textAlign = TextAlign.End, maxLines = 1,
+                fontWeight = if (entry.position <= 3) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (entry.position <= 3) colors.primary else colors.onSurfaceVariant)
+            CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
+                .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
+            Column(Modifier.weight(1f).padding(start = if (compact) 10.dp else 14.dp).heightIn(min = coverHeight),
+                verticalArrangement = if (compact) Arrangement.Center else Arrangement.SpaceBetween) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(w.manga.title, style = if (lead) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(17.sp, 22.sp),
+                        maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis)
+                    if (w.manga.authors.isNotEmpty()) Text(w.manga.authors.take(2).joinToString(" / "),
+                        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = colors.onSurfaceVariant)
+                }
+                if (!compact) figures()
+            }
+        }
+        if (compact) Box(Modifier.fillMaxWidth().padding(start = ordinalWidth)) { figures() }
     }
 }
 

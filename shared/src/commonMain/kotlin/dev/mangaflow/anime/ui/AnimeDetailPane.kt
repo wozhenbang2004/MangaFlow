@@ -125,9 +125,7 @@ import coil3.Image as CoilImage
 import dev.mangaflow.ui.motion.*
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -152,6 +150,7 @@ internal fun AnimeDetailPane(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     onHeroCollapsed: (Boolean) -> Unit = {},
+    registerEpisodeSearchExit: ((() -> Unit)?) -> Unit = {},
     contentTopPadding: Dp = 0.dp,
 ) {
     val subject = detail.subject
@@ -162,10 +161,7 @@ internal fun AnimeDetailPane(
     val supportsMetadataLink = native || douban
     val entry = state.library.firstOrNull { it.subject.id == subject.id }
     val manual = entry?.nativeMetadata.takeIf { supportsMetadataLink }
-    val linkedMetadata = (if (manual != null) detail.metadataSubject?.takeIf {
-        it.id == manual.id && it.description.isNotBlank()
-    } ?: manual else detail.metadataSubject.takeUnless { entry?.metadataAutoMatchDisabled == true })
-        ?.takeIf { it.canonicalBangumiId() != null }
+    val linkedMetadata = detail.linkedAnimeMetadata(entry)
     val canonicalInfo = subject.takeIf { it.canonicalBangumiId() != null } ?: linkedMetadata
     val tagOwner = subject.takeIf { it.tags.any(String::isNotBlank) }
         ?: canonicalInfo?.takeIf { it.tags.any(String::isNotBlank) }
@@ -175,11 +171,15 @@ internal fun AnimeDetailPane(
         it.subjectId == subject.id && it.referenceId == workReferenceId
     }
     val canMatchCommentWork = supportsMetadataLink && entry?.metadataAutoMatchDisabled != true && !state.libraryReadUnavailable
+    val confirmingWork = currentDiscussion.subjectId == subject.id && currentDiscussion.workReferencePending
+    val readingInformation = state.detailInformationLoading || state.detailLoading && state.nativeMetadataError == null
     val checkingCommentWork = canMatchCommentWork && workReferenceId == null &&
-        (state.detailLoading || currentDiscussion.subjectId == subject.id && currentDiscussion.workReferencePending)
-    val synopsis = remember(subject.description, canonicalInfo?.description) {
-        animeChineseSynopsis(subject, canonicalInfo)
-    }
+        (confirmingWork || readingInformation)
+    val canReadRelated = controller.canReadDetailRelated(subject.id)
+    val canRetryInformation = canReadRelated && state.nativeMetadataSearch == null && !state.detailInformationLoading &&
+        !(native && manual == null && entry?.metadataAutoMatchDisabled == true)
+    val synopsisInfo = rememberAnimeWorkSynopsis(subject, canonicalInfo, state)
+    val synopsis = synopsisInfo.text
     var detailTab by rememberSaveable(subject.id, "detail-sections") { mutableIntStateOf(0) }
     var discussionFilter by remember(subject.id) { mutableStateOf(false) }
     var discussionFilterChanged by remember(subject.id) { mutableStateOf(false) }
@@ -190,6 +190,13 @@ internal fun AnimeDetailPane(
     val sections = rememberSaveableStateHolder()
     val groups = rememberSaveableStateHolder()
     val detailTabs = listOf("选集", "简介", "评论", "相关")
+    LaunchedEffect(controller, subject.id, controller.relatedSourceVisit, active, detailTab, canReadRelated) {
+        if (active && canReadRelated) controller.ensureDetailInformation(subject.id)
+    }
+    fun retryInformation() {
+        if (active && canRetryInformation && controller.state.value.detail?.subject?.id == subject.id)
+            controller.retryDetailInformation(subject.id)
+    }
     fun selectDetailTab(index: Int) {
         if (index == 2) discussionOpenRevision++
         discussionFilter = false
@@ -233,7 +240,8 @@ internal fun AnimeDetailPane(
     liveRelatedRequests.forEach { request ->
         key(request) {
             val revision = relatedSourceResults[request]?.revision ?: 0
-            LaunchedEffect(controller, revision, relatedLifecycle) {
+            LaunchedEffect(controller, revision, relatedLifecycle, active) {
+                if (!active) return@LaunchedEffect
                 relatedLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     if (!controller.ownsRelatedSource(request)) return@repeatOnLifecycle
                     val reading = relatedSourceResults[request] ?: AnimeDetailRecommendations(
@@ -252,13 +260,18 @@ internal fun AnimeDetailPane(
         }
     }
     val metadataSearch = state.nativeMetadataSearch?.takeIf { it.subjectId == subject.id }
-    var metadataQuery by rememberSaveable(subject.id, "metadata-query") { mutableStateOf(subject.title) }
+    var metadataQuery by rememberSaveable(subject.id, "metadata-query") {
+        mutableStateOf(subject.title.ifBlank { subject.originalTitle })
+    }
     var reviewedMetadata by rememberSaveable(subject.id, "metadata-candidate") { mutableStateOf<String?>(null) }
     var unlinkMetadata by rememberSaveable(subject.id, "metadata-unlink") { mutableStateOf(false) }
-    fun LazyListScope.metadataPicker(paneActive: Boolean, forComments: Boolean = false) {
+    fun LazyListScope.metadataPicker(paneActive: Boolean, forComments: Boolean = false, forRelated: Boolean = false) {
         nativeMetadataPicker(linkedMetadata.takeUnless { forComments }, metadataSearch, paneActive,
             metadataQuery, reviewedMetadata, unlinkMetadata && !forComments,
-            onQueryChange = { metadataQuery = it },
+            onQueryChange = {
+                metadataQuery = it
+                reviewedMetadata = null
+            },
             onSearch = {
                 reviewedMetadata = null
                 unlinkMetadata = false
@@ -270,18 +283,12 @@ internal fun AnimeDetailPane(
             onClose = {
                 unlinkMetadata = false
                 reviewedMetadata = null
+                if (metadataQuery.isBlank()) metadataQuery = subject.title.ifBlank { subject.originalTitle }
                 controller.dismissNativeMetadataSearch(subject.id)
-            }, forComments = forComments,
+            }, forComments = forComments, forRelated = forRelated,
             automaticPending = checkingCommentWork,
-            automaticError = when {
-                native -> state.nativeMetadataError
-                douban && linkedMetadata == null && !forComments && canMatchCommentWork -> state.detailError
-                else -> null
-            },
-            onRetryAutomatic = {
-                if (native) controller.retryNativeMetadata(subject.id)
-                else if (controller.state.value.detail?.subject?.id == subject.id) controller.retryCurrentDetail()
-            })
+            automaticError = state.nativeMetadataError.takeIf { canMatchCommentWork },
+            onRetryAutomatic = if (canRetryInformation) ::retryInformation else null)
     }
     val completed = entry?.completedEpisodeIds.orEmpty()
     var episodeTab by rememberSaveable(subject.id) { mutableIntStateOf(0) }
@@ -320,22 +327,20 @@ internal fun AnimeDetailPane(
     val listPreference = episodeListChoice ?: (namedCatalogue || selectedTab != 0)
     val search = episodeQuery.trim().takeIf { episodeSearch }.orEmpty()
     val android = platformKind == PlatformKind.ANDROID
-    var episodeIndex by remember(detail.episodes) { mutableStateOf<AnimeEpisodeLookup?>(null) }
-    if (android && episodeSearch && episodeIndex == null && detail.episodes.isNotEmpty()) LaunchedEffect(detail.episodes) {
-        episodeIndex = withContext(Dispatchers.Default) { AnimeEpisodeLookup(detail.episodes) }
-    }
+    val episodeIndex = rememberAnimeEpisodeLookup(detail.episodes, episodeSearch)
     val episodes = remember(selectedEpisodes, episodeIndex, episodeReversed, search) {
-        val matches = when {
-            search.isEmpty() -> selectedEpisodes
-            android -> episodeIndex?.find(search).orEmpty()
-            else -> selectedEpisodes.filter { episode ->
-                animeEpisodeLabel(episode).contains(search, ignoreCase = true) || episode.title.contains(search, ignoreCase = true)
-            }
-        }
+        val matches = if (search.isEmpty()) selectedEpisodes else episodeIndex?.find(search).orEmpty()
         if (episodeReversed) matches.asReversed() else matches
     }
     BackHandler(android && active && detailTab == 0 && episodeSearch && !statusPresent && episodeMenuOwner == null) {
         closeEpisodeSearch()
+    }
+    val reportSearchExit by rememberUpdatedState(registerEpisodeSearchExit)
+    val exitEpisodeSearch by rememberUpdatedState(::closeEpisodeSearch)
+    val searchingEpisodes = active && detailTab == 0 && episodeSearch
+    DisposableEffect(subject.id, searchingEpisodes) {
+        if (searchingEpisodes) reportSearchExit { exitEpisodeSearch() }
+        onDispose { if (searchingEpisodes) reportSearchExit(null) }
     }
     val savedProgress = entry?.resume
     val savedEpisode = savedProgress?.let { detail.episodesById[it.episodeId]?.takeIf { row -> row.subjectId == subject.id } }
@@ -352,7 +357,12 @@ internal fun AnimeDetailPane(
     val firstAvailability = first?.let { controller.episodeAvailability(it.id, state, confirmedDriveEpisodes) }
     val bindings = remember(state.sourceBindings, subject.id) { state.sourceBindings.filter { it.subjectId == subject.id } }
     val firstLines = first?.let { controller.confirmedPlaybackLines(it.id, state) }.orEmpty()
-    val firstSourceCount = remember(firstLines) { firstLines.distinctBy { it.sourceId }.size }
+    val firstSourceCount = if (first == null) 0 else firstLines.fold(mutableSetOf<String>()) { ready, line ->
+        if (line.sourceId !in ready && controller.canAttemptPlaybackLine(first.id, line, state) &&
+            controller.recentPlaybackLineFailure(first.id, line, state) == null)
+            ready.add(line.sourceId)
+        ready
+    }.size
     val firstCanRetry = first != null && firstAvailability == AnimeEpisodeAvailability.RECENTLY_FAILED &&
         firstLines.any { controller.canAttemptPlaybackLine(first.id, it, state) }
     val lastSource = firstLines.firstOrNull {
@@ -406,7 +416,7 @@ internal fun AnimeDetailPane(
             .background(colors.surface.copy(alpha = .94f)))
         val fontScale = density.fontScale.coerceAtLeast(1f)
         val roomHeight = (maxHeight - contentTopPadding).coerceAtLeast(0.dp)
-        val compactHero = roomHeight < 450.dp
+        val compactHero = roomHeight < 450.dp * fontScale
         val toolbarPixels = with(density) { contentTopPadding.roundToPx() }
         val desktop = platformKind == PlatformKind.DESKTOP
         val wide = if (compactHero) {
@@ -433,7 +443,8 @@ internal fun AnimeDetailPane(
         } }
         val horizontal = if (wide) 24.dp else 16.dp
         val toolsWidth = if (state.detailError == null) 144.dp else 188.dp
-        val locateInMenu = phone && detail.episodes.size > 1 && savedProgress != null &&
+        val compactTools = phone || sectionWidth - horizontal * 2 < toolsWidth + 240.dp * fontScale
+        val locateInMenu = compactTools && detail.episodes.size > 1 && savedProgress != null &&
             main.isNotEmpty() && extra.isNotEmpty() && sectionWidth - horizontal * 2 < toolsWidth + 156.dp * fontScale
         val contentInsets = screenFitContentInsets()
         val bottomInset = contentInsets.asPaddingValues().calculateBottomPadding()
@@ -588,7 +599,7 @@ internal fun AnimeDetailPane(
                     playDock(slot.onGloballyPositioned(dockTransfer::recordHome)
                         .animeDetailDockPresence(false, !toolbarOwnsPlay, movePlay, dockTransferFraction), !toolbarOwnsPlay)
                 }) else null
-                AnimeDetailStage(subject, canonicalInfo, liveScores, backdrop, contentTopPadding,
+                AnimeDetailStage(subject, canonicalInfo, synopsisInfo.excerpt, liveScores, backdrop, contentTopPadding,
                     stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
                     stageCollapsed, primary, follow, onSummary = { selectDetailTab(1) })
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
@@ -653,18 +664,7 @@ internal fun AnimeDetailPane(
                                             state = position, userScrollEnabled = paneActive,
                                             contentPadding = PaddingValues(start = horizontal, top = 8.dp,
                                                 end = horizontal, bottom = listEnd)) {
-                                            if (checkingCommentWork && metadataSearch == null) item(key = "discussion-work-loading") {
-                                                AnimeDetailStatus("正在核对作品评论来源", Icons.Outlined.Search, loading = true)
-                                            } else {
-                                                val problem = state.detailError.takeIf { douban && canMatchCommentWork && metadataSearch == null }
-                                                if (problem != null) item(key = "discussion-work-retry") {
-                                                    AnimeDiscoveryInlineStatus(problem, retry = if (paneActive) ({
-                                                        if (controller.state.value.detail?.subject?.id == subject.id)
-                                                            controller.retryCurrentDetail()
-                                                    }) else null)
-                                                }
-                                                metadataPicker(paneActive, forComments = true)
-                                            }
+                                            metadataPicker(paneActive, forComments = true)
                                         }
                                         if (wide) DesktopVerticalScrollbar(position, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                                     }
@@ -672,9 +672,11 @@ internal fun AnimeDetailPane(
                                     if (state.libraryReadUnavailable) "本机资料关联无法读取，暂不能关联评论。"
                                     else "没有可核对的作品评论来源。", icon = Icons.Outlined.Info)
                             } else if (observedWork == null) {
-                                val opening = state.detailLoading || currentDiscussion.subjectId == subject.id
-                                AnimeMessage(if (opening) "正在核对作品评论来源" else "作品评论暂不可用",
-                                    detail = "请重新打开这部番剧后重试。".takeUnless { opening }, icon = Icons.Outlined.Info)
+                                val opening = confirmingWork || readingInformation
+                                if (opening) AnimeDiscoveryLoading("正在核对作品评论来源")
+                                else AnimeMessage("作品评论尚未载入", detail = state.nativeMetadataError,
+                                    action = if (paneActive && canRetryInformation) "重新读取" else null,
+                                    onAction = ::retryInformation, icon = Icons.Outlined.Info)
                             } else CommunityPanel(mangaId = "anime:${observedWork.subjectId}:${observedWork.referenceId}",
                                 sources = currentDiscussion.sources, loading = currentDiscussion.matching,
                                 onMore = { controller.discussion.loadMore(observedWork, it) },
@@ -694,14 +696,18 @@ internal fun AnimeDetailPane(
                                         contentPadding = PaddingValues(start = horizontal, end = horizontal, bottom = listEnd)) {
                                         item(key = "description") {
                                             if (synopsis.isNotBlank() || tagOwner != null) AnimeDetailDescription(
-                                                subject.id, synopsis, tagOwner, paneActive, onTag)
+                                                subject.id, synopsisInfo, tagOwner, paneActive, onTag)
                                             if (synopsis.isBlank() && !checkingCommentWork) {
+                                                val issue = state.nativeMetadataError ?: state.detailError
+                                                val retry = if (paneActive && canRetryInformation) ::retryInformation else null
                                                 when {
-                                                    state.detailLoading -> AnimeDetailStatus("正在读取简介", Icons.Outlined.Info, loading = true)
-                                                    state.detailError != null && !supportsMetadataLink ->
-                                                        AnimeDiscoveryInlineStatus("简介暂未载入", detail = state.detailError,
-                                                            retry = if (paneActive) ({ controller.retryCurrentDetail() }) else null)
-                                                    else -> AnimeQuietLabel("暂无中文简介", Modifier.padding(vertical = 12.dp))
+                                                    readingInformation -> AnimeDetailStatus("正在读取简介", Icons.Outlined.Info, loading = true)
+                                                    metadataSearch != null -> Unit
+                                                    issue != null && canMatchCommentWork && state.nativeMetadataError != null -> Unit
+                                                    issue != null -> AnimeDiscoveryInlineStatus("简介暂未载入", detail = issue,
+                                                        retry = retry)
+                                                    else -> AnimeDiscoveryInlineStatus("当前资料没有提供简介", retry = retry,
+                                                        retryLabel = "重新查找", showIssue = false)
                                                 }
                                             }
                                         }
@@ -715,7 +721,6 @@ internal fun AnimeDetailPane(
                                 val relatedReferenceId = canonicalInfo?.id
                                 val related = state.related.takeIf { it.referenceId == relatedReferenceId }
                                 val relatedItems = related?.items.orEmpty()
-                                val canReadRelated = controller.canReadDetailRelated(subject.id)
                                 val relatedGroups = remember(relatedItems) {
                                     val grouped = relatedItems.groupBy { detailRelatedSection(it.relation) }
                                     listOf("前作", "后续", "本篇与番外", "其他版本", "其他关联").mapNotNull { label ->
@@ -742,7 +747,7 @@ internal fun AnimeDetailPane(
                                     val recommendationRows = remember(sourceRows, columns) { sourceRows.chunked(columns) }
                                     // Status and choice slots keep their indices while refreshing either section.
                                     val itemCount = 5 + relationRows.sumOf { it.second.size + 1 } + recommendationRows.size
-                                    val waitForRestore = !listShown && restoringPosition && sourceRows.isEmpty() &&
+                                    val waitForRestore = !listShown && restoringPosition && sourceRows.isEmpty() && relatedItems.isEmpty() &&
                                         position.firstVisibleItemIndex >= itemCount && (awaitingRelations || awaitingRecommendations)
                                     if (waitForRestore) {
                                         Box(Modifier.fillMaxSize().padding(horizontal = inset, vertical = 8.dp)) {
@@ -761,27 +766,27 @@ internal fun AnimeDetailPane(
                                                 when {
                                                     state.libraryReadUnavailable && relatedItems.isEmpty() ->
                                                         AnimeQuietLabel("本机资料关联暂不可读取")
-                                                    !canReadRelated && relatedItems.isEmpty() ->
-                                                        AnimeQuietLabel("重新打开这部番剧后，可查看作品关联")
-                                                    relatedReferenceId == null && checkingCommentWork ->
-                                                        AnimeDetailStatus("正在核对作品关联", Icons.Outlined.Search, loading = true)
-                                                    relatedReferenceId == null -> AnimeDiscoveryInlineStatus("确认作品资料后可查看关联动画",
-                                                        retry = if (paneActive && supportsMetadataLink && !state.libraryReadUnavailable)
-                                                            ({ selectDetailTab(1) }) else null,
-                                                        retryLabel = "补充资料", showIssue = false)
+                                                    relatedReferenceId == null && supportsMetadataLink -> Unit
+                                                    !canReadRelated && relatedItems.isEmpty() || relatedReferenceId == null ->
+                                                        AnimeDiscoveryInlineStatus("关联资料尚未载入",
+                                                            retry = if (paneActive && canRetryInformation) ::retryInformation else null)
                                                     related?.loading == true ->
                                                         AnimeDetailStatus(if (relatedItems.isEmpty()) "正在读取关联动画" else "正在更新关联动画",
                                                         Icons.Outlined.Info, loading = true)
                                                     related?.error != null ->
                                                         AnimeDiscoveryInlineStatus(if (relatedItems.isEmpty()) "关联动画暂未载入" else "关联动画更新失败",
                                                         detail = related.error,
-                                                        retry = if (paneActive) ({ controller.retryDetailRelated() }) else null)
-                                                    related?.loaded != true ->
-                                                        AnimeDetailStatus("正在读取关联动画", Icons.Outlined.Info, loading = true)
-                                                    relatedItems.isEmpty() -> AnimeQuietLabel("Bangumi 暂未收录关联动画")
+                                                        retry = if (paneActive && canReadRelated) controller::retryDetailRelated else null)
+                                                    related?.loaded != true -> AnimeDiscoveryInlineStatus("关联动画尚未载入",
+                                                        retry = if (paneActive && canReadRelated) controller::retryDetailRelated else null)
+                                                    relatedItems.isEmpty() -> AnimeDiscoveryInlineStatus("Bangumi 暂未收录关联动画",
+                                                        retry = if (paneActive && canReadRelated) controller::retryDetailRelated else null,
+                                                        retryLabel = "刷新", showIssue = false)
                                                     else -> Unit
                                                 }
                                             }
+                                            if (relatedReferenceId == null && supportsMetadataLink && !state.libraryReadUnavailable)
+                                                metadataPicker(paneActive, forRelated = true)
                                             relationRows.forEach { (label, rows) ->
                                                 item(key = "related-group:$label") {
                                                     AnimeSectionTitle(label, modifier = Modifier.semantics { heading() })
@@ -805,7 +810,10 @@ internal fun AnimeDetailPane(
                                                     modifier = Modifier.padding(top = 12.dp).semantics { heading() })
                                             }
                                             item(key = "source-related-choices") {
-                                                if (relatedRequests.size > 1) AnimeChoiceStrip(relatedRequests.map { it.sourceName },
+                                                if (relatedRequests.size > 1) AnimeChoiceStrip(relatedRequests.map { source ->
+                                                    val count = relatedSourceResults[source]?.items?.size ?: 0
+                                                    if (count > 0) "${source.sourceName} · $count" else source.sourceName
+                                                },
                                                     relatedRequests.indexOfFirst { it == relatedRequest }, active = paneActive,
                                                     onSelect = { index ->
                                                         if (paneActive) relatedRequests.getOrNull(index)?.let {
@@ -815,11 +823,21 @@ internal fun AnimeDetailPane(
                                             }
                                             val recommendation = sourceRecommendations
                                             item(key = "source-related-status") {
+                                                val retryRecommendations: (() -> Unit)? = if (paneActive && relatedRequest != null &&
+                                                    recommendation != null && ownsRecommendations && !recommendation.pending) ({
+                                                    if (controller.ownsRelatedSource(relatedRequest)) {
+                                                        val current = relatedSourceResults[relatedRequest] ?: recommendation
+                                                        if (!current.pending) relatedSourceResults[relatedRequest] =
+                                                            current.copy(revision = current.revision + 1)
+                                                    }
+                                                }) else null
                                                 when {
                                                     relatedRequest == null -> {
                                                         if (state.libraryReadUnavailable) AnimeQuietLabel("本机来源关联暂不可读取")
                                                         else if (checkingSources) AnimeDetailStatus("正在核对推荐来源", Icons.Outlined.Search, loading = true)
-                                                        else AnimeQuietLabel("当前来源暂不提供相关推荐")
+                                                        else AnimeDiscoveryInlineStatus("当前来源暂不提供相关推荐",
+                                                            retry = if (paneActive) ({ onSources(null) }) else null,
+                                                            retryLabel = "查看来源", showIssue = false)
                                                     }
                                                     !ownsRecommendations -> {
                                                         if (checkingSources) AnimeDetailStatus("正在核对推荐来源", Icons.Outlined.Search, loading = true)
@@ -833,14 +851,10 @@ internal fun AnimeDetailPane(
                                                     recommendation?.result?.isFailure == true ->
                                                         AnimeDiscoveryInlineStatus(if (sourceRows.isEmpty()) "来源推荐暂未载入" else "来源推荐更新失败",
                                                         detail = recommendation.result?.exceptionOrNull()?.message,
-                                                        retry = if (paneActive && relatedRequest != null) ({
-                                                            if (controller.ownsRelatedSource(relatedRequest)) {
-                                                                val current = relatedSourceResults[relatedRequest] ?: recommendation
-                                                                relatedSourceResults[relatedRequest] = current.copy(revision = current.revision + 1)
-                                                            }
-                                                        }) else null)
+                                                        retry = retryRecommendations)
                                                     recommendation?.result?.isSuccess == true && sourceRows.isEmpty() ->
-                                                        AnimeQuietLabel("这个来源暂时没有推荐")
+                                                        AnimeDiscoveryInlineStatus("这个来源暂时没有推荐", retry = retryRecommendations,
+                                                            retryLabel = "刷新", showIssue = false)
                                                     else -> Unit
                                                 }
                                             }
@@ -867,20 +881,21 @@ internal fun AnimeDetailPane(
                                 }
                             }
                             else -> Column(Modifier.fillMaxSize()) {
-                                if (!phone || !episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
+                                if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
                                     checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
+                                    driveMatched = first != null && first.id in confirmedDriveEpisodes,
                                     compact = landscapeStage || compactHero, phone = phone, managementInDock = phone && showDock,
                                     onOpen = { onSources(first) },
                                     onCloud = controller.cloud?.let { { onCloudSources(first) } },
                                     onManage = { onSources(null) })
-                                if (phone && episodeSearch) {
+                                if (episodeSearch) {
                                     val requester = remember { FocusRequester() }
                                     LaunchedEffect(paneActive, focusEpisodeInput) {
                                         if (!paneActive || !focusEpisodeInput) return@LaunchedEffect
                                         withFrameNanos { }
                                         requester.requestFocus()
-                                        keyboard?.show()
+                                        if (android) keyboard?.show()
                                         focusEpisodeInput = false
                                     }
                                     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp),
@@ -888,7 +903,7 @@ internal fun AnimeDetailPane(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AnimeTextField(episodeQuery, { episodeQuery = it }, "查找集号或标题",
                                             Modifier.weight(1f), enabled = paneActive, showLabel = false,
-                                            inputModifier = Modifier.focusRequester(requester), emptyHint = "集号或标题",
+                                            inputModifier = Modifier.focusRequester(requester), emptyHint = "查找全部剧集 · 集号或标题",
                                             onSubmit = { focus.clearFocus(); keyboard?.hide() })
                                         if (search.isNotEmpty() && episodeIndex != null) AnimeQuietLabel("${episodes.size} 集")
                                         DetailAction(Icons.Outlined.Close, "收起集数查找", enabled = paneActive,
@@ -910,21 +925,18 @@ internal fun AnimeDetailPane(
                                         AnimeDetailRefreshNotice(state.detailError, backdrop, paneActive, controller::retryCurrentDetail)
                                     if (savedProgress != null && !locateInMenu) DetailAction(Icons.Outlined.MyLocation, "定位上次观看集",
                                         enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp, onClick = ::locateSavedEpisode)
-                                    if (detail.episodes.size > 1 || episodeSearch) {
-                                        DetailAction(if (episodeSearch) Icons.Outlined.Close else Icons.Outlined.Search,
-                                            if (episodeSearch) "关闭集数查找" else "查找集数", selected = episodeSearch,
+                                    if (detail.episodes.size > 1) {
+                                        DetailAction(Icons.Outlined.Search, "查找全部剧集",
                                             enabled = paneActive, hitSize = if (phone) 48.dp else 44.dp, onClick = {
-                                                if (episodeSearch) closeEpisodeSearch() else {
-                                                    episodeSearch = true
-                                                    if (phone) {
-                                                        headerJump?.cancel()
-                                                        beforeSearch = header.heightOffset
-                                                        header.heightOffset = header.heightOffsetLimit
-                                                        focusEpisodeInput = true
-                                                    }
+                                                episodeSearch = true
+                                                focusEpisodeInput = true
+                                                if (collapsingHero) {
+                                                    headerJump?.cancel()
+                                                    beforeSearch = header.heightOffset
+                                                    header.heightOffset = header.heightOffsetLimit
                                                 }
                                             })
-                                        if (phone) Box {
+                                        if (compactTools) Box {
                                             var menu by remember { mutableStateOf(false) }
                                             LaunchedEffect(active, detailTab) { if (!active || detailTab != 0) menu = false }
                                             DetailAction(Icons.Outlined.MoreHoriz, "剧集排序与布局", selected = menu,
@@ -945,17 +957,14 @@ internal fun AnimeDetailPane(
                                                     episodeListChoice = !listPreference
                                                 }
                                             }
-                                        } else DetailAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
-                                            selected = episodeReversed, enabled = paneActive, onClick = { episodeReversed = !episodeReversed })
+                                        } else {
+                                            DetailAction(Icons.Outlined.SwapVert, if (episodeReversed) "改为正序" else "改为倒序",
+                                                selected = episodeReversed, enabled = paneActive, onClick = { episodeReversed = !episodeReversed })
+                                            DetailAction(if (listPreference) Icons.Outlined.GridView else Icons.Outlined.ViewList,
+                                                if (listPreference) "切换为集数网格" else "切换为分集列表", enabled = paneActive,
+                                                onClick = { episodeListChoice = !listPreference })
+                                        }
                                     }
-                                }
-                                if (!phone) AnimatedVisibility(episodeSearch,
-                                    enter = expandVertically(if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
-                                        expandFrom = Alignment.Bottom),
-                                    exit = shrinkVertically(if (motion) spring(MangaMotion.PanelDamping, MangaMotion.PanelStiffness) else snap(),
-                                        shrinkTowards = Alignment.Bottom)) {
-                                    AnimeTextField(episodeQuery, { episodeQuery = it }, "集号或标题",
-                                        Modifier.padding(horizontal = horizontal, vertical = 4.dp).motionInputGate(paneActive && episodeSearch))
                                 }
                                 groups.SaveableStateProvider("$selectedTab:${search.isNotEmpty()}") {
                                     val position = if (selectedTab == 0 && search.isEmpty()) scroll else rememberLazyListState()
@@ -968,8 +977,7 @@ internal fun AnimeDetailPane(
                                     }
                                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                                         val freeWidth = maxWidth - horizontal * 2
-                                        val listRows = if (phone) search.isNotEmpty() || listPreference
-                                            else desktop && wide && namedCatalogue && freeWidth >= 300.dp * fontScale
+                                        val listRows = search.isNotEmpty() || listPreference
                                         val columns = if (listRows && phone) 1
                                             else if (listRows) ((freeWidth + 8.dp) / (282.dp * fontScale + 8.dp)).toInt().coerceIn(1, 3)
                                             else animeEpisodeGridColumns(freeWidth, fontScale, wide)
@@ -1054,7 +1062,7 @@ internal fun AnimeDetailPane(
                                                                 Icons.Outlined.Info, detail = pendingNativeCatalog.notice,
                                                                 actionLabel = if (missingSelectedGroup) null else "继续加载原线路",
                                                                 onAction = { controller.refreshSource(pendingNativeCatalog.title.sourceId) })
-                                                            android && search.isNotEmpty() && episodeIndex == null && detail.episodes.isNotEmpty() ->
+                                                            search.isNotEmpty() && episodeIndex == null && detail.episodes.isNotEmpty() ->
                                                                 AnimeDetailStatus("正在查找集数", Icons.Outlined.Search, loading = true)
                                                             search.isNotEmpty() -> AnimeDetailStatus("没有匹配的集数", Icons.Outlined.Search,
                                                                 actionLabel = "清除查找", actionIcon = Icons.Outlined.Close, onAction = { episodeQuery = "" })
@@ -1075,7 +1083,7 @@ internal fun AnimeDetailPane(
                                                                         latest.resolving || latest.playbackTarget != null) return
                                                                     val current = latest.detail?.takeIf { it.subject.id == subject.id }
                                                                         ?.episodesById?.get(episode.id)?.takeIf { it.subjectId == subject.id } ?: return
-                                                                    if (phone && episodeSearch) { keyboard?.hide(); focus.clearFocus() }
+                                                                    if (episodeSearch) { keyboard?.hide(); focus.clearFocus() }
                                                                     if (sources) onSources(current) else onPlay(current)
                                                                 }
                                                                 AnimeEpisodeCell(episode, episode.id in completed,
@@ -1125,7 +1133,7 @@ internal fun AnimeDetailPane(
                     Column(Modifier.fillMaxSize().verticalScroll(summaryPosition)
                         .padding(end = 12.dp, bottom = if (showDock) 8.dp else listEnd)) {
                         hero()
-                        val summary = synopsis
+                        val summary = synopsisInfo.excerpt
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
                             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -1245,20 +1253,32 @@ private fun LazyListScope.nativeMetadataPicker(
     onSave: (String?) -> Unit,
     onClose: () -> Unit,
     forComments: Boolean,
+    forRelated: Boolean,
     automaticPending: Boolean,
     automaticError: String?,
-    onRetryAutomatic: () -> Unit,
+    onRetryAutomatic: (() -> Unit)?,
 ) {
     item(key = "native-metadata") {
         if (automaticPending && search == null && linked == null) {
-            AnimeDetailStatus("正在查找简介与作品资料", Icons.Outlined.Search, loading = true)
+            AnimeDetailStatus(when {
+                forComments -> "正在核对作品评论来源"
+                forRelated -> "正在核对前作与续集"
+                else -> "正在查找简介与作品资料"
+            }, Icons.Outlined.Search, loading = true)
             return@item
         }
         Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             AnimeSectionTitle(
-                if (forComments) "尚未关联作品评论" else "补充资料",
-                if (forComments) "确认同一部番剧和季度后，可读取 Bangumi 等来源的作品评论。"
-                else linked?.let { listOfNotNull(it.title, it.year?.toString()).joinToString(" · ") },
+                when {
+                    forComments -> "查找作品评论"
+                    forRelated -> "查找前作与续集"
+                    else -> "补充资料"
+                },
+                when {
+                    forComments -> "确认同一部番剧和季度后，可读取 Bangumi 等来源的作品评论。"
+                    forRelated -> "确认同一季度的作品后，可查看前作、续集与番外。"
+                    else -> linked?.let { listOfNotNull(it.title, it.year?.toString()).joinToString(" · ") }
+                },
             ) {
                 if (search == null) MotionTextButton(onClick = onSearch,
                     enabled = active && query.isNotBlank(), modifier = Modifier.heightIn(min = 44.dp)) {
@@ -1272,6 +1292,8 @@ private fun LazyListScope.nativeMetadataPicker(
             }
             if (search == null && automaticError != null)
                 AnimeDiscoveryInlineStatus(automaticError, retry = onRetryAutomatic.takeIf { active })
+            if (search == null && remember { query.isBlank() })
+                AnimeTextField(query, onQueryChange, "全名或原名", enabled = active)
             if (search != null) {
                 val editable = active && !search.saving
                 if (unlink && linked != null) {
@@ -1423,16 +1445,14 @@ private fun AnimeDetailHero(
         }
         val information: @Composable (Modifier) -> Unit = { infoModifier ->
             Column(infoModifier, verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
-                if (!desktop && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant)
-                Text(subject.title, Modifier.semantics { heading() },
+                Text(subject.title.ifBlank { subject.originalTitle }, Modifier.semantics { heading() },
                     style = animeWorkTitleStyle(large = true).copy(fontSize = if (posterPanel) 30.sp else if (compact) 20.sp else 25.sp,
                         lineHeight = if (posterPanel) 37.sp else if (compact) 25.sp else 31.sp),
                     maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
                 if (alternateTitle != null && !compact) Text(alternateTitle, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (desktop && facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant)
+                if (facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active,
                     if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth())
             }
@@ -1466,6 +1486,7 @@ private fun AnimeDetailSourceRow(
     compact: Boolean = false,
     phone: Boolean = false,
     managementInDock: Boolean = false,
+    driveMatched: Boolean,
     checked: Int,
     total: Int,
     onOpen: () -> Unit,
@@ -1473,15 +1494,15 @@ private fun AnimeDetailSourceRow(
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val checking = if (total > 0 && checked < total) "查找中 $checked/$total" else "正在核对本集"
+    val checking = if (total > 0 && checked < total) "正在核对 $checked/$total" else "正在核对本集"
+    val matched = availability == AnimeEpisodeAvailability.MATCHED
+    val problem = availability == AnimeEpisodeAvailability.RECENTLY_FAILED
     val caption = when (availability) {
-        AnimeEpisodeAvailability.MATCHED -> when {
-            sourceCount == 0 -> "本集已匹配网盘文件"
-            looking -> "已找到 $sourceCount 个来源 · $checking"
-            else -> "$sourceCount 个来源"
-        }
+        AnimeEpisodeAvailability.MATCHED -> listOfNotNull(
+            "$sourceCount 个在线来源".takeIf { sourceCount > 0 }, "网盘已匹配".takeIf { driveMatched }
+        ).joinToString(" · ").ifBlank { "本集已匹配" }
         AnimeEpisodeAvailability.CHECKING -> checking
-        AnimeEpisodeAvailability.UNMATCHED -> "本集暂无匹配来源"
+        AnimeEpisodeAvailability.UNMATCHED -> "暂无匹配 · 查找来源"
         AnimeEpisodeAvailability.RECENTLY_FAILED -> if (canRetry) "播放失败 · 可重试" else "来源暂不可用"
         AnimeEpisodeAvailability.UPCOMING -> episode?.let { upcomingEpisodeLabel(it, fullDate = true) } ?: "尚未放送"
         null -> when {
@@ -1490,55 +1511,60 @@ private fun AnimeDetailSourceRow(
             else -> "查看作品来源"
         }
     }
+    val context = if (matched) listOfNotNull(lastSource?.let { "上次用 ${it.second}" },
+        checking.takeIf { looking }).joinToString(" · ") else ""
     val interaction = remember { MutableInteractionSource() }
-    Row(modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
-            .then(if (compact || phone) Modifier else Modifier.background(colors.surfaceContainerLow))
-            .clickable(enabled = active, role = Role.Button, interactionSource = interaction, indication = null,
-                onClickLabel = "查看播放来源", onClick = onOpen)
-            .motionPress(interaction, enabled = active)
-            .heightIn(min = if (phone) 48.dp else if (compact) 44.dp else 50.dp)
-            .padding(horizontal = if (compact || phone) 4.dp else 12.dp, vertical = 6.dp)
-            .semantics(mergeDescendants = true) {
-                if (lastSource != null) stateDescription = "上次使用 ${lastSource.second}"
-            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            if (availability == AnimeEpisodeAvailability.CHECKING || (availability == null && looking)) {
-                MotionBusyIndicator(Modifier.size(16.dp), color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
-            } else if (availability == AnimeEpisodeAvailability.MATCHED && lastSource != null) {
-                AnimeSourceMark(lastSource.first, lastSource.second, size = 17.dp)
-            } else Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
-            val sourceLabel = episode?.let { "${animeEpisodeLabel(it)} 在线片源" } ?: "在线片源"
-            if (phone) {
-                val target = episode?.let(::animeEpisodeLabel)
-                val message = if (availability == AnimeEpisodeAvailability.MATCHED && sourceCount > 0)
-                    "$sourceCount 个来源" else caption
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(listOfNotNull(target, message).joinToString(" · "), style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (availability == AnimeEpisodeAvailability.MATCHED && (lastSource != null || looking)) {
-                        Text(listOfNotNull(lastSource?.let { "上次用 ${it.second}" }, checking.takeIf { looking })
-                            .joinToString(" · "), color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val inline = maxWidth >= 564.dp * scale
+        val shortCloud = maxWidth < (if (managementInDock) 286.dp else 340.dp) * scale
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+                .then(if (compact || phone) Modifier else Modifier.background(colors.surfaceContainerLow))
+                .clickable(enabled = active, role = Role.Button, interactionSource = interaction, indication = null,
+                    onClickLabel = "查看播放来源", onClick = onOpen)
+                .motionPress(interaction, enabled = active)
+                .heightIn(min = if (phone) 48.dp else if (compact) 44.dp else 50.dp)
+                .padding(horizontal = if (compact || phone) 4.dp else 12.dp, vertical = 6.dp)
+                .semantics(mergeDescendants = true) { },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    availability == AnimeEpisodeAvailability.CHECKING || availability == null && looking ->
+                        MotionBusyIndicator(Modifier.size(16.dp), color = colors.onSurfaceVariant, strokeWidth = 1.5.dp)
+                    problem -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(19.dp), tint = colors.error)
+                    matched && lastSource != null -> AnimeSourceMark(lastSource.first, lastSource.second, size = 17.dp)
+                    else -> Icon(Icons.Outlined.SwapHoriz, null, Modifier.size(19.dp), tint = colors.onSurfaceVariant)
                 }
-            } else if (compact) Text("$sourceLabel · $caption", Modifier.weight(1f), color = colors.onSurfaceVariant,
-                style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            else Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(sourceLabel, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                val target = episode?.let(::animeEpisodeLabel)
+                val named = episode?.subjectId?.startsWith("native:") == true
+                val primary = if (target != null && !named) "$target · $caption" else caption
+                val supporting = listOfNotNull(target?.takeIf { named }, context.takeIf(String::isNotBlank)).joinToString(" · ")
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(primary, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Medium, color = if (problem) colors.error else colors.onSurface,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!inline && supporting.isNotBlank()) Text(supporting, color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (inline && supporting.isNotBlank()) Text(supporting, Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(caption, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
             }
-            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
+            if (onCloud != null) {
+                if (shortCloud) DetailAction(Icons.Outlined.Cloud, "查看网盘来源", enabled = active,
+                    hitSize = 48.dp, onClick = onCloud)
+                else MotionTextButton(onCloud, enabled = active, modifier = Modifier.heightIn(min = if (phone) 48.dp else 44.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Icon(Icons.Outlined.Cloud, null, Modifier.size(17.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("网盘", maxLines = 1, softWrap = false)
+                }
+            }
+            if (episode != null && !managementInDock)
+                DetailAction(Icons.Outlined.Link, "管理作品来源", enabled = active, onClick = onManage)
         }
-        if (onCloud != null) MotionTextButton(onCloud, enabled = active, modifier = Modifier.heightIn(min = if (phone) 48.dp else 44.dp),
-            contentPadding = PaddingValues(horizontal = 8.dp)) {
-            Icon(Icons.Outlined.Cloud, null, Modifier.size(17.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("网盘", maxLines = 1, softWrap = false)
-        }
-        if (episode != null && !managementInDock) DetailAction(Icons.Outlined.Link, "管理作品来源", enabled = active, onClick = onManage)
     }
 }
 
@@ -1728,8 +1754,9 @@ private fun AnimeDetailFollow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AnimeDetailDescription(subjectId: String, description: String, tagOwner: AnimeSubject?,
+private fun AnimeDetailDescription(subjectId: String, synopsis: AnimeSynopsisText, tagOwner: AnimeSubject?,
     active: Boolean, onTag: (AnimeSubject, String) -> Unit) {
+    val description = synopsis.text
     val tags = remember(tagOwner?.tags) { tagOwner?.tags.orEmpty().map(String::trim).filter(String::isNotBlank).distinct() }
     var allTags by rememberSaveable(subjectId, tagOwner?.id) { mutableStateOf(false) }
     val duration = if (LocalMotionEnabled.current) MangaMotion.Content else 0
@@ -1737,27 +1764,47 @@ private fun AnimeDetailDescription(subjectId: String, description: String, tagOw
         DetailTag(label, index, enabled = enabled, largeTouchTarget = true,
             onClickLabel = "搜索${label}番剧", onClick = tagOwner?.let { owner -> ({ onTag(owner, label) }) })
     }
-    Column(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (tags.isNotEmpty()) Column {
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                tags.take(8).forEachIndexed { index, label -> key(label) { tag(index, label, active) } }
-                if (tags.size > 8) DetailTag(if (allTags) "收起" else "+${tags.size - 8}", tags.size,
-                    enabled = active, largeTouchTarget = true,
-                    onClickLabel = if (allTags) "收起更多标签" else "展开全部标签", onClick = { allTags = !allTags })
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val alongside = maxWidth >= 748.dp * scale && tags.isNotEmpty() && description.isNotBlank()
+        val visibleTags = if (alongside || maxWidth >= 524.dp * scale) 8 else 5
+        val summary: @Composable (Modifier) -> Unit = { placement ->
+            Column(placement, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(synopsis.heading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                synopsis.attribution?.let { AnimeQuietLabel(it) }
+                Text(description, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 24.sp),
+                    color = MaterialTheme.colorScheme.onSurface)
             }
-            AnimatedVisibility(allTags && tags.size > 8,
-                enter = expandVertically(tween(duration)) + fadeIn(tween(duration)),
-                exit = shrinkVertically(tween(duration)) + fadeOut(tween(duration))) {
-                FlowRow(Modifier.fillMaxWidth().motionInputGate(active && allTags),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    tags.drop(8).forEachIndexed { index, label -> key(label) { tag(index + 8, label, active && allTags) } }
+        }
+        val topics: @Composable (Modifier) -> Unit = { placement ->
+            Column(placement) {
+                if (alongside) Text("相关标签", Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium)
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    tags.take(visibleTags).forEachIndexed { index, label -> key(label) { tag(index, label, active) } }
+                    if (tags.size > visibleTags) DetailTag(if (allTags) "收起" else "+${tags.size - visibleTags}", tags.size,
+                        enabled = active, largeTouchTarget = true,
+                        onClickLabel = if (allTags) "收起更多标签" else "展开全部标签", onClick = { allTags = !allTags })
+                }
+                AnimatedVisibility(allTags && tags.size > visibleTags,
+                    enter = expandVertically(tween(duration)) + fadeIn(tween(duration)),
+                    exit = shrinkVertically(tween(duration)) + fadeOut(tween(duration))) {
+                    FlowRow(Modifier.fillMaxWidth().motionInputGate(active && allTags),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        tags.drop(visibleTags).forEachIndexed { index, label ->
+                            key(label) { tag(index + visibleTags, label, active && allTags) }
+                        }
+                    }
                 }
             }
         }
-        if (description.isNotBlank()) {
-            Text("剧情简介", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            Text(description, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 24.sp),
-                color = MaterialTheme.colorScheme.onSurface)
+        if (alongside) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+            summary(Modifier.weight(2f))
+            topics(Modifier.weight(1f))
+        } else Column(Modifier.widthIn(max = 760.dp * scale).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (tags.isNotEmpty()) topics(Modifier.fillMaxWidth())
+            if (description.isNotBlank()) summary(Modifier.fillMaxWidth())
         }
     }
 }
@@ -1862,7 +1909,7 @@ private fun AnimeEpisodeCell(
                 Icon(Icons.Outlined.MoreHoriz, "本集操作", Modifier.size(18.dp))
             }
         } else AnimeEpisodeTile(episode, availability, progress, completed, "上次观看".takeIf { resume },
-            active && !menuMounted, selectEpisode, selectSources, onMore = openMenu, mobileDirectory = mobileDirectory)
+            active && !menuMounted, selectEpisode, selectSources, onMore = openMenu, mobileDirectory = mobileDirectory, numberGrid = true)
         if (menuMounted) CompactGlassPopover(menuVisible, backdrop,
             onDismiss = { menuVisible = false; sourcesAfterMenu = false },
             onPresenceChange = { present ->

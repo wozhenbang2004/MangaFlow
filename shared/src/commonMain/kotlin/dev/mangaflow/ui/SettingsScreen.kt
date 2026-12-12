@@ -250,9 +250,8 @@ fun SettingsScreen(
     // The root resolves the profile before supplying a real preview work.
     val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
-    val settingsScroll = rememberLazyListState()
-    val categoryScrolls = if (desktop) List(4) { rememberLazyListState() } else emptyList()
-    val visibleScroll = if (desktop) categoryScrolls[settingsCategory] else settingsScroll
+    val categoryScrolls = List(4) { rememberLazyListState() }
+    val visibleScroll = categoryScrolls[settingsCategory]
     val cacheScope = rememberCoroutineScope()
     var showStorage by remember { mutableStateOf(false) }
     var showStorageModels by remember { mutableStateOf(false) }
@@ -281,11 +280,10 @@ fun SettingsScreen(
     var webDavPresent by remember { mutableStateOf(false) }
     var webDavConnectionOnly by remember { mutableStateOf(false) }
     var webDavNotice by rememberSaveable(stateSaver = backupNoticeSaver) { mutableStateOf<BackupNotice?>(null) }
-    val defaultExpandedSetting = rememberSaveable { mutableStateOf<String?>(null) }
-    val categoryExpandedSettings = if (desktop) List(4) {
+    val categoryExpandedSettings = List(4) {
         rememberSaveable { mutableStateOf<String?>(null) }
-    } else emptyList()
-    var expandedSetting by (if (desktop) categoryExpandedSettings[settingsCategory] else defaultExpandedSetting)
+    }
+    var expandedSetting by categoryExpandedSettings[settingsCategory]
     var showBodySources by remember { mutableStateOf(false) }
     val openBodySources = onOpenBodySources ?: { showBodySources = true }
     var showAnimeSources by remember { mutableStateOf(false) }
@@ -307,7 +305,7 @@ fun SettingsScreen(
     val motion = LocalMotionEnabled.current
     fun openSetting(key: String) {
         // The finder can select another category and open a control in the same input event.
-        if (desktop) categoryExpandedSettings[settingsCategory].value = key else defaultExpandedSetting.value = key
+        categoryExpandedSettings[settingsCategory].value = key
         foundSetting = key
         findRequest++
     }
@@ -502,16 +500,16 @@ fun SettingsScreen(
     LazyColumn(state = visibleScroll,
         modifier = Modifier.fillMaxSize().imePadding().background(
             if (desktop || LocalWallpaperActive.current) Color.Transparent else colors.background),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = paneTopPadding,
+        contentPadding = PaddingValues(start = if (desktop) 20.dp else 14.dp, end = if (desktop) 20.dp else 14.dp, top = paneTopPadding,
             bottom = 32.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
     ) {
         item {
             // Keep the import controls composed while scrolling; their in-progress copy owns this lifetime.
-            val selected = if (desktop) settingsCategory else null
+            val selected = settingsCategory
             val sections: @Composable () -> Unit = {
                 RetainedSettingsCategory(0, selected) {
                 SettingsSection("阅读", sourceBackdrop) {
-                    if (desktop) DesktopSettingsGroup("翻页方式")
+                    SettingsGroup("翻页方式")
                     SettingsDisclosure("阅读顺序", when (preferences.mode) {
                         ReadingMode.VERTICAL -> "纵向滚动"
                         ReadingMode.LEFT_TO_RIGHT -> "从左至右"
@@ -536,7 +534,7 @@ fun SettingsScreen(
                             selected = preferences.pageTurnGesture,
                             onSelected = { libraryStore.updatePageTurnGesture(it) })
                     }
-                    if (desktop) DesktopSettingsGroup("阅读画面", startsNewGroup = true)
+                    SettingsGroup("阅读画面", startsNewGroup = true)
                     SettingsDisclosure("阅读底色", when (preferences.theme) {
                         ReaderTheme.PAPER -> "纸白"
                         ReaderTheme.SEPIA -> "暖纸"
@@ -559,10 +557,10 @@ fun SettingsScreen(
                 }
                 RetainedSettingsCategory(1, selected) {
                 SettingsSection("外观", sourceBackdrop) {
-                    if (desktop) DesktopSettingsGroup("作品详情")
+                    SettingsGroup("作品详情")
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
-                    if (desktop) DesktopSettingsGroup("界面个性化", startsNewGroup = true)
+                    SettingsGroup("界面个性化", startsNewGroup = true)
                     if (hasGlassChoice) DesktopGlassMaterialSettings(searchTarget("glass-material"))
                     SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
@@ -584,9 +582,8 @@ fun SettingsScreen(
                     val lanReadingSyncEntry: @Composable () -> Unit = {
                         onOpenLanReadingSync?.let { open ->
                             SettingsLinkRow("局域网阅读同步", when {
-                                lanReadingConflictCount <= 0 -> "发现并配对设备 · 收藏、页码与书签"
-                                desktop -> "$lanReadingConflictCount 处阅读差异待确认"
-                                else -> "查看双方版本，选择继续阅读的位置"
+                                lanReadingConflictCount <= 0 -> "邀请附近设备 · 管理已配对设备"
+                                else -> "$lanReadingConflictCount 处阅读差异待确认"
                             }, Icons.Outlined.CloudSync, onClick = open)
                         }
                     }
@@ -606,21 +603,16 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    if (desktop) {
-                        DesktopSettingsGroup("备份、同步与存储")
-                        lanReadingSyncEntry()
-                    } else sourceActions()
+                    SettingsGroup("设备与数据")
+                    lanReadingSyncEntry()
                     SettingsDisclosure("备份与同步", when {
                         expandedSetting != "backup" && (backupBusy != null || backupFeedback?.kind == PreferenceNoticeKind.ERROR) ->
                             backupFeedback?.message.orEmpty()
-                        !desktop && lanReadingConflictCount > 0 -> "$lanReadingConflictCount 处阅读差异待确认"
                         expandedSetting != "backup" && backupFeedback != null -> backupFeedback.message
-                        desktop -> "漫画账号 · 阅读备份"
-                        else -> "设备 · 漫画账号 · 阅读备份"
+                        else -> "账号同步 · 文件备份 · WebDAV"
                     },
                         Icons.Outlined.CloudSync, expandedSetting == "backup", { toggleSetting("backup") }, headerModifier = searchTarget("backup")) {
                         Column {
-                            if (!desktop) lanReadingSyncEntry()
                             onOpenMangaTracking?.let { open ->
                                 SettingsLinkRow("漫画账号同步", "Bangumi · AniList", Icons.Outlined.CloudSync, onClick = open)
                             }
@@ -650,13 +642,13 @@ fun SettingsScreen(
                                 Text("取消")
                             }
                         }
-                        Text("备份不包含账号、密码、缓存与漫画文件；恢复前会再次确认。",
+                        Text("备份不包含账号、密码、缓存与漫画文件。恢复前会再次确认。",
                             style = MaterialTheme.typography.bodySmall, color = secondary)
                     }
                     SettingsLinkRow("存储管理", "阅读缓存、离线下载与模型", Icons.Outlined.Storage,
                         inlineDetail = true) { showStorage = true }
-                    if (desktop && (sourceRegistry != null || animeController != null)) {
-                        DesktopSettingsGroup("内容来源", startsNewGroup = true)
+                    if (sourceRegistry != null || animeController != null) {
+                        SettingsGroup("内容来源", startsNewGroup = true)
                         sourceActions()
                     }
                 }
@@ -664,13 +656,12 @@ fun SettingsScreen(
                 RetainedSettingsCategory(3, selected) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SettingsSection("应用", sourceBackdrop) {
-                        if (desktop) DesktopSettingsGroup("播放与连接")
-                        SettingsLinkRow("体验策略", if (desktop) experienceModeLabel(experienceMode)
-                            else "画质、补帧、缓冲与预读 · ${experienceModeLabel(experienceMode)}", Icons.Outlined.Tune,
+                        SettingsGroup("阅读、播放与连接")
+                        SettingsLinkRow("体验策略", "${experienceModeLabel(experienceMode)} · 画质、补帧与预读", Icons.Outlined.Tune,
                             inlineDetail = true) { showExperience = true }
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
-                        if (desktop) DesktopSettingsGroup("版本与更新", startsNewGroup = true)
+                        SettingsGroup("版本与更新", startsNewGroup = true)
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
                             .animateContentSize(if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -759,8 +750,7 @@ fun SettingsScreen(
                 }
                 }
             }
-            if (desktop) Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
-            else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(24.dp)) { sections() }
+            Box(Modifier.fillMaxWidth().clipToBounds()) { sections() }
         }
     }
     if (desktop) DesktopVerticalScrollbar(visibleScroll,
@@ -780,13 +770,13 @@ fun SettingsScreen(
             add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })
             add(DesktopSettingsLink(2, "备份与同步", "恢复 导出 WebDAV 进度", Icons.Outlined.CloudSync) { openSetting("backup") })
             add(DesktopSettingsLink(2, "存储管理", "缓存 清理 离线 下载 模型", Icons.Outlined.Storage) { showStorage = true })
-            onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 配对 书签", open = it)) }
+            onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
             onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
             if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
             if (driveMedia != null) add(DesktopSettingsLink(2, "自建网盘（高级）", "已有外部服务",
                 Icons.Outlined.CloudSync) { showDrives = true })
             if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
-            add(DesktopSettingsLink(3, "体验策略", "画质 补帧 缓冲 预读") { showExperience = true })
+            add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })
             add(DesktopSettingsLink(3, "网络与下载", "线路 代理 网络 下载") { showNetworkDownloads = true })
             add(DesktopSettingsLink(3, "软件更新", "版本 安装 检查 下载") { openSetting("updates") })
             add(DesktopSettingsLink(3, "自动检查与更新提醒", "通知 提醒 开关") { openSetting("update-options") })
@@ -801,7 +791,33 @@ fun SettingsScreen(
                 }, 0.dp, links, desktopFindRequest, settingsContent)
             }
         }
-    } else settingsContent(contentTopPadding)
+    } else Column(Modifier.fillMaxSize().padding(top = contentTopPadding), horizontalAlignment = Alignment.CenterHorizontally) {
+        val labels = listOf("阅读", "外观", "数据", "应用")
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val dataAlert = when {
+            backupFeedback?.kind == PreferenceNoticeKind.ERROR -> "备份需要处理"
+            lanReadingConflictCount > 0 -> "$lanReadingConflictCount 处差异待确认"
+            backupFeedback?.kind == PreferenceNoticeKind.WORKING -> "正在处理备份"
+            else -> null
+        }
+        SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
+            MotionTabs(settingsCategory, labels, onSelect = { settingsCategory = it },
+                modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
+                indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
+                controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,
+                itemContent = { index, selected, ink ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(labels[index], color = ink, style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                        if (index == 2 && dataAlert != null) Icon(Icons.Outlined.Info, dataAlert,
+                            Modifier.size(14.dp), tint = if (backupFeedback?.kind == PreferenceNoticeKind.ERROR)
+                                colors.error else colors.primary)
+                    }
+                })
+        }
+        Box(Modifier.weight(1f).widthIn(max = 920.dp).fillMaxWidth()) { settingsContent(6.dp) }
+    }
 
     if (showBodySources && sourceRegistry != null) {
         BodySourceSettingsSheet(sourceRegistry, sourceBackdrop, plugins = sourcePlugins,
@@ -1259,7 +1275,11 @@ internal fun PreferenceHeading(title: String, modifier: Modifier = Modifier, max
 }
 
 @Composable
-private fun DesktopSettingsGroup(title: String, startsNewGroup: Boolean = false) {
+private fun SettingsGroup(title: String, startsNewGroup: Boolean = false) {
+    if (platformKind != PlatformKind.DESKTOP) {
+        PreferenceSectionLabel(title, Modifier.padding(top = if (startsNewGroup) 14.dp else 8.dp, bottom = 2.dp))
+        return
+    }
     Text(
         title,
         Modifier.fillMaxWidth().padding(start = 10.dp, top = if (startsNewGroup) 20.dp else 0.dp, bottom = 3.dp)
@@ -1287,15 +1307,10 @@ private fun SettingsSection(title: String, backdrop: HazeState?, content: @Compo
         Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        PreferenceHeading(title, Modifier.padding(start = 16.dp))
-        if (backdrop != null) {
-            LiquidGlassSurface(state = backdrop, modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp,
-                role = GlassSurfaceRole.PANEL, elevation = 0.dp) { body() }
-        } else {
-            Surface(Modifier.fillMaxWidth(), shape = shape, color = colors.surface,
-                tonalElevation = 0.dp) { body() }
-        }
+    Surface(Modifier.fillMaxWidth(), shape = shape,
+        color = if (backdrop != null && LocalWallpaperActive.current) colors.surface else colors.surfaceContainerLow,
+        tonalElevation = 0.dp) {
+        body()
     }
 }
 

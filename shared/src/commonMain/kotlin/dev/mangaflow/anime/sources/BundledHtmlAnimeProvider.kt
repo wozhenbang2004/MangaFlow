@@ -73,7 +73,7 @@ internal class BundledHtmlAnimeProvider(
         val http = AnimeHttp(id)
         return try {
             val response = http.request(url, AnimeSourceStage.CATALOG, referer = homeUrl)
-            val (identity, episodes) = withContext(Dispatchers.Default) {
+            val (identity, episodes, description) = withContext(Dispatchers.Default) {
                 val document = Ksoup.parse(response.text, response.url.toString())
                 val pathPattern = Regex("^" + Regex.escape(playPrefix + title.id) + "-(\\d+)-(\\d+)\\.html$")
                 val episodes = document.select("a[href*=$playPrefix]").mapNotNull { anchor ->
@@ -118,14 +118,19 @@ internal class BundledHtmlAnimeProvider(
                     }.map { it.group }.distinct().singleOrNull() else null
                 val orderedEpisodes = if (primary == null) episodes
                     else episodes.sortedBy { if (it.group == primary) 0 else 1 }
-                identity to orderedEpisodes
+                val summary = if (sameDetail && detailName.isNotBlank() && detailName.trim() == title.title.trim()) {
+                    info?.selectFirst(".detail-content, .vod-content, [itemprop=description]")?.text()
+                        ?: document.selectFirst("meta[property=og:description]")?.attr("content")
+                } else null
+                Triple(identity, orderedEpisodes, summary.orEmpty().trim().take(32_768))
             }
-            if (episodes.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
+            if (episodes.isEmpty() && description.isBlank()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
                 "来源未返回可识别的剧集，可能需要原站验证或页面规则已变化。")
             // Every accepted Aki link embeds this work ID and a native line ID on the original detail origin.
             val sameDetail = response.url.scheme == url.scheme && response.url.host == url.host &&
                 response.url.port == url.port && response.url.encodedPath == url.encodedPath
-            AnimeSourceCatalog(identity, episodes, sameWorkRoutes = aki && sameDetail)
+            AnimeSourceCatalog(identity, episodes, sameWorkRoutes = aki && sameDetail, description = description,
+                notice = if (episodes.isEmpty()) "来源暂未返回可选剧集。" else null)
         } finally { http.close() }
     }
 

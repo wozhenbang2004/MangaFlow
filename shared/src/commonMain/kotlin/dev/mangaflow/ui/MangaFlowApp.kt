@@ -520,7 +520,11 @@ private fun DrawerDestinationLink(
     val small = compact || dense || command || destination.module != null
     val fill = if (selected && (compact || dense) && (!command || iconOnly))
         selectedInk.copy(alpha = if (highContrast) .20f else .10f) else Color.Transparent
-    val label = destination.title(profile)
+    val label = when {
+        destination.module == null && destination.section == Section.DISCOVER && !tile -> "发现"
+        destination.module == null && destination.section == Section.LIBRARY && !tile -> "书架"
+        else -> destination.title(profile)
+    }
     val activate = { onSelect(destination) }
     val action = if (command) {
         Modifier.clickable(interactionSource = interactions, indication = null, enabled = enabled,
@@ -872,7 +876,6 @@ private fun MangaFlowContent(
     localVideoPath: String?,
 ) {
     val wallpaperContext = LocalContext.current.applicationContext
-    val appVersion = remember(wallpaperContext) { platformVersion(wallpaperContext) }
     val experience = remember(wallpaperContext) { ExperiencePolicyStore.get(wallpaperContext) }
     val highRefreshPreference = remember(experience) {
         experience.state.map { it.preferHighRefresh && it.refreshHz == null }.distinctUntilChanged()
@@ -1106,7 +1109,7 @@ private fun MangaFlowContent(
         changeSection(Section.ACCOUNT)
     }
     val drawer = rememberDrawerState(DrawerValue.Closed)
-    val drawerScroll = rememberScrollState()
+    val drawerScroll = key(contentProfile) { rememberScrollState() }
     val drawerBackdrop = rememberHazeState()
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
@@ -1389,7 +1392,7 @@ private fun MangaFlowContent(
     val cutoutPlacement = if (landscapeLauncher && platformKind == PlatformKind.ANDROID && frame is Frame.Root)
         rememberCutoutRailPlacement()?.takeIf { it.windowSize == shellSize } else null
     val cutoutMenuOnLeft = cutoutPlacement?.onLeft
-    val compactLandscape = if (galgameNavigation && platformKind == PlatformKind.ANDROID) {
+    val compactLandscape = if (platformKind == PlatformKind.ANDROID) {
         val direction = LocalLayoutDirection.current
         val insetDensity = LocalDensity.current
         // Stable system insets leave the browse chrome in place while the search IME is open.
@@ -1515,7 +1518,7 @@ private fun MangaFlowContent(
     }
     val focus = LocalFocusManager.current
     LaunchedEffect(frame.key) { focus.clearFocus(force = true); keyboard?.hide() }
-    val commitProfile: (ContentProfile) -> Unit = { profile ->
+    fun commitProfile(profile: ContentProfile, entry: Section? = null) {
         if (profile != contentProfile) {
             copyExploreOpen = false
             copyExploreReturnManga = null
@@ -1552,14 +1555,17 @@ private fun MangaFlowContent(
             keyboard?.hide()
             focus.clearFocus(force = true)
             drawerAction = DrawerAction(DrawerValue.Closed,
-                destination = profile.homeSection().takeIf { profile == ContentProfile.ANIME || profile == ContentProfile.GALGAME },
+                destination = entry ?: profile.homeSection().takeIf { profile == ContentProfile.ANIME || profile == ContentProfile.GALGAME },
                 profile = profile, startBranch = true)
         }
     }
-    val requestProfile: (ContentProfile) -> Unit = commitProfile
-    val desktopZones = if (desktop) listOf(ContentModule.MANGA, ContentModule.ANIME, ContentModule.GALGAME,
-        ContentModule.NOVEL, ContentModule.ADULT)
-        .filter { it != ContentModule.GALGAME || galPlatformAvailable }
+    val requestProfile: (ContentProfile) -> Unit = { commitProfile(it) }
+    val zones = remember {
+        listOf(ContentModule.MANGA, ContentModule.ANIME, ContentModule.GALGAME, ContentModule.NOVEL, ContentModule.ADULT)
+            .filter { (it != ContentModule.GALGAME || galPlatformAvailable) &&
+                (it != ContentModule.NOVEL || platformKind != PlatformKind.IOS) }
+    }
+    val desktopZones = if (desktop) zones
         .map { module ->
             val label = if (module == ContentModule.ADULT) "成人漫画" else module.title
             DesktopZone(label, module.icon, module == rootPage.module) {
@@ -1571,6 +1577,21 @@ private fun MangaFlowContent(
                 }
             }
         } else emptyList()
+    // The novel route shares storage with ordinary manga. A zone selection must still
+    // open the requested medium even if the other one was the last saved section.
+    val selectPhoneZone: (ContentModule) -> Unit = { target ->
+        rootTrail.cancelReplay()
+        when {
+            target == rootPage.module -> drawerAction = DrawerAction(DrawerValue.Closed)
+            target.profile == contentProfile -> openContentModule(target)
+            target == ContentModule.NOVEL -> commitProfile(target.profile, Section.NOVEL)
+            target == ContentModule.MANGA && ordinarySection.value in setOf(Section.NOVEL.name, Section.SETTINGS.name) ->
+                commitProfile(target.profile, Section.DISCOVER)
+            target == ContentModule.ADULT && restrictedSection.value == Section.SETTINGS.name ->
+                commitProfile(target.profile, Section.DISCOVER)
+            else -> commitProfile(target.profile)
+        }
+    }
     val manageProfileSources: () -> Unit = {
         when (contentProfile) {
             ContentProfile.ANIME -> navigateAnime(AnimeWorkspaceDestination.SOURCES)
@@ -1751,7 +1772,7 @@ private fun MangaFlowContent(
             val toolWidth = 348.dp + 48.dp * (size.fontScale - 1f)
             toolWidth.coerceAtMost(minOf(maxWidth, size.width * .68f, 416.dp))
         } else {
-            (296.dp + 48.dp * (size.fontScale - 1f)).coerceAtMost(minOf(maxWidth, 360.dp))
+            (314.dp + 58.dp * (size.fontScale - 1f)).coerceAtMost(minOf(maxWidth, 392.dp))
         }
     } }
     var measuredDrawerWidth by remember { mutableFloatStateOf(0f) }
@@ -1940,7 +1961,10 @@ private fun MangaFlowContent(
             @Composable {
                 DesktopLocalNavigation(desktopDestinations, desktopSections.indexOf(desktopSelection),
                     enabled = desktopShortcutsActive, reserveCaption = exteriorNavigation != null,
-                    onNavigate = { navigateDesktop(it, false) }, onSearch = openWorkspaceSearch)
+                    onNavigate = { navigateDesktop(it, false) }, onSearch = openWorkspaceSearch,
+                    searchLabel = if (animeMode) "搜索番剧" else "搜索漫画",
+                    sourcesLabel = if (animeMode) "管理片源" else "管理漫画来源",
+                    onManageSources = manageProfileSources, onBack = desktopHistoryBack, onForward = desktopForwardAction)
             }
         } else null
     DesktopNavigationWorkspace(
@@ -2042,7 +2066,7 @@ private fun MangaFlowContent(
         }),
         drawerContent = {
             val useGlassTools = galgameNavigation || !desktop
-            val closeLabel = if (galgameNavigation) "关闭工具" else "关闭导航"
+            val closeLabel = if (landscapeLauncher) "关闭工具" else "关闭导航"
             val panelRadius = if (landscapeLauncher) 16.dp else if (compactLandscape) 20.dp else 26.dp
             val panelInset = if (compactLandscape) 6.dp else 10.dp
             val marginAtStart = cutoutMenuOnLeft == null || cutoutMenuOnLeft == (LocalLayoutDirection.current == LayoutDirection.Ltr)
@@ -2074,8 +2098,9 @@ private fun MangaFlowContent(
                         role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
                         val selection = pendingSidebarDestination ?: highlightedSection
                         val (destinations, tools) = remember(profileSections, galgameNavigation) {
-                            if (galgameNavigation) profileSections to emptyList()
-                            else profileSections.partition { it.section != Section.SETTINGS }
+                            profileSections.filterNot {
+                                it.section == Section.NOVEL || galgameNavigation && it.section == Section.DISCOVER
+                            }.partition { it.section != Section.SETTINGS }
                         }
                         val rows = remember(destinations, sidebarHeadings) {
                             sidebarNavigationRows(destinations.map { sidebarHeadings[it] })
@@ -2086,72 +2111,92 @@ private fun MangaFlowContent(
                                 .focusProperties { canFocus = false })
                             .padding(horizontal = if (compactLandscape) 8.dp else 12.dp,
                                 vertical = if (compactLandscape) 4.dp else 8.dp)) {
-                            Row(Modifier.fillMaxWidth().padding(start = if (compactLandscape) 8.dp else 14.dp,
-                                bottom = if (compactLandscape) 0.dp else 6.dp),
+                            Row(Modifier.fillMaxWidth().padding(start = if (compactLandscape) 8.dp else 12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                if (galgameNavigation) Text("工具", Modifier.weight(1f),
-                                    style = MaterialTheme.typography.titleMedium)
-                                else Column(Modifier.weight(1f)) {
-                                    Text(APP_DISPLAY_NAME, style = MaterialTheme.typography.titleLarge,
-                                        fontSize = 24.sp, lineHeight = 29.sp, letterSpacing = (-.6f).sp,
-                                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(appVersion, style = mangaMetricValueStyle(), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(APP_DISPLAY_NAME, Modifier.weight(1f).semantics { heading() },
+                                    style = MaterialTheme.typography.titleLarge, letterSpacing = (-.5f).sp,
+                                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (!galMode && owningModule != ContentModule.NOVEL) {
+                                    val sourcesLabel = if (animeMode) "管理片源" else "管理当前漫画来源"
+                                    MotionIconButton(modifier = Modifier.size(44.dp),
+                                        enabled = drawerCanSelect && !rootHandoff, onClick = manageProfileSources,
+                                        tooltip = sourcesLabel) {
+                                        Icon(Icons.Outlined.Tune, sourcesLabel, Modifier.size(19.dp))
+                                    }
                                 }
-                                MotionIconButton(modifier = Modifier.size(if (compactLandscape) 44.dp else 48.dp), enabled = drawerCanSelect,
+                                MotionIconButton(modifier = Modifier.size(44.dp), enabled = drawerCanSelect,
                                     onClick = { drawerAction = DrawerAction(DrawerValue.Closed) }, tooltip = closeLabel) {
-                                    Icon(Icons.Outlined.Close, closeLabel, Modifier.size(18.dp))
+                                    Icon(Icons.Outlined.Close, closeLabel, Modifier.size(19.dp))
                                 }
                             }
-                            if (!galgameNavigation) ContentProfileSwitch(contentProfile, requestProfile, manageProfileSources.takeUnless { galMode },
-                                modifier = Modifier.padding(bottom = 3.dp),
-                                enabled = drawerCanSelect && !rootHandoff)
-                            val listBounds = Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)
-                            if (compactLandscape) BoxWithConstraints(listBounds) {
-                                val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                                val columns = if (maxWidth >= 230.dp + 92.dp * (scale - 1f)) 2 else 1
-                                val grouped = remember(destinations, columns) { destinations.chunked(columns) }
-                                Column(Modifier.fillMaxWidth()) {
-                                    grouped.forEach { group ->
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            group.forEach { destination ->
-                                                key(destination) {
-                                                    DrawerDestinationLink(destination, contentProfile, destination == selection,
-                                                        drawerCanSelect, Modifier.weight(1f).onGloballyPositioned {
-                                                            drawerTargets[destination] = it.boundsInRoot()
-                                                        }, dense = true, onSelect = selectDrawer)
+                            val moduleChoices = remember(zones) { zones.map { zone ->
+                                GlassTabChoice(when (zone) {
+                                    ContentModule.GALGAME -> "游戏"
+                                    ContentModule.ADULT -> "成人"
+                                    ContentModule.NOVEL -> "小说"
+                                    else -> zone.title
+                                }, zone.icon)
+                            } }
+                            val moduleTabs: @Composable () -> Unit = {
+                                DrawerModuleTabs(moduleChoices, zones.indexOfFirst { it == owningModule }, compactLandscape,
+                                    enabled = drawerCanSelect && !rootHandoff, onSelect = { selectPhoneZone(zones[it]) })
+                            }
+                            val toolsRow: @Composable () -> Unit = {
+                                if (tools.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    tools.forEach { destination ->
+                                        DrawerDestinationLink(destination, contentProfile, destination == selection,
+                                            drawerCanSelect, Modifier.weight(1f).onGloballyPositioned {
+                                                drawerTargets[destination] = it.boundsInRoot()
+                                            }, compact = true, onSelect = selectDrawer)
+                                    }
+                                }
+                            }
+                            // Keep at least one full destination reachable on short, split-screen
+                            // and large-type windows. In those cases the tools travel with the list.
+                            val pinTools = !compactLandscape && window.value.height >= 400.dp * density.fontScale.coerceAtLeast(1f)
+                            if (pinTools) moduleTabs()
+                            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(drawerScroll)) {
+                                if (!pinTools) moduleTabs()
+                                val listBounds = Modifier.fillMaxWidth()
+                                if (compactLandscape) BoxWithConstraints(listBounds) {
+                                    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+                                    val columns = if (maxWidth >= 230.dp + 92.dp * (scale - 1f)) 2 else 1
+                                    val grouped = remember(destinations, columns) { destinations.chunked(columns) }
+                                    Column(Modifier.fillMaxWidth()) {
+                                        grouped.forEach { group ->
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                group.forEach { destination ->
+                                                    key(destination) {
+                                                        DrawerDestinationLink(destination, contentProfile, destination == selection,
+                                                            drawerCanSelect, Modifier.weight(1f).onGloballyPositioned {
+                                                                drawerTargets[destination] = it.boundsInRoot()
+                                                            }, dense = true, onSelect = selectDrawer)
+                                                    }
                                                 }
+                                                if (group.size < columns) Spacer(Modifier.weight(1f))
                                             }
-                                            if (group.size < columns) Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                } else Column(listBounds) {
+                                    val selectedRow = rows.indexOf(SidebarNavigationRow.Destination(destinations.indexOf(selection)))
+                                    MotionNavigationColumn(selected = selectedRow, itemCount = rows.size,
+                                        selectionVisible = selectedRow >= 0, routeMarker = true) { index, itemModifier ->
+                                        when (val row = rows[index]) {
+                                            is SidebarNavigationRow.Heading -> SidebarGroupLabel(row.title, itemModifier)
+                                            is SidebarNavigationRow.Destination -> {
+                                                val destination = destinations[row.index]
+                                                DrawerDestinationLink(destination, contentProfile, destination == selection,
+                                                    drawerCanSelect, itemModifier.fillMaxWidth().onGloballyPositioned {
+                                                        drawerTargets[destination] = it.boundsInRoot()
+                                                    }, onSelect = selectDrawer)
+                                            }
                                         }
                                     }
                                 }
-                            } else Column(listBounds) {
-                                val selectedRow = rows.indexOf(SidebarNavigationRow.Destination(destinations.indexOf(selection)))
-                                MotionNavigationColumn(selected = selectedRow, itemCount = rows.size,
-                                    selectionVisible = selectedRow >= 0, routeMarker = true) { index, itemModifier ->
-                                    when (val row = rows[index]) {
-                                        is SidebarNavigationRow.Heading -> SidebarGroupLabel(row.title, itemModifier)
-                                        is SidebarNavigationRow.Destination -> {
-                                            val destination = destinations[row.index]
-                                            DrawerDestinationLink(destination, contentProfile, destination == selection,
-                                                drawerCanSelect, itemModifier.fillMaxWidth().onGloballyPositioned {
-                                                    drawerTargets[destination] = it.boundsInRoot()
-                                                }, onSelect = selectDrawer)
-                                        }
-                                    }
-                                }
+                                if (!pinTools) toolsRow()
                             }
-                            if (tools.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = .065f), RoundedCornerShape(16.dp))
-                                .padding(horizontal = 3.dp, vertical = 2.dp)) {
-                                tools.forEach { destination ->
-                                    DrawerDestinationLink(destination, contentProfile, destination == selection,
-                                        drawerCanSelect, Modifier.weight(1f).onGloballyPositioned {
-                                            drawerTargets[destination] = it.boundsInRoot()
-                                        }, compact = true, onSelect = selectDrawer)
-                                }
-                            }
+                            if (pinTools) toolsRow()
                         }
                     }
                 } else Spacer(Modifier.fillMaxSize())
@@ -2696,7 +2741,7 @@ private fun MangaFlowContent(
                                                 !sourceControls.loading) scopedBrowse::refresh else null
                                             DiscoverScreen(
                                                 state = browse, repository = model.repository,
-                                                history = if (restrictedMode || desktop) emptyList() else ordinaryHistory,
+                                                history = if (restrictedMode) emptyList() else ordinaryHistory,
                                                 onContinue = { model.continueReading(it) },
                                                 discoverColumns = if (platformKind == PlatformKind.DESKTOP)
                                                     preferences.desktopDiscoverColumns else preferences.discoverColumns,
@@ -3035,7 +3080,14 @@ private fun MangaFlowContent(
                                     modifier = Modifier.align(Alignment.TopCenter)
                                         .onSizeChanged { chromeHeightPx = it.height }
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top)),
-                                    navigation = navigation,
+                                    navigation = {
+                                        navigation()
+                                        if ((desktopNavigationVisible || exteriorNavigationHost != null) && desktopHistoryBack != null)
+                                            MotionIconButton(onClick = desktopHistoryBack, modifier = Modifier.size(40.dp),
+                                                tooltip = "返回 · Alt+←") {
+                                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
+                                            }
+                                    },
                                 ) {
                                     Spacer(Modifier.weight(1f))
                                     if (!galgameNavigation && !desktopNavigationVisible) MotionIconButton(

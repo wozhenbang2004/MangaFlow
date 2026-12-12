@@ -124,7 +124,9 @@ internal object DoubanAnimeParser {
             .filter { it.isNotBlank() && it != title && it != original }.distinct()
         if (aliases.size > 64 || aliases.any { it.length > 1000 })
             fail(AnimeSourceStage.METADATA, "豆瓣返回的作品别名资料不完整，请稍后重试。")
-        val year = Regex("[0-9]{4}").find(content.selectFirst("h1 .year")?.text().orEmpty())
+        val published = content.selectFirst("[property=v:initialReleaseDate]")?.attr("content").orEmpty()
+            .ifBlank { linkedData?.optString("datePublished").orEmpty() }
+        val year = Regex("[0-9]{4}").find(content.selectFirst("h1 .year")?.text().orEmpty().ifBlank { published })
             ?.value?.toIntOrNull()?.takeIf { it in 1..9999 }
         val episodes = fields["集数"]?.trim()?.toIntOrNull()?.takeIf { it > 0 }
         val format = when {
@@ -146,7 +148,9 @@ internal object DoubanAnimeParser {
         return DoubanSubjectDocument(
             AnimeSubject(id = "douban:$id", title = title, originalTitle = original,
                 coverUrl = sourceCover(url.toString(), cover), description = summary?.text().orEmpty().trim()
-                    .ifBlank { linkedData?.optString("description").orEmpty().trim() },
+                    .ifBlank { linkedData?.workSynopsis("description").orEmpty() }
+                    .ifBlank { document.selectFirst("meta[property=og:description]")?.attr("content").orEmpty().trim() }
+                    .take(32_768),
                 episodeCount = episodes, year = year, tags = genres, externalIds = mapOf("douban" to id),
                 rating = rating, ratingCount = count, format = format, aliases = aliases),
             animation = genres.any { it == "动画" || it.equals("Animation", ignoreCase = true) },

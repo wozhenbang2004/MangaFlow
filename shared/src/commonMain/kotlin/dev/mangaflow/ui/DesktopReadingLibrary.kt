@@ -2,6 +2,7 @@ package dev.mangaflow.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -148,8 +149,17 @@ internal fun ReadingShelfLead(
             Text(progress.manga.title, Modifier.semantics { heading() }, style = titleStyle,
                 fontWeight = FontWeight.SemiBold, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(mangaNumberText(recentReadingLocation(progress)), style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                detailReadingPage(progress)?.let { page ->
+                    Text(mangaNumberText("$page/${progress.pageCount} 页"), style = mangaMetricValueStyle(),
+                        color = colors.primary)
+                }
+                val location = if (progress.pageCount > 0) progress.chapterTitle else progress.phoneResumeLocation()
+                if (location.isNotBlank()) Text(mangaNumberText(location), Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             val fraction = detailReadingFraction(progress)
             if (prominent && fraction != null) ManagementProgressTrack(fraction, "本章阅读进度", colors.primary,
                 Modifier.widthIn(max = if (workbench) 260.dp else 160.dp).fillMaxWidth().height(3.dp),
@@ -261,7 +271,7 @@ internal fun DesktopReadingHistory(
                     if (header != null) item(key = "history-notice") { header() }
                     groups.forEach { (date, records) ->
                         item(key = "date:$date", contentType = "history-date") {
-                            Text(readingHistoryDay(date, today), Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
+                            Text(mangaNumberText("${readingHistoryDay(date, today)} · ${records.size} 部"), Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)
                                 .padding(start = 10.dp, top = 10.dp, bottom = 7.dp).semantics { heading() },
                                 style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                         }
@@ -270,6 +280,9 @@ internal fun DesktopReadingHistory(
                             val interaction = remember { MutableInteractionSource() }
                             var resumeKey by remember { mutableStateOf<Key?>(null) }
                             val select = { onSelect(record.historyBookKey()) }
+                            val reveal = animateFloatAsState(if (chosen) 1f else 0f,
+                                if (motion && active) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness)
+                                else snap(), label = "reading-selection")
                             val selectionColor = animateColorAsState(
                                 colors.primaryContainer.copy(alpha = when {
                                     !chosen -> 0f
@@ -285,7 +298,17 @@ internal fun DesktopReadingHistory(
                             Box(Modifier.animateItem(fadeInSpec = null, placementSpec = placement, fadeOutSpec = null)) {
                                 DesktopContextMenuArea(actions) {
                                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
-                                        .drawBehind { drawRect(selectionColor.value) }
+                                        .drawBehind {
+                                            drawRect(selectionColor.value)
+                                            val height = size.height * .64f * reveal.value.coerceIn(0f, 1.1f)
+                                            if (height > 0f) {
+                                                val line = 3.dp.toPx()
+                                                val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl)
+                                                    size.width - line else 0f
+                                                drawRect(colors.primary, androidx.compose.ui.geometry.Offset(x, (size.height - height) / 2f),
+                                                    androidx.compose.ui.geometry.Size(line, height))
+                                            }
+                                        }
                                         .semantics { this.selected = chosen }
                                         .onFocusChanged { if (it.isFocused && active) select() else resumeKey = null }
                                         .onPreviewKeyEvent { event ->
@@ -310,15 +333,19 @@ internal fun DesktopReadingHistory(
                                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         MangaCover(record.manga, repository, Modifier
                                             .size(if (workbench) 44.dp else 38.dp, if (workbench) 61.dp else 53.dp)
+                                            .graphicsLayer {
+                                                scaleX = 1f + .075f * reveal.value
+                                                scaleY = scaleX
+                                            }
                                             .mangaCoverCard(5.dp, shadowRadius = 2.dp))
                                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                             Text(record.manga.title, style = MaterialTheme.typography.titleSmall,
                                                 color = colors.onSurface,
-                                                fontWeight = if (workbench && chosen) FontWeight.SemiBold else null,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                fontWeight = if (chosen) FontWeight.SemiBold else null,
+                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                                 ChapterReadMark(record, size = 12.dp)
-                                                Text(mangaNumberText(recentReadingLocation(record)), style = MaterialTheme.typography.bodySmall,
+                                                Text(mangaNumberText(record.phoneResumeLocation()), style = MaterialTheme.typography.bodySmall,
                                                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                         }

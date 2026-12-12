@@ -17,6 +17,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -30,6 +31,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,6 +45,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Pause
@@ -50,19 +55,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -86,11 +95,13 @@ import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import kotlinx.coroutines.launch
 
 /** One cover per actual work; disclosure and queue actions keep separate tap targets. */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun DownloadBookRow(
     entries: List<DownloadEntry>,
@@ -132,16 +143,33 @@ internal fun DownloadBookRow(
     val coverFrame = if (inspectMode) Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
         else Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
     val chosen = if (managing) selected else expanded
-    val directoryRow = if (!inspectMode) Modifier else Modifier.clip(RoundedCornerShape(9.dp))
-        .then(if (chosen) Modifier.background(colors.primary.copy(alpha = .105f)) else Modifier)
-        .semantics { this.selected = chosen }
-    val rotation by animateFloatAsState(if (expanded && !inspectMode) 180f else 0f,
-        if (LocalMotionEnabled.current) spring(MangaMotion.NavigationDamping, MangaMotion.PanelStiffness) else snap(),
+    val directoryRow = if (!inspectMode && !managing) Modifier else {
+        val reveal = animateFloatAsState(if (chosen) 1f else 0f,
+            if (active && LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness)
+            else snap(), label = "download-directory-selection")
+        Modifier.clip(RoundedCornerShape(9.dp)).drawBehind {
+            val amount = reveal.value.coerceIn(0f, 1f)
+            drawRect(colors.primary.copy(alpha = .105f * amount))
+            if (inspectMode && !managing && amount > 0f) {
+                val height = size.height * .64f * amount
+                val line = 3.dp.toPx()
+                val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - line else 0f
+                drawRect(colors.primary, androidx.compose.ui.geometry.Offset(x, (size.height - height) / 2f),
+                    androidx.compose.ui.geometry.Size(line, height))
+            }
+        }.semantics { this.selected = chosen }
+    }
+    // A running transfer takes precedence in the live summary. Keep a failed sibling reachable too.
+    val failed = if (entries.size > 1 && !managing && onInspect != null)
+        entries.firstOrNull { it.status == DownloadStatus.FAILED } else null
+    val mixedFailure = failed?.takeIf { downloadObservedEntry(entries)?.status != DownloadStatus.FAILED }
+    val rotation = animateFloatAsState(if (expanded && !inspectMode) 180f else 0f,
+        if (active && LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness) else snap(),
         label = "download-book-disclosure")
     DesktopContextMenuArea(if (active) actions else emptyList()) {
     Column(Modifier.motionInputGate(active)) {
         Row(Modifier.fillMaxWidth().then(directoryRow).combinedClickable(
-            enabled = active,
+            enabled = active, role = Role.Button,
             interactionSource = interaction, indication = null,
             onClickLabel = if (managing) "选择这部作品的章节" else if (inspectMode) "查看作品下载" else "继续阅读 ${manga.title}",
             onClick = if (managing) onSelect else if (inspectMode) onExpand else onRead,
@@ -176,27 +204,56 @@ internal fun DownloadBookRow(
                 DownloadProgressLine(entries)
                 if (!inspectMode) DownloadEnhancementSummary(entries, enhancementTasks, if (managing) null else onInspect)
             }
-            if (managing) DownloadSelection(selected, active, onSelect)
-            else DownloadTransferAction(entries, refreshingIds, active, onPause, onRetry)
-            if (onFind != null) MotionIconButton(onClick = onFind, enabled = active, tooltip = "查找章节",
-                modifier = Modifier.size(if (desktop) 36.dp else 48.dp)) {
-                Icon(Icons.Outlined.Search, "查找章节", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            val transfer: @Composable () -> Unit = {
+                if (managing) DownloadSelection(selected, active, onSelect)
+                else DownloadTransferAction(entries, refreshingIds, active, onPause, onRetry)
             }
-            if (!inspectMode && entries.size > 1) {
-                val label = if (expanded) "收起章节" else "展开 ${entries.size} 话"
-                MotionIconButton(onClick = onExpand, enabled = active, tooltip = label,
-                    modifier = Modifier.size(if (desktop) 36.dp else 48.dp).semantics {
-                        stateDescription = if (expanded) "已展开" else "已收起"
-                    }) {
-                    Icon(Icons.Outlined.KeyboardArrowDown, label,
-                        Modifier.size(20.dp).graphicsLayer { rotationZ = rotation }, tint = colors.onSurfaceVariant)
+            val disclosure: @Composable () -> Unit = {
+                if (!inspectMode && entries.size > 1) {
+                    val label = if (expanded) "收起章节" else "展开 ${entries.size} 话"
+                    MotionIconButton(onClick = onExpand, enabled = active, tooltip = label,
+                        modifier = Modifier.size(if (desktop) 36.dp else 48.dp).semantics {
+                            stateDescription = if (expanded) "已展开" else "已收起"
+                        }) {
+                        Icon(Icons.Outlined.KeyboardArrowDown, label,
+                            Modifier.size(20.dp).graphicsLayer { rotationZ = rotation.value }, tint = colors.onSurfaceVariant)
+                    }
                 }
             }
             if (desktop) {
-                if (!inspectMode && onDetails != null) MotionIconButton(onClick = onDetails, modifier = Modifier.size(32.dp)) {
+                transfer()
+                if (onFind != null) MotionIconButton(onClick = onFind, enabled = active, tooltip = "查找章节",
+                    modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Outlined.Search, "查找章节", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                }
+                disclosure()
+                if (!inspectMode && onDetails != null) MotionIconButton(onClick = onDetails, modifier = Modifier.size(36.dp),
+                    enabled = active, tooltip = "详情与目录") {
                     Icon(Icons.AutoMirrored.Outlined.MenuBook, "详情与目录", Modifier.size(17.dp))
                 }
                 DesktopMoreButton(actions, "作品下载操作")
+            } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                // One action column leaves 48–96 dp more room for the title and the live page count.
+                transfer()
+                disclosure()
+            }
+        }
+        if (mixedFailure != null || !desktop && onFind != null) FlowRow(
+            Modifier.fillMaxWidth().padding(start = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)) {
+            if (mixedFailure != null && onInspect != null) key(mixedFailure.id, mixedFailure.createdAt, mixedFailure.progress.generation) {
+                val count = entries.count { it.status == DownloadStatus.FAILED }
+                MotionTextButton(onClick = { onInspect(mixedFailure) }, enabled = active,
+                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
+                    Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = colors.error)
+                    Text("$count 话失败 · 查看原因", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium,
+                        color = colors.error)
+                }
+            }
+            if (!desktop && onFind != null) MotionTextButton(onClick = onFind, enabled = active,
+                modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 5.dp)) {
+                Icon(Icons.Outlined.Search, null, Modifier.size(17.dp))
+                Text("查找章节", Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelLarge)
             }
         }
         // Multi-chapter failures belong to their disclosed chapter rows; do not copy every
@@ -253,7 +310,7 @@ internal fun DownloadChapterRow(
             Column(Modifier.weight(if (alignedStatus) 1.1f else 1f).padding(end = if (alignedStatus) 16.dp else 0.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(entry.chapter.title, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
-                    color = colors.onSurface, maxLines = if (alignedStatus) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 val source = dev.mangaflow.data.sourceDisplayName(
                     dev.mangaflow.data.SourceKeys.decodeChapter(chapterSourceMangaId(entry.manga.id, entry.chapter), entry.chapter.id).sourceId)
                 if (alignedStatus) Text(source, style = MaterialTheme.typography.bodySmall,
@@ -381,7 +438,7 @@ private fun DownloadInlineTransferSummary(
         else -> "$saved/${entries.size} 话已保存"
     }
     val bytes = if (allSaved) downloadBytes(entries.sumOf { it.downloadedBytes }) else downloadTransferByteLabel(entry, now)
-    val detail = listOfNotNull(scope, downloadPageProgress(entries), bytes).filter(String::isNotBlank).joinToString(" · ")
+    val detail = listOfNotNull(downloadPageProgress(entries), scope, bytes).filter(String::isNotBlank).joinToString(" · ")
     Column(Modifier.fillMaxWidth().heightIn(min = if (allSaved) 44.dp else 52.dp)
         .then(if (statusFocus != null) Modifier.focusRequester(statusFocus) else Modifier)
         .then(if (onInspect != null)
@@ -442,8 +499,8 @@ private fun DownloadFailureDetails(message: String, modifier: Modifier = Modifie
 }
 
 private fun downloadPageProgress(entries: List<DownloadEntry>): String {
-    val completed = entries.sumOf { it.completedPages }
-    val total = entries.sumOf { it.totalPages }
+    val completed = entries.sumOf { it.completedPages.toLong() }
+    val total = entries.sumOf { it.totalPages.toLong() }
     return when {
         entries.any { it.totalPages <= 0 } -> if (completed > 0) "已保存 $completed 页" else "页数待获取"
         entries.all { it.status == DownloadStatus.COMPLETED } -> "$total 页"
@@ -497,11 +554,46 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
         else -> null
     }
     val buttonSize = if (platformKind == PlatformKind.DESKTOP) 44.dp else 48.dp
+    // The action key can change before the command settles. Keep both feedback channels on the row.
+    val motion = active && LocalMotionEnabled.current
+    val scope = rememberCoroutineScope()
+    val tap = remember { Animatable(1f) }
+    val transition = remember { Animatable(1f) }
+    var previous by remember { mutableStateOf(state) }
+    LaunchedEffect(state, motion) {
+        val changed = previous != state
+        previous = state
+        if (motion && changed) {
+            transition.snapTo(0f)
+            transition.animateTo(1f, tween(MangaMotion.Enter))
+        } else transition.snapTo(1f)
+        if (!motion) tap.snapTo(1f)
+    }
+    val accent = when (state) {
+        CompactDownloadState.COMPLETE -> mangaStatusColors().success
+        CompactDownloadState.ERROR -> colors.error
+        else -> colors.primary
+    }
+    val frame = Modifier.size(buttonSize).drawBehind {
+        if (motion) {
+            val radius = size.minDimension / 2f
+            val contact = tap.value
+            if (contact < 1f) drawCircle(colors.primary.copy(alpha = .48f * (1f - contact)),
+                radius * (.48f + .46f * contact), style = Stroke(2.dp.toPx()))
+            val phase = transition.value
+            if (phase < 1f) drawCircle(accent.copy(alpha = .24f * (1f - phase)), radius * (.66f + .32f * phase))
+        }
+    }
+    val glyph = if (!motion) Modifier else Modifier.drawWithContent {
+        val phase = transition.value
+        if (phase < 1f) scale(1f + .94f * phase * (1f - phase)) { this@drawWithContent.drawContent() }
+        else drawContent()
+    }
     if (busy || finished || state == null) {
-        Box(Modifier.size(buttonSize), contentAlignment = Alignment.Center) {
+        Box(frame, contentAlignment = Alignment.Center) {
             when {
-                finished -> CompactDownloadIcon(CompactDownloadState.COMPLETE, contentDescription = "已下载",
-                    tint = colors.onSurfaceVariant.copy(alpha = .75f))
+                finished -> CompactDownloadIcon(CompactDownloadState.COMPLETE, modifier = glyph,
+                    contentDescription = "已下载", tint = accent)
                 busy -> CircularProgressIndicator(Modifier.size(15.dp).semantics {
                     contentDescription = "正在刷新下载来源"
                 }, strokeWidth = 1.5.dp, color = colors.primary)
@@ -519,11 +611,16 @@ private fun DownloadTransferAction(entries: List<DownloadEntry>, refreshingIds: 
     }
     val label = if (targets.size > 1) "$verb ${targets.size} 话" else "$verb ${targets.first().chapter.title}"
     key(verb, targets.map { Triple(it.id, it.createdAt, it.progress.generation) }) {
-        MotionIconButton(onClick = { if (pausable.isNotEmpty()) onPause(targets) else onRetry(targets) },
-            modifier = Modifier.size(buttonSize), enabled = active, tooltip = label) {
-            if (state == CompactDownloadState.WAITING) Icon(Icons.Outlined.Pause, label, Modifier.size(20.dp), tint = colors.primary)
-            else CompactDownloadIcon(state, downloadKnownProgress(entries), contentDescription = label,
-                tint = if (state == CompactDownloadState.ERROR) colors.error else colors.primary)
+        MotionIconButton(onClick = {
+            if (motion) scope.launch {
+                tap.snapTo(0f)
+                tap.animateTo(1f, tween(MangaMotion.Enter))
+            }
+            if (pausable.isNotEmpty()) onPause(targets) else onRetry(targets)
+        }, modifier = frame, enabled = active, tooltip = label) {
+            if (state == CompactDownloadState.WAITING) Icon(Icons.Outlined.Pause, label, glyph.size(20.dp), tint = accent)
+            else CompactDownloadIcon(state, downloadKnownProgress(entries), modifier = glyph, contentDescription = label,
+                tint = accent)
         }
     }
 }

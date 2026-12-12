@@ -22,7 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.Role
 
-/** Material sizing/colors/type and Foundation semantics, with the app's existing quiet press. */
+/** Material sizing/colors/type and Foundation semantics, with the shared contact and release feedback. */
 @Composable
 internal fun MotionTextButton(
     onClick: () -> Unit,
@@ -69,7 +69,7 @@ internal fun MotionButton(
     Surface(modifier.minimumInteractiveComponentSize()
         .clickable(enabled = enabled, role = Role.Button, interactionSource = interaction,
             indication = null, onClick = onClick)
-        .motionPress(interaction, enabled), shape = shape,
+        .motionPress(interaction, enabled, pressedScale = .955f, feedbackInk = colors.contentColor), shape = shape,
         color = if (enabled) colors.containerColor else colors.disabledContainerColor,
         contentColor = if (enabled) colors.contentColor else colors.disabledContentColor,
         border = border) {

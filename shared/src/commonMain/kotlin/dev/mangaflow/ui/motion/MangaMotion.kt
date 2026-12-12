@@ -40,7 +40,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -184,9 +183,11 @@ internal fun Modifier.motionPress(
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */
 @Composable
-private fun heldPressState(source: MutableInteractionSource, enabled: Boolean): State<Boolean> {
-    val state = remember(source, enabled) { mutableStateOf(false) }
-    if (enabled) LaunchedEffect(source) {
+private fun heldPressState(source: MutableInteractionSource, enabled: Boolean,
+    motion: Boolean, light: androidx.compose.runtime.MutableFloatState): State<Boolean> {
+    val state = remember(source, enabled, motion) { mutableStateOf(false) }
+    if (enabled) LaunchedEffect(source, motion) {
+        var glow: Job? = null
         val active = mutableSetOf<PressInteraction.Press>()
         var started = 0L
         var release: Job? = null
@@ -194,11 +195,21 @@ private fun heldPressState(source: MutableInteractionSource, enabled: Boolean): 
             when (event) {
                 is PressInteraction.Press -> {
                     release?.cancel()
+                    glow?.cancel()
+                    light.floatValue = 1f
                     active += event
                     started = monotonicTimeMillis()
                     state.value = true
                 }
                 is PressInteraction.Release -> if (active.remove(event.press) && active.isEmpty()) {
+                    // Only a real Foundation release gets the travelling accent. Scrolling a list
+                    // cancels Press and does not synthesize a tap or a completion indicator.
+                    if (motion) glow = launch {
+                        animate(0f, 1f, animationSpec = tween(MangaMotion.ReleaseLight,
+                            easing = androidx.compose.animation.core.LinearEasing)) { value, _ ->
+                            light.floatValue = value
+                        }
+                    }
                     val left = MangaMotion.PressMinimumDuration - (monotonicTimeMillis() - started)
                     if (left <= 0L) state.value = false
                     else release = launch { delay(left); state.value = false }
@@ -239,8 +250,9 @@ private fun Modifier.motionPressFeedback(
     val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val windowActive = (!desktop && !keyboard) || LocalWindowInfo.current.isWindowFocused
     val feedbackEnabled = enabled && windowActive
-    val interactionPressed by if (desktop || keyboard) heldPressState(interaction, feedbackEnabled)
-        else interaction.collectIsPressedAsState()
+    val motion = LocalMotionEnabled.current
+    val light = remember(interaction, feedbackEnabled, motion) { mutableFloatStateOf(1f) }
+    val interactionPressed by heldPressState(interaction, feedbackEnabled, motion, light)
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
     val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
@@ -255,7 +267,6 @@ private fun Modifier.motionPressFeedback(
     var release by remember(interaction) { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val pressed = feedbackEnabled && (directPress || (!down && !cancelledContact && interactionPressed))
-    val motion = LocalMotionEnabled.current
     LaunchedEffect(feedbackEnabled) {
         if (!feedbackEnabled) {
             release?.cancel()
@@ -270,6 +281,7 @@ private fun Modifier.motionPressFeedback(
             !motion || !feedbackEnabled -> snap()
             pressed -> spring(1f, MangaMotion.PressAttackStiffness)
             cancelledContact -> spring(MangaMotion.CancelDamping, MangaMotion.CancelStiffness)
+            icon -> spring(.53f, 540f)
             else -> spring(MangaMotion.PressDamping, MangaMotion.PressStiffness)
         },
         label = "contact-pressure",
@@ -418,11 +430,26 @@ private fun Modifier.motionPressFeedback(
         }
     } else Modifier
     val cursor = if (desktop && enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier
-    return then(input).then(cursor).then(desktopFeedback).graphicsLayer {
+    val releaseLight = if (!motion || !feedbackEnabled) Modifier else Modifier.drawWithContent {
+        drawContent()
+        val phase = light.floatValue
+        if (phase >= 1f || cancelledContact || size.minDimension < 4f) return@drawWithContent
+        val ink = if (iconInk == Color.Unspecified) feedbackColor else iconInk
+        val end = minOf(if (icon) 22.dp.toPx() else 46.dp.toPx(), size.minDimension * .49f)
+        val pivot = if (icon) center else Offset(
+            (size.width * contact.pivotFractionX).coerceIn(end, size.width - end),
+            (size.height * contact.pivotFractionY).coerceIn(end, size.height - end))
+        val travel = 1f - (1f - phase) * (1f - phase)
+        val radius = end * (.38f + .62f * travel)
+        val opacity = (1f - phase) * if (accessibility.increaseContrast) .78f else if (icon) .55f else .34f
+        drawCircle(ink.copy(alpha = opacity * .23f), radius, pivot)
+        drawCircle(ink.copy(alpha = opacity), radius, pivot, style = Stroke((1.6f - phase * .9f).dp.toPx()))
+    }
+    return then(input).then(cursor).then(desktopFeedback).then(releaseLight).graphicsLayer {
         val extent = maxOf(size.width, size.height).coerceAtLeast(1f)
         // Pin the image or row to the finger. A wide desktop row travels only a few pixels.
-        val compression = minOf((1f - pressedScale).coerceAtLeast(0f), 4.dp.toPx() / extent)
-        val scale = if (motion) 1f - pressure.value * compression * (if (mouseContact) .65f else 1f) else 1f
+        val compression = minOf((1f - pressedScale).coerceAtLeast(0f), (if (icon) 7.dp else 5.dp).toPx() / extent)
+        val scale = if (motion) 1f - pressure.value * compression * (if (mouseContact && !icon) .85f else 1f) else 1f
         transformOrigin = contact
         scaleX = scale
         scaleY = scale

@@ -28,6 +28,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 
+/** Accept only a textual synopsis on the exact work document. Numeric IDs,
+ * player configuration objects and short card badges are not descriptions. */
+internal fun JSONObject.workSynopsis(vararg names: String): String =
+    names.firstNotNullOfOrNull { name ->
+        val raw = (opt(name) as? String)?.trim()?.take(32_768)?.takeIf {
+            it.isNotBlank() && !it.equals("null", ignoreCase = true)
+        } ?: return@firstNotNullOfOrNull null
+        val text = if ('<' in raw || '&' in raw) Ksoup.parseBodyFragment(raw).text() else raw
+        text.trim().takeIf(String::isNotBlank)
+    }.orEmpty()
+
 interface AnimeProvider {
     val id: String
     val name: String
@@ -124,10 +135,12 @@ private abstract class RoutedAnimeProvider : AnimeProvider {
             asset(http, episode, stream.url, stream.mimeType, stream.referer, stream.subtitles, stream.resolutions)
         } finally { http.close() }
     }
-    protected fun requireEpisodes(title: AnimeSourceTitle, episodes: List<AnimeSourceEpisode>): AnimeSourceCatalog {
-        if (episodes.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
+    protected fun requireEpisodes(title: AnimeSourceTitle, episodes: List<AnimeSourceEpisode>,
+        description: String): AnimeSourceCatalog {
+        if (episodes.isEmpty() && description.isBlank()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
             "该来源没有返回可选剧集，可能尚未更新或页面规则已变化。")
-        return AnimeSourceCatalog(title, episodes)
+        return AnimeSourceCatalog(title, episodes, description = description,
+            notice = if (episodes.isEmpty()) "${name}暂未返回可选剧集。" else null)
     }
     protected fun validateQuery(query: String, page: Int): String {
         require(page >= 1) { "页码必须从 1 开始。" }
@@ -283,7 +296,8 @@ private class TvtFunProvider : RoutedAnimeProvider() {
             }
             requireEpisodes(title.copy(title = data.text("name").ifBlank { title.title }, year = year ?: title.year,
                 externalIds = if (bangumi == null) title.externalIds else title.externalIds + ("bangumi" to bangumi),
-                coverUrl = sourceCover(homeUrl, data.text("coverUrl", "posterUrl")).ifBlank { title.coverUrl }), episodes)
+                coverUrl = sourceCover(homeUrl, data.text("coverUrl", "posterUrl")).ifBlank { title.coverUrl }),
+                episodes, data.workSynopsis("description", "summary", "synopsis", "intro"))
         } finally { http.close() }
     }
 
@@ -497,7 +511,8 @@ private class AgeProvider : RoutedAnimeProvider() {
                 coverUrl = sourceCover(homeUrl, video.text("cover")).ifBlank { title.coverUrl },
                 year = video.positiveInt("year") ?: title.year,
                 externalIds = title.externalIds + ("age" to key)),
-                episodes.sortedBy { animePlaybackParserPriority(id, it) })
+                episodes.sortedBy { animePlaybackParserPriority(id, it) },
+                video.workSynopsis("detail", "description", "intro", "summary"))
         } finally { http.close() }
     }
 }
@@ -560,7 +575,9 @@ private class GiriGiriProvider : RoutedAnimeProvider() {
                 coverUrl = sourceCover(homeUrl, row.text("vod_pic")).ifBlank { title.coverUrl },
                 year = row.positiveInt("vod_year") ?: title.year,
                 externalIds = (title.externalIds - "girigiri") + if (returnedId == key)
-                    mapOf("girigiri" to key) else emptyMap()), episodes)
+                    mapOf("girigiri" to key) else emptyMap()), episodes,
+                if (returnedId == key || row.text("vod_name") == title.title)
+                    row.workSynopsis("vod_content", "vod_blurb") else "")
         } finally { http.close() }
     }
 }
@@ -612,7 +629,7 @@ private class LmmProvider : RoutedAnimeProvider() {
             }
             // Read only explicitly labelled dates inside this work's information block.
             // Native work/route ownership is independent of the date's display format.
-            val identity = withContext(Dispatchers.Default) {
+            val (identity, description) = withContext(Dispatchers.Default) {
                 val info = document.selectFirst(".video-info")
                 val name = info?.selectFirst(".video-info-header h1.page-title")?.text().orEmpty().trim()
                 val releaseDates = info?.select(".video-info-items").orEmpty().filter { row ->
@@ -628,7 +645,7 @@ private class LmmProvider : RoutedAnimeProvider() {
                     response.url.port == url.port && response.url.encodedPath == url.encodedPath
                 val exactWork = url.encodedPath == "/index.php/vod/detail/id/${title.id}.html"
                 val unverified = title.copy(year = null, externalIds = title.externalIds - "lmm22")
-                if (!trustedOrigin || !samePage || !exactWork || name.isBlank()) return@withContext unverified
+                if (!trustedOrigin || !samePage || !exactWork || name.isBlank()) return@withContext unverified to ""
                 val playPath = Regex("""/play/${Regex.escape(title.id)}_\d+_\d+\.html""")
                 val sameWorkLines = episodes.isNotEmpty() && episodes.all { episode ->
                     val link = runCatching { animePublicUrl(episode.url) }.getOrNull()
@@ -636,9 +653,10 @@ private class LmmProvider : RoutedAnimeProvider() {
                         playPath.matches(link.encodedPath)
                 }
                 val ids = if (sameWorkLines) unverified.externalIds + ("lmm22" to title.id) else unverified.externalIds
-                unverified.copy(title = name, year = year, externalIds = ids)
+                val description = info?.selectFirst(".video-info-item.video-info-content")?.text().orEmpty().take(32_768)
+                unverified.copy(title = name, year = year, externalIds = ids) to description
             }
-            requireEpisodes(identity, episodes)
+            requireEpisodes(identity, episodes, description)
         } finally { http.close() }
     }
 }

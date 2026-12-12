@@ -736,6 +736,7 @@ private fun AnimeWorkspaceContent(
         if (controller.sourceBrowse.state.value.selectedTitle != null) controller.sourceBrowse.closeTitle()
         else directoryOpen = false
     }
+    val exitEpisodeSearch = remember(controller) { mutableStateOf<(() -> Unit)?>(null) }
     fun back() {
         val liveBrowse = playbackBrowseVisit?.takeIf {
             active && it.subjectId == controller.state.value.detail?.subject?.id
@@ -759,7 +760,7 @@ private fun AnimeWorkspaceContent(
             playing && playerFullscreen -> setPlayerFullscreen(false)
             liveBrowse != null -> if (!liveBrowse.returnToResults()) closePlaybackBrowse(liveBrowse)
             playing -> closePlayback()
-            route.depth == 1 -> returnFromDetail()
+            route.depth == 1 -> exitEpisodeSearch.value?.invoke() ?: returnFromDetail()
             directoryOpen -> returnFromDirectory()
             baseDestination != AnimeWorkspaceDestination.HOME -> selectDiscovery(AnimeDiscoveryTab.HOME)
         }
@@ -916,7 +917,9 @@ private fun AnimeWorkspaceContent(
                             if (playbackBrowseRequest == request) playbackBrowseRequest = 0
                         })
                 } else {
-                    val shownState = shown.detailState
+                    // Keep the departing route frozen. The visible route needs every later
+                    // metadata, discussion and recommendation publication for the same ID.
+                    val shownState = if (shown.depth == 1 && shown.key == route.key) state else shown.detailState
                     val shownDetail = shownState?.detail
                     var heroCollapsed by remember(shown.key) { mutableStateOf(false) }
                     AnimeHeaderViewport(header = {
@@ -1064,6 +1067,7 @@ private fun AnimeWorkspaceContent(
                                         onCloudSources = ::showCloudSources,
                                         onTracking = { trackingVisible = true }, modifier = Modifier.fillMaxSize(),
                                         onHeroCollapsed = { heroCollapsed = it }, contentTopPadding = headerInset,
+                                        registerEpisodeSearchExit = { exitEpisodeSearch.value = it },
                                         active = active && shown.key == route.key && !overlayVisible && !searchExpanded && !searchPresent)
                                 }
                             }
@@ -1185,7 +1189,13 @@ private fun AnimeWorkspaceContent(
                     }, onMore = controller::loadMoreCatalog)
                 BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = height)) {
                 val searchScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-                val twoColumns = desktop && maxWidth >= 720.dp * searchScale && height >= 246.dp * searchScale
+                val twoColumns = maxWidth >= 760.dp * searchScale && height >= 246.dp * searchScale
+                val historyBySubject = remember(state.library, state.libraryReadUnavailable, matchingReference) {
+                    if (state.libraryReadUnavailable || matchingReference) emptyMap()
+                    else state.library.asSequence()
+                        .filter { it.resume?.belongsToWatchHistory(it.subject.id) == true }
+                        .associateBy { it.subject.id }
+                }
                 val previousColumns = remember(searchScroll, search.query) { mutableStateOf(twoColumns) }
                 val anchor = remember(twoColumns, searchScroll, search.query) {
                     if (!ownsResults || previousColumns.value == twoColumns) null else {
@@ -1234,7 +1244,17 @@ private fun AnimeWorkspaceContent(
                             onRetryShares = { shareRefresh++ }, backdrop = backdrop,
                             onOpenGroup = { openSearchResult(it) }, onManage = ::showWorkActions,
                             onShowSources = { releaseSearchInput(); searchProgressVisible = true }, pull = searchPull,
-                            onBrowseVersions = if (platformKind != PlatformKind.ANDROID || matchingReference) null else { selected ->
+                            history = historyBySubject, onResume = { entry ->
+                                val live = controller.state.value
+                                val current = controller.searchState.value
+                                if (inputActive && searchRouteActive && !live.libraryReadUnavailable &&
+                                    current.query == query.trim() && !current.indexOnly && current.catalogProvider == search.catalogProvider &&
+                                    current.groups.any { it.subject?.id == entry.subject.id }) {
+                                    live.library.firstOrNull { it.subject.id == entry.subject.id && it.resume == entry.resume }
+                                        ?.let { releaseSearchInput(); resume(it) }
+                                }
+                            },
+                            onBrowseVersions = if (matchingReference) null else { selected ->
                                 releaseSearchInput()
                                 openSearchResult(selected, chooseVersion = true)
                             },

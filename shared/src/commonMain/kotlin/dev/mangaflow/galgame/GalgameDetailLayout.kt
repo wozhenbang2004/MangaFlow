@@ -270,7 +270,12 @@ internal fun GalWorkDetailLayout(
             }
             CompositionLocalProvider(LocalGalCompactDetail provides compact) {
                 MaterialTheme(typography = bodyTypography) {
-                    val edge = if (compact) 14.dp else if (short) 18.dp else 28.dp
+                    val edge = when {
+                        compact -> 14.dp
+                        usableWidth < 460.dp -> 16.dp
+                        short -> 18.dp
+                        else -> 28.dp
+                    }
                     val showMetadata = usableHeight >= 255.dp && (!short || fontScale <= 1.35f)
                     if (landscape) {
                         val artwork = rememberGalDetailArt(game, maxWidth, maxHeight)
@@ -314,6 +319,11 @@ internal fun GalWorkDetailLayout(
                             },
                         )
                     } else {
+                        val narrow = usableWidth - edge * 2 < 330.dp * fontScale
+                        val reading = tab != GalDetailTab.OVERVIEW
+                        val sceneHeight = (usableHeight * if (reading) .31f else .39f)
+                            .coerceIn(minOf(174.dp * fontScale, usableHeight * .44f, 266.dp),
+                                if (reading) 270.dp else 364.dp)
                         Column(Modifier.fillMaxSize().windowInsetsPadding(insets)) {
                             Row(Modifier.fillMaxWidth().background(DetailSceneNight).padding(horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
@@ -321,12 +331,15 @@ internal fun GalWorkDetailLayout(
                                 Box(Modifier.weight(1f)) {
                                     CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { placeTabs(false, true) }
                                 }
+                                if (narrow) CompositionLocalProvider(LocalContentColor provides DetailSceneInk) {
+                                    placeSecondary(true, tab == GalDetailTab.EDITIONS)
+                                }
                             }
-                            GalDetailScene(game, compact, short, showMetadata, edge,
-                                modifier = Modifier.fillMaxWidth().height((usableHeight * .38f).coerceAtMost(360.dp))) {
+                            GalDetailScene(game, compact, short || narrow || reading, showMetadata, edge,
+                                modifier = Modifier.fillMaxWidth().height(sceneHeight)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
-                                    placeSecondary(false, tab == GalDetailTab.EDITIONS)
+                                    if (!narrow) placeSecondary(false, tab == GalDetailTab.EDITIONS)
                                 }
                             }
                             Box(Modifier.fillMaxWidth().weight(1f).background(MaterialTheme.colorScheme.surface),
@@ -469,6 +482,30 @@ private fun GalDetailScene(
     val solid = accessibility.increaseContrast || accessibility.reduceTransparency
     BoxWithConstraints(modifier.clipToBounds().background(DetailSceneNight), contentAlignment = Alignment.BottomStart) {
         val art = rememberGalDetailArt(game, maxWidth, maxHeight)
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        // Keep a portrait cover intact. A landscape scene can carry a shaded caption below.
+        if (art != null && !art.wide && maxWidth >= 284.dp * scale && maxHeight >= 162.dp * scale) {
+            val posterWidth = minOf((maxWidth - edge * 2) * .34f, maxHeight * .64f)
+            Column(Modifier.fillMaxSize().padding(horizontal = edge, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    art.Draw(Modifier.width(posterWidth).fillMaxHeight(), ContentScale.Fit)
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(game.title, Modifier.semantics { heading() }, color = DetailSceneInk,
+                            maxLines = 3, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
+                            style = if (short) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
+                        if (showMetadata) Text(galWorkByline(game), color = DetailSceneInk.copy(alpha = .85f),
+                            maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
+                    CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }
+                }
+            }
+            return@BoxWithConstraints
+        }
         if (art != null) {
             val scenic = art.wide && galSceneArtworkFillsFrame(art.ratio, maxWidth / maxHeight.coerceAtLeast(1.dp), inPane = true)
             val frame = if (scenic) Modifier.fillMaxSize() else Modifier.align(Alignment.TopCenter)
@@ -654,6 +691,10 @@ private fun GalDetailTabs(
     }
 }
 
+private fun galWorkByline(game: GalOnlineGame): String =
+    listOfNotNull(game.info.developer, game.released, game.source.title)
+        .filter(String::isNotBlank).distinct().joinToString(" · ")
+
 @Composable
 private fun GalDetailSceneFooter(
     game: GalOnlineGame,
@@ -669,9 +710,7 @@ private fun GalDetailSceneFooter(
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, style = titleStyle.copy(
                 shadow = Shadow(DetailSceneNight, Offset(0f, 2f), 9f),
             ))
-        val context = listOfNotNull(game.info.developer, game.released, game.source.title)
-            .filter(String::isNotBlank).distinct().joinToString(" · ")
-        if (showMetadata) Text(context, color = DetailSceneInk.copy(alpha = .85f), maxLines = 1,
+        if (showMetadata) Text(galWorkByline(game), color = DetailSceneInk.copy(alpha = .85f), maxLines = 1,
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
         Box(Modifier.heightIn(min = 48.dp).horizontalScroll(rememberScrollState())) {
             CompositionLocalProvider(LocalContentColor provides DetailSceneInk) { actions() }

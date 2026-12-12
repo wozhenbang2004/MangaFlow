@@ -6,6 +6,7 @@ import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -53,19 +54,25 @@ import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.ReviewProviders
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionPress
 
 /** One measured band shares heat priority and source stacking with discovery cards. */
 @Composable
 internal fun DetailRatingStrip(manga: Manga, foreground: Color, enabled: Boolean = true, compact: Boolean = false, onExpand: () -> Unit) {
+    val interaction = remember(manga.id) { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
-        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "查看各站评分、样本与口径", onClick = onExpand),
+        .clickable(interactionSource = interaction, indication = null, enabled = enabled,
+            role = Role.Button, onClickLabel = "查看各站评分与热度", onClick = onExpand)
+        .motionPress(interaction, enabled = enabled, pressedScale = .99f),
         verticalAlignment = Alignment.CenterVertically) {
+        Text("评分", color = foreground, style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(end = 10.dp), maxLines = 1)
         MangaMetricBadges(manga, Modifier.weight(1f), foreground = foreground, compact = true,
             heatLabel = if (manga.rank != null) "榜期热度" else "拷贝热度",
             plain = true, valueSize = if (compact) 12.sp else 14.sp,
             onExpand = onExpand.takeIf { enabled })
         Spacer(Modifier.width(6.dp))
-        Icon(Icons.Outlined.ChevronRight, "展开评分", tint = foreground.copy(alpha = .60f), modifier = Modifier.size(16.dp))
+        Icon(Icons.Outlined.ChevronRight, null, tint = foreground.copy(alpha = .70f), modifier = Modifier.size(16.dp))
     }
 }
 

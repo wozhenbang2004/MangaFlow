@@ -39,9 +39,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -196,6 +211,18 @@ internal fun MotionTabs(
     val selectionAlpha = animateFloatAsState(if (selectionVisible) 1f else 0f,
         if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-selection-presence")
     val feedback = rememberFeelFeedback()
+    // One travel per committed tab change. Keep preview, press and data updates independent.
+    val arrival = remember(labels.size) { Animatable(1f) }
+    val lastIndex = remember(labels.size) { intArrayOf(index) }
+    LaunchedEffect(index, selectionVisible, enabled, motion) {
+        val moved = index != lastIndex[0]
+        lastIndex[0] = index
+        if (moved && selectionVisible && motion && enabled) {
+            arrival.snapTo(0f)
+            arrival.animateTo(1f, tween(MangaMotion.SelectionSettle,
+                easing = androidx.compose.animation.core.LinearEasing))
+        } else arrival.snapTo(1f)
+    }
     val accessibility = if (inGlassGroup) LocalGlassAccessibilitySettings.current else null
     val surface = MaterialTheme.colorScheme.surface
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -215,6 +242,11 @@ internal fun MotionTabs(
     }
     val movingGroup = enabled && inGlassGroup && !compact && scrubPosition == null
     val movingGroupFill = movingGroup && treatment != MotionTabTreatment.Underline
+    val keyNavigation = enabled && role == Role.Tab && labels.size > 1 &&
+        (desktop || LocalInputModeManager.current.inputMode == InputMode.Keyboard)
+    val focusTargets = if (keyNavigation) remember(labels.size) { List(labels.size) { FocusRequester() } } else null
+    val direction = LocalLayoutDirection.current
+    val contrastMark = LocalPlatformAccessibilityPreferences.current.increaseContrast && !pageTabs
     val selectionInteractions = remember(labels.size) { List(labels.size) { MutableInteractionSource() } }
     val groupPresses = if (movingGroupFill) selectionInteractions.map { it.collectIsPressedAsState() } else emptyList()
     val tabWidths = remember(labels.size) { mutableStateMapOf<Int, Int>() }
@@ -354,11 +386,35 @@ internal fun MotionTabs(
                 } else 0.dp
                 val tab = if (compact) Modifier.onSizeChanged { tabWidths[i] = it.width }
                     else Modifier.weight(1f)
-                Box(tab.height(height).selectable(
+                // Focus can travel without activating a network request, changing a model
+                // or navigating away. Enter/Space keep the original selectable owner.
+                val focus = if (focusTargets == null) Modifier else Modifier.focusRequester(focusTargets[i])
+                    .onPreviewKeyEvent { event ->
+                        if (event.isAltPressed || event.isShiftPressed || event.isMetaPressed || event.isCtrlPressed)
+                            return@onPreviewKeyEvent false
+                        val next = when (event.key) {
+                            Key.MoveHome -> 0
+                            Key.MoveEnd -> labels.lastIndex
+                            Key.DirectionLeft -> i + if (direction == LayoutDirection.Ltr) -1 else 1
+                            Key.DirectionRight -> i + if (direction == LayoutDirection.Ltr) 1 else -1
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        if (next !in labels.indices) return@onPreviewKeyEvent false
+                        if (event.type == KeyEventType.KeyDown && next != i) focusTargets[next].requestFocus()
+                        true
+                    }
+                Box(tab.height(height).then(focus).selectable(
                     selected = isSelected, enabled = enabled, role = role, interactionSource = interaction, indication = null,
                     onClick = { if (!isSelected) feedback.perform(FeelEvent.Selection); onSelect(i) },
                 ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction, enabled,
                     showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
+                    if (contrastMark && isSelected) {
+                        val markerWidth = minOf(size.width * .35f, 18.dp.toPx())
+                        val stroke = 2.dp.toPx()
+                        drawRoundRect(foreground,
+                            Offset((size.width - markerWidth) / 2f, size.height - 2f * stroke),
+                            Size(markerWidth, stroke), cornerRadius = CornerRadius(stroke / 2f))
+                    }
                     val touchAlpha = if (!movingGroupFill || !isSelected) pressAlpha.value else 0f
                     if (touchAlpha > 0f || focused) {
                         val x = if (movingGroupFill) GlassTabHorizontalInset.toPx() else 0f
@@ -378,13 +434,23 @@ internal fun MotionTabs(
                     }
                 }.then(if (compact) Modifier.widthIn(min = labelWidth + 6.dp).padding(horizontal = 3.dp) else Modifier),
                     contentAlignment = Alignment.Center) {
-                    if (itemContent != null) itemContent(i, isSelected, labelColor)
-                    else Text(label, color = labelColor, fontSize = fontSize,
-                            modifier = if (controlHeight != null) Modifier.padding(
-                                horizontal = if (treatment == MotionTabTreatment.Capsule) 8.dp else 2.dp) else Modifier,
-                            textAlign = TextAlign.Center,
-                            fontWeight = if (emphasized) selectedFontWeight else unselectedFontWeight,
-                            maxLines = if (wrapLabels) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    val response = if (!motion || !isSelected) Modifier else Modifier.graphicsLayer {
+                        val t = arrival.value
+                        val rise = if (t < .32f) t / .32f else (1f - t) / .68f
+                        val lift = rise * rise * (3f - 2f * rise)
+                        translationY = -2.5.dp.toPx() * lift
+                        scaleX = 1f + .055f * lift
+                        scaleY = scaleX
+                    }
+                    Box(response, contentAlignment = Alignment.Center) {
+                        if (itemContent != null) itemContent(i, isSelected, labelColor)
+                        else Text(label, color = labelColor, fontSize = fontSize,
+                                modifier = if (controlHeight != null) Modifier.padding(
+                                    horizontal = if (treatment == MotionTabTreatment.Capsule) 8.dp else 2.dp) else Modifier,
+                                textAlign = TextAlign.Center,
+                                fontWeight = if (emphasized) selectedFontWeight else unselectedFontWeight,
+                                maxLines = if (wrapLabels) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    }
                     DesktopIconTooltip(tooltips?.getOrNull(i), interaction, enabled && tooltips != null)
                 }
             }

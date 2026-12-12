@@ -4,7 +4,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,6 +40,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal data class SourceCommentWork(val manga: Manga, val source: BodySourceInfo, val pagedReplies: Boolean)
+
+private data class WorkCommentIdentity(val manga: String, val source: String, val revision: String, val account: Int)
 
 private class WorkDiscussionLane {
     val position = LazyListState()
@@ -80,11 +82,12 @@ internal fun SourceCapabilityComments(
 ) {
     if (works.isEmpty()) return
     var selected by rememberSaveable(works.first().manga.id) { mutableStateOf(works.first().manga.id) }
-    val work = works.firstOrNull { it.manga.id == selected } ?: works.first()
+    var selectedProvider by rememberSaveable(works.first().manga.id) { mutableStateOf(works.first().source.id) }
+    val work = works.firstOrNull { it.manga.id == selected && it.source.id == selectedProvider } ?: works.first()
     val manga = work.manga
     val provider = work.source
-    val identity = Triple(manga.id, provider.revision, accountRevision)
-    val lanes = remember(accountRevision) { mutableMapOf<Triple<String, String, Int>, WorkDiscussionLane>() }
+    val identity = WorkCommentIdentity(manga.id, provider.id, provider.revision, accountRevision)
+    val lanes = remember(accountRevision) { mutableMapOf<WorkCommentIdentity, WorkDiscussionLane>() }
     val lane = remember(lanes, identity) { lanes.getOrPut(identity, ::WorkDiscussionLane) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
@@ -158,7 +161,10 @@ internal fun SourceCapabilityComments(
             val width = maxWidth.coerceAtLeast(92.dp * fontScale * labels.size)
             Box(Modifier.horizontalScroll(rememberScrollState())) {
                 MotionTabs(selected = works.indexOf(work), labels = labels,
-                    onSelect = { index -> if (active) selected = works[index].manga.id },
+                    onSelect = { index -> if (active) {
+                        selected = works[index].manga.id
+                        selectedProvider = works[index].source.id
+                    } },
                     modifier = Modifier.width(width), controlHeight = 44.dp, compact = true,
                     treatment = MotionTabTreatment.Underline, tooltips = labels)
             }
@@ -167,21 +173,17 @@ internal fun SourceCapabilityComments(
             ReviewSource(provider.id, provider.name, ReviewStatus.READY, "", subjectId = manga.id,
                 supportsReplies = true)
         }
+        val arrival = rememberCommentArrival(identity, lane.rows.isNotEmpty())
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize(), state = lane.position, userScrollEnabled = active,
-                contentPadding = PaddingValues(start = 20.dp, end = if (desktop) 28.dp else 20.dp, bottom = bottomPadding + 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                item(key = "work-comments-scope") {
-                    Text(if (works.size == 1) "${provider.name} · 作品评论" else "作品评论",
-                        Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelMedium,
-                        color = colors.onSurfaceVariant)
-                }
+                contentPadding = PaddingValues(start = 16.dp, end = if (desktop) 28.dp else 16.dp,
+                    top = 6.dp, bottom = bottomPadding + 16.dp)) {
                 if (lane.rows.isEmpty() && (lane.loading || !lane.initialized && lane.failure == null))
                     item(key = "work-comments-loading") { QuietLoading("正在读取作品评论…") }
                 if (lane.initialized && lane.rows.isEmpty() && !lane.loading && lane.failure == null)
                     item(key = "work-comments-empty") { Text("暂无作品评论", style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant) }
-                items(lane.rows, key = { "comment:${it.id}" }) { row ->
+                itemsIndexed(lane.rows, key = { _, row -> "comment:${provider.id}:${manga.id}:${row.id}" }) { index, row ->
                     key(identity, lane.session) {
                         CommunityDiscussionComment(source, row.toReview(work.pagedReplies), loadReplies = { _, review, page ->
                             val owner = lane.session
@@ -202,7 +204,8 @@ internal fun SourceCapabilityComments(
                                     ReviewPage(emptyList(), error = sourceFailureSummary(SourceStage.COMMENTS, error).message)
                                 }
                             } else ReviewPage(emptyList())
-                        }, foreground = colors.onSurface, muted = colors.onSurfaceVariant, comfortable = true)
+                        }, foreground = colors.onSurface, muted = colors.onSurfaceVariant, comfortable = true,
+                            modifier = Modifier.commentEntry(index, arrival))
                     }
                 }
                 lane.failure?.let { (failedPage, message) -> item(key = "work-comments-error") {

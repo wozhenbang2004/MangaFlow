@@ -85,6 +85,7 @@ class EnhancedAssetLease internal constructor(
     val outputDigest: String,
     private val release: () -> Unit,
     private val acquireRetention: () -> AutoCloseable,
+    val originalUnchanged: Boolean = false,
 ) : AutoCloseable {
     private val lock = StorageLock()
     private var closed = false
@@ -96,7 +97,7 @@ class EnhancedAssetLease internal constructor(
     internal fun fork(): EnhancedAssetLease = synchronized(lock) {
         check(!closed) { "增强文件租约已释放" }
         val retained = acquireRetention()
-        EnhancedAssetLease(identity, file, width, height, outputDigest, retained::close, acquireRetention)
+        EnhancedAssetLease(identity, file, width, height, outputDigest, retained::close, acquireRetention, originalUnchanged)
     }
 
     override fun close() = synchronized(lock) { if (!closed) { closed = true; release() } }
@@ -119,7 +120,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
     private val mutation = Mutex()
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private data class DisplayFile(val work: EnhancedAssetWork, val width: Int, val height: Int, val digest: String,
-        val bytes: Long, val modified: Long)
+        val bytes: Long, val modified: Long, val originalUnchanged: Boolean)
     private val displayFiles = mutableMapOf<String, DisplayFile>()
     private val leaseLock = StorageLock()
     private val leases = mutableMapOf<String, Int>()
@@ -198,6 +199,15 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
         height: Int,
         maximumRetainedBytes: Long = Long.MAX_VALUE,
         isCurrent: () -> Boolean,
+    ): EnhancedAssetLease = publish(work, width, height, maximumRetainedBytes, false, isCurrent)
+
+    internal suspend fun publish(
+        work: EnhancedAssetWork,
+        width: Int,
+        height: Int,
+        maximumRetainedBytes: Long = Long.MAX_VALUE,
+        originalUnchanged: Boolean,
+        isCurrent: () -> Boolean,
     ): EnhancedAssetLease = checkNotNull(acquireOnIo {
         require(work.token in activeWork && ownedWork(work)) { "增强工作身份已失效" }
         currentCoroutineContext().ensureActive()
@@ -231,7 +241,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
             activeWork.remove(work.token)
             activeWork[token] = work.identity
             val pinned = EnhancedAssetWork(work.identity, directory, StorageFile(directory, work.output.name), token)
-            val page = DisplayFile(pinned, width, height, outputDigest, bytes, pinned.output.lastModified())
+            val page = DisplayFile(pinned, width, height, outputDigest, bytes, pinned.output.lastModified(), originalUnchanged)
             displayFiles[key] = page
             return@acquireOnIo leaseDisplay(page)
         }
@@ -240,6 +250,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
             .put("key", work.identity.key).put("format", work.identity.outputFormat)
             .put("width", width).put("height", height).put("bytes", bytes)
             .put("outputDigest", outputDigest).put("createdAt", wallTimeMillis())
+        if (originalUnchanged) metadata.put("originalUnchanged", true)
         val manifest = StorageFile(work.directory, "manifest.json")
         manifest.writeText(metadata.toString())
         syncStorageFile(manifest)
@@ -363,7 +374,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
             verified[token] = stamp
         }
         lastAccess[token] = wallTimeMillis()
-        return lease(identity, file, width, height, hash, token, storage::cacheWorkFinished)
+        return lease(identity, file, width, height, hash, token, meta.optBoolean("originalUnchanged"), storage::cacheWorkFinished)
     }
 
     private fun existingDisplay(identity: EnhancedAssetIdentity): DisplayFile? =
@@ -376,7 +387,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
         val work = page.work
         val identity = work.identity
         val token = cacheToken(identity.namespace, work.directory.name)
-        return lease(identity, work.output, page.width, page.height, page.digest, token) {
+        return lease(identity, work.output, page.width, page.height, page.digest, token, page.originalUnchanged) {
             cleanup.launch {
                 mutation.withLock {
                     val key = cacheToken(identity.namespace, identity.key)
@@ -390,7 +401,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
     }
 
     private fun lease(identity: EnhancedAssetIdentity, file: StorageFile, width: Int, height: Int,
-        hash: String, token: String, onUnused: () -> Unit): EnhancedAssetLease {
+        hash: String, token: String, originalUnchanged: Boolean, onUnused: () -> Unit): EnhancedAssetLease {
         synchronized(leaseLock) { leases[token] = (leases[token] ?: 0) + 1 }
         fun releaseLease() {
             val last = synchronized(leaseLock) {
@@ -400,7 +411,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
             }
             if (last) onUnused()
         }
-        return EnhancedAssetLease(identity, file, width, height, hash, release = ::releaseLease,
+        return EnhancedAssetLease(identity, file, width, height, hash, release = ::releaseLease, originalUnchanged = originalUnchanged,
             acquireRetention = {
                 synchronized(leaseLock) { leases[token] = (leases[token] ?: 0) + 1 }
                 object : AutoCloseable {

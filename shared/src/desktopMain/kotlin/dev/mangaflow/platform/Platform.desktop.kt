@@ -15,6 +15,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 actual abstract class PlatformContext(val dataRoot: String, val cacheRoot: String) {
+    @Volatile var desktopGameHost: dev.mangaflow.galgame.DesktopGameHost? = null
     var playbackDisplayRefreshHz: (() -> Double?)? = null
     var playbackUsesTransparentWindow: Boolean = false
 }

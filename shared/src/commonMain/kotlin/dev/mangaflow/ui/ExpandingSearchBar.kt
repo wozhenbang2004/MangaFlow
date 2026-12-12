@@ -12,6 +12,8 @@ import dev.mangaflow.ui.motion.MotionBackHandler
 import dev.mangaflow.ui.motion.MotionBackState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.updateTransition
@@ -35,6 +37,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ClearAll
+import androidx.compose.material3.Icon
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -158,7 +164,7 @@ internal fun ExpandingSearchBar(
         mutableStateOf(expanded && focusInputOnExpand && searchTarget != SearchTarget.TAG)
     }
     val hasScope = searchTarget != null
-    val inputEndInset = if (hasScope) 84.dp else 44.dp
+    val inputEndInset = if (hasScope) 88.dp else 44.dp
     val displayedQuery = if (expanded) query else retainedQuery
     val shell = updateTransition(expanded, label = "search-shell")
     val reveal = shell.animateFloat(
@@ -217,6 +223,9 @@ internal fun ExpandingSearchBar(
         val desktopWorkspace = fitsDesktopIndex(maxWidth, 660.dp)
         val panelLimit = if (desktopWorkspace) 1000.dp else 448.dp
         val panelWidth = (maxWidth - 64.dp).coerceIn(minPanelWidth, minOf(availableWidth, panelLimit))
+        // Keep the caret and scope in place while typing. The field reclaims the
+        // clear slot in small windows and uses the IME's delete action there.
+        val clearSlot = panelWidth >= inputEndInset + 60.dp + 74.dp * density.fontScale.coerceAtLeast(1f)
         val resultsRoom = if (desktopWorkspace)
             minOf((maxHeight - 64.dp).coerceAtLeast(0.dp), maxHeight * .67f)
         else (maxHeight - 64.dp).coerceIn(0.dp, 360.dp)
@@ -240,7 +249,8 @@ internal fun ExpandingSearchBar(
             val child = measurable.measure(Constraints.fixed(w, h))
             layout(w, h) { child.place(0, 0) }
         }
-        val requiredTextWidth = minOf(96.dp, (panelWidth - inputEndInset - 16.dp).coerceAtLeast(0.dp))
+        val requiredTextWidth = minOf(96.dp, (panelWidth - inputEndInset -
+            if (clearSlot) 60.dp else 16.dp).coerceAtLeast(0.dp))
         LaunchedEffect(focusPending, active, inputPlaced, windowFocused, scopeExpanded, searchTarget, exposedWidth,
             inputEndInset, requiredTextWidth) {
             if (focusPending && active && inputPlaced && windowFocused && !scopeExpanded &&
@@ -350,6 +360,34 @@ internal fun ExpandingSearchBar(
                                 }
                             },
                         )
+                        if (clearSlot) {
+                            val canClear = displayedQuery.isNotEmpty() && !scopeExpanded
+                            val visible = expanded && active && canClear
+                            val amount = animateFloatAsState(
+                                if (canClear) 1f else 0f,
+                                if (motion) tween(MangaMotion.Quick) else snap(),
+                                label = "query-clear")
+                            Box(Modifier.size(44.dp).graphicsLayer {
+                                alpha = amount.value
+                                scaleX = .88f + .12f * alpha
+                                scaleY = scaleX
+                            }.then(if (visible) Modifier else Modifier.clearAndSetSemantics { }),
+                                contentAlignment = Alignment.Center) {
+                                if (visible || amount.value > 0f) MotionIconButton({
+                                    if (visible) {
+                                        onQuery("")
+                                        if (requester.requestFocus()) keyboard?.show()
+                                    }
+                                }, Modifier.size(44.dp), enabled = visible, tooltip = "清除关键词") {
+                                    if (density.fontScale <= 1.45f) {
+                                        Text("清空", style = MaterialTheme.typography.labelMedium,
+                                            modifier = Modifier.clearAndSetSemantics { contentDescription = "清除关键词" },
+                                            color = colors.primary, maxLines = 1)
+                                    } else Icon(Icons.Outlined.ClearAll, "清除关键词", Modifier.size(18.dp),
+                                        tint = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
                     }
                     CompositionLocalProvider(LocalDesktopSearchFocus provides resultFocus) {
                         results(if (present) resultsRoom else 0.dp, expanded && active && !scopeExpanded)

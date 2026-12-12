@@ -55,8 +55,10 @@ import kotlinx.coroutines.ensureActive
 /** Inline and expanded watching panes share the same exact episode request. */
 @Composable
 internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpisode, catalogue: List<AnimeEpisode>,
-    metadata: AnimeSubject?, backdrop: HazeState, controller: AnimeController, modifier: Modifier = Modifier) {
+    metadata: AnimeSubject?, backdrop: HazeState, controller: AnimeController, modifier: Modifier = Modifier,
+    canRecheck: Boolean = false, checkingReference: Boolean = false, referenceError: String? = null) {
     val discussion by controller.discussion.state.collectAsStateWithLifecycle()
+    val confirming = discussion.subjectId == episode.subjectId && discussion.workReferencePending
     val reference = metadata?.canonicalBangumiId()
     val referenceId = metadata?.id.takeIf { reference != null }
     val contextKey = discussion.episodeContextKey.takeIf {
@@ -96,7 +98,8 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
                 if (result == null) result = saved
             }
             currentCoroutineContext().ensureActive()
-            result = incoming
+            if (incoming != null) result = incoming
+            else if (result != null) error = "没有取得新的本集评论，已保留上次内容。"
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
@@ -158,11 +161,23 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
                         MotionBusyIndicator(Modifier.size(16.dp))
                         AnimeQuietLabel("正在读取本集评论")
                     }
-                    referenceId == null -> AnimeMessage("本集评论暂无对应资料", "可在作品详情关联同一季度的 Bangumi 条目。",
-                        icon = Icons.Outlined.ChatBubbleOutline)
-                    contextKey == null -> AnimeMessage("本集评论暂不可用", "当前还没有确认可读取的评论来源。",
-                        icon = Icons.Outlined.ChatBubbleOutline)
-                    else -> AnimeMessage("本集还没有匹配到 Bangumi 记录", icon = Icons.Outlined.ChatBubbleOutline)
+                    !canRead && (confirming || checkingReference) -> AnimeDiscoveryLoading("正在核对本集评论来源")
+                    else -> AnimeMessage(when {
+                        referenceId == null -> "本集评论暂无对应资料"
+                        contextKey == null -> "本集评论来源尚未就绪"
+                        else -> "尚未核对到同一集的评论"
+                    }, when {
+                        !canRead && referenceError != null -> referenceError
+                        referenceId == null -> "也可在作品详情里关联同一季度的 Bangumi 条目。"
+                        else -> null
+                    }, action = if (visible && (canRead || canRecheck)) "重新核对" else null,
+                        icon = Icons.Outlined.ChatBubbleOutline,
+                        onAction = {
+                            if (visible && controller.state.value.detail?.subject?.id == episode.subjectId) {
+                                if (canRead) revision++
+                                else if (canRecheck) controller.retryDetailInformation(episode.subjectId)
+                            }
+                        })
                     }
                 }
             }

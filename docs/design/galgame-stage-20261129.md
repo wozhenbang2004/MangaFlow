@@ -90,3 +90,12 @@
 | 游戏界面突出作品和开玩 | 桌面游戏库使用现有舞台封面、Motion 交互和最近游玩列表样式。列表行显示本机安装与来源记录的实际差别。选中作品的原画和启动在同一处，找不到原画时优先显示作品名和动作。发现与舞台保留已认可的原画与封面关系。 |
 
 以本机《苍之彼方的四重奏》已解压的记录作体验入口。已核对文件夹中有 `Aokana.exe`、`Aokana_Data` 和 `UnityCrashHandler32.exe`，库里同时有历史来源条目。启动借鉴 [Playnite 的执行文件和工作目录](https://api.playnite.link/docs/manual/library/games/addingGames.html)。视觉沿用用户认可的 [Gal Launcher Cinema 原画和主按钮结构](https://github.com/KamiNeko-pre/gal-launcher/blob/21dfa5497d622b4d2aa5416a8952319c1e1bd73f/src/layouts/CinemaLayout.tsx#L174)，库内构图用漫流既有组件调整。真实游戏进程、安装后的 Android 核心与剧情可用性分别核对。
+
+## Windows 游戏窗口的生命周期 · 2026-12-12
+
+GAL-13 接续「拖动后不更手以及换到其他专区这个独立窗口就暴露了」。用户要求专人研究原生集成。原实现透明窗或 DPI 不同时选用跟随定位的独立窗口，且离开页面即解除承载。新的目标为直接由系统移动和裁切游戏，游戏会话跟随进程，切区只隐藏，明确选独立窗口或退出应用才恢复。
+
+- 采用同一主窗口内的原生子视口，作为绘制画布的同级。视口线程处理 Win32 消息。独立窗口先按实际进程识别，子窗口样式、父级、尺寸分别核对。Unity 游戏有对应发行数据时可在启动即传入父窗口。应用不注入、不转发合成按键、不复制截图模拟游玩。
+- 真机需分别看快速拖动、调整比例、跨屏、最小化、焦点、游戏中切区与返回、独立游玩后重新进入、游戏自行退出与漫流先退出。外部启动器的另一进程、系统对话框及独占全屏不承诺可嵌入。
+
+[Win32 子窗口与所有者](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features) · [SetParent](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent) · [混合 DPI](https://learn.microsoft.com/en-us/windows/win32/api/windef/ne-windef-dpi_hosting_behavior) · [Unity 独立播放器](https://docs.unity3d.com/cn/2022.2/Manual/PlayerCommandLineArguments.html)

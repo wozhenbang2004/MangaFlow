@@ -73,6 +73,7 @@ import me.saket.telephoto.zoomable.spatial.SpatialOffset
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal data class ReaderEnhancementPresentation(
     val controller: ReaderEnhancementController,
@@ -82,6 +83,8 @@ internal data class ReaderEnhancementPresentation(
     val comparisonPageIndex: Int? = null,
     val onComparisonFractionChange: ((Float) -> Unit)? = null,
     val displays: ReaderEnhancementDisplays = controller.displays,
+    /** Momentary reveal is independent of the saved split position and all decoding work. */
+    val originalPeek: State<Boolean>? = null,
 )
 internal val LocalReaderEnhancementPresentation = staticCompositionLocalOf<ReaderEnhancementPresentation?> { null }
 
@@ -90,6 +93,30 @@ private data class EnhancedTileBatch(val tiles: List<EnhancedTileBitmap>, val co
     fun covers(source: Rect): Boolean = source.width > 0f && source.height > 0f &&
         source.left >= coverage.left - .01f && source.top >= coverage.top - .01f &&
         source.right <= coverage.right + .01f && source.bottom <= coverage.bottom + .01f
+}
+
+/**
+ * A little headroom for fine type and the start of a pinch. Respect the reader's
+ * preview limits and never ask Coil to enlarge the generated PNG. Long pages use
+ * visible regions instead of allocating a full-height preview.
+ */
+private fun enhancedPreviewSize(image: IntSize, viewport: IntSize, policy: ExperiencePolicyStore): IntSize {
+    val budget = policy.state.value
+    val limits = budget.runtime
+    val target = minOf(1.0, viewport.width.toDouble() / image.width, viewport.height.toDouble() / image.height)
+    val maxFit = minOf(1.0, limits.previewWidthPx.toDouble() / image.width,
+        limits.previewHeightPx.toDouble() / image.height)
+    val resources = policy.usage.value.resources
+    val fit = if (target >= maxFit || resources.memoryPressure == true || (resources.thermalPressure ?: 0) >= 2) {
+        minOf(target, maxFit)
+    } else {
+        // Only extra samples are optional. A preview gets at most a quarter of the
+        // image working budget for RGBA, leaving space for the original and tiles.
+        val room = sqrt(budget.materializationBytes.coerceAtLeast(0L) / (16.0 * image.width * image.height))
+        minOf(maxFit, target * 4.0 / 3.0, maxOf(target, room))
+    }
+    return IntSize(ceil(image.width * fit).toInt().coerceIn(1, minOf(image.width, limits.previewWidthPx)),
+        ceil(image.height * fit).toInt().coerceIn(1, minOf(image.height, limits.previewHeightPx)))
 }
 
 // The spread has one outer zoom transform. Map the viewport back into this page's slot.
@@ -130,16 +157,30 @@ internal fun ReaderEnhancedLayer(
 ) {
     val presentation = LocalReaderEnhancementPresentation.current
     val displays = if (pageVisible) presentation?.displays else null
-    if (asset == null) {
-        // A zoomed spread can contain only the enhanced half. Exclude an off-screen
-        // original page from the denominator, without loading an image or adding a layer.
-        if (displays != null && spread != null && spread.viewport.width > 0 && spread.viewport.height > 0 &&
-            presentation?.assets?.value?.isNotEmpty() == true) {
-            val original = rememberReaderLayerReceipt(displays, pageIndex, null)
+    if (asset == null || asset.originalUnchanged) {
+        // An exact match needs neither a second decoder nor a second image. Use the same
+        // visibility receipts as processed pages, including the hidden half of a spread.
+        val unchanged = asset?.originalUnchanged == true
+        if (displays != null && (unchanged || spread != null && presentation?.assets?.value?.isNotEmpty() == true)) {
+            val original = rememberReaderLayerReceipt(displays, pageIndex, asset)
+            val window by rememberUpdatedState(visibleWindow)
             if (original != null) LaunchedEffect(original, spread) {
-                val slot = Rect(0f, 0f, spread.slot.width.toFloat(), spread.slot.height.toFloat())
-                snapshotFlow { spread.visiblePageBounds().intersect(slot).isEmpty }.collectLatest {
-                    original.record(if (it) ReaderLayerCoverage.OUTSIDE else ReaderLayerCoverage.PENDING)
+                snapshotFlow {
+                    val live = window
+                    when {
+                        spread != null && spread.viewport.width > 0 && spread.viewport.height > 0 -> {
+                            val slot = Rect(0f, 0f, spread.slot.width.toFloat(), spread.slot.height.toFloat())
+                            !spread.visiblePageBounds().intersect(slot).isEmpty
+                        }
+                        live != null -> live()?.let { it.bottom > it.top } == true
+                        else -> true
+                    }
+                }.collectLatest { visible ->
+                    original.record(when {
+                        !visible -> ReaderLayerCoverage.OUTSIDE
+                        unchanged -> ReaderLayerCoverage.UNCHANGED
+                        else -> ReaderLayerCoverage.PENDING
+                    })
                 }
             }
         }
@@ -148,8 +189,8 @@ internal fun ReaderEnhancedLayer(
     val context = LocalMangaContext.current
     val controller = presentation?.controller
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
-    var lease by remember(controller, asset.identity) { mutableStateOf<EnhancedAssetLease?>(null) }
-    LaunchedEffect(controller, context, asset.identity) {
+    var lease by remember(controller, asset) { mutableStateOf<EnhancedAssetLease?>(null) }
+    LaunchedEffect(controller, context, asset) {
         var held: EnhancedAssetLease? = null
         try {
             held = if (controller != null) controller.retainForDisplay(asset)
@@ -164,8 +205,14 @@ internal fun ReaderEnhancedLayer(
     val receipt = rememberReaderLayerReceipt(displays, pageIndex, asset)
     var displayAttempt by remember(liveLease) { mutableIntStateOf(0) }
     var tileReadFailed by remember(liveLease, displayAttempt) { mutableStateOf(false) }
-    val previewSize = pagePreviewSize
-    val memoryKey = remember(liveLease) { "enhanced:${asset.identity.key}:${liveLease.outputDigest}" }
+    val image = IntSize(asset.width, asset.height)
+    val previewSize = remember(liveLease, pagePreviewSize, policy) {
+        enhancedPreviewSize(image, pagePreviewSize, policy)
+    }
+    // A spread's smaller raster must not satisfy a full-page request after a layout change.
+    val memoryKey = remember(liveLease, previewSize) {
+        "enhanced:${asset.identity.key}:${liveLease.outputDigest}:${previewSize.width}x${previewSize.height}"
+    }
     val request = remember(liveLease, previewSize, displayAttempt) {
         val reads = mutableListOf<AutoCloseable>()
         val readsLock = StorageLock()
@@ -185,7 +232,6 @@ internal fun ReaderEnhancedLayer(
     if (success != null) SideEffect { previousPreview = success }
     val displayedPreview = success ?: previousPreview
     val previewPixels by rememberUpdatedState(displayedPreview?.result?.image?.let { IntSize(it.width, it.height) })
-    val image = IntSize(asset.width, asset.height)
     val expectedPreview by rememberUpdatedState(
         if (previewState is AsyncImagePainter.State.Error || success != null) null else {
             val fit = minOf(1f, previewSize.width.toFloat() / image.width, previewSize.height.toFloat() / image.height)
@@ -197,6 +243,7 @@ internal fun ReaderEnhancedLayer(
     var batch by remember(liveLease) { mutableStateOf<EnhancedTileBatch?>(null) }
     val fraction by rememberUpdatedState(comparisonFraction)
     val liveWindow by rememberUpdatedState(visibleWindow)
+    val visiblePage by rememberUpdatedState(pageVisible)
 
     fun drawingBounds(): Rect {
         if (viewport.width <= 0 || viewport.height <= 0) return Rect.Zero
@@ -270,6 +317,8 @@ internal fun ReaderEnhancedLayer(
                 }.distinctUntilChanged()
                 var fallbackBudget = policy.state.value.runtime.fallbackDecodeMiPixels
                 snapshotFlow<List<ReaderTile>?> {
+                    // Retain the preloaded preview. Region work belongs to visible pages only.
+                    if (!visiblePage) return@snapshotFlow emptyList()
                     val drawn = drawingBounds()
                     val source = sourceBounds(drawn)
                     val scale = spreadScale()
@@ -327,7 +376,10 @@ internal fun ReaderEnhancedLayer(
                 receipt?.record(ReaderLayerCoverage.OUTSIDE)
                 return@Canvas
             }
-            val complete = batch
+            // A stale, coarser tile set can outlive its zoom by a frame during resizing.
+            val complete = batch?.takeUnless {
+                previewPixels?.let { pixels -> previewCovers(pixels, bounds, spreadScale()) } == true
+            }
             val split = fraction?.floatValue?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
             val visible = if (split > 0f || displayedPreview == null) visibleImageBounds(bounds) else Rect.Zero
             if (displayedPreview == null && complete?.covers(sourceBounds(bounds, visible)) != true) {
@@ -335,7 +387,7 @@ internal fun ReaderEnhancedLayer(
                 return@Canvas
             }
             val divider = if (split > 0f) visible.left + split * visible.width else 0f
-            if (split >= 1f || split > 0f && divider >= visible.right) {
+            if (presentation?.originalPeek?.value == true || split >= 1f || split > 0f && divider >= visible.right) {
                 receipt?.record(ReaderLayerCoverage.ORIGINAL)
                 return@Canvas
             }
@@ -359,17 +411,18 @@ internal fun ReaderEnhancedLayer(
             receipt?.record(if (divider > visible.left) ReaderLayerCoverage.COMPARISON
                 else ReaderLayerCoverage.SHOWN)
         }
-        if (comparisonFraction != null && onComparisonFractionChange != null &&
+        if (comparisonFraction != null && onComparisonFractionChange != null && presentation?.originalPeek?.value != true &&
             (displayedPreview != null || batch?.covers(sourceBounds(drawingBounds())) == true)) {
             ReaderComparisonDivider(comparisonFraction, onComparisonFractionChange,
                 bounds = ::comparisonBounds, viewportWidth = viewport.width)
         }
-        if (tileReadFailed && previewState is AsyncImagePainter.State.Error && displayedPreview == null &&
+        if (pageVisible && tileReadFailed && presentation?.originalPeek?.value != true &&
+            (previewState is AsyncImagePainter.State.Error || displayedPreview != null) &&
             comparisonBounds().height > 0f && batch?.covers(sourceBounds(drawingBounds())) != true) {
             TextButton(onClick = { displayAttempt++ }, modifier = Modifier.align(Alignment.TopCenter).offset {
                 val visible = comparisonBounds()
                 IntOffset(0, (visible.bottom.roundToInt() - 48.dp.roundToPx()).coerceAtLeast(visible.top.roundToInt()))
-            }) { Text("增强图读取失败 · 重试显示") }
+            }) { Text(if (displayedPreview == null) "增强图读取失败 · 重试显示" else "正在显示增强预览 · 重试细节") }
         }
     }
 }

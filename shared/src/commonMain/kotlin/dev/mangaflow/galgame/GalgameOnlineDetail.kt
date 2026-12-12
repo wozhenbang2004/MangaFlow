@@ -50,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -163,7 +164,8 @@ internal fun GalOnlinePanel(
         ?: relatedEditions.firstOrNull { it.source == GalSource.KUNGAL }
     val editionCatalog = rememberGalEditionCatalog(game, active && tab == GalDetailTab.EDITIONS)
     var entity by remember(game.stageId) { mutableStateOf<String?>(null) }
-    val primary = playable.firstOrNull()
+    val running = playable.firstOrNull { library.runningGame(it.id)?.display != null }
+    val primary = running ?: playable.firstOrNull()
     val configurable = installed.firstOrNull { it.folderUri != null && !it.hasGalLaunchTarget() }
     val singleFile = if (game.source == GalSource.AUTHOR && canSave)
         game.directFiles.singleOrNull(GalDirectDownload::isUsable) else null
@@ -213,8 +215,12 @@ internal fun GalOnlinePanel(
                             else ButtonDefaults.ContentPadding) {
                         Icon(action.icon, null, modifier = Modifier.size(if (compact) 16.dp else 18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (action == GalWorkAction.PLAY && primary != null) primary.playLabel() else action.title,
-                            maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                        val label = when {
+                            action != GalWorkAction.PLAY || primary == null -> action.title
+                            running != null -> "回到游戏"
+                            else -> primary.playLabel()
+                        }
+                        Text(label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
                     }
                 }
             },
@@ -252,9 +258,11 @@ internal fun GalOnlinePanel(
                                 Box(Modifier.weight(1f)) {
                                     if (ready) {
                                         MotionTextButton(onClick = { onPlayInstalled(version) }, enabled = acceptsDetailInput) {
-                                            Icon(Icons.Outlined.PlayArrow, "启动此版本", Modifier.size(16.dp))
+                                            val playing = library.runningGame(version.id)?.display != null
+                                            Icon(Icons.Outlined.PlayArrow, if (playing) "回到游戏" else "启动此版本", Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text(label)
+                                            Text(if (playing) "回到游戏 · $label" else label,
+                                                maxLines = 3, overflow = TextOverflow.Ellipsis)
                                         }
                                     } else Text(label, style = MaterialTheme.typography.bodyMedium)
                                 }
@@ -344,13 +352,21 @@ private fun GalDetailTools(
         }
     } else {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (!asMenu) {
+                MotionTextButton(onClick = onLibrary, enabled = active && canSave,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFF5F3EF))) {
+                    Icon(libraryIcon, null, Modifier.size(glyph))
+                    Spacer(Modifier.width(5.dp))
+                    Text(libraryLabel, maxLines = 1)
+                }
+            } else MotionIconButton(onClick = onLibrary, enabled = active && canSave, tooltip = libraryLabel) {
+                Icon(libraryIcon, libraryLabel, Modifier.size(glyph))
+            }
             if (originLabel != null) {
                 MotionIconButton(onClick = onOrigin, enabled = active, tooltip = originLabel) {
                     Icon(Icons.Outlined.Language, originLabel, Modifier.size(glyph))
                 }
-            }
-            MotionIconButton(onClick = onLibrary, enabled = active && canSave, tooltip = libraryLabel) {
-                Icon(libraryIcon, libraryLabel, Modifier.size(glyph))
             }
         }
     }

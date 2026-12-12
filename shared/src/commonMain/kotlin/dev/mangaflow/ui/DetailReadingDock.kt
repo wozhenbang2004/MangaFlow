@@ -75,6 +75,7 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
@@ -127,7 +128,7 @@ internal fun DetailReadingDock(
     }
     val options = buildList {
         if (resuming && firstChapter != null) add(DetailDockOption("从第一话开始", "从头阅读") { onRestart(firstChapter) })
-        add(DetailDockOption("章节列表", onClick = onContents))
+        add(DetailDockOption(if (resuming) "定位续读章节" else "查看章节目录", onClick = onContents))
     }
     // A release may target only the chapter that was shown when the press began.
     key(mangaId, preferred?.id ?: resume?.chapterId ?: firstChapter?.id, preferred != null, resuming) {
@@ -137,7 +138,7 @@ internal fun DetailReadingDock(
             caption = if (savedPage != null) "第 $savedPage 页 · $chapterTitle" else chapterTitle,
             description = listOf(actionTitle.takeIf { canRead }.orEmpty(), chapterTitle, subtitle)
                 .filter(String::isNotBlank).joinToString("，"),
-            fraction = detailReadingFraction(displayedResume), percent = percent,
+            fraction = detailReadingFraction(displayedResume), percent = percent, showReadingOptions = true,
         ), canActivate = canRead, active = active, hidden = hidden, collapseProgress = collapseProgress,
             persistent = persistent, modifier = modifier, onHeightChanged = onHeightChanged,
             optionsLabel = "阅读选项", options = options, onActivate = {
@@ -164,6 +165,7 @@ internal data class DetailDockContent(
     val icon: ImageVector = Icons.Filled.PlayArrow,
     val busy: Boolean = false,
     val clickLabel: String? = null,
+    val showReadingOptions: Boolean = false,
 )
 
 internal data class DetailDockOption(val label: String, val desktopLabel: String = label, val onClick: () -> Unit)
@@ -214,12 +216,15 @@ internal fun DetailActionDock(
         if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(), label = "dock-saved-progress")
     val percent = content.percent
     if (visibility > .01f) BoxWithConstraints(modifier.fillMaxWidth()) {
-        val fullWidth = if (persistent) maxWidth else minOf(maxWidth, 280.dp + 40.dp * (fontScale - 1f).coerceIn(0f, 1f))
-        val compactWidth = minOf(fullWidth, 104.dp * fontScale.coerceAtMost(1.6f))
+        val hasTouchOptions = !desktop && options.isNotEmpty()
+        val inlineOptions = content.showReadingOptions && hasTouchOptions
+        val optionsWidth = if (inlineOptions) 44.dp else 0.dp
+        val fullWidth = if (persistent) maxWidth else minOf(maxWidth,
+            280.dp + optionsWidth + 40.dp * (fontScale - 1f).coerceIn(0f, 1f))
+        val compactWidth = minOf(fullWidth, 104.dp * fontScale.coerceAtMost(1.6f) + optionsWidth)
         val width = lerp(fullWidth, compactWidth, collapse)
         val available = active && shown && !actions && visibility > .4f
         val enabled = available && canActivate
-        val hasTouchOptions = !desktop && options.isNotEmpty()
         val readTarget = Modifier.fillMaxWidth().heightIn(min = 48.dp)
             .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
                 enabled = enabled, onClickLabel = content.clickLabel, onLongClickLabel = optionsLabel,
@@ -350,7 +355,10 @@ internal fun DetailActionDock(
                                     }
                                 }
                             }
-                            if (percent != null && collapse < 1f) {
+                            // The ring and saved page remain visible when larger type leaves
+                            // too little room for a separate percentage next to the chapter.
+                            if (percent != null && collapse < 1f &&
+                                (!inlineOptions || fullWidth >= 312.dp * fontScale)) {
                                 Spacer(Modifier.width(12.dp * (1f - collapse)))
                                 Box(Modifier.width(42.dp * fontScale * (1f - collapse)).clipToBounds()
                                     .graphicsLayer { alpha = (1f - collapse * 2f).coerceIn(0f, 1f) },
@@ -364,6 +372,13 @@ internal fun DetailActionDock(
                                 }
                             }
                             trailing(collapse)
+                            if (inlineOptions) {
+                                MotionIconButton(onClick = { actions = true }, enabled = enabled,
+                                    modifier = Modifier.size(optionsWidth), tooltip = optionsLabel) {
+                                    Icon(Icons.Outlined.ExpandLess, optionsLabel, tint = DetailForeground,
+                                        modifier = Modifier.size(22.dp))
+                                }
+                            }
                             if (desktopActions.isNotEmpty()) Box(Modifier.size(32.dp)) {
                                 DesktopMoreButton(desktopActions, label = optionsLabel)
                             }
@@ -377,6 +392,11 @@ internal fun DetailActionDock(
         backdrop = backdrop, desktopCloseButton = true, desktopWidth = 400.dp,
         containerColor = DetailBackground, contentColor = DetailForeground) { dismiss ->
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+            if (content.showReadingOptions && content.caption.isNotBlank()) {
+                Text(mangaNumberText(content.caption), modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+                    style = MaterialTheme.typography.titleMedium, color = DetailForeground,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
             options.forEach { option ->
                 DockOption(option.label) { dismiss(); option.onClick() }
             }

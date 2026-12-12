@@ -154,6 +154,7 @@ import dev.chrisbanes.haze.blur.hazeBlur
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
+import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.glass.MangaHazeRuntime
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
@@ -842,16 +843,30 @@ internal fun DiscoverArtworkStage(
     desktopActions: (Manga) -> List<DesktopMenuAction>,
     embedded: Boolean = false,
     showSource: Boolean = false,
+) = DiscoverReadingArtwork(works, selected, repository, window, gridInset, chromeClearance,
+    active, visible, onSelect, onOpen, onRatings, desktopActions, null, null, embedded, showSource)
+
+/** Extension of the same presentation for an exact local chapter, never a title-based guess. */
+@Composable
+internal fun DiscoverReadingArtwork(
+    works: List<Manga>, selected: Manga?, repository: MangaRepository,
+    window: MangaWindowSize, gridInset: Dp, chromeClearance: Dp,
+    active: Boolean, visible: Boolean, onSelect: (String) -> Unit, onOpen: (Manga) -> Unit,
+    onRatings: ((Manga) -> Unit)?, desktopActions: (Manga) -> List<DesktopMenuAction>,
+    progress: ReadingProgress?, onContinue: ((ReadingProgress) -> Unit)?,
+    embedded: Boolean = false, showSource: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val access = LocalPlatformAccessibilityPreferences.current
     val desktop = platformKind == PlatformKind.DESKTOP
-    val editorial = desktop && !embedded
+    val editorial = desktop
     val availableWidth = (window.width - gridInset * 2).coerceAtLeast(1.dp)
-    val editorialColumns = availableWidth >= 562.dp * window.fontScale.coerceAtMost(1.45f)
-    val editorialPosterHeight = if (editorialColumns) (window.height * .37f).coerceIn(230.dp, 336.dp)
-        else minOf(260.dp, availableWidth * .63f)
+    val readingHeight = (window.height - chromeClearance).coerceAtLeast(1.dp)
+    val editorialColumns = availableWidth >= 190.dp + 264.dp * window.fontScale.coerceAtLeast(1f)
+    val editorialPosterHeight = if (editorialColumns) (readingHeight * if (embedded) .38f else .45f)
+        .coerceIn(182.dp, if (embedded) 306.dp else 374.dp)
+        else minOf(190.dp, availableWidth * .52f)
     val landscape = window.width > window.height * 1.12f
     val shape = when {
         desktop && window.width >= 1000.dp && window.height >= 480.dp -> DiscoverStageShape.Desktop
@@ -917,8 +932,20 @@ internal fun DiscoverArtworkStage(
     val placement = "discovery-featured"
     val visibleAction = active && visible
     val openWork: (Manga) -> Unit = { work ->
-        if (work.id == selected.id) coverTransition?.select?.invoke(MangaCoverKey(work.id, placement))
-        onOpen(work)
+        if (visibleAction && works.any { it.id == work.id && it.sourceId == work.sourceId }) {
+            coverTransition?.select?.invoke(if (work.id == selected.id) MangaCoverKey(work.id, placement) else null)
+            onOpen(work)
+        }
+    }
+    val reading = progress?.takeIf { !embedded && onContinue != null && it.chapterId.isNotBlank() &&
+        it.manga.id == selected.id && it.manga.sourceId == selected.sourceId }
+    val primaryAction: () -> Unit = {
+        if (visibleAction) {
+            if (reading != null && onContinue != null) {
+                coverTransition?.select?.invoke(null)
+                onContinue(reading)
+            } else openWork(selected)
+        }
     }
     val artworkIdentity = mangaCoverIdentity(selected, repository)
     var color by remember(selected.id, artworkIdentity) {
@@ -965,7 +992,7 @@ internal fun DiscoverArtworkStage(
         DiscoverStageShape.Desktop -> 43.sp
     }
     val titleStyle = browseTitleStyle(titleSize, (titleSize.value * 1.15f).sp)
-    val chapter = selected.latestChapter.trim()
+    val chapter = reading?.phoneResumeLocation() ?: selected.latestChapter.trim()
     val supporting = selected.authors.firstOrNull(String::isNotBlank).orEmpty()
     val titleBlock: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, verticalArrangement = Arrangement.spacedBy(when {
@@ -990,14 +1017,16 @@ internal fun DiscoverArtworkStage(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                MotionButton(onClick = { openWork(selected) }, enabled = visibleAction,
+                MotionButton(onClick = primaryAction, enabled = visibleAction,
                     modifier = Modifier.weight(1f, fill = false),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                         containerColor = if (fullScene) sceneInk else colors.onSurface,
                         contentColor = if (fullScene) Color(0xFF181B21) else colors.surface),
                     contentPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp)) {
-                    Text("查看详情", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (reading == null) "查看详情" else "继续阅读", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                if (reading != null) dev.mangaflow.ui.motion.MotionTextButton(
+                    onClick = { openWork(selected) }, enabled = visibleAction) { Text("详情") }
                 if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) },
                     enabled = visibleAction, modifier = Modifier.size(48.dp)) {
                     Box(if (fullScene) Modifier.size(30.dp).background(sceneShade, RoundedCornerShape(15.dp))
@@ -1040,6 +1069,7 @@ internal fun DiscoverArtworkStage(
                 works, selected, repository, decoded, artworkArrival, placement,
                 ratio.takeIf { it > 0f } ?: (2f / 3f), editorialPosterHeight, chromeClearance,
                 editorialColumns, visibleAction, onSelect, openWork, onRatings, desktopActions,
+                reading, primaryAction, compactHeight = readingHeight < 570.dp, pigment = pigment,
             )
         } else Column(Modifier.fillMaxSize().padding(top = chromeClearance),
             verticalArrangement = Arrangement.spacedBy(if (short) 6.dp else 12.dp)) {
@@ -1079,25 +1109,33 @@ private fun DesktopEditorialSpread(
     onOpen: (Manga) -> Unit,
     onRatings: ((Manga) -> Unit)?,
     desktopActions: (Manga) -> List<DesktopMenuAction>,
+    reading: ReadingProgress?, primaryAction: () -> Unit, compactHeight: Boolean, pigment: Color,
 ) {
     val colors = MaterialTheme.colorScheme
-    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val lightPaper = colors.surface.luminance() > .5f
-    val accent = if (contrast) colors.primary else
-        lerp(colors.primary, if (lightPaper) Color(0xFF795238) else Color(0xFFE8BA8F), .76f)
-    val actionInk = if (contrast) colors.onPrimary else if (lightPaper) Color(0xFFFFF7EF) else Color(0xFF24170F)
+    val accessibility = LocalPlatformAccessibilityPreferences.current
+    val contrast = accessibility.increaseContrast
+    val accent = colors.primary
+    val actionInk = colors.onPrimary
     val muted = if (contrast) colors.onSurface else colors.onSurfaceVariant
     val jacketRatio = coverRatio.coerceAtLeast(.15f)
     val titleReady = selected.title.trim()
     val synopsis = selected.description.trim().takeUnless { it.equals(titleReady, ignoreCase = true) }.orEmpty()
     val summary = synopsis.ifBlank { selected.tags.filter(String::isNotBlank).take(3).joinToString(" · ") }
     val authors = selected.authors.asSequence().map(String::trim).filter(String::isNotBlank).distinct().take(2).joinToString("、")
-    val chapter = selected.latestChapter.trim()
+    val chapter = reading?.phoneResumeLocation() ?: selected.latestChapter.trim()
     val jacket: @Composable (Dp) -> Unit = { limit ->
         val interaction = remember(selected.id) { MutableInteractionSource() }
         val width = minOf(limit, posterHeight * jacketRatio)
+        // The jacket remains fitted inside a stable frame. A wide cover arriving late
+        // cannot move the title, action or index under the pointer.
+        Box(Modifier.size(limit, posterHeight).drawWithCache {
+            val tint = lerp(colors.surface, pigment, .17f)
+            val field = Brush.radialGradient(listOf(tint, tint.copy(alpha = 0f)),
+                radius = size.maxDimension.coerceAtLeast(1f) * .7f)
+            onDrawBehind { if (!contrast && !accessibility.reduceTransparency) drawRect(field) }
+        }, contentAlignment = Alignment.Center) {
         Box(Modifier.size(width, width / jacketRatio)
-            .mangaSharedCover(selected.id, placement).mangaCoverCard(8.dp, shadowRadius = 12.dp)
+            .mangaSharedCover(selected.id, placement).mangaCoverCard(10.dp, shadowRadius = 10.dp)
             .background(colors.surfaceVariant)
             .browseIntentWarmup(selected, repository, interaction, active)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, enabled = active,
@@ -1110,31 +1148,50 @@ private fun DesktopEditorialSpread(
                     contentScale = ContentScale.Fit)
             else Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(26.dp), tint = muted)
         }
+        }
     }
     val copy: @Composable (Modifier, Boolean, Boolean) -> Unit = { bounds, compact, showStrip ->
-        val titleSize = if (compact) 36.sp else 48.sp
-        Column(bounds, verticalArrangement = Arrangement.spacedBy(15.dp)) {
-            MangaBrowseSource(selected, foreground = muted)
+        val titleSize = when {
+            compactHeight -> 27.sp
+            compact -> 31.sp
+            else -> 42.sp
+        }
+        Column(bounds, verticalArrangement = Arrangement.spacedBy(if (compactHeight) 6.dp else 10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                MangaBrowseSource(selected, Modifier.weight(1f, fill = false), foreground = muted)
+                if (works.size > 1) Text(mangaNumberText("${works.indexOfFirst { it.id == selected.id } + 1} / ${works.size}"),
+                    style = mangaMetricValueStyle(12.sp, 16.sp), color = muted)
+            }
             Text(titleReady, Modifier.fillMaxWidth().semantics { heading() },
                 style = browseTitleStyle(titleSize, (titleSize.value * 1.12f).sp, FontWeight.Bold)
                     .copy(letterSpacing = (-1f).sp),
-                color = colors.onSurface, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (authors.isNotBlank() || chapter.isNotBlank()) {
-                val caption = listOf(authors, chapter).filter(String::isNotBlank).joinToString(" · ")
+                val caption = (if (reading != null) listOf(chapter, authors) else listOf(authors, chapter))
+                    .filter(String::isNotBlank).joinToString(" · ")
                 Text(mangaNumberText(caption), style = MaterialTheme.typography.bodyMedium, color = muted,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    maxLines = if (compactHeight) 1 else 2, overflow = TextOverflow.Ellipsis)
             }
-            if (summary.isNotBlank())
+            detailReadingFraction(reading)?.let { fraction ->
+                Box(Modifier.widthIn(max = 260.dp).fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp))
+                    .background(colors.onSurface.copy(alpha = if (contrast) .26f else .10f))) {
+                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
+                }
+            }
+            if (!compactHeight && summary.isNotBlank())
                 Text(summary, Modifier.widthIn(max = 440.dp), style = MaterialTheme.typography.bodyMedium,
                     color = muted, maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MotionButton(onClick = { onOpen(selected) }, enabled = active,
+                MotionButton(onClick = primaryAction, enabled = active,
                     modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = accent, contentColor = actionInk),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
-                    Text("查看作品", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 8.dp).size(15.dp))
+                    Text(if (reading != null) "继续阅读" else "查看作品", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!compact) Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 8.dp).size(15.dp))
                 }
+                if (reading != null) dev.mangaflow.ui.motion.MotionTextButton(
+                    onClick = { onOpen(selected) }, enabled = active) { Text("详情") }
                 if (onRatings != null) MotionIconButton(onClick = { onRatings(selected) }, enabled = active,
                     modifier = Modifier.size(44.dp), tooltip = "各站评分") {
                     Icon(Icons.Outlined.StarOutline, "各站评分", tint = muted)
@@ -1146,17 +1203,19 @@ private fun DesktopEditorialSpread(
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = chromeClearance + 20.dp, bottom = 26.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = chromeClearance + if (compactHeight) 8.dp else 18.dp,
+        bottom = if (compactHeight) 10.dp else 18.dp)) {
         val availableWidth = maxWidth
-        val compact = availableWidth < 680.dp
-        val showIndex = sideBySide && availableWidth >= 940.dp * LocalDensity.current.fontScale && works.size > 1
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compact = availableWidth < 680.dp * fontScale || compactHeight
+        val showIndex = sideBySide && !compactHeight && availableWidth >= 920.dp * fontScale && works.size > 1
         if (sideBySide) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (compact) 23.dp else 36.dp)) {
-                jacket(minOf(286.dp, availableWidth * .34f))
+                jacket(minOf(286.dp, posterHeight * .79f, availableWidth * .34f))
                 copy(Modifier.weight(1f).widthIn(max = 550.dp), compact, !showIndex)
                 if (showIndex) EditorialWorkIndex(works, selected.id, repository, active, onSelect, onOpen,
-                    Modifier.width(216.dp).align(Alignment.CenterVertically))
+                    Modifier.width((availableWidth * .245f).coerceIn(220.dp, 300.dp)).align(Alignment.CenterVertically))
             }
         } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
             jacket(minOf(200.dp, availableWidth * .72f))
@@ -1185,6 +1244,7 @@ private fun EditorialWorkIndex(
             key(work.id) {
                 val chosen = work.id == selectedId
                 val interaction = remember { MutableInteractionSource() }
+                var armed by remember(active, chosen) { mutableStateOf<Key?>(null) }
                 val choose = {
                     if (active && !chosen) {
                         feedback.perform(FeelEvent.Selection)
@@ -1192,12 +1252,24 @@ private fun EditorialWorkIndex(
                     }
                 }
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .onFocusChanged { if (it.isFocused && input.inputMode == InputMode.Keyboard) choose() }
+                    .catalogueRowFeedback(interaction, chosen)
+                    .onFocusChanged {
+                        if (!it.isFocused) armed = null
+                        else if (input.inputMode == InputMode.Keyboard) choose()
+                    }
                     .onPreviewKeyEvent { event ->
-                        val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
-                        if (!active || !chosen || !enter || event.isAltPressed || event.isCtrlPressed ||
-                            event.isMetaPressed || event.isShiftPressed) return@onPreviewKeyEvent false
-                        if (event.type == KeyEventType.KeyUp) onOpen(work)
+                        val confirm = event.key == Key.Enter || event.key == Key.NumPadEnter ||
+                            event.key == Key.DirectionCenter || event.key == Key.ButtonA
+                        if (!active || !chosen || !confirm || event.isAltPressed || event.isCtrlPressed ||
+                            event.isMetaPressed || event.isShiftPressed) {
+                            armed = null
+                            return@onPreviewKeyEvent false
+                        }
+                        if (event.type == KeyEventType.KeyDown) armed = event.key
+                        else if (event.type == KeyEventType.KeyUp && armed == event.key) {
+                            armed = null
+                            onOpen(work)
+                        }
                         true
                     }
                     .selectable(selected = chosen, enabled = active, role = Role.Tab,
@@ -1205,7 +1277,7 @@ private fun EditorialWorkIndex(
                     .motionPress(interaction, enabled = active, pressedScale = .99f)
                     .padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    MangaCover(work, repository, Modifier.size(26.dp, 36.dp).clip(RoundedCornerShape(3.dp)),
+                    MangaCover(work, repository, Modifier.size(28.dp, 40.dp).clip(RoundedCornerShape(4.dp)),
                         scale = ContentScale.Fit)
                     Text(work.title, Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium,
@@ -1286,7 +1358,7 @@ internal fun DiscoverArtworkStrip(
             val interaction = remember { MutableInteractionSource() }
             val hovered by interaction.collectIsHoveredAsState()
             val emphasis = animateFloatAsState(
-                if (desktop && !contrast && !chosen && !hovered) .84f else 1f,
+                if (!contrast && !chosen && !hovered) .80f else 1f,
                 if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
                 label = "cover-strip-emphasis",
             )
@@ -1335,9 +1407,10 @@ internal fun DiscoverArtworkStrip(
                             .clip(RoundedCornerShape(if (desktop) 7.dp else 5.dp))
                             .graphicsLayer { alpha = emphasis.value }
                         MangaCover(work, repository, artwork, scale = ContentScale.Fit)
-                        if (chosen) Box(Modifier.align(Alignment.BottomCenter).width(24.dp)
-                            .height(if (onArtwork) 4.dp else 2.dp)
-                            .background(if (onArtwork) Color(0xFF161923) else colors.onSurface, RoundedCornerShape(2.dp)),
+                        if (chosen) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth(.75f)
+                            .height(if (onArtwork || contrast) 4.dp else 3.dp)
+                            .background(if (onArtwork) Color(0xFF161923) else if (contrast) colors.onSurface
+                                else colors.primary, RoundedCornerShape(2.dp)),
                             contentAlignment = Alignment.Center) {
                             if (onArtwork) Box(Modifier.width(20.dp).height(2.dp)
                                 .background(Color.White, RoundedCornerShape(1.dp)))

@@ -49,10 +49,11 @@ internal fun PreferenceWorkspace(
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val desktop = platformKind == PlatformKind.DESKTOP
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val split = desktop && maxWidth >= splitWidth * fontScale
+        val split = maxWidth >= (if (desktop) splitWidth else maxOf(splitWidth, 720.dp)) * fontScale
         if (split) {
             val previewWidth = (maxWidth * .43f).coerceAtMost(388.dp * fontScale)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+            val gap = if (maxWidth > 800.dp * fontScale) 28.dp else 18.dp
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
                 Box(Modifier.width(previewWidth)) { showPreview() }
                 Box(Modifier.weight(1f)) { showControls() }
             }
@@ -88,20 +89,26 @@ internal fun PreferenceOperationFeedback(notice: PreferenceNotice?, action: (@Co
     val shown = notice ?: retained
     val tones = mangaStatusColors()
     CopyShelfReveal(notice != null, onHidden = { if (notice == null) retained = null }) {
-        if (shown != null) Row(Modifier.fillMaxWidth().heightIn(min = 38.dp).padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MotionSwap(shown.kind, Modifier.size(20.dp)) { kind ->
-                when (kind) {
-                    PreferenceNoticeKind.WORKING -> MotionBusyIndicator(Modifier.size(16.dp), color = tones.activity, strokeWidth = 1.5.dp)
-                    PreferenceNoticeKind.DONE -> Icon(Icons.Outlined.CheckCircle, null, Modifier.size(17.dp), tint = tones.success)
-                    PreferenceNoticeKind.INFO -> Icon(Icons.Outlined.Info, null, Modifier.size(17.dp), tint = tones.neutral)
-                    PreferenceNoticeKind.ERROR -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(17.dp), tint = tones.error)
+        if (shown != null) BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stack = maxWidth < 370.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MotionSwap(shown.kind, Modifier.size(20.dp)) { kind ->
+                        when (kind) {
+                            PreferenceNoticeKind.WORKING -> MotionBusyIndicator(Modifier.size(16.dp), color = tones.activity, strokeWidth = 1.5.dp)
+                            PreferenceNoticeKind.DONE -> Icon(Icons.Outlined.CheckCircle, null, Modifier.size(17.dp), tint = tones.success)
+                            PreferenceNoticeKind.INFO -> Icon(Icons.Outlined.Info, null, Modifier.size(17.dp), tint = tones.neutral)
+                            PreferenceNoticeKind.ERROR -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(17.dp), tint = tones.error)
+                        }
+                    }
+                    Text(shown.message, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (shown.kind == PreferenceNoticeKind.ERROR) tones.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (notice != null && !stack) action?.invoke()
                 }
+                if (notice != null && stack && action != null) Box(Modifier.align(Alignment.End)) { action() }
             }
-            Text(shown.message, Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (shown.kind == PreferenceNoticeKind.ERROR) tones.error else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (notice != null) action?.invoke()
         }
     }
 }

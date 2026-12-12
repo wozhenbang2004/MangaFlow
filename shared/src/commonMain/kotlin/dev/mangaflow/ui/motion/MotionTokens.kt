@@ -20,11 +20,13 @@ object MangaMotion {
     const val PressStiffness = 833f
     const val PressDamping = .866f
     const val PressAttackStiffness = 1_600f
-    const val PressMinimumDuration = 75L
+    const val PressMinimumDuration = 90L
+    const val ReleaseLight = 340
+    const val SelectionSettle = 320
     // Cancelled contact has no release accent. This is also used when a parent takes a drag.
     const val CancelDamping = 1f
     const val CancelStiffness = 1_250f
-    const val IconPressScale = .94f
+    const val IconPressScale = .86f
     const val SurfacePressScale = .985f
     const val HapticInterval = 70L
     const val BusyDelay = 160L

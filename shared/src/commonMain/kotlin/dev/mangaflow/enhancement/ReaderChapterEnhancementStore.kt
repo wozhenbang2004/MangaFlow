@@ -273,7 +273,7 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
             checkRetainedSize(bytes)
             center.telemetry.recordCacheLookup(task.id, task.content, true)
             return EngineOutput(lease.file.path, lease.width, lease.height, lease.outputDigest, bytes,
-                model.engine, parameters.engineVersion, identity.modelDigest, 0L)
+                model.engine, parameters.engineVersion, identity.modelDigest, 0L, originalUnchanged = lease.originalUnchanged)
         }
         center.telemetry.recordCacheLookup(task.id, task.content, false)
         val temporary = cache.prepare(identity)
@@ -294,7 +294,9 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
                 output.width.toLong() == info.width.toLong() * model.scale &&
                 output.height.toLong() == info.height.toLong() * model.scale) { "增强输出身份或倍率不符" }
             checkRetainedSize(output.bytes)
-            cache.publish(temporary, output.width, output.height) { isCurrent(task.id, task.generation) }.close()
+            cache.publish(temporary, output.width, output.height, originalUnchanged = output.originalUnchanged) {
+                isCurrent(task.id, task.generation)
+            }.close()
             center.telemetry.recordImage(task.id, task.content, output)
             return output
         } finally { withContext(NonCancellable) { cache.abandon(temporary) } }

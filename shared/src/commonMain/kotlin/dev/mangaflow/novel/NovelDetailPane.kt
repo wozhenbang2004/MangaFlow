@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -92,6 +95,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.ChapterSearchField
 import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.DetailAction
+import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DetailActionDock
 import dev.mangaflow.ui.DetailBackground
 import dev.mangaflow.ui.DetailDockContent
@@ -201,9 +205,12 @@ internal fun NovelDetailPane(
     val feedback = rememberFeelFeedback()
     val keyboardInput = rememberKeyboardNavigation()
     val windowFocused = LocalWindowInfo.current.isWindowFocused
-    val first = chapters.firstOrNull { !it.locked || it.id in downloaded }
-    val pendingVolume = if (onDownloadVolume == null) emptyList() else chapters.filter {
-        !it.locked && it.id !in downloaded && it.id !in downloading
+    val first = remember(chapters, downloaded) { chapters.firstOrNull { !it.locked || it.id in downloaded } }
+    val allowVolumeDownload = onDownloadVolume != null
+    val pendingVolume = remember(chapters, downloaded, downloading, allowVolumeDownload) {
+        if (!allowVolumeDownload) emptyList() else chapters.filter {
+            !it.locked && it.id !in downloaded && it.id !in downloading
+        }
     }
 
     fun rowKey(chapter: NovelChapter): String {
@@ -331,15 +338,30 @@ internal fun NovelDetailPane(
         val inset = MangaLayout.sidePadding(maxWidth)
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val short = maxHeight < 416.dp
-        val wideArtwork = !short && maxWidth >= 740.dp * scale
-        val compactTools = maxWidth < 435.dp * scale
+        val split = maxWidth >= 860.dp * scale && maxHeight >= 480.dp * scale
+        val wideArtwork = !short && !split && maxWidth >= 740.dp * scale
+        val pageWidth = if (split) 1180.dp else MangaLayout.DetailWidth
+        val sideWidth = minOf(maxWidth, pageWidth) * .34f
+        val catalogueWidth = minOf(maxWidth, pageWidth) - (if (split) sideWidth else 0.dp) - inset * 2
+        val compactTools = catalogueWidth < 402.dp * scale && volumes.isNotEmpty()
         val coverHeight = when {
             short -> 100.dp
+            split -> (maxHeight * .32f).coerceIn(156.dp, 268.dp)
             wideArtwork && maxHeight >= 630.dp -> 226.dp
             wideArtwork -> 176.dp
             else -> 142.dp
         }
-        Column(Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxSize()) {
+        val summary: @Composable () -> Unit = {
+            NovelDetailHero(
+                book, sourceName, sourceCount, coverHeight, wideArtwork, short,
+                stacked = split || maxWidth - inset * 2 < 218.dp * scale,
+                onSources = onOpenSources,
+                onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
+                remoteFavorite = remoteFavorite, remoteFavoriteLoading = remoteFavoriteLoading,
+                onRemoteFavorite = onRemoteFavorite,
+            )
+        }
+        Column(Modifier.widthIn(max = pageWidth).fillMaxSize()) {
             PageTitleHeader(
                 title = book.title,
                 backdrop = backdrop,
@@ -349,7 +371,7 @@ internal fun NovelDetailPane(
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
                     }
                 },
-                summary = if (showHeaderTitle) ({
+                summary = if (!split && showHeaderTitle) ({
                     Text(book.title, color = DetailForeground, style = MaterialTheme.typography.titleSmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }) else null,
@@ -367,103 +389,120 @@ internal fun NovelDetailPane(
                     }
                 },
             )
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop),
-                state = chapterList,
-                contentPadding = PaddingValues(start = inset, end = inset, top = 6.dp, bottom = 12.dp),
-            ) {
-                item("summary") {
-                    NovelDetailHero(
-                        book, sourceName, sourceCount, coverHeight, wideArtwork, short,
-                        onSources = onOpenSources,
-                        onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
-                        remoteFavorite = remoteFavorite, remoteFavoriteLoading = remoteFavoriteLoading,
-                        onRemoteFavorite = onRemoteFavorite,
-                    )
-                }
-                item("catalogue") {
-                    HorizontalDivider(Modifier.padding(top = 15.dp, bottom = 4.dp), color = DetailLine)
-                    if (offlineDirectory) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (onRetryDirectory == null) "已显示离线章节，正在更新目录" else "仅显示已下载的章节",
-                                Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
-                            if (onRetryDirectory != null) MotionTextButton(onClick = onRetryDirectory) { Text("重试完整目录") }
-                        }
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Row(Modifier.weight(1f).fillMaxWidth().mangaHazeSource(backdrop)) {
+                if (split) Column(Modifier.width(sideWidth).fillMaxHeight().verticalScroll(rememberScrollState())
+                    .padding(start = inset, end = 14.dp, top = 12.dp, bottom = 20.dp)) { summary() }
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    LazyColumn(
+                        Modifier.fillMaxSize(),
+                        state = chapterList,
+                        contentPadding = PaddingValues(start = inset, end = inset, top = 6.dp, bottom = 12.dp),
                     ) {
-                        Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
-                            style = MaterialTheme.typography.titleSmall)
-                        if (chapters.isNotEmpty()) {
-                            Text(chapters.size.toString(), color = DetailSecondary,
-                                style = MaterialTheme.typography.labelSmall)
+                        item("summary") {
+                            // The same list anchor survives a window crossing the split threshold.
+                            if (split) Spacer(Modifier.height(1.dp)) else summary()
                         }
-                        onOpenComments?.let { action ->
-                            if (compactTools) DetailAction(Icons.Outlined.ChatBubbleOutline, "评论", onClick = action)
-                            else MotionTextButton(onClick = action, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("评论") }
-                        }
-                        Spacer(Modifier.weight(1f))
-                        if (volumes.size > 1) {
-                            MotionTextButton(onClick = { sheet = NovelDetailSheet.VOLUMES },
-                                modifier = Modifier.widthIn(max = if (compactTools) 108.dp else 176.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp)) {
-                                Text(activeVolume?.title?.ifBlank { "分卷" } ?: "选择分卷",
-                                    Modifier.weight(1f, fill = false), color = DetailSecondary,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = DetailSecondary)
+                        item("catalogue") {
+                            if (!split) HorizontalDivider(Modifier.padding(top = 12.dp, bottom = 4.dp), color = DetailLine)
+                            if (offlineDirectory) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (onRetryDirectory == null) "已显示离线章节，正在更新目录" else "仅显示已下载的章节",
+                                        Modifier.weight(1f), color = DetailSecondary, style = MaterialTheme.typography.bodySmall)
+                                    if (onRetryDirectory != null) MotionTextButton(onClick = onRetryDirectory) { Text("重试完整目录") }
+                                }
                             }
-                        } else if (activeVolume?.title?.isNotBlank() == true) {
-                            Text(activeVolume.title, Modifier.widthIn(max = 138.dp), color = DetailSecondary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                        }
-                        DetailAction(Icons.Outlined.Search, "查找章节", selected = searchOpen,
-                            enabled = chapters.isNotEmpty() || searchOpen, onClick = chooseSearch)
-                        if (onDownloadVolume != null && pendingVolume.isNotEmpty()) {
-                            DetailAction(Icons.Outlined.Download, "下载本卷", onClick = { onDownloadVolume(pendingVolume) })
-                        }
-                    }
-                    if (searchOpen) {
-                        val firstMatch = visible.firstOrNull { !it.locked || it.id in downloaded }
-                        ChapterSearchField(query, { query = it }, searchFocus,
-                            active = canRestoreFocus && sheet == null && !sourceSheetOpen,
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            onOpenMatch = firstMatch?.let { target -> { openChapter(target, "find") } },
-                            showKeyboardOnOpen = !desktop, showFindShortcut = desktop)
-                    }
-                }
-                if (chapterLoading || chapterError != null || visible.isEmpty()) {
-                    item("catalogue-status") {
-                        when {
-                            chapterLoading -> QuietLoading("正在读取${sourceName}目录")
-                            chapterError != null -> {
-                                val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
-                                EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
+                            val catalogueActions: @Composable () -> Unit = {
+                                onOpenComments?.let { action ->
+                                    DetailAction(Icons.Outlined.ChatBubbleOutline, "评论", onClick = action)
+                                }
+                                DetailAction(Icons.Outlined.Search, "查找章节", selected = searchOpen,
+                                    enabled = chapters.isNotEmpty() || searchOpen, onClick = chooseSearch)
+                                if (onDownloadVolume != null && pendingVolume.isNotEmpty()) {
+                                    DetailAction(Icons.Outlined.Download, "下载本卷", onClick = { onDownloadVolume(pendingVolume) })
+                                }
                             }
-                            query.isNotBlank() -> EmptyMessage("未匹配到章节", "试试卷号、章号或其他标题关键词。")
-                            detail.volumes.isNotEmpty() && openVolume == null ->
-                                EmptyMessage("请选择分卷", "选择后查看对应章节。", "选择分卷") { sheet = NovelDetailSheet.VOLUMES }
-                            else -> EmptyMessage("暂无章节", "${sourceName}暂未提供这一卷的章节。")
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text("章节", Modifier.semantics { heading() }, color = DetailForeground,
+                                    style = MaterialTheme.typography.titleSmall)
+                                if (chapters.isNotEmpty()) {
+                                    Text(if (query.isBlank()) chapters.size.toString() else "${visible.size} / ${chapters.size}",
+                                        color = DetailSecondary, style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                if (volumes.size > 1) {
+                                    MotionTextButton(onClick = { sheet = NovelDetailSheet.VOLUMES },
+                                        modifier = Modifier.widthIn(max = minOf(190.dp, catalogueWidth * .50f)),
+                                        contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                        Text(activeVolume?.title?.ifBlank { "分卷" } ?: "选择分卷",
+                                            Modifier.weight(1f, fill = false), color = DetailSecondary,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = DetailSecondary)
+                                    }
+                                } else if (activeVolume?.title?.isNotBlank() == true) {
+                                    Text(activeVolume.title, Modifier.widthIn(max = 138.dp), color = DetailSecondary,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                                }
+                                if (!compactTools) catalogueActions()
+                            }
+                            if (compactTools) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                if (checkpoint != null && volumes.any { it.id == checkpoint.volumeId }) {
+                                    MotionTextButton(onClick = { enterVolume(checkpoint.volumeId, checkpoint.chapter.id) },
+                                        modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 2.dp)) {
+                                        Text("定位上次阅读", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                } else {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                                catalogueActions()
+                            }
+                            if (searchOpen) {
+                                val firstMatch = visible.firstOrNull { !it.locked || it.id in downloaded }
+                                ChapterSearchField(query, { query = it }, searchFocus,
+                                    active = canRestoreFocus && sheet == null && !sourceSheetOpen,
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                    onOpenMatch = firstMatch?.let { target -> { openChapter(target, "find") } },
+                                    showKeyboardOnOpen = !desktop, showFindShortcut = desktop)
+                            }
+                        }
+                        if (chapterLoading || chapterError != null || visible.isEmpty()) {
+                            item("catalogue-status") {
+                                when {
+                                    chapterLoading -> QuietLoading("正在读取${sourceName}目录")
+                                    chapterError != null -> {
+                                        val retry = onRetryVolume ?: openVolume?.let { id -> { onVolume(id) } }
+                                        EmptyMessage("章节读取失败", chapterError, "重试".takeIf { retry != null }) { retry?.invoke() }
+                                    }
+                                    query.isNotBlank() -> EmptyMessage("未匹配到章节", "试试卷号、章号或其他标题关键词。")
+                                    detail.volumes.isNotEmpty() && openVolume == null ->
+                                        EmptyMessage("请选择分卷", "选择后查看对应章节。", "选择分卷") { sheet = NovelDetailSheet.VOLUMES }
+                                    else -> EmptyMessage("暂无章节", "${sourceName}暂未提供这一卷的章节。")
+                                }
+                            }
+                        }
+                        items(visible, key = ::rowKey) { chapter ->
+                            val isDownloaded = chapter.id in downloaded
+                            val isDownloading = chapter.id in downloading
+                            val error = downloadErrors[chapter.id]
+                            NovelChapterRow(
+                                chapter, isDownloaded, isDownloading, error,
+                                isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
+                                localEdition = localEdition,
+                                onRead = { openChapter(chapter, rowKey(chapter)) }, onDownload = { onDownload(chapter) },
+                                readingModifier = if (returnTarget == rowKey(chapter)) Modifier.focusRequester(returnFocus) else Modifier,
+                            )
                         }
                     }
-                }
-                items(visible, key = ::rowKey) { chapter ->
-                    val isDownloaded = chapter.id in downloaded
-                    val isDownloading = chapter.id in downloading
-                    val error = downloadErrors[chapter.id]
-                    NovelChapterRow(
-                        chapter, isDownloaded, isDownloading, error,
-                        isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
-                        localEdition = localEdition,
-                        onRead = { openChapter(chapter, rowKey(chapter)) }, onDownload = { onDownload(chapter) },
-                        readingModifier = if (returnTarget == rowKey(chapter)) Modifier.focusRequester(returnFocus) else Modifier,
-                    )
+                    if (desktop) DesktopVerticalScrollbar(chapterList, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
                 }
             }
             if (readTarget != null) {
                 val actionTitle = if (checkpoint != null) "继续阅读" else "开始阅读"
+                val destination = if (checkpoint != null) "第 ${checkpoint.blockIndex + 1L} 段 · ${readTarget.title}" else readTarget.title
                 val options = buildList {
                     if (checkpoint != null && first != null && (openVolume != checkpoint.volumeId || first.id != checkpoint.chapter.id)) {
                         add(DetailDockOption("从本卷第一章开始", onClick = { openChapter(first, "read") }))
@@ -475,8 +514,8 @@ internal fun NovelDetailPane(
                 }
                 Box(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 6.dp)) {
                     DetailActionDock(owner, backdrop,
-                        DetailDockContent(actionTitle, if (checkpoint != null) "继续" else "阅读", readTarget.title,
-                            "$actionTitle，${readTarget.title}"),
+                        DetailDockContent(actionTitle, if (checkpoint != null) "继续" else "阅读", destination,
+                            "$actionTitle，$destination"),
                         canActivate = true, active = sheet == null && !sourceSheetOpen, persistent = desktop,
                         modifier = if (returnTarget == "read") Modifier.focusRequester(returnFocus) else Modifier,
                         optionsLabel = "阅读选项", options = options, onActivate = readerAction)
@@ -530,6 +569,7 @@ private fun NovelDetailHero(
     coverHeight: Dp,
     wideArtwork: Boolean,
     short: Boolean,
+    stacked: Boolean,
     onSources: (() -> Unit)?,
     onIntroduction: () -> Unit,
     remoteFavorite: Boolean?,
@@ -544,11 +584,8 @@ private fun NovelDetailHero(
     val tonalField = if (wideArtwork) Modifier.background(Brush.horizontalGradient(listOf(
         colors.background, lerp(colors.background, colors.surfaceVariant, .46f), colors.background,
     ))).padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
-    Row(Modifier.fillMaxWidth().then(tonalField),
-        horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
-        verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
-        if (!wideArtwork) cover()
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
+    val copy: @Composable (Modifier) -> Unit = { placement ->
+        Column(placement, verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
             Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
                 style = if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
                 maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
@@ -603,6 +640,16 @@ private fun NovelDetailHero(
                 }
             }
         }
+    }
+    if (stacked) Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        cover()
+        copy(Modifier.fillMaxWidth())
+    } else Row(Modifier.fillMaxWidth().then(tonalField),
+        horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
+        verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
+        if (!wideArtwork) cover()
+        copy(Modifier.weight(1f))
         if (wideArtwork) cover()
     }
 }
@@ -694,7 +741,9 @@ private fun NovelChapterRow(
         downloaded && !localEdition -> "已下载，可离线阅读"
         else -> null
     }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    val highlight = if (isCurrent) Modifier.background(colors.primary.copy(alpha = .08f), RoundedCornerShape(9.dp))
+        .padding(start = 8.dp) else Modifier
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(highlight),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(9.dp)).then(readingModifier)
             .clickable(interaction, indication = null, enabled = readable, role = Role.Button,

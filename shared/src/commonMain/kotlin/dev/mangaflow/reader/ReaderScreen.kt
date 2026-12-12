@@ -65,7 +65,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -79,7 +83,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -159,6 +162,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -218,6 +222,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -282,6 +287,12 @@ import dev.mangaflow.storage.ReadingMode
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.LibraryRestoreStatus
 import dev.mangaflow.ui.ChapterReadMark
+import dev.mangaflow.ui.PopupAnchor
+import dev.mangaflow.ui.ChapterDownloadMark
+import dev.mangaflow.ui.chapterTitlesNeedRoom
+import dev.mangaflow.ui.detailReadingFraction
+import dev.mangaflow.ui.detailReadingPage
+import dev.mangaflow.ui.detailReadingPercent
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.ChapterSourcePicker
 import dev.mangaflow.ui.ReaderSourceStack
@@ -298,8 +309,10 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.CompactDownloadIcon
 import dev.mangaflow.ui.CompactDownloadState
 import dev.mangaflow.ui.motion.MotionTabs
@@ -523,6 +536,13 @@ fun ReaderScreen(
     var showPanelModels by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (!PanelReadingAvailable) showPanelModels = false }
     var showComments by remember(chapterId) { mutableStateOf(false) }
+    val discussionButton = remember(chapterId) { PopupAnchor() }
+    val discussionEnd = remember(chapterId) { PopupAnchor() }
+    var discussionOrigin by remember(chapterId) { mutableStateOf<Rect?>(null) }
+    fun openDiscussion(anchor: PopupAnchor) {
+        discussionOrigin = anchor.bounds()
+        showComments = true
+    }
     LaunchedEffect(commentsAvailable) { if (!commentsAvailable) showComments = false }
     var showSpreadAdjustment by remember(chapterId) { mutableStateOf(false) }
     var manualSingles by remember(manga.id, chapterId, presentedCollection?.key) {
@@ -615,6 +635,8 @@ fun ReaderScreen(
         enhancementCenter.settings.policy(enhancementContent, enhancement.sessionKey)
     }
     val enhancementState by enhancement.state.collectAsStateWithLifecycle()
+    val originalPeek = remember(enhancement, pageIndex, enhancementPolicy) { mutableStateOf(false) }
+    val originalFocused = remember(enhancement) { mutableStateOf(false) }
     val latestComparisonOwner by rememberUpdatedState(enhancement to pageIndex)
     val compareEnhancement = comparisonTarget?.matches(enhancement, pageIndex,
         enhancementState.assets[pageIndex], enhancementPolicy) == true
@@ -1206,7 +1228,7 @@ fun ReaderScreen(
     val toolsMayRetreat = readerToolsVisible && readerForeground && !leavingReader && !inspectorOpen &&
         !showReaderActions && !readerActionsPresent && !sourcePickerBlocking && !sourceLoading &&
         !chapterChangeRequested && repairState.selection == null && !loading && error == null && imageVisible &&
-        !progressInteracting && !touchExploration && !chromePressed
+        !progressInteracting && !touchExploration && !chromePressed && !originalPeek.value
     val idleTools = toolsMayRetreat && !chromeEngaged
     val accessibility = LocalAccessibilityManager.current
     LaunchedEffect(idleTools, chapterId, accessibility) {
@@ -1287,6 +1309,9 @@ fun ReaderScreen(
     var heldToolKey by remember(sourceIdentity, keyboardReady) { mutableStateOf<Pair<Key, ReaderKeyboardAction>?>(null) }
     val handleReadingKey by rememberUpdatedState<(KeyEvent) -> Boolean>(handle@{ event ->
         if (keyboard == null || !keyboardReady) return@handle false
+        if (originalFocused.value && (event.key == Key.Spacebar || event.key == Key.Enter ||
+                event.key == Key.NumPadEnter || event.key == Key.DirectionCenter || event.key == Key.ButtonA))
+            return@handle false
         val action = keyboard.actionFor(event, preferences.mode != ReadingMode.VERTICAL &&
             preferences.swipeRightForNext(desktop = true))
         val held = heldToolKey
@@ -1333,8 +1358,9 @@ fun ReaderScreen(
 
     val presentationAssets = rememberUpdatedState(enhancementState.assets)
     val comparisonPage = pageIndex.takeIf { compareEnhancement }
-    val pagePresentation = remember(enhancement, presentationAssets, comparisonPage, enhancementDivider) {
+    val pagePresentation = remember(enhancement, presentationAssets, comparisonPage, enhancementDivider, originalPeek) {
         ReaderEnhancementPresentation(enhancement, presentationAssets,
+            originalPeek = originalPeek,
             comparisonFraction = enhancementDivider.takeIf { comparisonPage != null },
             comparisonPageIndex = comparisonPage,
             onComparisonFractionChange = { enhancementDivider.floatValue = it.coerceIn(0f, 1f) })
@@ -1718,9 +1744,9 @@ fun ReaderScreen(
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
             if (discussionState != null) ChapterEndComments(chapterId = chapterId, state = discussionState,
                 backdrop = readerBackdrop, bottomClearance = bottom, touchExploration = touchExploration,
-                onOpen = { showComments = true }, modifier = anchor)
-            else PrivateChapterDiscussionButton(readerBackdrop, onOpen = { showComments = true },
-                modifier = anchor.readerChapterEndClearance(bottom))
+                onOpen = { openDiscussion(discussionEnd) }, modifier = anchor, buttonModifier = discussionEnd.modifier)
+            else PrivateChapterDiscussionButton(readerBackdrop, onOpen = { openDiscussion(discussionEnd) },
+                modifier = anchor.readerChapterEndClearance(bottom).then(discussionEnd.modifier))
         }
 
         val statusAvailable = readerForeground && !leavingReader && !panelBlocksReading && !showPanelModels &&
@@ -1728,7 +1754,7 @@ fun ReaderScreen(
             !sourcePickerBlocking && !chapterChangeRequested && !showReaderActions && !readerActionsPresent &&
             repairState.selection == null
         key(enhancement) {
-            ReaderEnhancementPulse(enhancementPolicy, enhancementState,
+            ReaderEnhancementPulse(enhancementPolicy, enhancementState, pageIndex,
                 visible = statusAvailable && !controlsVisible && !readerStatusOpen && !inspectorOpen &&
                     !touchExploration && !sourceLoading && sourceError == null,
                 modifier = Modifier.align(Alignment.TopEnd)
@@ -1767,24 +1793,28 @@ fun ReaderScreen(
                         else Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)),
                 identity = {
                     ReaderIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回漫画详情", interactive = readerToolsVisible,
-                        buttonSize = if (desktop) 40.dp else 48.dp, onClick = leaveReader)
+                        buttonSize = ReaderDockActionSize, onClick = leaveReader)
+                    val headingText = chapter.title.ifBlank { manga.title }
+                    val pageSource = repairState.replacements[pageIndex]?.let {
+                        "补页 · ${it.variant.sourceName} 第 ${it.page.index + 1} 页"
+                    } ?: currentSourceName?.takeIf { chapter.variants.size > 1 }
+                    val context = listOfNotNull(
+                        pageSource, manga.title, chapter.group.takeIf { hasMultipleGroups },
+                        clock.takeUnless { wideReaderChrome },
+                    ).filter { it.isNotBlank() && it != headingText }.distinct().joinToString(" · ")
                     Column(Modifier.weight(1f, fill = !desktop)
                         .padding(start = if (desktop) 4.dp else 3.dp, end = if (desktop) 12.dp else 4.dp, top = 5.dp, bottom = 5.dp)) {
-                        Text(if (desktop || compactPhone) chapter.title.ifBlank { manga.title } else manga.title,
+                        Text(headingText, modifier = Modifier.semantics { heading() },
                             fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), color = colors.onSurface,
                             fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(listOfNotNull(manga.title.takeIf { desktop || compactPhone && chapter.title.isNotBlank() },
-                            chapter.group.takeIf { hasMultipleGroups },
-                            chapter.title.takeUnless { desktop || compactPhone },
-                            repairState.replacements[pageIndex]?.let {
-                                "补页 · ${it.variant.sourceName} ${it.page.index + 1}"
-                            },
-                            currentSourceName.takeIf { chapter.variants.size > 1 },
-                            clock.takeIf { it.isNotBlank() }).joinToString(" · "),
+                        if (context.isNotBlank()) Text(mangaNumberText(context),
                             color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 16.sp,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    if (wideReaderChrome && clock.isNotBlank()) Text(mangaNumberText(clock),
+                        modifier = Modifier.padding(end = 12.dp), color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }, tools = {
                     if (!desktop && !compactPhone && canToggleSpread) {
                         TextButton(enabled = readerToolsVisible, onClick = toggleSpread, contentPadding = PaddingValues(horizontal = 8.dp)) {
@@ -1812,7 +1842,7 @@ fun ReaderScreen(
                         if (showChapters) "收起章节目录" else "章节目录", interactive = readerToolsVisible,
                         buttonSize = 42.dp, emphasis = if (showChapters) 1f else .82f, onClick = ::toggleReaderChapters)
                     Box {
-                        val signal = readerEnhancementSignal(enhancementPolicy, enhancementState)
+                        val signal = visibleEnhancementSignal(enhancementPolicy, enhancementState, pageIndex)
                         ReaderIcon(Icons.Rounded.AutoAwesome, "画质与性能，${signal.label}", interactive = readerToolsVisible,
                             buttonSize = if (desktop) 42.dp else 48.dp,
                             emphasis = if (signal.showing || showEnhancement) 1f else .82f, onClick = openQuality)
@@ -1848,8 +1878,14 @@ fun ReaderScreen(
                     modifier = Modifier.fillMaxWidth(),
                     cornerRadius = 28.dp,
                 ) {
-                    ReaderDockGroups(desktop, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts)
-                        .hoverable(bottomChromeInteraction, enabled = desktop && interactive), progress = {
+                    Column(Modifier.fillMaxWidth().motionInputGate(interactive).readerControlContact(chromeContacts)
+                        .hoverable(bottomChromeInteraction, enabled = desktop && interactive)) {
+                    if (enhancementPolicy.tier != QualityTier.ORIGINAL && pages.isNotEmpty()) {
+                        ReaderEnhancementReceipt(enhancementPolicy, enhancementState, pageIndex,
+                            peek = originalPeek, focused = originalFocused, onDetails = openQuality,
+                            interactive = interactive && readerToolsVisible && statusAvailable && !sourceLoading)
+                    }
+                    ReaderDockGroups(desktop, Modifier, progress = {
                         if (pages.isNotEmpty()) key(manga.id, sourceIdentity, pages.size) {
                             val canSeek = readerToolsVisible && readerForeground && !leavingReader &&
                                 !chapterChangeRequested && !sourcePickerBlocking && !sourceLoading && chapterId == chapter.id
@@ -2002,12 +2038,24 @@ fun ReaderScreen(
                                     }
                                 }
                             }
+                            val usedSlots = chapterSlots + extraSlots + if (secondaryActions) 2 else 1
+                            val catalogWidth = ReaderDockActionSize + 32.dp * readerFontScale
+                            val labelCatalog = inlineCatalog && maxWidth >=
+                                ReaderDockActionSize * (usedSlots - 1).toFloat() + catalogWidth + 4.dp
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 if (inlineChapterNavigation) ReaderIcon(
                                     if (desktop) Icons.Outlined.SkipPrevious else Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上一章",
                                     enabled = canGoPrevious, interactive = readerToolsVisible,
                                     buttonSize = ReaderDockActionSize, onClick = openPrevious)
-                                if (inlineCatalog) ReaderIcon(
+                                if (labelCatalog) TextButton(onClick = ::toggleReaderChapters, enabled = readerToolsVisible,
+                                    modifier = Modifier.width(catalogWidth).heightIn(min = ReaderDockActionSize),
+                                    contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                    Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(18.dp),
+                                        tint = colors.onSurfaceVariant)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("目录", style = MaterialTheme.typography.labelMedium,
+                                        color = colors.onSurface, maxLines = 1)
+                                } else if (inlineCatalog) ReaderIcon(
                                     Icons.AutoMirrored.Outlined.MenuBook, "章节目录", interactive = readerToolsVisible,
                                     buttonSize = ReaderDockActionSize, onClick = ::toggleReaderChapters)
                                 if (inlineChapterNavigation) ReaderIcon(
@@ -2018,9 +2066,11 @@ fun ReaderScreen(
                                 if (inlinePicture) ReaderIcon(
                                     pictureIcon, pictureLabel, enabled = currentSpread != null,
                                     interactive = readerToolsVisible, buttonSize = ReaderDockActionSize, onClick = toggleCurrentPicture)
-                                if (inlineComments) ReaderIcon(
-                                    Icons.Outlined.Forum, commentsLabel, enabled = pages.isNotEmpty() && commentsAvailable,
-                                    interactive = readerToolsVisible, buttonSize = ReaderDockActionSize, onClick = { showComments = true })
+                                if (inlineComments) Box(discussionButton.modifier) {
+                                    ReaderIcon(Icons.Outlined.Forum, commentsLabel, enabled = pages.isNotEmpty() && commentsAvailable,
+                                        interactive = readerToolsVisible, buttonSize = ReaderDockActionSize,
+                                        onClick = { openDiscussion(discussionButton) })
+                                }
                                 key(chapterId) {
                                     Box {
                                         if (secondaryActions) ReaderIcon(Icons.Outlined.MoreHoriz, "其他阅读操作", interactive = readerToolsVisible,
@@ -2077,10 +2127,12 @@ fun ReaderScreen(
                                                 toggleCurrentPicture()
                                             }
                                             if (!inlineComments && (!desktop || pages.isNotEmpty() && commentsAvailable)) {
-                                                CompactMenuAction(Icons.Outlined.Forum, commentsLabel,
-                                                    enabled = showReaderActions && pages.isNotEmpty() && commentsAvailable) {
-                                                    showReaderActions = false
-                                                    showComments = true
+                                                Box(discussionButton.modifier) {
+                                                    CompactMenuAction(Icons.Outlined.Forum, commentsLabel,
+                                                        enabled = showReaderActions && pages.isNotEmpty() && commentsAvailable) {
+                                                        openDiscussion(discussionButton)
+                                                        showReaderActions = false
+                                                    }
                                                 }
                                             }
                                             if (canChooseSource && pages.isEmpty()) {
@@ -2125,6 +2177,7 @@ fun ReaderScreen(
                             }
                         }
                     })
+                    }
                 }
             }
         }
@@ -2214,7 +2267,7 @@ fun ReaderScreen(
         readerState = enhancementState, readerDisplays = enhancement.displays,
         onRetryTask = enhancement::retryTask, onCancelTask = enhancement::cancelTask,
         onClosed = { keyboardFocusRestore++ },
-        onCompare = enhancementState.assets[pageIndex]?.let { result ->
+        onCompare = enhancementState.assets[pageIndex]?.takeUnless { it.originalUnchanged }?.let { result ->
             val target = ReaderComparisonTarget(enhancement, pageIndex, result, enhancementPolicy)
             return@let {
                 val (owner, index) = latestComparisonOwner
@@ -2289,14 +2342,14 @@ fun ReaderScreen(
     )
     if (showComments) {
         if (discussionState != null) ChapterDiscussion(chapter, colors.background, colors.onSurface,
-            onClose = { showComments = false }, state = discussionState)
+            onClose = { showComments = false }, state = discussionState, origin = discussionOrigin)
         else if (privateDiscussion != null) {
             val name = chapter.variants.firstOrNull { it.sourceId == chapter.sourceId &&
                 it.mangaId == chapter.sourceMangaId && it.chapterId == chapter.sourceChapterId }?.sourceName?.takeIf { it.isNotBlank() }
                 ?: manga.sourceName.takeIf { chapter.sourceId == manga.sourceId && it.isNotBlank() }
                 ?: sourceDisplayName(chapter.sourceId)
             PrivateChapterDiscussion(chapter.title, name, privateDiscussion, colors.background, colors.onSurface,
-                onClose = { showComments = false })
+                onClose = { showComments = false }, origin = discussionOrigin)
         }
     }
 }
@@ -2309,7 +2362,7 @@ private data class ReaderComparisonTarget(
 ) {
     fun matches(owner: ReaderEnhancementController, pageIndex: Int, asset: ReaderEnhancedPage?,
         policy: EnhancementPolicy): Boolean = this.owner === owner && this.pageIndex == pageIndex &&
-        asset != null && asset.identity == this.asset.identity &&
+        asset != null && !asset.originalUnchanged && asset.identity == this.asset.identity &&
         asset.sourceCacheIdentity == this.asset.sourceCacheIdentity &&
         this.policy.tier == policy.tier && this.policy.scale == policy.scale &&
         this.policy.style == policy.style && this.policy.modelId == policy.modelId &&
@@ -4864,7 +4917,9 @@ private fun ReaderPageImage(
             derivedStateOf { pageAssets?.value?.get(logicalPageIndex) }
         }
         val enhancedAsset = preparedEnhancement?.takeIf { enhanced ->
-            enhanced.sourceCacheIdentity == resolvedCacheKey
+            // A cached enhancement can arrive before the preview after a layout switch.
+            // Never offer a hold-to-compare surface over an empty original layer.
+            resolvedImage != null && (paged || hasDimensions) && enhanced.sourceCacheIdentity == resolvedCacheKey
         }
         val comparison = enhancementPresentation?.takeIf { it.comparisonPageIndex == logicalPageIndex }
         Box(pageModifier.clipToBounds(), contentAlignment = Alignment.Center) {
@@ -4896,7 +4951,8 @@ private fun ReaderPageImage(
                             onClick = { onTap() },
                         )
                     }
-                    ReaderEnhancedLayer(enhancedAsset, Modifier.matchParentSize(), pagedAlignment,
+                    ReaderEnhancedLayer(enhancedAsset?.takeIf { imageState.isImageDisplayed },
+                        Modifier.matchParentSize(), pagedAlignment,
                         pageIndex = logicalPageIndex, pageVisible = pageVisible,
                         pagePreviewSize = loadedImage?.requestedSize ?: previewSize,
                         zoom = imageState.zoomableState, spread = spreadViewport,
@@ -5020,7 +5076,7 @@ private fun ReaderPageStepButtons(showSteps: Boolean, forwardOnLeft: Boolean, pr
     counter: @Composable () -> Unit, onTurn: (ReaderKeyboardAction) -> Unit) {
     val step: @Composable (Boolean, ImageVector) -> Unit = { forward, icon ->
         ReaderIcon(icon, if (forward) "下一页" else "上一页", enabled = if (forward) nextEnabled else previousEnabled,
-            buttonSize = 36.dp) { onTurn(if (forward) ReaderKeyboardAction.NEXT_PAGE else ReaderKeyboardAction.PREVIOUS_PAGE) }
+            buttonSize = ReaderDockActionSize) { onTurn(if (forward) ReaderKeyboardAction.NEXT_PAGE else ReaderKeyboardAction.PREVIOUS_PAGE) }
     }
     val forwardAtStart = if (LocalLayoutDirection.current == LayoutDirection.Ltr) forwardOnLeft else !forwardOnLeft
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -5106,14 +5162,21 @@ private fun ReaderPageNavigatorDialog(
                             val page = pages[slot]
                             val selected = page.index == currentPage
                             val colors = MaterialTheme.colorScheme
-                            val pointer = if (desktop) remember(page) { MutableInteractionSource() } else null
-                            val hovered = pointer?.collectIsHoveredAsState()?.value == true
+                            val pointer = remember(page) { MutableInteractionSource() }
+                            val hovered = desktop && pointer.collectIsHoveredAsState().value
                             var focused by remember(page) { mutableStateOf(false) }
-                            val cell = if (pointer != null) Modifier.hoverable(pointer)
-                                .onFocusChanged { focused = it.hasFocus }.focusGroup() else Modifier
-                            Column(cell.clip(RoundedCornerShape(8.dp))
-                                .then(if (selected) Modifier.background(colors.primary.copy(alpha = .10f)) else Modifier)
-                                .selectable(selected, enabled = visible, role = Role.RadioButton, onClick = { onSelect(page.index) })
+                            val cell = if (desktop) Modifier.onFocusChanged { focused = it.hasFocus }.focusGroup() else Modifier
+                            val shape = RoundedCornerShape(10.dp)
+                            Column(cell.clip(shape)
+                                .then(when {
+                                    selected -> Modifier.background(colors.primary.copy(alpha = .09f))
+                                        .border(1.5.dp, colors.primary, shape)
+                                    hovered -> Modifier.background(colors.onSurface.copy(alpha = .06f))
+                                    else -> Modifier
+                                })
+                                .selectable(selected, enabled = visible, role = Role.RadioButton, interactionSource = pointer,
+                                    indication = null, onClick = { onSelect(page.index) })
+                                .motionPress(pointer, enabled = visible, pressedScale = .98f)
                                 .padding(3.dp)) {
                                 Box(Modifier.fillMaxWidth().aspectRatio(.7f)
                                     .clip(RoundedCornerShape(8.dp)).background(colors.surfaceVariant)) {
@@ -5134,7 +5197,7 @@ private fun ReaderPageNavigatorDialog(
                                 Row(Modifier.padding(start = 2.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                     if (selected) Icon(Icons.Rounded.Check, "当前阅读页", Modifier.size(14.dp), tint = colors.primary)
-                                    Text("${page.index + 1}", fontFamily = mangaFontFamily(MangaFontScene.NUMBERS),
+                                    Text(mangaNumberText("${page.index + 1}"), fontFamily = mangaFontFamily(MangaFontScene.NUMBERS),
                                         fontSize = 13.sp, lineHeight = 17.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (selected) colors.onSurface else colors.onSurfaceVariant)
@@ -5295,12 +5358,112 @@ private fun ReaderPageJump(
     }
 }
 
+/** A turn may publish its page before the renderer publishes the corresponding window. */
+@Composable
+private fun visibleEnhancementSignal(policy: EnhancementPolicy, state: ReaderEnhancementState, page: Int): EnhancementSignal {
+    if (policy.tier == QualityTier.ORIGINAL) return EnhancementSignal.OFF
+    if (page != state.currentPage && page !in state.visiblePages) return EnhancementSignal.ENABLED
+    return readerEnhancementSignal(policy, state)
+}
+
+private fun displayedEnhancement(state: ReaderEnhancementState, page: Int): String {
+    val applied = state.assets[page]?.takeIf { state.visiblePages.size <= 1 && !it.originalUnchanged }?.appliedEnhancementLabel
+    return if (applied != null) "已显示 $applied" else "已显示增强图"
+}
+
+/** Only the visible layers can confirm that the reader has actually drawn an output. */
+@Composable
+private fun ReaderEnhancementReceipt(
+    policy: EnhancementPolicy, state: ReaderEnhancementState, page: Int, peek: MutableState<Boolean>,
+    focused: MutableState<Boolean>, interactive: Boolean, onDetails: () -> Unit,
+) {
+    val current = page == state.currentPage || page in state.visiblePages
+    val signal = visibleEnhancementSignal(policy, state, page)
+    val holding = peek.value
+    val canCompare = signal.showing || holding || signal == EnhancementSignal.ORIGINAL
+    val failure = current && state.currentFailure != null && !canCompare
+    val label = when {
+        signal == EnhancementSignal.ORIGINAL -> "原图"
+        signal == EnhancementSignal.UNCHANGED -> signal.label
+        signal == EnhancementSignal.SOME_PAGES -> "部分页面已增强"
+        signal == EnhancementSignal.COMPARISON -> "正在对比"
+        signal == EnhancementSignal.SHOWN -> displayedEnhancement(state, page)
+        signal == EnhancementSignal.READY -> "已处理，等待显示"
+        failure -> "增强失败，显示原图"
+        !current -> "已开启，等待处理"
+        state.currentTask?.phase == EnhancementTaskPhase.RUNNING -> "正在增强"
+        state.currentTask?.phase == EnhancementTaskPhase.QUEUED -> "等待增强"
+        state.currentTask?.phase == EnhancementTaskPhase.PAUSED -> "增强已暂停"
+        state.currentTask?.phase == EnhancementTaskPhase.CANCELLED -> "增强已停止"
+        else -> "已开启，尚未增强"
+    }
+    val colors = MaterialTheme.colorScheme
+    val motion = LocalMotionEnabled.current
+    val detailInteraction = remember { MutableInteractionSource() }
+    val hover = remember { MutableInteractionSource() }
+    val amount = animateFloatAsState(if (holding) 1f else 0f,
+        if (motion) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(),
+        label = "original-hold")
+    val signalInk = if (failure) colors.error else if (signal.showing) colors.primary else colors.onSurfaceVariant
+    DisposableEffect(focused, canCompare) { onDispose { focused.value = false } }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 15.dp, end = 10.dp, top = 4.dp)) {
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val holdWidth = minOf(116.dp * fontScale, maxWidth * .50f)
+        val dimension = state.assets[page]?.takeIf {
+            signal == EnhancementSignal.SHOWN && state.visiblePages.size <= 1 &&
+                it.width > 0 && it.height > 0 && maxWidth > 396.dp * fontScale
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.weight(1f).heightIn(min = ReaderDockActionSize)
+                .then(if (!canCompare) Modifier else Modifier.clickable(
+                    interactionSource = detailInteraction, indication = null, enabled = interactive,
+                    role = Role.Button, onClickLabel = "查看画质与性能", onClick = onDetails)
+                    .motionPress(detailInteraction, enabled = interactive, pressedScale = .985f)),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
+                    EnhancementSignalMark(signal)
+                }
+                MotionSwap(label, modifier = Modifier.weight(1f, fill = false), scaleContent = false) { text ->
+                    Text(text, color = signalInk, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (dimension != null) Text(mangaNumberText("${dimension.width} × ${dimension.height}"),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
+            if (canCompare) {
+                Box(Modifier.width(holdWidth).heightIn(min = ReaderDockActionSize)
+                    .onFocusChanged { focused.value = it.hasFocus }
+                    .hoverable(hover, enabled = interactive)
+                    .readerHoldOriginal(peek, enabled = interactive),
+                    contentAlignment = Alignment.Center) {
+                    val hovered by hover.collectIsHoveredAsState()
+                    Box(Modifier.fillMaxWidth().graphicsLayer {
+                        scaleX = 1f - amount.value * .045f
+                        scaleY = scaleX
+                    }.clip(RoundedCornerShape(18.dp))
+                        .background(if (holding) colors.inverseSurface else
+                            colors.primary.copy(alpha = if (hovered || focused.value) .19f else .105f))
+                        .then(if (focused.value) Modifier.border(1.5.dp, colors.primary, RoundedCornerShape(18.dp)) else Modifier)
+                        .padding(horizontal = 6.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
+                        Text(if (holding) "松开恢复" else "按住看原图",
+                            color = if (holding) colors.inverseOnSurface else colors.primary,
+                            style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            } else TextButton(enabled = interactive, onClick = onDetails, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Text(if (failure) "查看原因" else "画质设置", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
 /** When controls are tucked away, acknowledge a real transition once. A fast
  * page turn must not flash a pending badge between two already enhanced pages. */
 @Composable
-private fun ReaderEnhancementPulse(policy: EnhancementPolicy, state: ReaderEnhancementState,
+private fun ReaderEnhancementPulse(policy: EnhancementPolicy, state: ReaderEnhancementState, page: Int,
     visible: Boolean, modifier: Modifier) {
-    val signal = readerEnhancementSignal(policy, state)
+    val signal = visibleEnhancementSignal(policy, state, page)
     val motion = LocalMotionEnabled.current
     val pulseOpacity = remember { Animatable(0f) }
     var previous by remember { mutableStateOf(EnhancementSignal.OFF) }
@@ -5313,18 +5476,38 @@ private fun ReaderEnhancementPulse(policy: EnhancementPolicy, state: ReaderEnhan
             return@LaunchedEffect
         }
         if (!signal.showing) delay(320L)
-        if (previous.showing != signal.showing || previous.partial != signal.partial || !previous.enabled) {
+        if (previous.showing != signal.showing || previous.partial != signal.partial || !previous.enabled ||
+            (signal == EnhancementSignal.UNCHANGED && previous != signal)) {
             previous = signal
             shown = signal
             if (motion) pulseOpacity.animateTo(1f, tween(MangaMotion.Quick)) else pulseOpacity.snapTo(1f)
-            delay(850L)
+            delay(if (shown.showing) 1450L else 850L)
         }
         if (motion) pulseOpacity.animateTo(0f, tween(MangaMotion.Content)) else pulseOpacity.snapTo(0f)
         shown = EnhancementSignal.OFF
     }
-    if (visible && shown.enabled) EnhancementSignalMark(shown, modifier.graphicsLayer {
-        alpha = pulseOpacity.value
-    })
+    if (visible && shown.enabled && shown == signal) {
+        val colors = MaterialTheme.colorScheme
+        Row(modifier.graphicsLayer {
+            val p = pulseOpacity.value
+            alpha = p
+            translationY = (p - 1f) * 9.dp.toPx()
+            scaleX = .92f + p * .08f
+            scaleY = scaleX
+        }.background(colors.surface.copy(alpha = .94f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            EnhancementSignalMark(shown)
+            Text(when (shown) {
+                EnhancementSignal.SHOWN -> displayedEnhancement(state, page)
+                EnhancementSignal.UNCHANGED -> shown.label
+                EnhancementSignal.SOME_PAGES -> "部分页面已增强"
+                EnhancementSignal.READY -> "增强图已就绪"
+                EnhancementSignal.ORIGINAL -> "原图"
+                else -> "增强已开启"
+            }, color = colors.onSurface, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        }
+    }
 }
 
 @Composable
@@ -5341,7 +5524,7 @@ private fun ReaderProgressSlider(
     pageControls: @Composable (@Composable () -> Unit) -> Unit,
     sourceContent: (@Composable () -> Unit)? = null,
     statusContent: (@Composable () -> Unit)? = null,
-) {
+) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     val interactions = remember { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
     val dragged by interactions.collectIsDraggedAsState()
@@ -5361,16 +5544,33 @@ private fun ReaderProgressSlider(
         fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, fontFeatureSettings = "tnum")
     val totalStyle = SpanStyle(color = colors.onSurfaceVariant, fontSize = 12.sp, fontWeight = FontWeight.Normal)
     val reserve = "8".repeat(pageCount.toString().length)
+    val reservePage = if (showSpreadRange) "$reserve–$reserve" else reserve
     val reserveLabel = buildAnnotatedString {
-        append(if (showSpreadRange) "$reserve–$reserve" else reserve)
+        append(reservePage)
         withStyle(totalStyle) { append(" / $reserve") }
     }
     val measurer = rememberTextMeasurer()
     val labelPixels = remember(measurer, reserveLabel, labelStyle) {
         measurer.measure(reserveLabel, labelStyle, maxLines = 1).size.width
     }
-    val labelWidth = (with(LocalDensity.current) { labelPixels.toDp() } + 12.dp)
-        .coerceIn(48.dp, (LocalMangaWindow.current.width * .35f).coerceAtLeast(48.dp))
+    // Measure the ruler's own slot after the desktop inspector and dock actions.
+    // Size for the widest spread throughout a drag to keep pointer travel unchanged.
+    val fullWidth = with(LocalDensity.current) { labelPixels.toDp() } + 12.dp
+    val stacked = fullWidth > maxWidth * .36f
+    val pageStyle = if (stacked) labelStyle.copy(fontSize = 14.sp, lineHeight = 18.sp) else labelStyle
+    val labelWidth = if (stacked) {
+        val pagePixels = remember(measurer, reservePage, pageStyle) {
+            maxOf(measurer.measure(reservePage, pageStyle, maxLines = 1).size.width,
+                measurer.measure("/ $reserve", pageStyle.copy(fontSize = 11.sp), maxLines = 1).size.width)
+        }
+        (with(LocalDensity.current) { pagePixels.toDp() } + 12.dp)
+            .coerceIn(48.dp, (maxWidth * .42f).coerceAtLeast(48.dp))
+    } else fullWidth.coerceAtLeast(48.dp)
+    val position = when {
+        preview != null -> "预览第 $pageLabel 页"
+        pendingPage != null -> "正在定位第 $pageLabel 页"
+        else -> "第 $pageLabel 页"
+    } + "，共 $pageCount 页"
 
     val engaged = enabled && (pressed || dragged)
     DisposableEffect(engaged) {
@@ -5386,18 +5586,29 @@ private fun ReaderProgressSlider(
 
     val counter: @Composable () -> Unit = {
         val counterInteraction = remember { MutableInteractionSource() }
-        Box(Modifier.width(labelWidth).heightIn(min = if (desktop) 36.dp else 48.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .then(if (desktop) Modifier.background(colors.onSurface.copy(alpha = .055f)) else Modifier)
+        val adjusting = pendingPage != null || preview != null
+        val counterFill = when {
+            adjusting -> colors.primary.copy(alpha = .13f)
+            desktop -> colors.onSurface.copy(alpha = .055f)
+            else -> Color.Transparent
+        }
+        Box(Modifier.width(labelWidth).heightIn(min = ReaderDockActionSize)
+            .clip(RoundedCornerShape(10.dp)).background(counterFill)
             .clickable(enabled = enabled && pageCount > 0, role = Role.Button, interactionSource = counterInteraction,
-                indication = LocalIndication.current,
+                indication = null,
                 onClickLabel = "打开页面导航", onClick = onOpenNavigator)
-            .semantics { contentDescription = "第 $pageLabel 页，共 $pageCount 页" }
+            .motionPress(counterInteraction, enabled = enabled && pageCount > 0, pressedScale = .97f)
+            .semantics { contentDescription = position }
             .padding(horizontal = 4.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
-            Text(buildAnnotatedString {
-                append(pageLabel)
-                withStyle(totalStyle) { append(" / $pageCount") }
-            }, color = colors.onSurface, style = labelStyle, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(buildAnnotatedString {
+                    append(pageLabel)
+                    if (!stacked) withStyle(totalStyle) { append(" / $pageCount") }
+                }, color = if (adjusting) colors.primary else colors.onSurface, style = pageStyle,
+                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                if (stacked) Text(mangaNumberText("/ $pageCount"), color = colors.onSurfaceVariant,
+                    fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+            }
             if (desktop) DesktopIconTooltip("定位书页", counterInteraction, enabled && pageCount > 0)
         }
     }
@@ -5423,7 +5634,8 @@ private fun ReaderProgressSlider(
             enabled = enabled && pageCount > 1,
             interactions = interactions,
             pageCount = pageCount,
-            label = "阅读进度，第 ${shown.roundToInt() + 1} 页，共 $pageCount 页",
+            currentPage = pageIndex,
+            label = "阅读进度，$position",
         )
         if (desktop) sourceContent?.invoke() else counter()
         statusContent?.invoke()
@@ -5584,6 +5796,8 @@ private fun ReaderChaptersDialog(
                 .padding(horizontal = if (embedded) 14.dp else 16.dp, vertical = if (embedded) 2.dp else 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val countLabel = when {
+                        chapters.isEmpty() && loading -> "正在读取"
+                        chapters.isEmpty() && error != null -> "读取失败"
                         android && searching -> "找到 ${results.size} 章"
                         searching -> "${results.size} 章"
                         else -> "$visibleCount 章"
@@ -5663,7 +5877,10 @@ private fun ReaderChaptersDialog(
                     }
                     val targetChapters = if (searching) results else groupChapters
                     val listResults = (desktop && (embedded || searching)) || (android && searching)
-                    val precedingItems = if (desktop && embedded) 2 else 6
+                    val longTitles = remember(groupChapters, listResults) {
+                        !listResults && chapterTitlesNeedRoom(groupChapters.asSequence())
+                    }
+                    val precedingItems = if (listResults || longTitles) 2 else 6
                     val initialIndex = remember(groupChapters, currentId) { groupChapters.indexOfFirst { it.id == currentId } }
                     val catalogPosition = rememberLazyGridState(
                         initialFirstVisibleItemIndex = (initialIndex - precedingItems).coerceAtLeast(0))
@@ -5701,61 +5918,75 @@ private fun ReaderChaptersDialog(
                     }
                     Box(Modifier.fillMaxWidth()) {
                     LazyVerticalGrid(
-                        columns = if (listResults) GridCells.Fixed(1) else GridCells.Adaptive(68.dp * fontScale), state = state,
+                        columns = if (listResults) GridCells.Fixed(1) else
+                            GridCells.Adaptive((if (longTitles) 126.dp else 72.dp) * fontScale), state = state,
                         modifier = Modifier.fillMaxWidth().padding(end = if (desktop) 10.dp else 0.dp),
                         userScrollEnabled = active,
                         contentPadding = PaddingValues(top = 10.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(if (desktop && listResults) 2.dp else 6.dp),
                     ) {
-                        if (searching && targetChapters.isEmpty() && !loading) item(span = {
+                        if (searching && targetChapters.isEmpty() && !loading && (error == null || chapters.isNotEmpty())) item(span = {
                             androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                         }) {
-                            Text("没有符合条件的章节", color = colors.onSurfaceVariant,
-                                fontSize = 12.sp, modifier = Modifier.padding(vertical = 12.dp))
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("没有符合条件的章节", color = colors.onSurfaceVariant, fontSize = 12.sp,
+                                    modifier = Modifier.weight(1f).padding(vertical = 12.dp))
+                                TextButton(onClick = { onQuery("") }, enabled = active) { Text("清除搜索") }
+                            }
+                        }
+                        if (!searching && targetChapters.isEmpty() && !loading && error == null) item(span = {
+                            androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
+                        }) {
+                            Text("暂无章节", color = colors.onSurfaceVariant,
+                                fontSize = 13.sp, modifier = Modifier.padding(vertical = 12.dp))
                         }
                         items(targetChapters, key = Chapter::id, span = if (listResults) {
                             { _ -> androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }
                         } else null) { chapter ->
                             val selected = chapter.id == currentId
                             val entry = saved[chapter.id]
+                            val progress = positions?.get(chapter.id)
+                            val interaction = remember(chapter.id) { MutableInteractionSource() }
+                            val hovered = desktop && interaction.collectIsHoveredAsState().value
+                            val reading = when {
+                                selected -> "正在读"
+                                detailReadingFraction(progress) == 1f -> "已读完"
+                                progress != null && listResults -> detailReadingPage(progress)?.let { "第 $it 页" }
+                                progress != null -> detailReadingPercent(progress)?.let { "$it%" }
+                                else -> null
+                            }
                             Row(Modifier.fillMaxWidth().heightIn(min = if (listResults && !desktop) 56.dp else 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (selected && desktop && listResults) colors.primary.copy(alpha = .09f)
-                                    else if (selected) colors.primaryContainer
-                                    else colors.onSurface.copy(alpha = if (listResults) 0f else .042f))
-                                .selectable(selected = selected, enabled = active, role = Role.RadioButton, onClick = { onSelect(chapter.id) })
-                                .padding(start = if (desktop && listResults) 5.dp else if (listResults) 12.dp else 6.dp,
+                                .background(when {
+                                    selected -> colors.primary.copy(alpha = if (hovered) .14f else .09f)
+                                    hovered -> colors.onSurface.copy(alpha = .065f)
+                                    else -> Color.Transparent
+                                })
+                                .selectable(selected = selected, enabled = active, role = Role.RadioButton,
+                                    interactionSource = interaction, indication = null, onClick = { onSelect(chapter.id) })
+                                .motionPress(interaction, enabled = active, pressedScale = .985f)
+                                .padding(start = if (listResults) 5.dp else 3.dp,
                                     end = if (listResults) 12.dp else 6.dp, top = 6.dp, bottom = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
-                                if (desktop && listResults) Box(Modifier.width(12.dp), contentAlignment = Alignment.CenterStart) {
+                                Box(Modifier.width(if (listResults) 12.dp else 6.dp), contentAlignment = Alignment.CenterStart) {
                                     if (selected) Spacer(Modifier.size(3.dp, 17.dp).background(colors.primary, CircleShape))
                                 }
                                 Column(Modifier.weight(1f)) {
-                                    Text(chapter.title, color = if (selected && !(desktop && listResults)) colors.onPrimaryContainer else colors.onSurface,
+                                    Text(mangaNumberText(chapter.title), color = if (selected) colors.primary else colors.onSurface,
                                         fontSize = if (listResults) 15.sp else 13.sp, lineHeight = if (listResults) 21.sp else 18.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    if (searching && groups.size > 1) Text(chapterGroupLabel(chapter.group),
-                                        color = colors.onSurfaceVariant, fontSize = 10.sp, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis)
+                                    val groupLabel = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null
+                                    if ((listResults || longTitles) && (reading != null || groupLabel != null)) Text(
+                                        mangaNumberText(listOfNotNull(reading, groupLabel).joinToString(" · ")),
+                                        color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 15.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    ChapterReadMark(positions?.get(chapter.id), known = positions != null)
-                                    if (entry != null) Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
-                                        when (entry?.status) {
-                                            DownloadStatus.COMPLETED -> Icon(Icons.Rounded.Check, "已下载", Modifier.size(12.dp), tint = colors.onSurfaceVariant)
-                                            DownloadStatus.RUNNING, DownloadStatus.QUEUED, DownloadStatus.WAITING ->
-                                                CircularProgressIndicator(progress = { (entry?.completedPages ?: 0).toFloat() / (entry?.totalPages ?: 1).coerceAtLeast(1) },
-                                                    modifier = Modifier.size(11.dp).semantics { contentDescription = "下载中" },
-                                                    strokeWidth = 1.dp, color = colors.onSurfaceVariant,
-                                                    trackColor = colors.onSurface.copy(alpha = .10f))
-                                            DownloadStatus.PAUSED -> Icon(Icons.Rounded.Pause, "下载已暂停", Modifier.size(11.dp), tint = colors.onSurfaceVariant)
-                                            DownloadStatus.FAILED -> Icon(Icons.Rounded.Refresh, "下载未完成", Modifier.size(11.dp), tint = colors.error)
-                                            null -> Unit
-                                        }
-                                    }
+                                    ChapterReadMark(progress, known = positions != null)
+                                    if (entry != null) ChapterDownloadMark(entry, showDownload = false, size = 13.dp)
                                 }
                                 if (listResults && !desktop) Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
                                     Modifier.padding(start = 8.dp).size(18.dp), tint = colors.onSurfaceVariant)

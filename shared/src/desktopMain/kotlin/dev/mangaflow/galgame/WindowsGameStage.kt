@@ -14,7 +14,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,8 +30,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
-import com.sun.jna.platform.win32.WinDef.HWND
-import dev.mangaflow.anime.player.LocalWindowsVideoOwner
+import com.sun.jna.Pointer
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -41,43 +41,78 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-/** Release the native window before the application destroys its owner, even on update exit. */
+/** Own all launched windows through final process exit. A screen owns only a visibility
+ * lease, never the game process or a native parent. */
 class DesktopGameHost {
+    @Volatile var owner: Window? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val native = Mutex()
-    private var active: GameViewport? = null
+    private val sessions = mutableSetOf<GameViewport>()
     private var closing = false
 
-    /** Calls into another GUI thread can block while the game is loading. Keep them
-     * off the Compose thread, serialized with navigation and the final window close. */
-    internal suspend fun update(viewport: GameViewport, process: Process, owner: Window, bounds: IntRect): Boolean =
-        withContext(Dispatchers.IO) {
-            native.withLock {
-                if (closing) return@withLock false
-                if (active !== viewport) {
-                    check(active?.detach() != false)
-                    active = viewport
+    // Called on IO. Keep process creation and registration on the same side of the close barrier.
+    internal suspend fun start(builder: ProcessBuilder, embed: Boolean, unity: Boolean): GameViewport = native.withLock {
+        val parent = owner
+        if (closing || parent == null || !parent.isDisplayable) throw java.io.IOException("Window closed")
+        val port = if (embed) runCatching { WindowsGamePort.create(parent) }.getOrNull() else null
+        val delayed = unity && port != null
+        if (port != null && delayed) builder.command().addAll(listOf("-screen-fullscreen", "0",
+            "-parentHWND", Pointer.nativeValue(port.handle.pointer).toString(), "delayed"))
+        val process = try { builder.start() } catch (failure: Throwable) {
+            port?.retire()
+            throw failure
+        }
+        val slot = GameViewport(process, parent, port, delayed)
+        sessions.add(slot)
+        process.onExit().thenRun {
+            scope.launch {
+                native.withLock {
+                    slot.close()
+                    sessions.remove(slot)
                 }
-                viewport.update(process, owner, bounds)
             }
         }
+        // Begin binding even if the launcher's composition has already been removed.
+        if (embed) slot.begin(scope)
+        slot
+    }
 
-    internal suspend fun disconnect(viewport: GameViewport): Boolean = detach(viewport)
-    suspend fun release(): Boolean = detach(null)
-
-    private suspend fun detach(expected: GameViewport?): Boolean = withContext(NonCancellable + Dispatchers.IO) {
-        val released = native.withLock {
-            if (expected != null && active !== expected) return@withLock true
-            val detached = runCatching { active?.detach() != false }.getOrDefault(false)
-            if (detached) {
-                active = null
-                if (expected == null) closing = true
+    internal fun resume(slot: GameViewport) {
+        scope.launch {
+            native.withLock {
+                if (!closing && slot in sessions && slot.process.isAlive) slot.begin(scope)
             }
-            detached
+        }
+    }
+
+    internal suspend fun popOut(slot: GameViewport): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        native.withLock {
+            val done = slot !in sessions || slot.close()
+            if (!done) slot.begin(scope)
+            done
+        }
+    }
+
+    suspend fun release(): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        val released = native.withLock {
+            closing = true
+            val pending = sessions.filterNot { it.close() }
+            if (pending.isEmpty()) sessions.clear() else {
+                closing = false
+                pending.forEach { it.begin(scope) }
+            }
+            pending.isEmpty()
         }
         if (!released) PlatformNotices.show("游戏窗口仍在连接。请先在游戏中保存并退出，再关闭漫流。")
         released
@@ -86,92 +121,166 @@ class DesktopGameHost {
 
 val LocalDesktopGameHost = staticCompositionLocalOf<DesktopGameHost?> { null }
 
-internal class GameViewport {
+internal class GameMount {
     var bounds: IntRect? = null
-    private var window: WindowsGameWindow? = null
-    private var candidate: HWND? = null
-    private var waitingSince = 0L
+}
 
-    fun update(process: Process, owner: Window, bounds: IntRect): Boolean {
-        val live = window
-        if (live != null) {
-            if (!live.replaced()) return live.place(bounds)
-            check(detach())
-        }
-        if (waitingSince == 0L) waitingSince = System.nanoTime()
-        val found = findGameWindow(process)
-        if (found != null && found == candidate) {
-            val surface = WindowsGameWindow(process, found, owner)
-            window = surface
-            surface.attach(bounds)
-        } else {
-            candidate = found
-            if (System.nanoTime() - waitingSince >= 15_000_000_000L) throw GameWindowPending()
-        }
-        return false
+internal data class GamePresentation(val fitted: Boolean = false, val problem: String? = null)
+
+internal class GameViewport(
+    val process: Process, private val owner: Window,
+    @Volatile private var port: WindowsGamePort?, private var delayed: Boolean,
+) {
+    val presentation = MutableStateFlow(GamePresentation())
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var mount: GameMount? = null
+    private var window: WindowsGameWindow? = null
+    private var watcher: Job? = null
+
+    @Synchronized fun bind(view: GameMount) {
+        mount = view
+        wake.trySend(Unit)
     }
 
-    fun detach(): Boolean {
-        if (window?.release() == false) return false
-        window = null
-        candidate = null
-        waitingSince = 0L
-        return true
+    @Synchronized fun layout(view: GameMount, rect: IntRect) {
+        val next = rect.takeIf { it.width > 0 && it.height > 0 }
+        if (view.bounds == next) return
+        view.bounds = next
+        if (mount !== view) return
+        if (next == null) port?.present(null)
+        wake.trySend(Unit)
+    }
+
+    @Synchronized fun park(view: GameMount) {
+        if (mount !== view) return
+        mount = null
+        port?.present(null)
+        wake.trySend(Unit)
+    }
+
+    @Synchronized private fun target() = mount?.bounds
+
+    @Synchronized private fun present(bounds: IntRect, surface: WindowsGamePort) {
+        if (mount?.bounds == bounds && port === surface) surface.present(bounds)
+    }
+
+    fun begin(scope: CoroutineScope) {
+        if (watcher?.isActive == true) return
+        presentation.value = GamePresentation()
+        watcher = scope.launch {
+            try {
+                val surface = port ?: WindowsGamePort.create(owner).also { port = it }
+                var searching = System.nanoTime()
+                while (isActive && process.isAlive) {
+                    val live = window
+                    if (live != null && live.replaced()) {
+                        surface.present(null)
+                        check(live.release())
+                        window = null
+                        searching = System.nanoTime()
+                        presentation.value = GamePresentation()
+                    }
+                    if (window == null) {
+                        val found = if (delayed) findUnityChild(process, surface) ?: findGameWindow(process, true)
+                            else findGameWindow(process)
+                        if (found == null) {
+                            if (System.nanoTime() - searching > 20_000_000_000L) {
+                                presentation.value = GamePresentation(problem = "未找到可嵌入的画面。若游戏有启动设置，请先在游戏窗口完成。")
+                                // Keep a delayed Unity player reachable during a long load.
+                                if (!delayed) return@launch
+                                withTimeoutOrNull(700L) { wake.receive() }
+                            } else withTimeoutOrNull(55L) { wake.receive() }
+                            continue
+                        }
+                        val child = WindowsGameWindow(process, found, owner, surface, delayed)
+                        window = child
+                        child.attach()
+                        delayed = false
+                    }
+                    val bounds = target()
+                    if (bounds == null) {
+                        // No placement timer while in a different workspace.
+                        wake.receive()
+                        continue
+                    }
+                    val fitted = checkNotNull(window).place(bounds)
+                    present(bounds, surface)
+                    val shown = fitted && surface.visibleAt == bounds
+                    if (shown) presentation.value = GamePresentation(fitted = true)
+                    // Geometry comes from Compose. Only check for an engine replacing its window at rest.
+                    withTimeoutOrNull(if (shown) 750L else 48L) { wake.receive() }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                failed("当前游戏无法嵌入。可以换成窗口模式后重试，或使用独立窗口。")
+            } catch (_: LinkageError) {
+                failed("此系统不支持当前的窗口模式，可以使用独立窗口。")
+            }
+        }
+    }
+
+    private fun detach(): Boolean {
+        if (!process.isAlive) return true
+        window?.let { return it.release() }
+        if (!delayed) return true
+        val surface = port ?: return false
+        val child = findUnityChild(process, surface) ?: return restoreDelayedGame(process)
+        return WindowsGameWindow(process, child, owner, surface, true).release()
+    }
+
+    private fun failed(message: String) {
+        port?.present(null)
+        if (runCatching { detach() }.getOrDefault(false)) {
+            window = null
+            delayed = false
+        }
+        presentation.value = GamePresentation(problem = message)
+    }
+
+    suspend fun close(): Boolean {
+        watcher?.cancel()
+        watcher?.join()
+        watcher = null
+        port?.present(null)
+        val detached = runCatching { detach() }.getOrDefault(false)
+        if (detached) {
+            window = null
+            delayed = false
+            port?.retire()
+            port = null
+            presentation.value = GamePresentation()
+        }
+        return detached
     }
 }
 
-private class GameWindowPending : Exception()
-
-/** Only the foreground workspace owns a native viewport. Navigating back releases
- * the game to its own window while the library continues the same play session. */
 @Composable
-internal fun WindowsGameStage(process: Process, title: String, onRelease: () -> Unit) {
-    val owner = LocalWindowsVideoOwner.current
-    val host = LocalDesktopGameHost.current
+internal fun WindowsGameStage(viewport: GameViewport, title: String, onRelease: () -> Unit) {
+    val host = LocalDesktopGameHost.current ?: return
     val fullscreen = LocalWindowFullscreen.current
     val currentFullscreen by rememberUpdatedState(fullscreen)
-    val leave by rememberUpdatedState(onRelease)
-    var attempt by remember(process) { mutableStateOf(0) }
-    var fitted by remember(process, attempt) { mutableStateOf(false) }
-    var problem by remember(process, attempt) { mutableStateOf<String?>(null) }
-    val viewport = remember(process, owner, attempt) { GameViewport() }
-    DisposableEffect(process) {
+    val scope = rememberCoroutineScope()
+    val view = remember(viewport) { GameMount() }
+    val state by viewport.presentation.collectAsState()
+    val problem = state.problem
+    val fitted = state.fitted
+    var leaving by remember(viewport) { mutableStateOf(false) }
+    DisposableEffect(view, host) {
         val startedInWindow = fullscreen?.active == false
+        viewport.bind(view)
+        host.resume(viewport)
         onDispose {
+            viewport.park(view)
             val mode = currentFullscreen
             if (startedInWindow && mode?.active == true) mode.setActive(false)
         }
-    }
-    LaunchedEffect(viewport, host) {
-        if (owner == null || host == null || !galPlatformAvailable) {
-            leave()
-            return@LaunchedEffect
-        }
-        try {
-            while (isActive && process.isAlive) {
-                val bounds = viewport.bounds
-                if (owner.isShowing && bounds != null && bounds.width > 0 && bounds.height > 0) {
-                    fitted = host.update(viewport, process, owner, bounds)
-                }
-                delay(if (fitted) 100L else 120L)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: GameWindowPending) {
-            problem = "还没找到可嵌入的游戏画面。若游戏正在显示设置或启动提示，请先在游戏窗口完成。"
-        } catch (_: Exception) {
-            problem = "当前窗口无法嵌入。可在游戏里切换到窗口模式后重试，或继续独立游玩。"
-        } catch (_: LinkageError) {
-            problem = "系统暂不支持此窗口模式，可以继续独立游玩。"
-        } finally {
-            host.disconnect(viewport)
-        }
-        if (!process.isAlive) leave()
     }
     Surface(Modifier.fillMaxSize()) {
         Column {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MotionTextButton(onClick = onRelease, enabled = !leaving) { Text("收起游戏") }
                 Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (fullscreen != null && fitted && problem == null) {
@@ -179,18 +288,27 @@ internal fun WindowsGameStage(process: Process, title: String, onRelease: () -> 
                         Text(if (fullscreen.active) "退出全屏" else "全屏")
                     }
                 }
-                MotionTextButton(onClick = onRelease) { Text("独立窗口") }
+                MotionTextButton(enabled = !leaving, onClick = {
+                    leaving = true
+                    scope.launch {
+                        if (host.popOut(viewport)) onRelease()
+                        else {
+                            leaving = false
+                            PlatformNotices.show("还无法分离窗口，请等待游戏载入后重试。")
+                        }
+                    }
+                }) { Text(if (leaving) "正在分离" else "独立窗口") }
             }
             Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black).onGloballyPositioned {
                 val rect = it.boundsInWindow()
-                viewport.bounds = IntRect(rect.left.roundToInt(), rect.top.roundToInt(),
-                    rect.right.roundToInt(), rect.bottom.roundToInt())
+                viewport.layout(view, IntRect(rect.left.roundToInt(), rect.top.roundToInt(),
+                    rect.right.roundToInt(), rect.bottom.roundToInt()))
             }, contentAlignment = Alignment.Center) {
                 if (problem != null) {
                     Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(problem.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                        MotionTextButton(onClick = { attempt++ }) { Text("重新连接画面", color = Color.White) }
+                        MotionTextButton(onClick = { host.resume(viewport) }) { Text("重新连接画面", color = Color.White) }
                     }
                 } else if (!fitted) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

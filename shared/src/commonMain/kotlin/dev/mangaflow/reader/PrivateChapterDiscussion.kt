@@ -4,7 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -51,6 +51,9 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.CommunityDiscussionComment
+import dev.mangaflow.ui.commentEntrance
+import dev.mangaflow.ui.commentEntry
+import dev.mangaflow.ui.rememberCommentArrival
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.SourceAccountField
@@ -173,7 +176,7 @@ internal fun PrivateChapterDiscussionButton(backdrop: HazeState, onOpen: () -> U
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, state: PrivateChapterDiscussionState,
-    background: Color, foreground: Color, onClose: () -> Unit) {
+    background: Color, foreground: Color, onClose: () -> Unit, origin: androidx.compose.ui.geometry.Rect? = null) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val muted = foreground.copy(alpha = if (desktop) .74f else .62f)
     val activeSpace = state.space
@@ -184,13 +187,15 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
     LaunchedEffect(state) {
         if (state.thread == null) state.refresh()
     }
-    MotionBottomSheet(onDismissRequest = onClose, desktopWidth = 730.dp, containerColor = background, contentColor = foreground) { dismiss ->
+    MotionBottomSheet(onDismissRequest = onClose, desktopWidth = 660.dp,
+        modifier = Modifier.commentEntrance(origin, fromBottom = true),
+        containerColor = background, contentColor = foreground) { dismiss ->
         val window = LocalMangaWindow.current
         val compactHeight = desktop && window.height < 500.dp * window.fontScale
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).imePadding().padding(horizontal = if (desktop) 22.dp else 16.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("私有讨论", style = MaterialTheme.typography.titleLarge, color = foreground)
+                    Text("私有讨论", style = MaterialTheme.typography.titleMedium, color = foreground)
                     Text(listOfNotNull(chapterTitle, sourceName, activeSpace?.room).filter(String::isNotBlank).joinToString(" · "),
                         style = MaterialTheme.typography.labelMedium, color = muted,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -246,6 +251,7 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
                 val rows = thread?.rows.orEmpty()
                 val replies = remember(rows) { rows.filter { it.parentId != null }.groupBy { it.parentId } }
                 val roots = remember(rows) { rows.filter { it.parentId == null }.asReversed() }
+                val arrival = rememberCommentArrival(state, roots.isNotEmpty())
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(Modifier.fillMaxSize(), state = position,
                         contentPadding = PaddingValues(top = 4.dp, end = if (desktop) 12.dp else 0.dp, bottom = 12.dp)) {
@@ -254,14 +260,15 @@ internal fun PrivateChapterDiscussion(chapterTitle: String, sourceName: String, 
                             Text("暂未读到本话消息。", Modifier.padding(vertical = 14.dp),
                                 style = MaterialTheme.typography.bodySmall, color = muted)
                         }
-                        items(roots, key = { it.id }) { row ->
+                        itemsIndexed(roots, key = { _, row -> row.id }) { index, row ->
                             val children = replies[row.id].orEmpty()
                             key(children) {
                                 CommunityDiscussionComment(state.subject, row.toReview(children.size),
                                     loadReplies = { source, review, page ->
                                         ReviewPage(if (source.subjectId == state.subject.subjectId && page == 0 && review.id == row.id)
                                             children.map { it.toReview() } else emptyList())
-                                    }, foreground = foreground, muted = muted, comfortable = desktop)
+                                    }, foreground = foreground, muted = muted, comfortable = desktop,
+                                    modifier = Modifier.commentEntry(index, arrival))
                             }
                             if (thread?.canPost == true) MotionTextButton(onClick = {
                                 state.parent = row
@@ -299,7 +306,7 @@ private fun DiscussionEditor(state: PrivateChapterDiscussionState, muted: Color,
         if (state.composing) {
             val target = state.parent
             val requester = remember { FocusRequester() }
-            if (desktop && target != null) Row(Modifier.fillMaxWidth()
+            if (target != null) Row(Modifier.fillMaxWidth()
                 .background(foreground.copy(alpha = .05f), RoundedCornerShape(10.dp)).padding(start = 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
@@ -307,7 +314,7 @@ private fun DiscussionEditor(state: PrivateChapterDiscussionState, muted: Color,
                     Text(target.text, style = MaterialTheme.typography.bodySmall, color = muted,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                MotionIconButton(onClick = { state.parent = null }, enabled = !state.busy, modifier = Modifier.size(32.dp),
+                MotionIconButton(onClick = { state.parent = null }, enabled = !state.busy, modifier = Modifier.size(44.dp),
                     tooltip = "改为本话评论") { Icon(Icons.Outlined.Close, "取消回复对象", Modifier.size(16.dp), tint = muted) }
             }
             val field = Modifier.fillMaxWidth().focusRequester(requester).onPreviewKeyEvent { event ->

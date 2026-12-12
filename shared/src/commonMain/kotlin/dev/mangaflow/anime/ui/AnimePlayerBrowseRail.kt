@@ -33,6 +33,7 @@ import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import kotlinx.coroutines.CancellationException
 
 /** One local presentation, so Workspace Back still understands a preview even without keyboard focus. */
 internal class AnimePlayerBrowseVisit(val subjectId: String) {
@@ -75,8 +76,8 @@ internal fun AnimePlayerBrowseRail(
     val previewId = visit.previewId
     val term = draft.trim()
     val ownsResults = term.isNotEmpty() && search.query == term
-    val rows = remember(ownsResults, search.index.items) {
-        if (ownsResults) search.index.items.filter { it.canonicalDoubanId() != null }.distinctBy { it.id }
+    val rows = remember(ownsResults, search.index.displayedItems) {
+        if (ownsResults) search.index.displayedItems.filter { it.canonicalDoubanId() != null }.distinctBy { it.id }
         else emptyList()
     }
     val preview = previewId?.let { id -> rows.firstOrNull { it.id == id } }
@@ -138,24 +139,70 @@ internal fun AnimePlayerBrowseRail(
                 modifier = Modifier.align(Alignment.End).heightIn(min = 40.dp)) { Text("查找") }
         }
         Box(Modifier.weight(1f).fillMaxWidth().mediaSettingsPage(preview?.id ?: Unit, true)) {
-            if (preview != null) key(preview.id) {
+            if (preview != null) key(term, preview.id) {
+                // Search rows carry partial metadata. A preview belongs only to this visit, and
+                // must never replace the watched work, its catalogue or its discussion context.
+                var extra by remember { mutableStateOf<AnimeSubject?>(null) }
+                var loading by remember { mutableStateOf(true) }
+                var error by remember { mutableStateOf<String?>(null) }
+                var revision by remember { mutableIntStateOf(0) }
+                var completed by remember { mutableIntStateOf(-1) }
+                LaunchedEffect(controller, active, revision) {
+                    if (!active || completed == revision || !ownsLiveResults()) return@LaunchedEffect
+                    fun current() = ownsLiveResults() && visit.previewId == preview.id &&
+                        catalogue.state.value.index.displayedItems.any { it.id == preview.id }
+                    loading = true
+                    error = null
+                    try {
+                        val detail = controller.readPlaybackPreview(preview, forceRefresh = revision > 0)
+                        if (!current()) return@LaunchedEffect
+                        check(detail.id == preview.id && detail.canonicalDoubanId() == preview.canonicalDoubanId()) {
+                            "资料已更新，请重新查看。"
+                        }
+                        extra = detail
+                        completed = revision
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        if (current()) {
+                            error = failure.message ?: "作品资料暂未载入。"
+                            completed = revision
+                        }
+                    } finally {
+                        loading = false
+                    }
+                }
+                val work = extra ?: preview
+                val synopsis = remember(work.description, preview.description) { animeSynopsisText(work, preview) }
                 LazyColumn(Modifier.fillMaxSize(), userScrollEnabled = active,
                     contentPadding = PaddingValues(top = 10.dp, end = 6.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
                         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            AnimePoster(preview, Modifier.size(78.dp, 112.dp))
+                            AnimePoster(work, Modifier.size(78.dp, 112.dp))
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(preview.title, style = MaterialTheme.typography.titleMedium,
+                                Text(work.title, style = MaterialTheme.typography.titleMedium,
                                     fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                                     maxLines = 4, overflow = TextOverflow.Ellipsis)
-                                preview.originalTitle.takeIf { it.isNotBlank() && it != preview.title }?.let { AnimeQuietLabel(it) }
-                                playbackCatalogueFacts(preview).takeIf(String::isNotBlank)?.let { AnimeQuietLabel(it) }
+                                work.originalTitle.takeIf { it.isNotBlank() && it != work.title }?.let { AnimeQuietLabel(it) }
+                                playbackCatalogueFacts(work).takeIf(String::isNotBlank)?.let { AnimeQuietLabel(it) }
                             }
                         }
                     }
-                    if (preview.description.isNotBlank()) item {
-                        Text(preview.description, style = MaterialTheme.typography.bodyMedium)
+                    if (synopsis.text.isNotBlank()) item(key = "synopsis") {
+                        Text(synopsis.heading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                        Text(synopsis.text, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
+                    item(key = "synopsis-status") {
+                        when {
+                            loading && synopsis.text.isBlank() -> AnimeDiscoveryLoading("正在读取简介")
+                            error != null -> AnimeDiscoveryInlineStatus(
+                                if (synopsis.text.isBlank()) "简介暂未载入" else "资料更新失败",
+                                retry = if (active) ({ revision++ }) else null, detail = error)
+                            !loading && synopsis.text.isBlank() -> AnimeDiscoveryInlineStatus("当前资料没有提供简介",
+                                retry = if (active) ({ revision++ }) else null, retryLabel = "刷新", showIssue = false)
+                            else -> Unit
+                        }
                     }
                 }
             } else {
@@ -183,7 +230,7 @@ internal fun AnimePlayerBrowseRail(
                             AnimeSearchWorkRow(row, playbackCatalogueFacts(row),
                                 row.originalTitle.takeIf { it.isNotBlank() && it != row.title }, emptyList(),
                                 active, onOpen = {
-                                    if (ownsLiveResults() && catalogue.state.value.index.items.any { it == row }) {
+                                    if (ownsLiveResults() && catalogue.state.value.index.displayedItems.any { it == row }) {
                                         visit.preview(row.id)
                                     }
                                 }, openLabel = "查看作品资料，不切换播放")

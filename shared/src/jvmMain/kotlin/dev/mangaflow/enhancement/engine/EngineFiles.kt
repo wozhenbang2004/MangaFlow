@@ -15,8 +15,6 @@ import java.util.Properties
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal fun engineSha256(file: File): String {
     val digest = MessageDigest.getInstance("SHA-256")
@@ -374,27 +372,60 @@ internal class EnginePngWriter(destination: File, private val width: Int, privat
     }
 }
 
-/** Conservative 1× edge-preserving denoise. This is explicitly not a neural upscaler. */
+/**
+ * 1× detail filter. Both decoders supply a one-row halo above and below each band.
+ * Increase contrast on softened ink edges, but keep flat fills, alpha and chroma intact.
+ */
 internal fun localDetailPixel(pixels: IntArray, width: Int, height: Int, x: Int, y: Int): Int {
     val at = y * width + x
     val center = pixels[at]
-    if (center ushr 24 != 255) return center
+    if (center ushr 24 != 255 || center == -1 || center == 0xff000000.toInt()) return center
     if (x > 0 && x < width - 1 && y > 0 && y < height - 1 &&
         pixels[at - 1] == center && pixels[at + 1] == center &&
         pixels[at - width] == center && pixels[at + width] == center &&
         pixels[at - width - 1] == center && pixels[at - width + 1] == center &&
         pixels[at + width - 1] == center && pixels[at + width + 1] == center) return center
-    fun luma(pixel: Int) = ((pixel ushr 16 and 255) * 77 + (pixel ushr 8 and 255) * 150 + (pixel and 255) * 29) ushr 8
+    fun luma(pixel: Int) = ((pixel ushr 16 and 255) * 77 +
+        (pixel ushr 8 and 255) * 150 + (pixel and 255) * 29 + 128) ushr 8
     val light = luma(center)
-    var red = 0.0; var green = 0.0; var blue = 0.0; var total = 0.0
-    for (dy in -1..1) for (dx in -1..1) {
-        val pixel = pixels[(y + dy).coerceIn(0, height - 1) * width + (x + dx).coerceIn(0, width - 1)]
-        val delta = abs(light - luma(pixel))
-        if (delta > 12 || pixel ushr 24 != 255) continue // protect lettering, outlines and screentone edges
-        val weight = if (dx == 0 && dy == 0) 8.0 else (13 - delta) / 13.0
-        red += (pixel ushr 16 and 255) * weight; green += (pixel ushr 8 and 255) * weight
-        blue += (pixel and 255) * weight; total += weight
+    var low = light
+    var high = light
+    var sum = 0
+    for (dy in -1..1) {
+        val row = (y + dy).coerceIn(0, height - 1) * width
+        for (dx in -1..1) {
+            if (dx == 0 && dy == 0) continue
+            val pixel = pixels[row + (x + dx).coerceIn(0, width - 1)]
+            if (pixel ushr 24 != 255) return center
+            val value = luma(pixel)
+            low = minOf(low, value)
+            high = maxOf(high, value)
+            sum += if (dx == 0 || dy == 0) value * 2 else value
+        }
     }
-    return (255 shl 24) or ((red / total).roundToInt().coerceIn(0, 255) shl 16) or
-        ((green / total).roundToInt().coerceIn(0, 255) shl 8) or (blue / total).roundToInt().coerceIn(0, 255)
+    val span = high - low
+    val detail = light - (sum + 6) / 12
+    val shift = when {
+        span <= 12 -> -detail / 4
+        span <= 20 -> 0
+        else -> {
+            // Ramp up on real transitions. Limit overshoot at local extrema to prevent
+            // white borders around dark text and ringing in printed screentones.
+            val gain = minOf((span - 20) * 4, 288)
+            val margin = minOf(span / 8, 10)
+            (detail * gain / 256).coerceIn(-32, 32).coerceIn(low - light - margin, high - light + margin)
+        }
+    }
+    if (shift == 0) return center
+    val r = center ushr 16 and 255
+    val g = center ushr 8 and 255
+    val b = center and 255
+    val offset = shift.coerceIn(-minOf(r, g, b), 255 - maxOf(r, g, b))
+    return center + offset * 0x010101
+}
+
+/** Stop comparing as soon as one actual pixel differs. No second decode or extra image buffer. */
+internal fun localDetailRowUnchanged(source: IntArray, start: Int, row: IntArray): Boolean {
+    for (x in row.indices) if (source[start + x] != row[x]) return false
+    return true
 }

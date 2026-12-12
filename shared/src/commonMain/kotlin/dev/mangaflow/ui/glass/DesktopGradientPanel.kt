@@ -47,6 +47,13 @@ internal val DesktopGlassColors = darkColorScheme(
     onPrimaryContainer = Color(0xFFE5EFFF),
     secondaryContainer = Color(0xFF293443),
     onSecondaryContainer = Color(0xFFE2EAF7),
+    secondary = Color(0xFFBCC8D7), onSecondary = Color(0xFF223042),
+    tertiary = Color(0xFFD9BDA6), onTertiary = Color(0xFF3F3026),
+    tertiaryContainer = Color(0xFF46382F), onTertiaryContainer = Color(0xFFF3E1D2),
+    error = Color(0xFFFFB3AC), onError = Color(0xFF591E1C),
+    errorContainer = Color(0xFF542B2A), onErrorContainer = Color(0xFFFFDBD5),
+    inverseSurface = Color(0xFFE4E9F1), inverseOnSurface = Color(0xFF26303E),
+    inversePrimary = Color(0xFF385E80), scrim = Color(0xFF080D0F),
 )
 
 @Composable

@@ -74,6 +74,7 @@ internal fun AnimeEpisodeTile(
     onMore: (() -> Unit)? = null,
     titleFirst: Boolean = false,
     mobileDirectory: Boolean = false,
+    numberGrid: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
@@ -191,7 +192,7 @@ internal fun AnimeEpisodeTile(
                         if (caption != null || !listRow && hasProgress) Row(Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (caption != null) Text(caption, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
-                                color = if (selectedEpisode) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                color = if (selectedEpisode && !desktopRow) colors.onPrimaryContainer else colors.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             else Spacer(Modifier.weight(1f))
                             if (!listRow) playMark(10.dp)
@@ -200,7 +201,7 @@ internal fun AnimeEpisodeTile(
                         }
                     }
                 }
-                if (mobileDirectory && !listRow && showNumber) {
+                if ((mobileDirectory || numberGrid) && !listRow && showNumber) {
                     // Give numbers a stable centre. Long titles stay available in list view and
                     // the long-press menu, instead of leaving one truncated character per tile.
                     Box(Modifier.fillMaxWidth().heightIn(min = 38.dp), contentAlignment = Alignment.Center) {

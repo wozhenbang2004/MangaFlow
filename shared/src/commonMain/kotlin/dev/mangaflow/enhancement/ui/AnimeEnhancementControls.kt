@@ -78,9 +78,10 @@ internal class EnhancementNavigation(initial: EnhancementPage = EnhancementPage.
 
 @Composable
 internal fun EnhancementScope(content: EnhancementContent, editSession: Boolean, onSelect: (Boolean) -> Unit) {
-    val sessionLabel = if (content == EnhancementContent.ANIME) "这部番剧" else "这部漫画"
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-        val stacked = maxWidth < 280.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val sessionLabel = if (content == EnhancementContent.ANIME) "这部番剧" else "整本漫画"
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val stacked = maxWidth < 280.dp * scale
         if (stacked) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             EnhancementQuiet("应用范围")
             ScopeChoices(sessionLabel, editSession, onSelect)
@@ -88,7 +89,7 @@ internal fun EnhancementScope(content: EnhancementContent, editSession: Boolean,
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("应用范围", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Box(Modifier.width(188.dp)) { ScopeChoices(sessionLabel, editSession, onSelect) }
+            Box(Modifier.width(188.dp * scale)) { ScopeChoices(sessionLabel, editSession, onSelect) }
         }
     }
 }
@@ -130,19 +131,23 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
         it.id in setOf(EnhancementEngineIds.ANIME4K_SMALL, EnhancementEngineIds.ANIME4K_MEDIUM) &&
         it.readiness == EngineReadiness.BUILT_IN }
     val selectedTitle = model?.title ?: builtIn?.title
-    val supportedScales = enhancementOutputScales(content, policy, inventory)
+    val supportedScales = remember(content, policy, inventory) { enhancementOutputScales(content, policy, inventory) }
     val custom = policy.modelId != null
-    Text("画质方案", style = MaterialTheme.typography.titleSmall)
-    MotionTabs(if (custom) 1 else 0, listOf("使用预设", "自选模型"),
-        onSelect = { if (it == 0) {
-            if (custom) onChange(policy.copy(modelId = null))
-        } else onOpenModels() }, modifier = Modifier.fillMaxWidth(), controlHeight = 44.dp,
-        treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
-        track = MaterialTheme.colorScheme.onSurface.copy(alpha = .035f), role = Role.RadioButton)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (custom) "固定模型" else "画质档位", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        // Model selection opens a chooser. Only selecting a model changes the saved policy.
+        MotionTextButton(onClick = {
+            if (custom) onChange(policy.copy(modelId = null)) else onOpenModels()
+        }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.heightIn(min = 44.dp)) {
+            Text(if (custom) "改用档位" else "选择固定模型", style = MaterialTheme.typography.labelMedium)
+            if (!custom) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp))
+        }
+    }
     if (custom) {
         AnimeEnhancementNavigation(Icons.Outlined.Memory, "当前模型",
             selectedTitle ?: "所选模型不可用 · 点此检查", onClick = onOpenModels)
-        EnhancementQuiet("由这个模型决定恢复算法；输出倍率单独设置，不再叠加预设档位。")
+        EnhancementQuiet("按固定模型处理兼容的内容，倍率在下方调整。")
         SettingsToggle(if (anime) "播放时画质增强" else "阅读时画质增强",
             policy.tier != QualityTier.ORIGINAL && (!anime || policy.realtimeEnhancementEnabled),
             Icons.Outlined.AutoAwesome, onCheckedChange = { enabled ->
@@ -153,7 +158,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                     preparation = if (anime && enabled) policy.preparation + PreparationMode.IMMEDIATE else policy.preparation,
                 ))
             })
-        EnhancementQuiet(if (anime) "关闭后显示原画，模型、倍率与已备结果保留；补帧独立设置。"
+        EnhancementQuiet(if (anime) "关闭后显示原画，保留模型、倍率和已备结果。补帧独立设置。"
             else "关闭后显示原图，模型、倍率与已完成的增强结果保留。")
         if (!anime && policy.tier != QualityTier.ORIGINAL &&
             PreparationMode.IMMEDIATE !in policy.preparation && PreparationMode.SMART !in policy.preparation)
@@ -173,7 +178,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 }
             }
         }
-        EnhancementChoices(QualityTier.entries, policy.tier,
+        EnhancementChoices(QualityTier.entries, policy.tier, columns = 6,
             label = { tier ->
                 val scale = tierScales.getValue(tier)
                 when {
@@ -188,26 +193,32 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                     preparation = if (anime && tier != QualityTier.ORIGINAL)
                         policy.preparation + PreparationMode.IMMEDIATE else policy.preparation))
             }, description = "选择画质档位，优先保留兼容的输出倍率")
-        val preset = enhancementPresetDescription(content, policy, inventory)
+        val preset = remember(content, policy, inventory) { enhancementPresetDescription(content, policy, inventory) }
         val presetId = policy.animePresetModels[policy.tier].takeIf { anime }
+        val usesPresetModel = presetId != null && policy.forAnimePlayback(inventory).modelId == presetId
         if (anime && policy.tier != QualityTier.ORIGINAL) {
             val presetTitle = inventory.models.firstOrNull { it.id == presetId }?.title
                 ?: inventory.engines.firstOrNull { it.id == presetId }?.title
             val currentModel = when {
                 presetId == null -> preset.algorithm
-                policy.forAnimePlayback(inventory).modelId == presetId -> presetTitle ?: presetId
-                else -> "所选模型暂不可用 · 当前使用 ${preset.algorithm}"
+                usesPresetModel -> presetTitle ?: presetId.orEmpty()
+                else -> "所选模型暂不可用 · 备用方案 ${preset.algorithm}"
             }
-            AnimeEnhancementNavigation(Icons.Outlined.Memory, "${policy.tier.label}档模型", currentModel,
-                onClick = { onEditPreset(policy.tier) })
-            if (presetId == null || policy.forAnimePlayback(inventory).modelId == null) EnhancementQuiet(preset.detail)
+            PresetModelRow(policy, currentModel, preset.detail.takeUnless { usesPresetModel },
+                showReason = preset.unavailable || (platformKind == PlatformKind.ANDROID &&
+                    (policy.tier == QualityTier.FINE || policy.tier == QualityTier.ULTRA)),
+                onEdit = onEditPreset)
         } else if (!anime && policy.tier != QualityTier.ORIGINAL) {
-            AnimeEnhancementNavigation(Icons.Outlined.Memory, "${policy.tier.label}档模型",
-                if (policy.activeMangaModels.isEmpty()) "自动匹配 · 可自选" else "已设首选 · 可调整",
-                onClick = { onEditPreset(policy.tier) })
-            EnhancementQuiet(preset.detail)
+            val overrides = policy.activeMangaModels.size
+            val summary = when {
+                overrides > 0 -> "已为 $overrides 类页面指定首选模型"
+                policy.style == ImageStyle.AUTO && preset.algorithm.length > 36 -> "整本自动匹配 · 按类型选模型"
+                else -> preset.algorithm
+            }
+            PresetModelRow(policy, summary, preset.detail, algorithm = preset.algorithm.takeUnless { it == summary },
+                showReason = preset.unavailable || '\n' in preset.detail, onEdit = onEditPreset)
         } else EnhancementQuiet(preset.detail)
-        if (preset.unavailable) {
+        if (preset.unavailable && !usesPresetModel) {
             if (anime && platformKind == PlatformKind.DESKTOP && policy.scale !in supportedScales && supportedScales.isNotEmpty()) {
                 val scales = supportedScales.joinToString(" / ") { "${it}×" }
                 EnhancementQuiet("当前 ${policy.scale}× 无法用于此预设。可在「输出与策略」选择 $scales。")
@@ -223,7 +234,6 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 preparation = if (it) policy.preparation + PreparationMode.IMMEDIATE else policy.preparation)) })
         EnhancementQuiet("只控制画质，补帧独立设置。关闭后显示原画，已备结果保留。")
     }
-    Spacer(Modifier.height(8.dp))
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "输出与策略",
         listOfNotNull(when {
             !anime && policy.activeMangaModels.isNotEmpty() -> "按类型 · 默认 ${policy.scale}×"
@@ -236,6 +246,26 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 anime && policy.modelId == null && policy.tier == QualityTier.AUTO && policy.locked
             }).joinToString(" · "),
         onClick = onOpenOptions)
+}
+
+@Composable
+private fun PresetModelRow(policy: EnhancementPolicy, summary: String, detail: String?,
+    algorithm: String? = null, showReason: Boolean, onEdit: (QualityTier) -> Unit) {
+    var expanded by remember(policy.tier, policy.modelId, policy.style) { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
+            AnimeEnhancementNavigation(Icons.Outlined.Memory, "${policy.tier.label}档模型", summary,
+                onClick = { onEdit(policy.tier) })
+        }
+        if (algorithm != null || detail != null && !showReason) {
+            val label = if (expanded) "收起档位说明" else "查看档位说明"
+            MotionIconButton(onClick = { expanded = !expanded }, modifier = Modifier.size(44.dp), tooltip = label) {
+                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.Info, label, Modifier.size(18.dp))
+            }
+        }
+    }
+    if (expanded && !algorithm.isNullOrBlank()) EnhancementQuiet(algorithm)
+    if (detail != null && (expanded || showReason)) EnhancementQuiet(detail)
 }
 
 @Composable

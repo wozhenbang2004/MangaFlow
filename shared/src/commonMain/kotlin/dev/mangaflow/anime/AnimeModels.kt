@@ -428,6 +428,8 @@ data class AnimeScreenState(
     val detailScoreChecks: Map<AnimeDiscoveryProvider, AnimeScoreCheck> = emptyMap(),
     val nativeMetadataSearch: AnimeNativeMetadataSearch? = null,
     val nativeMetadataError: String? = null,
+    /** A work-only read must not block catalogue interaction or restart playback. */
+    val detailInformationLoading: Boolean = false,
     val groupSourceCandidates: List<AnimeSourceTitle> = emptyList(),
     val associationChoices: Map<String, List<AnimeSourceTitle>> = emptyMap(),
     val library: List<AnimeLibraryEntry> = emptyList(),
@@ -489,6 +491,24 @@ data class AnimeScreenState(
     val sourceOperationIds: Set<String> = emptySet(),
     val sourcePreparation: Map<String, dev.mangaflow.anime.sources.lanerc.SourcePreparationState> = emptyMap(),
 ) {
+    /** Display-only fallback. A search result, unbound preview, or catalogue from
+     * another year/season must not supply a synopsis or an external work ID. */
+    val boundWorkSynopsis: String get() {
+        val owner = detail?.subject ?: return ""
+        if (libraryReadUnavailable || sourceBindings.isEmpty()) return ""
+        return sourceBindings.firstNotNullOfOrNull { binding ->
+            if (binding.subjectId != owner.id) return@firstNotNullOfOrNull null
+            val key = binding.catalog
+            val catalog = sourceCatalogs.firstOrNull { record ->
+                record.title.sourceId == key.sourceId && record.title.id == key.id && record.title.url == key.url &&
+                    record.description.isNotBlank()
+            } ?: return@firstNotNullOfOrNull null
+            val primary = owner.externalIds["native-source"] == key.sourceId &&
+                owner.id == "native:${key.sourceId}:${dev.mangaflow.anime.sources.animeHash(key.id + "\n" + key.url)}"
+            catalog.description.takeIf { primary || autoPlaySubjectMatches(owner, catalog.title) }
+        }.orEmpty()
+    }
+
     val detailScoreLoading: Boolean get() = detailScoreChecks.values.any { it.loading }
     val detailScoreError: String? get() = detailScoreChecks.values.mapNotNull { it.error }.joinToString("\n").ifBlank { null }
     val detailScoreMessage: String? get() = detailScoreChecks.values.mapNotNull { it.message }.joinToString(" · ").ifBlank { null }

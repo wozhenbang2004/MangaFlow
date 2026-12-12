@@ -218,6 +218,8 @@ fun main(args: Array<String>) {
                 var supportsLiveVideo by remember(window) { mutableStateOf(false) }
                 DisposableEffect(window) {
                     fullscreen.window = window
+                    gameHost.owner = window
+                    context.desktopGameHost = gameHost
                     window.minimumSize = java.awt.Dimension(320, 320)
                     context.playbackUsesTransparentWindow = liveGlass
                     context.playbackDisplayRefreshHz = {
@@ -228,6 +230,8 @@ fun main(args: Array<String>) {
                         supportsLiveVideo = api == GraphicsApi.DIRECT3D
                     }
                     onDispose {
+                        context.desktopGameHost = null
+                        gameHost.owner = null
                         fullscreen.window = null
                         detachPerformance()
                         context.playbackDisplayRefreshHz = null

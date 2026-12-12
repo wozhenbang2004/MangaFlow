@@ -35,6 +35,9 @@ import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.LocalMangaWindow
+import dev.mangaflow.ui.PreferenceNotice
+import dev.mangaflow.ui.PreferenceNoticeKind
+import dev.mangaflow.ui.PreferenceOperationFeedback
 import dev.mangaflow.ui.SettingsToggle
 import dev.mangaflow.ui.motion.*
 import kotlinx.coroutines.CancellationException
@@ -102,13 +105,14 @@ internal fun EnhancementCenterPanel(
                 }
                 Column(Modifier.weight(1f).padding(start = if (navigation.parent == null) 8.dp else 0.dp)) {
                     val title = when {
-                        navigation.page.isPrimary -> "体验策略"
+                        navigation.page.isPrimary && !canSwitchMedia -> "${content.settingsLabel}增强"
+                        navigation.page.isPrimary -> "画质与增强"
                         canSwitchMedia && content.settingsOwner == EnhancementContent.MANGA &&
                             navigation.page == EnhancementPage.CACHE -> "缓存预算"
                         else -> navigation.page.title
                     }
                     Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-                    if (!canSwitchMedia || !navigation.page.isPrimary)
+                    if (!navigation.page.isPrimary)
                         Text(content.settingsLabel, style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -116,7 +120,7 @@ internal fun EnhancementCenterPanel(
                     MotionTabs(mediaCategories.indexOf(content.settingsOwner), mediaCategories.map { it.settingsLabel },
                         onSelect = { content = mediaCategories[it] }, modifier = Modifier.width(158.dp * window.fontScale),
                         controlHeight = 38.dp, treatment = MotionTabTreatment.Soft)
-                MotionIconButton(onDismiss, Modifier.size(44.dp), tooltip = "关闭体验策略") {
+                MotionIconButton(onDismiss, Modifier.size(44.dp), tooltip = "关闭增强设置") {
                     Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
                 }
             }
@@ -185,15 +189,15 @@ internal fun EnhancementSettingsContent(
     val visibleMetrics by center.settings.visibleMetrics.collectAsStateWithLifecycle()
     val inventory by center.inventory.collectAsStateWithLifecycle()
     val progress by center.engineProgress.collectAsStateWithLifecycle()
-    val tasks by center.scheduler.state.collectAsStateWithLifecycle()
-    val attachedVideoPreparation by center.videoPreparation.collectAsStateWithLifecycle()
-    val videoPreparation = if (content == EnhancementContent.ANIME) remember(context, attachedVideoPreparation) {
-        attachedVideoPreparation ?: dev.mangaflow.MangaApplicationServices.get(context).anime.enhancements
+    val needsCache = showContentRecords && (page == EnhancementPage.PREPARATION || page == EnhancementPage.CACHE)
+    val tasks = if (needsCache || page == EnhancementPage.TASKS || page == EnhancementPage.STATUS)
+        center.scheduler.state.collectAsStateWithLifecycle().value else emptyList()
+    val videoPreparation = if (needsCache && content == EnhancementContent.ANIME) {
+        val attached by center.videoPreparation.collectAsStateWithLifecycle()
+        remember(context, attached) { attached ?: dev.mangaflow.MangaApplicationServices.get(context).anime.enhancements }
     } else null
-    val videoState = if (content == EnhancementContent.ANIME)
-        videoPreparation?.state?.collectAsStateWithLifecycle()?.value else null
+    val videoState = videoPreparation?.state?.collectAsStateWithLifecycle()?.value
     val telemetry by center.telemetry.state.collectAsStateWithLifecycle()
-    val usage by center.resources.usage.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var editSession by rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) }
     var animeStatusScope by rememberSaveable(content, sessionKey) { mutableIntStateOf(0) }
@@ -207,17 +211,22 @@ internal fun EnhancementSettingsContent(
     var manualVideoSettings by rememberSaveable(content, activeKey) { mutableStateOf(false) }
     var beforeCombined by remember(content, activeKey) { mutableStateOf<EnhancementPolicy?>(null) }
     var pending by remember(content, activeKey) { mutableIntStateOf(0) }
-    var notice by remember(content, activeKey) { mutableStateOf<String?>(null) }
+    var notice by remember(content, activeKey, page) { mutableStateOf<String?>(null) }
+    var saveError by remember(content, activeKey) { mutableStateOf<String?>(null) }
     var cacheUsage by remember(content) { mutableStateOf<EnhancedAssetUsage?>(null) }
     var cacheBusy by remember(content) { mutableStateOf(false) }
     var fpsDraft by remember(content, activeKey, draft.customFps) { mutableStateOf(draft.customFps.toString()) }
     var cacheDraft by remember(content, activeKey, draft.cacheMiB) { mutableStateOf(draft.cacheMiB.toString()) }
     val observed = sessionKey?.let { telemetry.sessions[it] }?.takeIf { it.content == content }
     // Offline video work belongs to the content namespace, not the transient player session.
-    val scopedTasks = tasks.filter { it.content == content &&
-        (content == EnhancementContent.ANIME || sessionKey == null || it.sessionKey == sessionKey) }
-    val activeTasks = scopedTasks.filter { it.phase in setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING,
-        EnhancementTaskPhase.RUNNING, EnhancementTaskPhase.PAUSED) }
+    val scopedTasks = remember(tasks, content, sessionKey) {
+        tasks.filter { it.content == content &&
+            (content == EnhancementContent.ANIME || sessionKey == null || it.sessionKey == sessionKey) }
+    }
+    val activeTasks = remember(scopedTasks) {
+        scopedTasks.filter { it.phase == EnhancementTaskPhase.QUEUED || it.phase == EnhancementTaskPhase.WAITING ||
+            it.phase == EnhancementTaskPhase.RUNNING || it.phase == EnhancementTaskPhase.PAUSED }
+    }
     DisposableEffect(center, sessionKey, showContentRecords) {
         val release = if (sessionKey != null && showContentRecords) center.resources.startObserving() else null
         onDispose { release?.invoke() }
@@ -225,9 +234,10 @@ internal fun EnhancementSettingsContent(
     LaunchedEffect(saved, sessions, activeKey) {
         if (pending == 0) draft = center.settings.policy(content, activeKey)
     }
-    LaunchedEffect(content, showContentRecords, scopedTasks.count { it.phase == EnhancementTaskPhase.COMPLETED }, videoPreparation,
+    // The cache inventory takes the same lock as acquisition. Keep it out of the quality chooser.
+    LaunchedEffect(content, needsCache, scopedTasks.count { it.phase == EnhancementTaskPhase.COMPLETED }, videoPreparation,
         videoState?.entries?.count { it.phase == EnhancementTaskPhase.COMPLETED }, videoState?.entries?.size, videoState?.loading) {
-        if (!showContentRecords) { cacheUsage = null; return@LaunchedEffect }
+        if (!needsCache) { cacheUsage = null; return@LaunchedEffect }
         try { cacheUsage = readEnhancementUsage(context, content, videoPreparation) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { cacheUsage = null }
@@ -243,13 +253,14 @@ internal fun EnhancementSettingsContent(
         val currentRevision = ++revision
         pending++
         notice = null
+        saveError = null
         val receipt = center.savePolicy(content, next, activeKey)
         scope.launch {
             try {
-                if (!receipt.await() && currentRevision == revision) notice = "未能保存设置，请重试或检查存储空间。"
+                if (!receipt.await() && currentRevision == revision) saveError = "未能保存设置，请重试或检查存储空间。"
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) {
-                if (currentRevision == revision) notice = error.message ?: "未能保存设置。"
+                if (currentRevision == revision) saveError = error.message ?: "未能保存设置。"
             } finally {
                 pending--
                 if (pending == 0) draft = center.settings.policy(content, activeKey)
@@ -298,8 +309,47 @@ internal fun EnhancementSettingsContent(
             page in setOf(EnhancementPage.MODELS, EnhancementPage.MODEL_DETAIL))
             EnhancementQuiet(if (anime) "画质增强当前关闭；选用模型后，可在画质页开启。"
                 else "选用模型后开启增强，按模型支持的倍率处理。")
+        val saving = rememberDelayedBusy(pending > 0)
+        if (saving || saveError != null) {
+            PreferenceOperationFeedback(saveError?.let { PreferenceNotice(it, PreferenceNoticeKind.ERROR) }
+                ?: PreferenceNotice("正在保存设置", PreferenceNoticeKind.WORKING))
+        }
         when (page) {
             EnhancementPage.QUALITY -> {
+                if (sessionKey != null && !editSession && sessions[sessionKey]?.content == content) {
+                    EnhancementQuiet(if (anime) "这部番剧有单独设置，更改默认值不会改变当前播放。"
+                        else "整本漫画有单独设置，更改默认值不会改变当前画面。")
+                }
+                if (!anime && sessionKey != null) {
+                    val actual = center.settings.policy(content, sessionKey)
+                    ReaderQualityStatus(actual, readerState, readerDisplays, inventory, onCompare, onRetryTask,
+                        onChanged = { notice = "当前任务已变化，请查看最新进度。" })
+                    if (actual.tier != QualityTier.ORIGINAL && editSession &&
+                        PreparationMode.IMMEDIATE !in actual.preparation && PreparationMode.SMART !in actual.preparation) {
+                        MotionTextButton(onClick = {
+                            change(draft.copy(preparation = draft.preparation + PreparationMode.SMART))
+                        }, enabled = pending == 0, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("开启新页面增强")
+                        }
+                    }
+                }
+                if (anime && animePlayback != null && signals != null) {
+                    EnhancementSignalValue("当前画质", signals.picture, signals.picture.label)
+                    if (signals.frames.enabled) EnhancementSignalValue("当前补帧", signals.frames, signals.frames.label)
+                    val effect = animePlayback.videoEnhancement
+                    val protection = animePlayback.currentEnhancementProtection()?.takeIf { it.picture }
+                    val reason = when {
+                        !signals.picture.enabled || animePlayback.preEnhanced || signals.picture.showing -> null
+                        effect.phase == AnimeVideoEnhancementPhase.FAILED ||
+                            effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> effect.detail
+                        signals.picture == EnhancementSignal.SUSPENDED -> protection?.description
+                        effect.phase == AnimeVideoEnhancementPhase.OFF -> observed?.reason
+                        else -> null
+                    }
+                    if (!reason.isNullOrBlank()) EnhancementQuiet(reason, error = effect.phase == AnimeVideoEnhancementPhase.FAILED)
+                }
                 if (!anime) MangaStart(center, draft, inventory, progress, pending == 0, ::change)
                 if (anime && platformKind == PlatformKind.DESKTOP)
                     DesktopCombination(draft, inventory, progress, pending == 0, { center.installEngine(it) }, ::change)
@@ -333,105 +383,21 @@ internal fun EnhancementSettingsContent(
                             ?: ImageStyle.MONOCHROME.name
                         onPageChange(EnhancementPage.MODELS)
                     })
-                if (anime && animePlayback != null && sessionKey != null && sessionKey == animeEnhancementSessionKey(animePlayback)) {
-                    val currentPolicy = sessions[sessionKey]?.takeIf { it.content == content }?.policy
-                        ?: saved.getValue(content)
-                    val effect = animePlayback.videoEnhancement
-                    val submission = animePlayback.currentPictureSubmission()
-                    val protection = animePlayback.currentEnhancementProtection()?.takeIf { it.picture }
-                    signals?.picture?.let { EnhancementSignalValue("播放画质", it, it.label) }
-                    val actualReason = when {
-                        animePlayback.preEnhanced || submission != null -> null
-                        effect.phase in setOf(AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED) -> effect.detail
-                        currentPolicy.tier == QualityTier.ORIGINAL -> null
-                        effect.phase == AnimeVideoEnhancementPhase.OFF -> when {
-                            !currentPolicy.realtimeEnhancementEnabled -> "播放时画质增强已关闭，所选档位与已备结果保留。"
-                            protection != null -> protection.description
-                            else -> observed?.reason ?: "所选增强尚未运行，正在等待播放器应用。"
-                        }
-                        platformKind == PlatformKind.DESKTOP && currentPolicy.realtimeEnhancementEnabled &&
-                            effect.phase in setOf(AnimeVideoEnhancementPhase.CONFIGURED, AnimeVideoEnhancementPhase.ACTIVE) -> effect.detail
-                        platformKind == PlatformKind.ANDROID && animePlayback.isPlaying &&
-                            effect.phase == AnimeVideoEnhancementPhase.ACTIVE -> "等待当前位置的增强帧。"
-                        else -> null
-                    }
-                    if (actualReason != null) EnhancementQuiet("当前播放：$actualReason",
-                        error = effect.phase == AnimeVideoEnhancementPhase.FAILED)
-                }
-                if (!anime && sessionKey != null) {
-                    val task = readerState?.currentTask
-                    val actual = center.settings.policy(content, sessionKey)
-                    val enabled = actual.tier != QualityTier.ORIGINAL
-                    val signal = when {
-                        !enabled -> EnhancementSignal.OFF
-                        readerState != null -> readerDisplays?.signal(readerState)
-                        else -> null
-                    }
-                    val failure = task?.takeIf { enabled && it.phase == EnhancementTaskPhase.FAILED }
-                    val stopped = task?.takeIf { enabled && it.id in readerState?.manuallyStoppedTaskIds.orEmpty() }
-                    EnhancementSignalValue("当前画面", signal, when {
-                        !enabled -> "原图 · 增强已关闭"
-                        signal != null && (signal.showing || signal == EnhancementSignal.ORIGINAL ||
-                            signal == EnhancementSignal.READY) -> signal.label
-                        readerState?.currentEnhanced == true -> "增强已就绪"
-                        failure != null -> "增强未完成 · 原图可读"
-                        stopped != null -> "增强已停止 · 原图可读"
-                        task?.phase == EnhancementTaskPhase.RUNNING -> "${task.title ?: "当前页"} · 正在增强"
-                        task?.phase in setOf(EnhancementTaskPhase.WAITING, EnhancementTaskPhase.PAUSED) -> "暂缓处理 · 原图可读"
-                        task?.phase == EnhancementTaskPhase.QUEUED -> "等待处理 · 原图可读"
-                        else -> "原图可读 · 等待增强"
-                    })
-                    if (enabled && readerState?.currentEnhanced == true) {
-                        val page = readerState.assets[readerState.currentPage]
-                        if (page != null) {
-                            val scale = page.identity.scale
-                            val timing = if (page.cacheHit) "缓存" else "${page.elapsedMillis} ms"
-                            EnhancementQuiet("${page.width / scale} × ${page.height / scale} → ${page.width} × ${page.height} · $timing")
-                        }
-                    }
-                    if (enabled && readerState?.currentEnhanced != true) {
-                        (readerState?.detail ?: task?.reason ?: task?.progress?.detail)
-                            ?.takeIf { it.isNotBlank() }?.let { EnhancementQuiet(it, error = failure != null) }
-                        val retry = failure ?: stopped
-                        if (retry != null && onRetryTask != null) MotionTextButton(onClick = {
-                            if (!onRetryTask(retry.id)) notice = "本页任务已变化，请查看最新状态。"
-                        }, contentPadding = PaddingValues(horizontal = 0.dp)) {
-                            Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("重试${retry.title ?: "当前页"}增强")
-                        }
-                    }
-                    if (enabled && editSession && PreparationMode.IMMEDIATE !in actual.preparation && PreparationMode.SMART !in actual.preparation) {
-                        MotionTextButton(onClick = {
-                            change(draft.copy(preparation = draft.preparation + PreparationMode.SMART))
-                        }, contentPadding = PaddingValues(horizontal = 0.dp)) {
-                            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("开启新页面增强")
-                        }
-                    }
-                    AnimeEnhancementNavigation(Icons.Outlined.Compare, "原图 / 增强对比",
-                        when {
-                            onCompare != null -> "拖动竖线，看小字、细线和网点是否保真"
-                            failure != null -> "本页增强失败，取得增强结果后才能对比"
-                            readerState?.currentTask?.phase == EnhancementTaskPhase.RUNNING -> "本页增强完成后可对比"
-                            else -> "当前页尚无增强结果，完成增强后可对比"
-                        }, enabled = onCompare != null, onClick = { onCompare?.invoke() })
-                }
                 qualityFooter?.invoke()
                 if (editSession && sessionKey != null && sessions[sessionKey]?.content == content)
                     AnimeEnhancementNavigation(Icons.Outlined.RestartAlt, "恢复跟随默认设置", onClick = {
                         beforeCombined = null
                         val currentRevision = ++revision
                         pending++
+                        saveError = null
                         val receipt = center.resetSessionPolicy(sessionKey)
                         draft = center.settings.policy(content)
                         scope.launch {
                             try {
                                 if (!receipt.await() && currentRevision == revision)
-                                    notice = "未能恢复默认设置，请重试。"
+                                    saveError = "未能恢复默认设置，请重试。"
                             } catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { if (currentRevision == revision) notice = error.message ?: "未能保存设置。" }
+                            catch (error: Exception) { if (currentRevision == revision) saveError = error.message ?: "未能保存设置。" }
                             finally {
                                 pending--
                                 if (pending == 0) draft = center.settings.policy(content, activeKey)
@@ -541,6 +507,7 @@ internal fun EnhancementSettingsContent(
             EnhancementPage.STATUS -> {
                 if (sessionKey == null) EnhancementDisplayControls(content)
                 else {
+                    val usage by center.resources.usage.collectAsStateWithLifecycle()
                     val count = visibleMetrics.getValue(content).size
                     AnimeEnhancementNavigation(Icons.Outlined.Visibility, "观看时显示",
                         if (count == 0) "增强读数已隐藏" else "已选 $count 项 · ${if (anime) "画面" else "阅读状态栏"}中直接显示",
@@ -774,6 +741,67 @@ private suspend fun readEnhancementUsage(context: PlatformContext, content: Enha
 }
 
 @Composable
+private fun ReaderQualityStatus(
+    policy: EnhancementPolicy, state: ReaderEnhancementState?, displays: ReaderEnhancementDisplays?,
+    inventory: EngineInventory,
+    onCompare: (() -> Unit)?, onRetry: ((String) -> Boolean)?, onChanged: () -> Unit,
+) {
+    val enabled = policy.tier != QualityTier.ORIGINAL
+    val signal = when {
+        !enabled -> EnhancementSignal.OFF
+        state != null -> displays?.signal(state)
+        else -> null
+    }
+    val task = state?.currentTask?.takeIf { enabled }
+    val failure = task?.takeIf { it.phase == EnhancementTaskPhase.FAILED }
+    val stopped = task?.takeIf { it.id in state?.manuallyStoppedTaskIds.orEmpty() }
+    val page = state?.let { it.assets[it.currentPage] }
+    val single = state != null && (state.visiblePages.isEmpty() ||
+        (state.visiblePages.size == 1 && state.currentPage in state.visiblePages))
+    val status = when {
+        !enabled -> "原图 · 增强已关闭"
+        signal == EnhancementSignal.SHOWN && single && page != null -> "正在显示 · ${page.appliedEnhancementLabel}"
+        signal == EnhancementSignal.UNCHANGED -> "像素未变化 · 保留原图"
+        signal != null && (signal.showing || signal == EnhancementSignal.ORIGINAL ||
+            signal == EnhancementSignal.READY) -> signal.label
+        state?.currentEnhanced == true -> "增强已备，等待显示"
+        failure != null || state?.currentFailure != null -> "增强未完成 · 原图可读"
+        stopped != null -> "增强已停止 · 原图可读"
+        task?.phase == EnhancementTaskPhase.RUNNING -> "${task.title ?: "当前页"} · 正在增强"
+        task?.phase == EnhancementTaskPhase.WAITING || task?.phase == EnhancementTaskPhase.PAUSED -> "暂缓处理 · 原图可读"
+        task?.phase == EnhancementTaskPhase.QUEUED -> "等待处理 · 原图可读"
+        !state?.detail.isNullOrBlank() -> state?.detail.orEmpty()
+        else -> "原图可读 · 等待增强"
+    }
+    EnhancementSignalValue("当前画面", signal, status)
+    if (!enabled) return
+    if (onCompare != null && page != null && !page.originalUnchanged && state != null) {
+        val scale = page.identity.scale
+        val timing = if (page.cacheHit) "缓存" else "${page.elapsedMillis} ms"
+        val model = inventory.models.firstOrNull {
+            it.id == page.identity.modelId && it.sha256 == page.identity.modelDigest
+        }?.title
+        val dimensions = if (scale == 1) "${page.width} × ${page.height} · 原尺寸"
+            else "${page.width / scale} × ${page.height / scale} → ${page.width} × ${page.height}"
+        AnimeEnhancementNavigation(Icons.Outlined.Compare,
+            if (single) "对比原图与增强图" else "对比第 ${state.currentPage + 1} 页 · ${page.appliedEnhancementLabel}",
+            listOfNotNull(model, dimensions, timing).joinToString(" · "), onClick = onCompare)
+    }
+    val retry = failure ?: stopped
+    if (retry != null || state?.currentFailure != null) {
+        (state?.currentFailure ?: state?.detail ?: task?.reason ?: task?.progress?.detail)
+            ?.takeIf { it.isNotBlank() }?.let { EnhancementQuiet(it, error = stopped == null) }
+        if (retry != null && onRetry != null) MotionTextButton(onClick = {
+            if (!onRetry(retry.id)) onChanged()
+        }, contentPadding = PaddingValues(horizontal = 0.dp)) {
+            Icon(Icons.Outlined.Refresh, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("重试${retry.title ?: "当前页"}增强")
+        }
+    }
+}
+
+@Composable
 private fun EnhancementSignalValue(name: String, signal: EnhancementSignal?, value: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -851,21 +879,9 @@ private fun AndroidCombinedPlayback(
     val scales = remember(choice, inventory) { enhancementOutputScales(EnhancementContent.ANIME, choice, inventory) }
     if (choice.scale !in scales || 1 !in scales) return
     if (policy == choice) {
-        val submitted = playback.currentPictureSubmission()?.takeIf { signals?.picture?.showing == true }
-        val picture = when {
-            submitted != null -> listOfNotNull("画质增强中", submitted.dimensions).joinToString(" ")
-            playback.currentEnhancementProtection()?.picture == true -> "画质保护中"
-            playback.videoEnhancement.phase in setOf(AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED) -> "原画"
-            else -> "等待增强帧"
-        }
-        val fps = playback.frameMetrics?.outputFps?.takeIf {
-            playback.isPlaying && !playback.playbackSuppressed && it.isFinite() && it > 0.0
-        }?.let { "视频输出 " + formatDecimal(it, 1) + " FPS" }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (signals != null) EnhancementSignalMark(signals.combined)
-            EnhancementQuiet(listOfNotNull(picture, playback.mobileMotionStatus(signals?.frames), fps).joinToString(" · "))
-        }
-        if (submitted?.dimensions != null && playback.videoEnhancement.outputWidth == playback.videoEnhancement.inputWidth) {
+        Text(if (canSave) "清晰 + 流畅 · 已选择" else "清晰 + 流畅 · 正在保存", style = MaterialTheme.typography.titleSmall)
+        if (signals?.picture?.showing == true && playback.currentPictureSubmission()?.dimensions != null &&
+            playback.videoEnhancement.outputWidth == playback.videoEnhancement.inputWidth) {
             EnhancementQuiet("当前按原尺寸修复，优先保持播放流畅。")
         }
         playback.realtimeMotion?.takeIf { it.phase == AnimeVideoEnhancementPhase.UNAVAILABLE ||

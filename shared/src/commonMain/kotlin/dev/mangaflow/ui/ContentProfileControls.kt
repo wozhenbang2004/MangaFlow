@@ -1,5 +1,11 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
+import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +72,58 @@ internal enum class ContentProfile(val key: String, val label: String, val title
     RESTRICTED("restricted", "成人", "成人漫画", Icons.Outlined.Lock),
     ANIME("anime", "番剧", "番剧专区", Icons.Outlined.Tv),
     GALGAME("galgame", "Galgame", "Galgame 专区", Icons.Outlined.SportsEsports),
+}
+
+/** The drawer has room for a single zone selector. Use the same Ovio track and real
+ * tab viewport as the desktop header while leaving each destination's hit target fixed. */
+@Composable
+internal fun DrawerModuleTabs(
+    choices: List<GlassTabChoice>,
+    selected: Int,
+    short: Boolean,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    if (choices.isEmpty()) return
+    val labels = remember(choices) { choices.map { it.label } }
+    val colors = MaterialTheme.colorScheme
+    val access = LocalPlatformAccessibilityPreferences.current
+    val density = LocalDensity.current
+    val height = with(density) {
+        maxOf(if (short) 48.dp else 60.dp, 18.sp.toDp() + if (short) 16.dp else 38.dp)
+    }
+    val motion = LocalMotionEnabled.current
+    val ink = if (access.increaseContrast) colors.onSurface else colors.primary
+    val minimum = maxOf(48.dp, with(density) { 26.sp.toDp() } + 14.dp) * labels.size
+    SectionTabViewport(selected, labels.size, minimum, Modifier.fillMaxWidth().padding(vertical = 4.dp)
+        .semantics { stateDescription = "内容分区" }, enabled) { width ->
+        MotionTabs(selected.coerceIn(labels.indices), labels, onSelect, Modifier.width(width),
+            track = lerp(colors.surface, colors.onSurface, if (access.increaseContrast) .16f else .055f),
+            foreground = ink, muted = if (access.increaseContrast) ink else colors.onSurfaceVariant,
+            indicator = colors.surface, fullWidthIndicator = true, controlHeight = height,
+            treatment = MotionTabTreatment.Soft, fontSize = 12.sp, enabled = enabled,
+            selectionVisible = selected >= 0, tooltips = labels,
+            itemContent = { index, current, tint ->
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (!short) {
+                        val emphasis = animateFloatAsState(
+                            if (current) 1f else 0f,
+                            if (motion) spring(
+                                MangaMotion.GestureDamping,
+                                MangaMotion.GestureStiffness)
+                            else snap(), label = "drawer-zone-emphasis")
+                        Icon(choices[index].icon, null, Modifier.size(20.dp).graphicsLayer {
+                            scaleX = .94f + .1f * emphasis.value
+                            scaleY = scaleX
+                            translationY = -1.dp.toPx() * emphasis.value
+                        }, tint = tint)
+                    }
+                    Text(labels[index], style = MaterialTheme.typography.labelMedium,
+                        lineHeight = 16.sp, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                        color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            })
+    }
 }
 
 /** Content areas own their navigation; this control selects the area above its destinations. */

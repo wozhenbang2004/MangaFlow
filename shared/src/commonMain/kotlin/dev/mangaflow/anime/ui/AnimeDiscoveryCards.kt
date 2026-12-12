@@ -4,12 +4,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -203,7 +205,7 @@ internal fun AnimeDiscoveryCard(item: AnimeDiscoveryItem, query: AnimeDiscoveryQ
     val schedule = animeDiscoveryMetric(item, query)
     val length = "电影".takeIf { item.format == AnimeDiscoveryFormat.MOVIE }
         ?: item.episodeCount?.takeIf { it > 0 }?.let { "${it} 集" }
-    val rank = item.rank?.takeIf { it > 0 && list && query.order == AnimeDiscoveryOrder.RANK }
+    val rank = item.rank?.takeIf { it > 0 && (list || showPoster) && query.order == AnimeDiscoveryOrder.RANK }
     val caption = when {
         query.calendar -> schedule ?: length.orEmpty()
         query.season != null && schedule != null -> schedule
@@ -334,8 +336,19 @@ private fun AnimeCompactCoverCard(key: String, title: String, cover: String, cap
     } else {
         val desktop = platformKind == PlatformKind.DESKTOP
         Column(click) {
-            if (showPoster) AnimePoster(cover, Modifier.fillMaxWidth().aspectRatio(2f / 3f).clearAndSetSemantics { },
-                sourceId, fallbackCover, title)
+            if (showPoster) Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clearAndSetSemantics { }) {
+                AnimePoster(cover, Modifier.matchParentSize(), sourceId, fallbackCover, title)
+                // A provider's actual place in the chart stays with the artwork, even after filtering.
+                if (rank != null) {
+                    val colors = MaterialTheme.colorScheme
+                    val leading = rank <= 3
+                    Text(rank.toString(), Modifier.align(Alignment.TopStart).padding(6.dp)
+                        .background(if (leading) colors.primary else colors.surface, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                        color = if (leading) colors.onPrimary else colors.onSurface,
+                        style = mangaMetricValueStyle(14.sp, 18.sp), maxLines = 1)
+                }
+            }
             Text(title, Modifier.padding(top = 9.dp, start = 1.dp, end = 1.dp).clearAndSetSemantics { },
                 fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = if (desktop) 16.sp else 15.sp,

@@ -83,8 +83,8 @@ internal actual suspend fun launchGalGame(
         return@withContext GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请选择游戏目录内的 Windows EXE 启动文件。")
     }
     when (target) {
-        GalRunner.WINDOWS -> launchWindowsGame(game)
-        GalRunner.WINDOWS_JAPANESE -> launchWindowsGame(game, japaneseLocale = true)
+        GalRunner.WINDOWS -> launchWindowsGame(context, game)
+        GalRunner.WINDOWS_JAPANESE -> launchWindowsGame(context, game, japaneseLocale = true)
         else -> GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "请选择游戏目录内的 Windows EXE 启动文件。")
     }
 }
@@ -162,7 +162,7 @@ private fun regularChild(root: Path, relative: String): Path? = runCatching {
     current.takeIf { it != root && Files.isRegularFile(it) && Files.isReadable(it) }
 }.getOrNull()
 
-private fun launchWindowsGame(game: GalGame, japaneseLocale: Boolean = false): GalLaunchResult {
+private suspend fun launchWindowsGame(context: PlatformContext, game: GalGame, japaneseLocale: Boolean = false): GalLaunchResult {
     val root = localFolder(game.folderUri)
         ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "游戏文件夹已移动或不可访问，请重新选择")
     val relative = galRelativePath(game.executable)?.takeIf { it.endsWith(".exe", ignoreCase = true) }
@@ -171,12 +171,17 @@ private fun launchWindowsGame(game: GalGame, japaneseLocale: Boolean = false): G
         ?: return GalLaunchResult(GalLaunchStatus.INVALID_ENTRY, "找不到游戏文件夹内的 EXE，请重新选择启动文件")
     if (japaneseLocale) return launchJapaneseGalGame(game, executable)
     return try {
-        val process = ProcessBuilder(executable.toString())
+        val host = context.desktopGameHost ?: return GalLaunchResult(GalLaunchStatus.FAILED, "请在桌面主窗口内启动游戏。")
+        val data = executable.resolveSibling(executable.fileName.toString().dropLast(4) + "_Data")
+        val unity = game.preferEmbeddedWindow && Files.isDirectory(data, NOFOLLOW_LINKS) &&
+            (Files.isRegularFile(executable.resolveSibling("UnityPlayer.dll"), NOFOLLOW_LINKS) ||
+                Files.isRegularFile(data.resolve("globalgamemanagers"), NOFOLLOW_LINKS))
+        val builder = ProcessBuilder(executable.toString())
             .directory(executable.parent.toFile())
             .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start()
-        GalLaunchResult(GalLaunchStatus.STARTED, "Windows 已启动游戏进程", session = desktopGalRunningSession(process))
+        val viewport = host.start(builder, game.preferEmbeddedWindow, unity)
+        GalLaunchResult(GalLaunchStatus.STARTED, "Windows 已启动游戏进程", session = desktopGalRunningSession(viewport))
     } catch (_: IOException) {
         GalLaunchResult(GalLaunchStatus.FAILED, "Windows 无法启动这个 EXE。请检查可执行文件和游戏依赖")
     } catch (_: SecurityException) {

@@ -34,7 +34,17 @@ data class ReaderEnhancedPage(
     val sourceCacheIdentity: String,
     val elapsedMillis: Long,
     val cacheHit: Boolean,
+    val originalUnchanged: Boolean = false,
 )
+
+/** Callers must pair this output identity with a draw receipt before claiming it is on screen. */
+internal val ReaderEnhancedPage.appliedEnhancementLabel: String
+    get() = when {
+        originalUnchanged -> "与原图像素一致"
+        identity.modelId == EnhancementEngineIds.LOCAL_DETAIL -> "1× 线条增强"
+        identity.scale == 1 -> "1× 模型修复"
+        else -> "${identity.scale}× 超分"
+    }
 
 data class ReaderEnhancementState(
     val currentPage: Int = 0,
@@ -343,7 +353,9 @@ internal class ReaderEnhancementController(
     /** Give presentation its own lease while the exact current page still belongs to this reader. */
     fun retainForDisplay(asset: ReaderEnhancedPage): EnhancedAssetLease? = synchronized(lock) {
         val index = asset.identity.pageId.toIntOrNull() ?: return@synchronized null
-        if (closed || assets[index] !== asset) return@synchronized null
+        // StateFlow and Compose can keep an equal snapshot across a quick layout swap.
+        // Match the complete immutable page, then fork the lease held by this controller.
+        if (closed || assets[index] != asset) return@synchronized null
         held[index]?.fork()
     }
 
@@ -534,7 +546,7 @@ internal class ReaderEnhancementController(
                         return EngineOutput(cached.file.path, cached.width, cached.height, cached.outputDigest,
                             withContext(Dispatchers.IO) { cached.file.length() }, selection.engine,
                             parameters.engineVersion,
-                            identity.modelDigest, elapsedMillis = 0L)
+                            identity.modelDigest, elapsedMillis = 0L, originalUnchanged = cached.originalUnchanged)
                     }
                     if (!selected.allowsReaderProcessing()) {
                         synchronized(lock) { if (valid(index, id, epoch, original)) {
@@ -571,7 +583,8 @@ internal class ReaderEnhancementController(
                     check(output.width.toLong() == info.width.toLong() * selection.scale &&
                         output.height.toLong() == info.height.toLong() * selection.scale) { "增强输出倍率与请求不符" }
                     completedLease?.close()
-                    completedLease = cache.publish(currentWork, output.width, output.height, cacheBudgetBytes()) {
+                    completedLease = cache.publish(currentWork, output.width, output.height, cacheBudgetBytes(),
+                        originalUnchanged = output.originalUnchanged) {
                         valid(index, id, epoch, original)
                     }
                     work = null
@@ -599,7 +612,7 @@ internal class ReaderEnhancementController(
                 held.remove(index)?.close(); held[index] = lease; heldBytes[index] = bytes
                 completedLease = null
                 assets[index] = ReaderEnhancedPage(lease.identity, lease.file.toURI(), lease.width, lease.height,
-                    original.diskKey, result.elapsedMillis, cacheHit)
+                    original.diskKey, result.elapsedMillis, cacheHit, lease.originalUnchanged)
                 if (!cacheHit) {
                     durations.addLast(result.elapsedMillis)
                     if (durations.size > 128) durations.removeFirst()
@@ -822,7 +835,7 @@ internal fun selectReaderEnhancementModel(inventory: EngineInventory, selected: 
     check(selected.tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED)) {
         "请先选择并安装兼容的${selected.tier.label}模型"
     }
-    check(selected.scale == 1) { "轻量修复支持 1×；当前倍率需要兼容的 AI 模型" }
+    check(selected.scale == 1) { "线条增强保留 1× 原尺寸，放大需要兼容的 AI 模型" }
     return ReaderEnhancementModel(EnhancementEngineIds.LOCAL_DETAIL, null)
 }
 

@@ -18,6 +18,11 @@ import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,7 +92,17 @@ internal fun SearchScopeControl(
         if (motion) spring(MangaMotion.SearchDamping, MangaMotion.SearchStiffness) else snap()
     }, label = "search-scope-reveal") { if (it) 1f else 0f }
     val progress = reveal.value.coerceIn(0f, 1f)
-    val fullWidth = minOf((44 * targets.size).dp, maxWidth.coerceAtLeast(44.dp))
+    val density = LocalDensity.current
+    val style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+    val measurer = rememberTextMeasurer()
+    val labelSlot = remember(style, labels, measurer, density) {
+        androidx.compose.runtime.derivedStateOf {
+            val widest = labels.maxOf { measurer.measure(it, style, maxLines = 1).size.width }
+            with(density) { maxOf(48.dp, widest.toDp() + 14.dp) }
+        }
+    }
+    val showWords = maxWidth >= labelSlot.value * targets.size && with(density) { style.lineHeight.toDp() <= 26.dp }
+    val fullWidth = minOf((if (showWords) labelSlot.value else 44.dp) * targets.size, maxWidth.coerceAtLeast(44.dp))
     val choicesReady = progress >= .55f
     val visibleWidth = 44.dp + (fullWidth - 44.dp) * progress
     var preview by remember { mutableStateOf<Int?>(null) }
@@ -147,21 +162,22 @@ internal fun SearchScopeControl(
                 modifier = Modifier.align(Alignment.CenterEnd).width(fullWidth),
                 controlHeight = 36.dp, indicatorHeight = 28.dp, indicatorCornerRadius = 18.dp,
                 fullWidthIndicator = true, treatment = MotionTabTreatment.Soft,
-                fontSize = 11.sp, itemContent = { index, _, color ->
-                    Box(Modifier.size(22.dp)) {
-                        Icon(when (targets[index]) {
-                            SearchTarget.TITLE -> Icons.AutoMirrored.Outlined.MenuBook
-                            SearchTarget.AUTHOR -> Icons.Outlined.PersonOutline
-                            SearchTarget.TAG -> Icons.AutoMirrored.Outlined.Label
-                            SearchTarget.TRANSLATION_GROUP -> Icons.Outlined.Translate
-                        }, labels[index] + when {
-                            titleAndTagsOnly -> ""
-                            targets[index] == SearchTarget.TRANSLATION_GROUP -> "，拷贝来源"
-                            else -> "，当前分区已启用来源"
-                        },
-                            Modifier.align(Alignment.Center).size(17.dp), tint = color)
-
+                fontSize = 12.sp, enabled = expanded && enabled && choicesReady,
+                itemContent = { index, current, color ->
+                    val description = labels[index] + when {
+                        titleAndTagsOnly -> ""
+                        targets[index] == SearchTarget.TRANSLATION_GROUP -> "，拷贝来源"
+                        else -> "，当前分区已启用来源"
                     }
+                    if (showWords) Text(labels[index], style = style,
+                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal, color = color,
+                        maxLines = 1, modifier = Modifier.clearAndSetSemantics { contentDescription = description })
+                    else Icon(when (targets[index]) {
+                        SearchTarget.TITLE -> Icons.AutoMirrored.Outlined.MenuBook
+                        SearchTarget.AUTHOR -> Icons.Outlined.PersonOutline
+                        SearchTarget.TAG -> Icons.AutoMirrored.Outlined.Label
+                        SearchTarget.TRANSLATION_GROUP -> Icons.Outlined.Translate
+                    }, description, Modifier.size(17.dp), tint = color)
                 })
         }
         val trigger = if (!expanded || !choicesReady) Modifier.clickable(enabled = enabled, role = Role.Button,

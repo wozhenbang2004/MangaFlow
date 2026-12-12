@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.offset
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Undo
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -133,6 +135,7 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.mangaHazeSource
+import dev.mangaflow.ui.mangaMetricValueStyle
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
@@ -141,6 +144,8 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -543,14 +548,17 @@ private fun NovelChapterReadingSurface(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(paper)) {
-        val canDock = desktop && maxWidth >= 920.dp
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val windowWidth = maxWidth
+        val inspectorWidth = (314.dp * scale).coerceAtMost(420.dp)
+        val canDock = desktop && maxWidth >= inspectorWidth + 560.dp * scale
         val compactLandscape = maxWidth >= 640.dp && maxWidth > maxHeight * 1.15f && maxHeight < 480.dp
         val spreadChrome = desktop || compactLandscape
         val headingInsets = readerStatusInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
         val dockInsets = readerNavigationInsets().union(WindowInsets.displayCutout)
             .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-        ReaderWorkspace(canDock, inspector != null, 314.dp, panel = inspectorContent) { inspectorMounted ->
+        ReaderWorkspace(canDock, inspector != null, inspectorWidth, panel = inspectorContent) { inspectorMounted ->
             LaunchedEffect(inspectorMounted, inspector, pendingFindReturn) {
                 val request = pendingFindReturn ?: return@LaunchedEffect
                 if (inspectorMounted || inspector != null) return@LaunchedEffect
@@ -596,8 +604,14 @@ private fun NovelChapterReadingSurface(
                         }
                     },
                     contentAlignment = Alignment.TopCenter) {
-                    val sidePadding = if (desktop) 38.dp else if (compactLandscape) 28.dp else 24.dp
-                    val textWidth = (appearance.textSize * 39 + if (desktop) 76 else 48).dp
+                    val bodyWidth = if (inspectorMounted) windowWidth - inspectorWidth else windowWidth
+                    val sidePadding = when {
+                        bodyWidth < 354.dp * scale -> 18.dp
+                        desktop && bodyWidth >= 610.dp -> 38.dp
+                        compactLandscape -> 28.dp
+                        else -> 24.dp
+                    }
+                    val textWidth = (appearance.textSize * 39).dp * scale + sidePadding * 2
                     LazyColumn(
                         modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                             .widthIn(max = textWidth).fillMaxSize().nestedScroll(nativeScroll),
@@ -622,7 +636,8 @@ private fun NovelChapterReadingSurface(
                                         Modifier.align(Alignment.TopEnd).offset(x = 18.dp, y = 5.dp).size(13.dp),
                                         tint = ink.copy(alpha = .72f))
                                 }
-                                is NovelBlock.Image -> NovelIllustration(block, sourceId, imageLimit, onOpen = { selectedImage = block })
+                                is NovelBlock.Image -> NovelIllustration(block, sourceId, imageLimit, ink,
+                                    onOpen = { selectedImage = block })
                             }
                         }
                         if (document.blocks.isEmpty()) item {
@@ -683,20 +698,37 @@ private fun NovelChapterReadingSurface(
                         softCard = true, preferSource = true) {
                         ReaderDockGroups(spreadChrome, Modifier.motionInputGate(interactive).readerControlContact(chromeContacts),
                             progress = {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    if (lastIndex > 0) {
-                                        ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
-                                            onValueChange = { pendingSeek = it },
-                                            onValueChangeFinished = {
-                                                val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
-                                                pendingSeek = null
-                                                if (destination != null) goToBlock(destination)
-                                            }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
-                                            valueRange = 0f..lastIndex.toFloat(),
-                                            valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
-                                    }
-                                    if (returnAfterFind != null) MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
-                                        Text("返回查找前")
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    val showPosition = document.blocks.isNotEmpty() &&
+                                        (lastIndex == 0 || maxWidth >= 184.dp * scale)
+                                    val showReturnLabel = maxWidth >= 368.dp * scale
+                                    val counterWidth = maxWidth * .36f
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        if (showPosition) {
+                                            // The seek bubble previews a destination. This counter stays at the saved position.
+                                            Text("${readingBlock + 1} / ${lastIndex + 1}",
+                                                Modifier.widthIn(max = counterWidth).padding(horizontal = 6.dp)
+                                                    .semantics { contentDescription = "第 ${readingBlock + 1} 段，共 ${lastIndex + 1} 段" },
+                                                style = mangaMetricValueStyle(), color = colors.onSurfaceVariant,
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        if (lastIndex > 0) {
+                                            ReaderSeekBar(pendingSeek ?: readingBlock.toFloat(),
+                                                onValueChange = { pendingSeek = it },
+                                                onValueChangeFinished = {
+                                                    val destination = pendingSeek?.roundToInt()?.coerceIn(0, lastIndex)
+                                                    pendingSeek = null
+                                                    if (destination != null) goToBlock(destination)
+                                                }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
+                                                valueRange = 0f..lastIndex.toFloat(),
+                                                valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
+                                        }
+                                        if (returnAfterFind != null) {
+                                            if (showReturnLabel) MotionTextButton(onClick = ::returnToSearchStart, enabled = interactive) {
+                                                Text("返回查找前", maxLines = 1)
+                                            } else NovelReaderAction(Icons.Outlined.Undo, "返回查找前", interactive,
+                                                onClick = ::returnToSearchStart)
+                                        }
                                     }
                                 }
                             }, actions = {
@@ -811,9 +843,10 @@ private fun NovelFindPanel(
                 if (event.type == KeyEventType.KeyUp) onJump(first.index)
                 true
             })
+        val finding = rememberDelayedBusy(query.isNotBlank() && results == null)
         val summary = when {
             query.isBlank() -> "输入关键词，查找本章的文字内容"
-            results == null -> "正在查找"
+            results == null -> if (finding) "正在查找" else ""
             results.matches.isEmpty() -> "本章没有匹配的段落"
             else -> "匹配到 ${results.matches.size} 段"
         }
@@ -826,7 +859,7 @@ private fun NovelFindPanel(
                     val preview = remember(match, text, results.query, matchHighlight) {
                         novelMatchPreview(text, match, results.query, matchHighlight)
                     }
-                    NovelLocationRow(preview, active) { onJump(match.index) }
+                    NovelLocationRow(match.index, preview, active) { onJump(match.index) }
                 }
             }
         }
@@ -863,19 +896,27 @@ private fun NovelBookmarkPanel(
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp))
         else LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
             items(bookmarks, key = { it.first }) { (index, sample) ->
-                NovelLocationRow(AnnotatedString(sample), enabled = true) { onJump(index) }
+                NovelLocationRow(index, AnnotatedString(sample), enabled = true, current = index == currentParagraph) {
+                    onJump(index)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun NovelLocationRow(text: AnnotatedString, enabled: Boolean, onClick: () -> Unit) {
-    Text(text, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium,
-        maxLines = 3, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.fillMaxWidth().heightIn(min = ReaderDockActionSize).clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp))
+private fun NovelLocationRow(index: Int, text: AnnotatedString, enabled: Boolean, current: Boolean = false, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    Column(Modifier.fillMaxWidth().heightIn(min = ReaderDockActionSize).clip(RoundedCornerShape(10.dp))
+        .clickable(interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+        .motionPress(interaction, enabled = enabled, pressedScale = .99f)
+        .padding(horizontal = 8.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(if (current) "第 ${index + 1} 段 · 当前" else "第 ${index + 1} 段",
+            color = if (current) colors.primary else colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+        Text(text, color = colors.onSurface, style = MaterialTheme.typography.bodyMedium,
+            maxLines = 3, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable
@@ -952,10 +993,8 @@ private fun rememberNovelIllustrationRequest(
 }
 
 @Composable
-private fun NovelIllustration(image: NovelBlock.Image, sourceId: String, limit: IntSize, onOpen: () -> Unit) {
+private fun NovelIllustration(image: NovelBlock.Image, sourceId: String, limit: IntSize, ink: Color, onOpen: () -> Unit) {
     var attempt by remember(image) { mutableIntStateOf(0) }
-    var displayReady by remember(image, attempt) { mutableStateOf(false) }
-    var failed by remember(image, attempt) { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         val density = LocalDensity.current
         val preview = with(density) {
@@ -963,15 +1002,30 @@ private fun NovelIllustration(image: NovelBlock.Image, sourceId: String, limit: 
         }
         val request = rememberNovelIllustrationRequest(image, sourceId, preview, attempt)
         if (request == null) {
-            Text("这个插图地址不可用", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            Text("这个插图地址不可用", Modifier.padding(12.dp), color = ink, style = MaterialTheme.typography.bodySmall)
         } else {
-            key(attempt) {
-                AsyncImage(request, "章节插图", modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 560.dp),
-                    contentScale = ContentScale.Fit, onSuccess = { displayReady = true; failed = false },
-                    onError = { displayReady = false; failed = true })
+            val reservedHeight = (maxWidth * .94f).coerceIn(154.dp, 360.dp)
+            key(request, attempt) {
+                var displayReady by remember { mutableStateOf(false) }
+                var failed by remember { mutableStateOf(false) }
+                val busy = rememberDelayedBusy(!displayReady && !failed)
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        val size = if (displayReady || failed) Modifier.heightIn(min = 96.dp, max = 560.dp)
+                            else Modifier.height(reservedHeight)
+                        AsyncImage(request, "章节插图", modifier = Modifier.fillMaxWidth().then(size),
+                            contentScale = ContentScale.Fit, onSuccess = { displayReady = true; failed = false },
+                            onError = { displayReady = false; failed = true })
+                        if (busy) MotionBusyIndicator(Modifier.size(22.dp).semantics { contentDescription = "正在载入插图" },
+                            color = ink, strokeWidth = 2.dp)
+                        if (failed) MotionTextButton(onClick = { attempt++ }) { Text("插图读取失败 · 重试", color = ink) }
+                    }
+                    // Keep the image unobscured and its outer thirds available for tap-to-page.
+                    if (displayReady) MotionTextButton(onClick = onOpen) {
+                        Text("放大插图", color = ink, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
             }
-            if (failed) MotionTextButton(onClick = { attempt++ }) { Text("重试插图") }
-            else if (displayReady) MotionTextButton(onClick = onOpen, modifier = Modifier.align(Alignment.BottomEnd)) { Text("放大") }
         }
     }
 }

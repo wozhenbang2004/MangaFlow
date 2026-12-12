@@ -37,7 +37,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.HelpOutline
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -116,6 +115,9 @@ internal fun DetailCommentFilter(
     SideEffect { reportPresence(present) }
     DisposableEffect(Unit) { onDispose { reportPresence(false) } }
     var more by remember { mutableStateOf(false) }
+    val disclosure = animateFloatAsState(if (more) 1f else 0f,
+        if (motion) spring(MangaMotion.PressDamping, MangaMotion.GestureStiffness) else snap(),
+        label = "comment-filter-disclosure")
     var detailsId by remember { mutableStateOf<String?>(null) }
     // Keep the outgoing controls intact until their parent finishes folding.
     // Clearing them when the close is requested removes content mid-animation.
@@ -226,25 +228,29 @@ internal fun DetailCommentFilter(
                         }
                     }
                 }
-                MotionIconButton(onClick = { more = !more }, tooltip = if (more) "收起更多筛选" else "更多评论筛选", modifier = Modifier.size(36.dp).semantics {
+                MotionIconButton(onClick = { more = !more }, tooltip = if (more) "收起更多筛选" else "更多评论筛选", modifier = Modifier.size(44.dp).semantics {
                     stateDescription = if (more) "更多筛选已展开" else "更多筛选已收起"
                 }) {
                     Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Outlined.MoreHoriz, "更多评论筛选", Modifier.size(19.dp), tint = DetailSecondary)
+                        Icon(Icons.Outlined.KeyboardArrowDown, if (more) "收起更多筛选" else "更多评论筛选",
+                            Modifier.size(19.dp).graphicsLayer { rotationZ = 180f * disclosure.value },
+                            tint = if (more) MaterialTheme.colorScheme.primary else DetailSecondary)
                         if (longOnly || !hidePromotions) Box(Modifier.align(Alignment.TopEnd).size(4.dp)
                             .clip(RoundedCornerShape(2.dp)).background(DetailForeground))
                     }
                 }
-                MotionIconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                MotionIconButton(onClick = onDismiss, modifier = Modifier.size(44.dp), tooltip = "收起评论筛选") {
                     Icon(Icons.Outlined.Close, "收起评论筛选", Modifier.size(17.dp), tint = DetailSecondary)
                 }
             }
             AnimatedVisibility(more,
-                enter = expandVertically(tween(if (motion) MangaMotion.Content else 0)) +
+                enter = expandVertically(tween(if (motion) MangaMotion.Enter else 0), expandFrom = Alignment.Top) +
                     fadeIn(tween(if (motion) MangaMotion.Quick else 0)),
-                exit = shrinkVertically(tween(if (motion) MangaMotion.Content else 0)) +
+                exit = shrinkVertically(tween(if (motion) MangaMotion.Content else 0), shrinkTowards = Alignment.Top) +
                     fadeOut(tween(if (motion) MangaMotion.Quick else 0))) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                Row(Modifier.fillMaxWidth().motionInputGate(visible && more)
+                    .graphicsLayer { translationY = -8.dp.toPx() * (1f - disclosure.value) }
+                    .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     FilterToggle(Icons.AutoMirrored.Outlined.Article, "仅长评", longOnly) { onLongOnly(!longOnly) }
                     FilterToggle(Icons.Outlined.VisibilityOff, "折叠推广", hidePromotions) { onHidePromotions(!hidePromotions) }
@@ -254,7 +260,7 @@ internal fun DetailCommentFilter(
                     if (changed) MotionIconButton(onClick = {
                         onSelect(null); onLongOnly(false); onHidePromotions(true)
                         detailsId = null
-                    }, modifier = Modifier.size(36.dp)) {
+                    }, modifier = Modifier.size(44.dp), tooltip = "重置评论筛选") {
                         Icon(Icons.Outlined.RestartAlt, "重置评论筛选", Modifier.size(17.dp), tint = DetailSecondary)
                     }
                 }

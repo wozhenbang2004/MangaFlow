@@ -45,6 +45,7 @@ import dev.mangaflow.enhancement.enhancementModelSelectionPolicy
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.SectionTabViewport
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
@@ -270,14 +271,18 @@ internal fun EnhancementModelList(
         }.sortedBy { if (it.suggestedTier() == presetTier) 0 else 1 }
     }
     val selectedModel = policy.modelId
-    var modelFilter by rememberSaveable(content) { mutableIntStateOf(0) }
-    val desktop = platformKind == PlatformKind.DESKTOP
-    val candidates = if (!desktop || modelFilter == 0) choices else choices.filter {
-        (it.selectionId != null) == (modelFilter == 1)
+    var modelFilter by rememberSaveable(content, presetTier, policy.style) { mutableIntStateOf(0) }
+    val candidates = remember(choices, modelFilter, selectedModel) {
+        val filtered = if (modelFilter == 0) choices else choices.filter {
+            (it.selectionId != null) == (modelFilter == 1)
+        }
+        if (selectedModel == null) filtered else filtered.sortedByDescending { it.selectionId == selectedModel }
     }
     var allTiers by rememberSaveable(content, presetTier, policy.style, modelFilter) { mutableStateOf(false) }
-    val suggested = candidates.filter { it.suggestedTier() == presetTier ||
-        (it.selectionId != null && it.selectionId == selectedModel) }
+    val suggested = remember(candidates, presetTier, selectedModel) {
+        candidates.filter { it.suggestedTier() == presetTier ||
+            (it.selectionId != null && it.selectionId == selectedModel) }
+    }
     val canExpand = presetTier != null && presetTier != QualityTier.AUTO && suggested.size < candidates.size
     val ranked = if (canExpand && !allTiers) suggested else candidates
     var allHeights by rememberSaveable(content, presetTier, policy.style, modelFilter) { mutableStateOf(false) }
@@ -293,41 +298,43 @@ internal fun EnhancementModelList(
             when (it) { ImageStyle.MONOCHROME -> "黑白"; ImageStyle.COLOR -> "彩色"; else -> "条漫" }
         }, onSelect = onStyle, description = "设置整本漫画中不同类型的首选模型")
     }
-    ModelChoiceRow(if (presetTier == null) "使用预设" else if (mangaTier)
+    ModelChoiceRow(if (presetTier == null) "使用画质档位" else if (mangaTier)
         "${policy.style.label} · 自动匹配" else "恢复${presetTier.label}档默认模型",
-        if (presetTier == null) "返回画质页选择预设算法；保留 ${policy.scale}× 输出设置" else if (mangaTier)
+        if (presetTier == null) "返回画质页选择档位，保留 ${policy.scale}× 输出设置" else if (mangaTier)
             "沿用本档策略，自动适配不同章节与阅读布局" else "恢复此档位的内置算法",
         selectedModel == null, true, onClick = onUsePresets)
     ModelListTools(if (presetTier == null || presetTier == QualityTier.AUTO) "可选模型" else "${presetTier.label}档 · 可选模型", onImport, onRefresh)
+    if (choices.isNotEmpty()) {
+        val local = choices.count { it.selectionId != null }
+        val labels = listOf("全部 ${choices.size}", "本机 $local", "未安装 ${choices.size - local}")
+        SectionTabViewport(modelFilter, labels.size, 258.dp * LocalDensity.current.fontScale.coerceAtLeast(1f),
+            Modifier.fillMaxWidth()) { rail ->
+            MotionTabs(modelFilter, labels, onSelect = { modelFilter = it }, modifier = Modifier.width(rail),
+                controlHeight = 44.dp, treatment = MotionTabTreatment.Soft)
+        }
+    }
     if (canExpand && suggested.isEmpty()) EnhancementQuiet(when {
-        mangaTier && presetTier == QualityTier.LIGHT -> "轻量档默认使用内置 1× 修复。"
+        mangaTier && presetTier == QualityTier.LIGHT -> "轻量档默认使用内置 1× 线条增强。"
         else -> "当前没有同档可选模型，可展开其他档位。"
     })
     if (canExpand) EnhancementDetailToggle(allTiers, { allTiers = !allTiers }, "查看其他档位的模型")
     if (featured.size < weights.size)
         EnhancementDetailToggle(allHeights, { allHeights = !allHeights }, "MangaJaNai 全部训练规格")
-    if (desktop && choices.isNotEmpty()) {
-        val local = choices.count { it.selectionId != null }
-        MotionTabs(modelFilter, listOf("全部 ${choices.size}", "本机 $local", "未安装 ${choices.size - local}"),
-            onSelect = { modelFilter = it }, modifier = Modifier.fillMaxWidth(),
-            controlHeight = 40.dp, treatment = MotionTabTreatment.Soft)
-    }
     EnhancementQuiet(when {
-        presetTier == null -> "选用后按具体模型处理。通过「使用预设」切回档位选择。"
-        mangaTier -> "仅设置${presetTier.label}档的${policy.style.label}模型和倍率，其他类型与档位保持不变。"
-        else -> "模型将用于${presetTier.label}档，其他档位与自选模型保持独立。"
+        mangaTier && presetTier != null -> "只调整${presetTier.label}档的${policy.style.label}模型和倍率，整本沿用。"
+        presetTier != null -> "只调整${presetTier.label}档，保留其他档位和固定模型。"
+        content != EnhancementContent.ANIME -> "固定模型只处理支持的页面。整本混有彩页时建议使用档位。"
+        else -> "选用固定模型后，画质档位暂停使用。"
     })
-    if (content != EnhancementContent.ANIME && !mangaTier)
-        EnhancementQuiet("固定模型仅处理支持的页面。整本混有彩页和黑白正文时，建议使用预设。")
-    if (content == EnhancementContent.ANIME && choices.any { it.engineId == EnhancementEngineIds.ANIME4K_MEDIUM && it.builtIn })
-        EnhancementQuiet("日常观看可先选均衡（Anime4K M/M）。掉帧时试轻量（S/S）；有性能余量再比较其他模型。")
     if (choices.isEmpty()) EnhancementQuiet("还没有可选模型，可先准备运行组件或导入模型。")
     else if (candidates.isEmpty()) EnhancementQuiet(if (modelFilter == 1) "本机还没有此类模型。" else "列表中的模型均已在本机。")
     visibleChoices.forEach { choice ->
         val engine = choice.profile ?: inventory.engines.firstOrNull { it.id == choice.engineId }
         val pending = choice.progress(progress, engine)
         val selectionId = choice.selectionId
-        val selection = selectionId?.let { enhancementModelSelectionPolicy(content, policy, inventory, it) }
+        val selection = remember(selectionId, content, policy, inventory) {
+            selectionId?.let { enhancementModelSelectionPolicy(content, policy, inventory, it) }
+        }
         val selected = selectionId != null && selectionId == selectedModel
         val unavailable = selectionId != null && selection == null
         val backend = when (choice.engineId) {
@@ -337,7 +344,7 @@ internal fun EnhancementModelList(
         }
         val status = if (unavailable && !engine.needsMangaRuntime() && engine?.readiness != EngineReadiness.UNSUPPORTED)
             "当前不可选" else choice.stateLabel(selectedModel, pending, engine)
-        val summary = listOfNotNull(choice.suggestedTier()?.label, backend, choice.scaleLabel, choice.sizeLabel, status).joinToString(" · ")
+        val summary = listOfNotNull(status, choice.scaleLabel, backend, choice.suggestedTier()?.label, choice.sizeLabel).joinToString(" · ")
         key(choice.key) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 ModelChoiceRow(choice.title, summary, selected, selection != null,

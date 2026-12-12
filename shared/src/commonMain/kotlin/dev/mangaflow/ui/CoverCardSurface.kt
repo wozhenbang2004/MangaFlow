@@ -1,8 +1,9 @@
 package dev.mangaflow.ui
 
-import dev.mangaflow.ui.platform.*
-
-import dev.mangaflow.platform.*
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import androidx.compose.foundation.border
 
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -24,7 +25,11 @@ import kotlin.math.ceil
 @Composable
 internal fun Modifier.mangaCoverCard(cornerRadius: Dp = 12.dp, shadowRadius: Dp = cornerRadius * 1.5f): Modifier {
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
-    val light = MaterialTheme.colorScheme.surface.luminance() > .5f
+    val colors = MaterialTheme.colorScheme
+    val light = colors.surface.luminance() > .5f
+    if (LocalPlatformAccessibilityPreferences.current.increaseContrast)
+        return border(1.dp, colors.outline, shape).clip(shape)
+    if (shadowRadius <= 0.dp) return clip(shape)
     if (platformKind == PlatformKind.DESKTOP) {
         // One resizable outline draws the shadow and clips the poster. A live grid resize
         // doesn't need a pair of new software blur masks for each distinct cell size.
@@ -32,7 +37,14 @@ internal fun Modifier.mangaCoverCard(cornerRadius: Dp = 12.dp, shadowRadius: Dp 
         return shadow(elevation = minOf(shadowRadius * .65f, 6.dp), shape = shape, clip = true,
             ambientColor = ink, spotColor = ink)
     }
-    return softSurfaceShadow(shape, light, strength = .65f, radius = shadowRadius).clip(shape)
+    // Small repeated thumbnails share a single native clipping layer. Spend the
+    // paired ambient/contact mask only on the larger, lifted artwork.
+    if (shadowRadius <= 6.dp) {
+        val color = Color.Black.copy(alpha = if (light) .18f else .32f)
+        return shadow(minOf(2.dp, shadowRadius), shape, clip = true, ambientColor = color, spotColor = color)
+    }
+    return softSurfaceShadow(shape, light, strength = if (light) .55f else .48f,
+        radius = shadowRadius.coerceAtMost(24.dp)).clip(shape)
 }
 
 /** Keep the actual cell layout fluid, retargeting the decoder in physical-pixel steps. */

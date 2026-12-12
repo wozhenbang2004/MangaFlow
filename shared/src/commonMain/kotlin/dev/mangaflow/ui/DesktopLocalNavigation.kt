@@ -1,6 +1,23 @@
 package dev.mangaflow.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Text
+import androidx.compose.runtime.remember
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.motionPress
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +49,11 @@ internal fun DesktopLocalNavigation(
     reserveCaption: Boolean,
     onNavigate: (Int) -> Unit,
     onSearch: () -> Unit,
+    searchLabel: String,
+    sourcesLabel: String,
+    onManageSources: () -> Unit,
+    onBack: (() -> Unit)?,
+    onForward: (() -> Unit)?,
 ) {
     val pages = destinations.indices.filter { !destinations[it].utility }
     val titles = pages.map { destinations[it].title }
@@ -40,24 +62,99 @@ internal fun DesktopLocalNavigation(
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     val captionVisible = reserveCaption && LocalDesktopWindowControlsPresent.current
+    val density = LocalDensity.current
+    val scale = density.fontScale.coerceAtLeast(1f)
+    val line = with(density) { 20.sp.toDp() }
+    val rowHeight = maxOf(46.dp, line + 20.dp)
+    val tools = destinations.indices.filter { destinations[it].utility }
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { paneTitle = "专区导航" }) {
-        val inset = MangaLayout.sidePadding(maxWidth)
+        val inset = if (maxWidth < 480.dp) 8.dp else MangaLayout.sidePadding(maxWidth)
         val end = if (captionVisible) maxOf(inset, 122.dp) else inset
-        val available = (maxWidth - inset - end - 44.dp).coerceAtLeast(1.dp)
-        val tabWidth = minimum.coerceAtMost(available)
-        Row(Modifier.fillMaxWidth().height(44.dp).padding(start = inset, end = end),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween) {
-            SectionTabViewport(current, titles.size, minimum, Modifier.width(tabWidth), enabled = enabled) { width ->
+        val room = (maxWidth - inset - end).coerceAtLeast(0.dp)
+        val history = room >= minimum + 196.dp
+        val historyWidth = if (history) 84.dp else 0.dp
+        val hasSearch = room >= 142.dp
+        val labelledSearch = room >= historyWidth + minimum + 232.dp * scale
+        val searchWidth = when {
+            labelledSearch -> 162.dp * scale
+            hasSearch -> 36.dp
+            else -> 0.dp
+        }
+        // Avoid squeezing equal-width destinations to make room for utilities. When even
+        // one full cell no longer fits, the same destinations live in the anchored menu.
+        val widthForTabs = (room - historyWidth - searchWidth - 40.dp).coerceAtLeast(0.dp)
+        val showTabs = titles.isNotEmpty() && widthForTabs >= minimum / titles.size
+        val showIcons = widthForTabs >= minimum + 24.dp * titles.size + 24.dp
+        val fullWidth = minimum + (if (showIcons) 24.dp * titles.size else 0.dp)
+        val inMenu = if (showTabs && widthForTabs >= minimum) tools else pages + tools
+        val actions = buildList {
+            if (!hasSearch) add(DesktopMenuAction(searchLabel, icon = Icons.Outlined.Search, onClick = onSearch))
+            if (!history) {
+                if (onBack != null) add(DesktopMenuAction("后退", icon = Icons.AutoMirrored.Outlined.ArrowBack, onClick = onBack))
+                if (onForward != null) add(DesktopMenuAction("前进", icon = Icons.AutoMirrored.Outlined.ArrowForward, onClick = onForward))
+            }
+            add(DesktopMenuAction(sourcesLabel, icon = Icons.Outlined.Tune, onClick = onManageSources))
+            inMenu.forEach { index ->
+                val destination = destinations[index]
+                add(DesktopMenuAction(destination.title, icon = destination.icon,
+                    selected = if (destination.utility) null else index == selectedIndex) { onNavigate(index) })
+            }
+        }
+        Row(Modifier.fillMaxWidth().height(rowHeight).padding(start = inset, end = end)
+            .motionInputGate(enabled), verticalAlignment = Alignment.CenterVertically) {
+            if (history) {
+                MotionIconButton({ onBack?.invoke() }, Modifier.size(36.dp), enabled && onBack != null,
+                    tooltip = "后退 · Alt+←") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "后退", Modifier.size(18.dp), tint = colors.onSurface)
+                }
+                MotionIconButton({ onForward?.invoke() }, Modifier.size(36.dp), enabled && onForward != null,
+                    tooltip = "前进 · Alt+→") {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "前进", Modifier.size(18.dp), tint = colors.onSurface)
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            if (showTabs) SectionTabViewport(current, titles.size, fullWidth,
+                Modifier.width(minOf(widthForTabs, fullWidth)), enabled = enabled) { width ->
                 MotionTabs(current.coerceAtLeast(0), titles, { onNavigate(pages[it]) }, Modifier.width(width),
-                    indicator = colors.onSurface.copy(alpha = if (contrast) .26f else .13f),
-                    selectionVisible = current >= 0, controlHeight = 38.dp, fontSize = 13.sp,
-                    treatment = MotionTabTreatment.Soft, enabled = enabled)
+                    foreground = if (contrast) colors.onSurface else colors.primary,
+                    muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
+                    indicator = if (contrast) colors.primaryContainer else colors.primary.copy(alpha = .115f),
+                    selectionVisible = current >= 0, controlHeight = rowHeight - 6.dp, fontSize = 14.sp,
+                    fullWidthIndicator = true, treatment = MotionTabTreatment.Soft, enabled = enabled,
+                    itemContent = { position, selected, tint ->
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (showIcons) Icon(destinations[pages[position]].icon, null,
+                                Modifier.size(17.dp), tint = tint)
+                            Text(titles[position], style = MaterialTheme.typography.labelLarge,
+                                color = tint, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    })
             }
-            MotionIconButton(onSearch, enabled = enabled, modifier = Modifier.size(36.dp),
-                tooltip = "搜索本区 · Ctrl+K") {
-                Icon(Icons.Outlined.Search, "搜索本区", Modifier.size(19.dp), tint = colors.onSurface)
+            DesktopWindowDragArea(Modifier.weight(1f).height(rowHeight))
+            if (labelledSearch) {
+                val interaction = remember { MutableInteractionSource() }
+                Row(Modifier.width(searchWidth).height(rowHeight - 12.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (contrast) colors.surfaceContainerHighest else colors.onSurface.copy(alpha = .06f))
+                    .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button,
+                        onClick = onSearch)
+                    .motionPress(interaction, enabled).padding(start = 10.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Text(searchLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                        color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    DesktopShortcutHint("Ctrl+K")
+                }
+            } else if (hasSearch) {
+                MotionIconButton(onSearch, enabled = enabled, modifier = Modifier.size(36.dp),
+                    tooltip = "$searchLabel · Ctrl+K") {
+                    Icon(Icons.Outlined.Search, searchLabel, Modifier.size(19.dp), tint = colors.onSurface)
+                }
             }
+            if (room >= 40.dp) Spacer(Modifier.width(8.dp))
+            DesktopMoreButton(actions, label = "专区工具与账号")
         }
     }
 }

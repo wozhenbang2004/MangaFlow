@@ -1,12 +1,16 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -57,6 +61,39 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 
+/** A pointer may move between books without changing the last selection. Keep
+ * that mark visible after a return, and use a separate ring for keyboard focus. */
+@Composable
+internal fun Modifier.catalogueRowFeedback(
+    interaction: MutableInteractionSource, chosen: Boolean = false, rule: Boolean = false,
+): Modifier {
+    val colors = MaterialTheme.colorScheme
+    val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
+    val keyboard by interaction.collectIsFocusedAsState()
+    val hovered = platformKind == PlatformKind.DESKTOP && interaction.collectIsHoveredAsState().value
+    val amount = animateFloatAsState(when {
+        keyboard || chosen -> if (contrast) .16f else .085f
+        hovered -> if (contrast) .10f else .047f
+        else -> 0f
+    }, if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "catalogue-row-ink")
+    val ink = if (contrast) colors.onSurface else colors.primary
+    return drawBehind {
+        val corner = CornerRadius(9.dp.toPx())
+        if (amount.value > 0f) drawRoundRect((if (keyboard || chosen) ink else colors.onSurface)
+            .copy(alpha = amount.value), cornerRadius = corner)
+        if (chosen) {
+            val stroke = 3.dp.toPx()
+            val top = size.height * .23f
+            val x = if (layoutDirection == LayoutDirection.Rtl) size.width - stroke else 0f
+            drawRoundRect(ink, Offset(x, top), Size(stroke, size.height - 2f * top), CornerRadius(stroke))
+        }
+        if (keyboard) drawRoundRect(ink, cornerRadius = corner,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(if (contrast) 2.dp.toPx() else 1.dp.toPx()))
+        else if (rule && !chosen && !hovered) drawLine(colors.onSurface.copy(alpha = if (contrast) .24f else .08f),
+            Offset(8.dp.toPx(), size.height), Offset(size.width - 8.dp.toPx(), size.height), 1f)
+    }
+}
+
 /** Measure the remaining workspace after the app navigation has taken its share. */
 @Composable
 internal fun fitsDesktopIndex(width: Dp, minimum: Dp = 720.dp): Boolean =
@@ -84,7 +121,11 @@ internal fun DesktopIndexColumns(
 @Composable
 internal fun DesktopIndexLabels(detail: String, figure: String?, ordinalWidth: Dp = 0.dp,
     modifier: Modifier = Modifier) {
-    DesktopIndexColumns(modifier.heightIn(min = 32.dp).padding(bottom = 4.dp), ordinalWidth,
+    val ink = MaterialTheme.colorScheme.onSurface.copy(alpha =
+        if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .35f else .13f)
+    DesktopIndexColumns(modifier.heightIn(min = 34.dp).drawBehind {
+        drawLine(ink, Offset(0f, size.height), Offset(size.width, size.height), 1f)
+    }.padding(bottom = 5.dp), ordinalWidth,
         ordinal = { DesktopIndexNote("位次") }, work = { DesktopIndexNote("作品") },
         detail = { DesktopIndexNote(detail) }, figure = if (figure != null) ({ DesktopIndexNote(figure) }) else null)
 }
@@ -98,7 +139,7 @@ internal fun DesktopIndexNote(text: String, modifier: Modifier = Modifier) {
 @Composable
 internal fun DesktopIndexWork(manga: Manga, cover: @Composable (Modifier) -> Unit, subtitle: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-        cover(Modifier.size(43.dp, 60.dp))
+        cover(Modifier.size(48.dp, 68.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(manga.title, style = browseTitleStyle(16.sp, 21.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (subtitle.isNotBlank()) DesktopIndexNote(subtitle)
@@ -123,7 +164,8 @@ internal fun DesktopBrowseIndexRow(
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
-    DesktopIndexColumns(modifier.browseIntentWarmup(manga, repository, interaction)
+    DesktopIndexColumns(modifier.catalogueRowFeedback(interaction, rule = true)
+        .browseIntentWarmup(manga, repository, interaction)
         .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看${manga.title}", onLongClickLabel = if (onLongClick != null) "漫画操作" else null,
             onLongClick = onLongClick, onClick = {
@@ -140,7 +182,12 @@ internal fun DesktopBrowseIndexRow(
 @Composable
 internal fun DesktopCatalogueSidebar(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val scroll = rememberScrollState()
-    Box(modifier.fillMaxHeight().background(MaterialTheme.colorScheme.onSurface.copy(alpha = .025f))) {
+    val colors = MaterialTheme.colorScheme
+    val edge = colors.onSurface.copy(alpha = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .30f else .1f)
+    Box(modifier.fillMaxHeight().background(colors.surfaceContainerLow).drawBehind {
+        val x = if (layoutDirection == LayoutDirection.Rtl) 0f else size.width
+        drawLine(edge, Offset(x, 0f), Offset(x, size.height), 1f)
+    }) {
         Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 17.dp, end = 18.dp, top = 17.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp), content = content)
         DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(6.dp))

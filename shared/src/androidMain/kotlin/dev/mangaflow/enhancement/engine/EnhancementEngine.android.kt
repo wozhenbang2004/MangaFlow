@@ -76,7 +76,7 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
         EngineInventory(listOf(
             EngineDescriptor(EnhancementEngineIds.LOCAL_DETAIL, "轻量线条处理", EnhancementEngineIds.LOCAL_DETAIL_VERSION,
                 APP_DISPLAY_NAME, "https://github.com/wozhenbang2004/MangaFlow", EngineReadiness.BUILT_IN,
-                "1× 保守去噪，保留文字与细线；非 AI 超分", setOf(1),
+                "1× 线条增强，平坦区域轻降噪，保持原尺寸", setOf(1),
                 setOf(EngineContent.BLACK_WHITE, EngineContent.COLOR, EngineContent.WEBTOON)),
             EngineDescriptor(EnhancementEngineIds.ANDROID_ONNX, "ONNX 漫画分块增强", "1.31.1", "MIT；模型遵循各自许可",
                 "https://github.com/microsoft/onnxruntime", readiness,
@@ -285,10 +285,11 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
             val owner = currentCoroutineContext()
             val pixels = AndroidMangaPixels(source, owner::ensureActive)
             try {
+                var originalUnchanged = false
                 val engineVersion = when (request.engineId) {
                     EnhancementEngineIds.LOCAL_DETAIL -> {
                         require(request.scale == 1) { "轻量处理只支持 1×" }
-                        renderLocal(pixels, output, request.maximumWorkingBytes, progress)
+                        originalUnchanged = renderLocal(pixels, output, request.maximumWorkingBytes, progress)
                         EnhancementEngineIds.LOCAL_DETAIL_VERSION
                     }
                     EnhancementEngineIds.ANDROID_CUGAN -> {
@@ -326,7 +327,7 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
                 val result = EngineOutput(destination.canonicalPath, png.width, png.height, png.sha256, output.length(),
                     request.engineId, engineVersion,
                     if (local) EnhancementEngineIds.LOCAL_DETAIL_DIGEST else checkNotNull(request.model).sha256,
-                    (System.nanoTime() - started) / 1_000_000)
+                    (System.nanoTime() - started) / 1_000_000, originalUnchanged = originalUnchanged)
                 currentCoroutineContext().ensureActive()
                 moveNewEngineFile(output, destination, png.sha256)
                 progress(EngineProgress(EngineStage.COMPLETE, 1, 1))
@@ -408,7 +409,7 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
         }
     }
 
-    private suspend fun renderLocal(source: AndroidMangaPixels, output: File, budget: Long, progress: (EngineProgress) -> Unit) {
+    private suspend fun renderLocal(source: AndroidMangaPixels, output: File, budget: Long, progress: (EngineProgress) -> Unit): Boolean {
         val width = source.width
         val height = source.height
         val rowBytes = width.toLong() * Int.SIZE_BYTES
@@ -419,6 +420,7 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
         source.reserve(budget - (readRows + 2) * rowBytes - 1)
         val pixels = IntArray(Math.multiplyExact(width, readRows))
         val row = IntArray(width)
+        var unchanged = true
         EnginePngWriter(output, width, height).use { writer ->
             var top = 0
             while (top < height) {
@@ -429,13 +431,15 @@ private class AndroidEnhancementEngine(context: Context) : EnhancementEngine {
                 source.read(0, from, width, to - from, pixels)
                 for (y in top until bottom) {
                     for (x in 0 until width) row[x] = localDetailPixel(pixels, width, to - from, x, y - from)
+                    if (unchanged) unchanged = localDetailRowUnchanged(pixels, (y - from) * width, row)
                     writer.row(row)
                 }
                 top = bottom
-                progress(EngineProgress(EngineStage.PROCESS, top.toLong(), height.toLong(), detail = "1× 保守去噪"))
+                progress(EngineProgress(EngineStage.PROCESS, top.toLong(), height.toLong(), detail = "1× 线条增强"))
             }
             writer.finish()
         }
+        return unchanged
     }
 
     private suspend fun renderOnnx(source: AndroidMangaPixels, output: File, request: EngineImageRequest,

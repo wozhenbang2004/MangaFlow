@@ -12,12 +12,10 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
@@ -37,7 +35,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.motionPress
 
 private val commentNonLanguageTokens = Regex("""https?://\S+|(?<!\S)@[\p{L}\p{N}_.-]+""", RegexOption.IGNORE_CASE)
@@ -77,7 +74,7 @@ internal fun CommentTranslationAction(text: String, color: Color, modifier: Modi
 
     val desktop = platformKind == PlatformKind.DESKTOP
     val interaction = remember { MutableInteractionSource() }
-    Box(modifier.size(if (desktop) 32.dp else 24.dp)
+    Box(modifier.size(44.dp)
         .semantics { contentDescription = "用设备上的翻译应用翻译评论" }
         .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = {
             // Stay well below Binder's transaction limit; never silently translate a truncated review.
@@ -92,14 +89,12 @@ internal fun CommentTranslationAction(text: String, color: Color, modifier: Modi
                 }
             }
         }).motionPress(interaction, pressedScale = .94f), contentAlignment = Alignment.Center) {
-        Icon(Icons.Outlined.Translate, null, tint = color, modifier = Modifier.size(14.dp))
+        Icon(Icons.Outlined.Translate, null, tint = color, modifier = Modifier.size(17.dp))
         if (desktop) DesktopIconTooltip("翻译评论", interaction, true)
-    }
-
-    MotionDialog(visible = fallbackVisible, onDismissRequest = { fallbackVisible = false }) {
-        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("翻译评论", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        CompactGlassPopover(visible = fallbackVisible, backdrop = null, aboveAnchor = true,
+            onDismiss = { fallbackVisible = false }, maximumWidth = 286.dp) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("翻译评论", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(message, fontSize = 13.sp, lineHeight = 20.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

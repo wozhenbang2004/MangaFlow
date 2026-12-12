@@ -192,7 +192,7 @@ internal fun enhancementPresetDescription(content: EnhancementContent, policy: E
         }
         val choices = types.map { type -> type to runCatching { selectReaderEnhancementModel(inventory, policy, type) } }
         fun title(choice: Result<ReaderEnhancementModel>): String = choice.getOrNull()?.let {
-            val title = it.model?.title ?: return@let "本地 1× 轻量修复"
+            val title = it.model?.title ?: return@let "本地 1× 线条增强"
             if (policy.modelId == null && mangaTrainingHeight(title) != null &&
                 it.model.id !in policy.activeMangaModels.values) "MangaJaNai · 按原图高度" else title
         } ?: "暂无兼容模型"
@@ -219,7 +219,7 @@ internal fun enhancementPresetDescription(content: EnhancementContent, policy: E
                 id != null && choice.getOrNull()?.model?.id != id
             }) "部分首选暂不可用，对应类型将尝试自动匹配。" else "首选模型沿用各自的倍率，其他类型使用默认倍率。"
             policy.scale == 1 && policy.tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED) ->
-                "1× 本地修复，保留原尺寸。"
+                "1× 加深柔化的线条边缘，平坦区域轻降噪。保留原尺寸。"
             policy.tier == QualityTier.FINE -> "黑白页按原图高度匹配。彩页优先柔和修复或清理网点噪声。"
             policy.tier == QualityTier.ULTRA -> "优先匹配网点和纹理。可用模型相同时，不同档位的结果相同。"
             else -> "整本沿用此档，单页、双页和连续滚动共用增强结果。"

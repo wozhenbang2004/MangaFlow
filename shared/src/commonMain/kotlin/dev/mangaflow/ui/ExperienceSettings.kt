@@ -57,7 +57,11 @@ import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.MangaApplicationServices
 import dev.mangaflow.anime.AnimePlaybackSettings
+import dev.mangaflow.enhancement.EnhancementCenter
 import dev.mangaflow.enhancement.EnhancementContent
+import dev.mangaflow.enhancement.EnhancementPolicy
+import dev.mangaflow.enhancement.FrameMode
+import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.enhancement.ui.EnhancementNavigation
 import dev.mangaflow.enhancement.ui.EnhancementSettingsContent
 import dev.mangaflow.enhancement.ui.enhancementPrimaryPages
@@ -127,7 +131,9 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
     val dirty = draft != baseline || draftMode != baselineMode || editor.pending
     val conflict = !applying && (store.overrides.value != baseline || store.state.value.mode != baselineMode)
     val preview = remember(draft, draftMode, savedBudget) { store.previewBudget(draft, draftMode) }
-    val detailScroll = rememberScrollState()
+    val overviewScroll = rememberScrollState()
+    val optionScroll = rememberScrollState()
+    val detailScroll = if (workspace == ExperienceWorkspace.OVERVIEW) overviewScroll else optionScroll
     val navigationScroll = rememberScrollState()
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
@@ -235,13 +241,15 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
             workspace = ExperienceWorkspace.OVERVIEW
             expanded = "reading"
             showLegend = false
-            detailScroll.scrollTo(0)
+            overviewScroll.scrollTo(0)
         }
     }
     LaunchedEffect(savedCustom, savedBudget.mode) {
         if (visible && !applying && !dirty && editor.field == null) reload()
     }
-    LaunchedEffect(workspace, expanded, report) { detailScroll.scrollTo(0) }
+    LaunchedEffect(workspace, expanded, report) {
+        if (workspace != ExperienceWorkspace.OVERVIEW) optionScroll.scrollTo(0)
+    }
     LaunchedEffect(editor.field) { if (editor.field == null && notice == INVALID_EXPERIENCE_VALUE) notice = null }
     LaunchedEffect(savedAt, visible) {
         showSaveReceipt = false
@@ -377,13 +385,9 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                             ExperienceReveal(showLegend) { ExperienceNavigationLegend() }
                             val resources: @Composable () -> Unit = {
                                 val usage by store.usage.collectAsStateWithLifecycle()
-                                Column(Modifier.fillMaxWidth().background(colors.surfaceContainerHigh, RoundedCornerShape(12.dp))
-                                    .padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("资源占用", style = MaterialTheme.typography.titleSmall)
-                                    ExperienceResourceOverview(usage, savedBudget, preview,
-                                        draft != baseline || draftMode != baselineMode, interactive, editor.pending,
-                                        onOpen = ::openReport)
-                                }
+                                ExperienceResourceOverview(usage, savedBudget, preview,
+                                    draft != baseline || draftMode != baselineMode, interactive, editor.pending,
+                                    onOpen = ::openReport)
                             }
                             if (workspace == ExperienceWorkspace.OVERVIEW) {
                                 ExperienceOverview(preview, savedBudget, draft, savedCustom, interactive,
@@ -469,10 +473,18 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
         if (experienceCacheCustom(custom)) add("缓存")
         if (experienceDeviceCustom(custom)) add("设备保护")
     } }
+    val context = LocalMangaContext.current
+    val settings = remember(context) { EnhancementCenter.get(context).settings }
+    val defaults by settings.state.collectAsStateWithLifecycle()
+    var showUsage by rememberSaveable { mutableStateOf(false) }
     PreferenceWorkspace(splitWidth = 660.dp, preview = {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            PreferenceSectionLabel("运行模式", Modifier.padding(vertical = 6.dp))
             ExperienceStrategyPanel(preview, applied, custom, saved, customized, enabled, applying, backdrop, onMode)
-            resourceSummary?.invoke()
+            if (resourceSummary != null) SettingsDisclosure("资源占用", "内存与缓存", Icons.Outlined.Memory,
+                showUsage, { showUsage = !showUsage }, compact = true) {
+                if (showUsage) resourceSummary()
+            }
         }
     }, controls = {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -488,9 +500,9 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
                 else "回看 $back · 下一章 $next", Icons.Outlined.AutoStories, enabled = enabled) { onCategory("reading") }
             SettingsLinkRow("播放缓冲", "前方可播时长 · 缓存容量 · 下一集准备",
                 Icons.Outlined.DataUsage, enabled = enabled) { onCategory("playback") }
-            SettingsLinkRow("漫画增强", "画质 · 提前增强 · 阅读时显示",
+            SettingsLinkRow("漫画增强", defaults.getValue(EnhancementContent.MANGA).defaultQualitySummary(false),
                 Icons.Outlined.AutoAwesome, enabled = enabled) { onCategory("manga-enhancement") }
-            SettingsLinkRow("番剧增强与补帧", "画质 · 帧率 · 提前准备",
+            SettingsLinkRow("番剧增强与补帧", defaults.getValue(EnhancementContent.ANIME).defaultQualitySummary(true),
                 Icons.Outlined.SlowMotionVideo, enabled = enabled) { onCategory("anime-enhancement") }
             PreferenceSectionLabel("任务与设备", Modifier.padding(vertical = 6.dp))
             SettingsLinkRow("并行调度", "预读上限 ${applied.prefetchRequests} 个 · 解码上限 ${applied.decodeRequests} 个",
@@ -510,6 +522,23 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
                 Icons.Outlined.Shield, enabled = enabled) { onCategory("resources") }
         }
     })
+}
+
+/** Saved defaults are independent from a title's overrides and its actual output. */
+private fun EnhancementPolicy.defaultQualitySummary(anime: Boolean): String {
+    val picture = when {
+        tier == QualityTier.ORIGINAL || anime && !realtimeEnhancementEnabled -> if (anime) "原画" else "原图"
+        modelId != null -> "自选模型"
+        else -> tier.label
+    }
+    if (!anime) return "整本默认 · $picture"
+    val frames = when {
+        !realtimeInterpolationEnabled || frameMode == FrameMode.ORIGINAL -> "原帧率"
+        frameMode == FrameMode.CUSTOM -> "目标 $customFps FPS"
+        frameMode == FrameMode.FPS60 || frameMode == FrameMode.FPS120 -> "目标 ${frameMode.label}"
+        else -> "${frameMode.label}补帧"
+    }
+    return "播放默认 · $picture · $frames"
 }
 
 /** Reuse the reader/player editor in the same retained experience surface. */
@@ -682,11 +711,15 @@ private fun ExperienceCategoryNavigation(selectedCategory: String, custom: Exper
             MotionTextButton(onClick = { onSelect(id) }, enabled = enabled,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     .background(MaterialTheme.colorScheme.primary.copy(alpha = if (selected) .10f else 0f), RoundedCornerShape(12.dp))
-                    .semantics { stateDescription = if (selected) "已选中" else "" },
+                    .semantics {
+                        stateDescription = listOfNotNull("已选中".takeIf { selected }, "已自定义".takeIf { modified(id) })
+                            .joinToString("，")
+                    },
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
                 Icon(icon, null, Modifier.size(19.dp))
                 Text(title, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.labelLarge)
-                if (modified(id)) Box(Modifier.size(4.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+                if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp))
+                else if (modified(id)) Box(Modifier.size(4.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             }
         }
     } else ExperienceIconChoices(entries, selectedCategory, enabled = enabled,

@@ -121,8 +121,13 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 confirmedNativeMetadata else current
             Selection(current.id, metadata?.takeIf { it.canonicalBangumiId() != null }?.discussionIdentity())
         }
-        if (chosen == selection) return
-        if (chosen?.subjectId != selection?.subjectId) workReferencePending = false
+        if (chosen == selection) {
+            // Re-entry repairs a cancelled first page or a changed route without
+            // dropping a successful page, scrolling position, or per-site error.
+            if (chosen != null) updateSources()
+            return
+        }
+        if (chosen?.subjectId != selection?.subjectId || chosen?.metadata != null) workReferencePending = false
         if (chosen?.subjectId != selection?.subjectId ||
             chosen?.metadata?.canonicalBangumiId() != selection?.metadata?.canonicalBangumiId()) {
             lanes.values.forEach { it.request?.cancel() }
@@ -393,6 +398,10 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                         matchFailure = null
                         matchFinished = true
                     } catch (cancel: CancellationException) {
+                        if (current()) {
+                            matchFailure = "评论来源核对被中断，请重试。"
+                            matchFinished = true
+                        }
                         throw cancel
                     } catch (failure: Exception) {
                         if (current()) {
@@ -451,10 +460,13 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 if (!current()) return@launch
                 val (document, result) = withContext(Dispatchers.Default) { response.toString() to decode(lane, response, page) }
                 if (!current()) return@launch
-                cache.write(key, document, cacheEpoch)
                 show(result)
+                cache.write(key, document, cacheEpoch)
             } catch (cancel: CancellationException) {
-                if (current()) lane.source = lane.source.copy(loadingMore = false)
+                if (current() && lane.source.loadingMore) {
+                    lane.failedPage = page
+                    lane.source = lane.source.copy(loadingMore = false, reviewsError = "读取评论被中断，请重试。")
+                }
                 throw cancel
             } catch (failure: Exception) {
                 if (current()) {
@@ -464,9 +476,11 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 }
             } finally {
                 if (lanes[provider] === lane) {
-                    if (cache.generation != cacheEpoch && lane.source.loadingMore) {
+                    if (lane.source.loadingMore) {
                         lane.failedPage = page
-                        lane.source = lane.source.copy(loadingMore = false, reviewsError = "评论缓存已清理，请重新读取。")
+                        val reason = if (cache.generation != cacheEpoch) "评论缓存已清理，请重新读取。"
+                            else "评论线路或请求已变化，请重试。"
+                        lane.source = lane.source.copy(loadingMore = false, reviewsError = reason)
                     }
                     lane.request = null
                     publish()
@@ -478,7 +492,11 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
     }
 
     private fun decode(lane: Lane, response: JSONObject, page: Int): ReviewPage = when (lane.provider) {
-        Provider.BANGUMI -> decodeBangumiComments(response, lane.remoteId, page)
+        Provider.BANGUMI -> decodeBangumiComments(response, lane.remoteId, page).also { parsed ->
+            check(parsed.items.isNotEmpty() || response.optJSONArray("data")?.length() == 0) {
+                "Bangumi 返回了短评，但没有可读取的正文，请重试。"
+            }
+        }
         Provider.ANILIST -> {
             val media = response.optJSONObject("data")?.optJSONObject("Media")
                 ?: throw IllegalStateException("AniList 未返回有效的动画长评。")

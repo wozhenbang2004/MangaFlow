@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
@@ -35,6 +36,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,6 +48,9 @@ import dev.mangaflow.data.Manga
 import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.data.ReviewRepository
 import dev.mangaflow.ui.CommunityDiscussionComment
+import dev.mangaflow.ui.commentEntrance
+import dev.mangaflow.ui.commentEntry
+import dev.mangaflow.ui.rememberCommentArrival
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopVerticalScrollbar
@@ -77,13 +84,14 @@ internal fun ChapterDiscussion(
     foreground: Color,
     onClose: () -> Unit,
     state: ChapterDiscussionState,
+    origin: Rect? = null,
 ) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(state) { state.ensureLoaded() }
     val mixed = remember(state.sources, chapter.id) { mixedDiscussionRows(state.sources, chapter.id) }
     val chapterCount = state.totalCount
     val desktop = platformKind == PlatformKind.DESKTOP
-    val muted = foreground.copy(alpha = if (desktop) .74f else .58f)
+    val muted = foreground.copy(alpha = if (desktop) .74f else .68f)
     val busy = state.refreshing || state.paging
     val delayedBusy = rememberDelayedBusy(busy)
     val notices = state.sources.filter { it.loaded && !it.busy &&
@@ -100,9 +108,11 @@ internal fun ChapterDiscussion(
         if (nearEnd && !busy) state.loadNext()
     }
 
-    MotionBottomSheet(onDismissRequest = onClose, desktopWidth = 732.dp,
+    MotionBottomSheet(onDismissRequest = onClose, desktopWidth = 660.dp,
+        modifier = Modifier.commentEntrance(origin, fromBottom = true),
         containerColor = background, contentColor = foreground) { dismiss ->
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.9f).navigationBarsPadding()) {
+        val arrival = rememberCommentArrival(state, mixed.isNotEmpty())
+        Column(Modifier.fillMaxWidth().fillMaxHeight(if (desktop) .88f else .82f).navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 DiscussionHeading(chapter.title, chapterCount, mixed.size, busy, foreground,
@@ -118,10 +128,12 @@ internal fun ChapterDiscussion(
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = if (desktop) 22.dp else 16.dp, end = if (desktop) 26.dp else 16.dp,
                         top = if (desktop) 6.dp else 0.dp, bottom = 8.dp)) {
-                    items(mixed, key = ReaderDiscussionRow::key) { row ->
+                    itemsIndexed(mixed, key = { _, row -> row.key }) { index, row ->
                         CommunityDiscussionComment(row.source.source, row.review, state::replies,
-                            foreground = foreground, muted = muted, comfortable = desktop)
-                        HorizontalDivider(Modifier.padding(start = 38.dp), color = foreground.copy(alpha = .065f), thickness = .5.dp)
+                            foreground = foreground, muted = muted, comfortable = desktop,
+                            modifier = Modifier.commentEntry(index, arrival))
+                        HorizontalDivider(Modifier.padding(start = if (desktop) 42.dp else 36.dp),
+                            color = foreground.copy(alpha = .065f), thickness = .5.dp)
                     }
                     items(notices, key = { "notice:${it.key}" }) { source ->
                         DiscussionNotice(source, foreground, busy) { state.retry(source.key) }
@@ -158,13 +170,16 @@ private fun DiscussionHeading(
     val desktop = platformKind == PlatformKind.DESKTOP
     val muted = foreground.copy(alpha = if (desktop) .74f else .58f)
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        val count = chapterCount?.let { "$it 条评论" } ?: "已加载 $loadedCount 条".takeIf { loadedCount > 0 }.orEmpty()
+        val count = chapterCount?.let { "$it 条" } ?: "已加载 $loadedCount 条".takeIf { loadedCount > 0 }.orEmpty()
         Column(Modifier.weight(1f).padding(vertical = if (desktop) 8.dp else 2.dp)) {
-            Text("评论", color = foreground, style = MaterialTheme.typography.titleLarge)
-            val info = listOf(chapterTitle.takeIf { desktop }.orEmpty(), count)
-                .filter(String::isNotBlank).joinToString(" · ")
-            if (info.isNotEmpty()) Text(mangaNumberText(info), color = muted, style = MaterialTheme.typography.labelMedium,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本章评论", color = foreground, style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() })
+                if (count.isNotBlank()) Text(mangaNumberText(count), color = muted, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (chapterTitle.isNotBlank()) Text(mangaNumberText(chapterTitle), color = muted, fontSize = 12.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         MotionIconButton(onClick = onRefresh, enabled = !busy, tooltip = "刷新最新评论") {
             Icon(Icons.Outlined.Refresh, "刷新最新评论", tint = if (busy) foreground.copy(alpha = .38f) else muted,

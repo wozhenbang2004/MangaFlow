@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +46,8 @@ import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.enhancement.EnhancementTaskPhase
 import dev.mangaflow.enhancement.ReaderChapterEnhancementTask
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionDialog
@@ -141,9 +145,9 @@ internal fun DownloadTaskDetails(
                                     DownloadStatus.RUNNING -> Icons.Outlined.Download
                                 }, null, Modifier.size(18.dp), tint = downloadStatusColor(phase))
                             }
-                            if (platformKind == PlatformKind.DESKTOP) key(shown.id, shown.createdAt) {
+                            key(shown.id, shown.createdAt) {
                                 MotionSwap(shown.status, Modifier.size(18.dp), content = mark)
-                            } else mark(shown.status)
+                            }
                             Text(downloadTransferPhaseLabel(shown, now), style = MaterialTheme.typography.titleSmall,
                                 color = tone)
                         }
@@ -151,7 +155,7 @@ internal fun DownloadTaskDetails(
                             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(shown.completedPages.toString(), Modifier.alignByBaseline(),
                                 style = mangaMetricValueStyle(29.sp, 35.sp), color = colors.onSurface)
-                            val saved = if (shown.totalPages > 0) "/ ${shown.totalPages} 页已保存" else "页已保存"
+                            val saved = if (shown.totalPages > 0) "/ ${shown.totalPages} 页已保存" else "页已保存 · 总页数待获取"
                             Text(mangaNumberText(saved), Modifier.alignByBaseline(),
                                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         }
@@ -162,7 +166,7 @@ internal fun DownloadTaskDetails(
                                     interpolateSteps = enabled && shown.status == DownloadStatus.RUNNING)
                             }
                         }
-                        Text("原始下载 · ${downloadBytes(shown.downloadedBytes)}", style = MaterialTheme.typography.bodySmall,
+                        Text("已保存原图 · ${downloadBytes(shown.downloadedBytes)}", style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant)
                     }
                     if (hasMessage) {
@@ -173,11 +177,26 @@ internal fun DownloadTaskDetails(
                             .padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(if (failed) "失败详情" else "最近一次传输", style = MaterialTheme.typography.titleSmall, color = ink)
                             val cause = shown.error.ifBlank { shown.progress.failureReason?.label ?: "未记录具体原因" }
-                            SelectionContainer {
-                                Text(cause, Modifier.semantics { if (enabled && failed) liveRegion = LiveRegionMode.Polite },
-                                    style = MaterialTheme.typography.bodySmall, color = ink)
+                            key(shown.id, shown.createdAt, shown.progress.generation, cause) {
+                                var long by remember { mutableStateOf(false) }
+                                var expanded by remember { mutableStateOf(false) }
+                                val reveal = if (enabled && LocalMotionEnabled.current)
+                                    Modifier.animateContentSize(spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
+                                else Modifier
+                                SelectionContainer {
+                                    Text(cause, reveal.semantics { if (enabled && failed) liveRegion = LiveRegionMode.Polite },
+                                        style = MaterialTheme.typography.bodySmall, color = ink,
+                                        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                                        onTextLayout = { layout -> if (!expanded) long = layout.hasVisualOverflow })
+                                }
+                                if (long || expanded) MotionTextButton(onClick = { expanded = !expanded }, enabled = enabled,
+                                    modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                    Text(if (expanded) "收起详情" else "查看完整信息", color = ink)
+                                }
                             }
                             shown.progress.httpStatus?.let { Text("HTTP $it", style = MaterialTheme.typography.labelMedium, color = ink) }
+                            if (failed && local) Text("请先检查本地文件，再重新导入。", color = ink,
+                                style = MaterialTheme.typography.bodySmall)
                         }
                     } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
                     downloadTransferByteLabel(shown, now).takeIf(String::isNotBlank)?.let {
@@ -193,7 +212,7 @@ internal fun DownloadTaskDetails(
                             Text("任务线路", style = MaterialTheme.typography.titleSmall)
                             DownloadFactRow("来源", source)
                             DownloadFactRow("已记录线路", shown.progress.routeLabel.ifBlank { "尚未记录" })
-                            if (retryable) Text("原线路重试沿用任务记录。使用当前设置会重新选择线路。",
+                            if (retryable) Text("选择原线路会沿用任务记录。选择当前设置会重新选择线路。",
                                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         }
                     }
@@ -268,7 +287,7 @@ internal fun DownloadTaskDetails(
                     DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))
                 }
             } else facts(Modifier.weight(1f, fill = false))
-            if (pausable || retryable) key(shown.progress.generation) {
+            if (pausable || retryable) key(shown.id, shown.createdAt, shown.progress.generation, shown.status) {
                 FlowRow(Modifier.fillMaxWidth().motionInputGate(enabled),
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -277,14 +296,16 @@ internal fun DownloadTaskDetails(
                         Text("暂停")
                     }
                     if (retryable) {
+                        val resume = shown.status == DownloadStatus.PAUSED
+                        val verb = if (resume) "继续" else "重试"
                         MotionTextButton(onClick = { onRetryUsingLatestRoute(shown) }, enabled = enabled && !refreshing) {
-                            Text("使用当前设置重试", style = MaterialTheme.typography.labelMedium)
+                            Text("按当前设置$verb", style = MaterialTheme.typography.labelMedium)
                         }
                         MotionButton(onClick = { onRetry(shown) }, enabled = enabled && !refreshing) {
                             if (refreshing) MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
-                            else Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp))
+                            else Icon(if (resume) Icons.Outlined.PlayArrow else Icons.Outlined.Refresh, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (refreshing) "正在准备" else "原线路重试")
+                            Text(if (refreshing) "正在准备" else "原线路$verb")
                         }
                     }
                 }

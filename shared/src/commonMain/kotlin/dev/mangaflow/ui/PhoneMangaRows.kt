@@ -1,5 +1,6 @@
 package dev.mangaflow.ui
 
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,13 +17,19 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -41,10 +48,15 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.federatedMangaIdentity
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.storage.ReadingProgress
+import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
+import kotlin.math.abs
+import kotlinx.coroutines.launch
 
 internal val PhoneSearchCoverHeight = 102.dp
 internal val PhoneSearchCoverFrame = Modifier.size(70.dp, PhoneSearchCoverHeight)
@@ -115,7 +127,7 @@ internal fun PhoneSearchActions(
 }
 
 private fun ReadingProgress.phonePageNumber(): String =
-    detailReadingPage(this)?.let { "$it/$pageCount" } ?: "第${pageIndex.toLong() + 1}页"
+    detailReadingPage(this)?.let { "$it/$pageCount" } ?: "第${pageIndex.coerceAtLeast(0).toLong() + 1}页"
 
 internal fun ReadingProgress.phoneResumeLocation(): String {
     val page = phonePageNumber() + if (pageCount > 0) " 页" else ""
@@ -134,7 +146,7 @@ internal fun PhoneShelfProgress(progress: ReadingProgress, width: Dp, fontScale:
         }
         val number: @Composable () -> Unit = {
             Text(mangaNumberText(page), color = colors.primary, style = mangaMetricValueStyle(),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
         }
         if (stack) {
             chapter(Modifier.fillMaxWidth())
@@ -172,33 +184,75 @@ internal fun PhoneResumeShelf(
     if (recent.isEmpty()) return
     val records = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
     val pager = key(records) { rememberPagerState { recent.size } }
-    val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-            Text("继续阅读", Modifier.weight(1f, fill = false).semantics { heading() },
-                style = browseTitleStyle(20.sp, 26.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (recent.size > 1 && LocalDensity.current.fontScale <= 1.35f) {
-                Row(Modifier.padding(start = 12.dp).semantics {
-                    contentDescription = "第 ${pager.settledPage + 1} 部，共 ${recent.size} 部"
-                }, horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    repeat(recent.size) { index ->
-                        val selected = index == pager.currentPage
-                        Spacer(Modifier.size(if (selected) 13.dp else 5.dp, 5.dp)
-                            .background(if (selected) colors.primary else colors.outlineVariant, RoundedCornerShape(3.dp)))
+    val scope = key(records) { rememberCoroutineScope() }
+    val motion = LocalMotionEnabled.current
+    val accent = MaterialTheme.colorScheme.primary
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 286.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("继续阅读", Modifier.weight(1f).semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (recent.size > 1) {
+                val index = pager.settledPage.coerceIn(recent.indices)
+                val next = (index + 1) % recent.size
+                val label = "第 ${index + 1} 部，共 ${recent.size} 部。切换到${recent[next].manga.title}"
+                MotionTextButton(onClick = {
+                    if (active && !pager.isScrollInProgress) scope.launch {
+                        if (motion) pager.animateScrollToPage(next, animationSpec =
+                            spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
+                        else pager.scrollToPage(next)
                     }
+                }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).drawBehind {
+                    // Both ends follow the actual swipe, including a reversal before the page settles.
+                    val inset = 7.dp.toPx()
+                    val track = (size.width - 2f * inset).coerceAtLeast(1f)
+                    val slot = track / recent.size
+                    val at = if (motion) (pager.currentPage + pager.currentPageOffsetFraction)
+                        .coerceIn(0f, recent.lastIndex.toFloat()) else index.toFloat()
+                    val position = if (rtl) recent.lastIndex - at else at
+                    val stretch = .55f * slot * abs(position - kotlin.math.round(position))
+                    val h = 3.dp.toPx()
+                    val y = size.height - h - 3.dp.toPx()
+                    val ends = CornerRadius(h / 2f)
+                    drawRoundRect(accent.copy(alpha = .15f), Offset(inset, y), Size(track, h), ends)
+                    drawRoundRect(accent, Offset(inset + slot * position - stretch, y), Size(slot + 2f * stretch, h), ends)
+                }.semantics(mergeDescendants = true) {
+                    contentDescription = label
+                }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                    if (!compact) MotionSwap(index, scaleContent = false) { shown ->
+                        Text(mangaNumberText("${shown + 1}/${recent.size}"), style = mangaMetricValueStyle())
+                    }
+                    Icon(Icons.Outlined.SkipNext, null, Modifier.padding(start = 3.dp).size(18.dp))
                 }
             }
-        }
-        MotionTextButton(onClick = onAll, enabled = active, contentPadding = PaddingValues(horizontal = 3.dp)) {
-            Text("阅读记录", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 5.dp).size(15.dp))
+            if (compact) MotionIconButton(onClick = onAll, enabled = active, modifier = Modifier.size(48.dp),
+                tooltip = "全部阅读记录") {
+                Icon(Icons.Outlined.History, "全部阅读记录", Modifier.size(20.dp))
+            } else MotionTextButton(onClick = onAll, enabled = active, contentPadding = PaddingValues(horizontal = 3.dp)) {
+                Text("阅读记录", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 5.dp).size(15.dp))
+            }
         }
     }
     HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), pageSpacing = 14.dp,
         userScrollEnabled = active && recent.size > 1, key = { records[it] }) { index ->
         val progress = recent[index]
-        PhoneReadingRow(progress, repository, prominent = true, active = active && !pager.isScrollInProgress,
-            onContinue = onContinue, onHistory = { onHistory(progress.manga) })
+        Box(Modifier.fillMaxWidth().graphicsLayer {
+            if (motion && active) {
+                val offset = (index - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+                val distance = abs(offset)
+                cameraDistance = 18.dp.toPx()
+                rotationY = (if (rtl) -12f else 12f) * offset
+                scaleX = 1f - .065f * distance
+                scaleY = scaleX
+                alpha = 1f - .25f * distance
+            }
+        }) {
+            PhoneReadingRow(progress, repository, prominent = true, active = active && !pager.isScrollInProgress,
+                onContinue = onContinue, onHistory = { onHistory(progress.manga) })
+        }
     }
 }
 
@@ -214,7 +268,13 @@ internal fun PhoneReadingRow(
     val note = if (contrast) colors.onSurface else colors.onSurfaceVariant
     val large = LocalDensity.current.fontScale > 1.35f
     val touch = remember(progress.manga.id) { MutableInteractionSource() }
-    val width = if (prominent) if (large) 62.dp else 80.dp else if (large) 46.dp else 55.dp
+    val width = if (prominent) if (large) 64.dp else 86.dp else if (large) 46.dp else 55.dp
+    val historyButton: @Composable () -> Unit = {
+        MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(48.dp),
+            tooltip = "${progress.manga.title}的章节记录") {
+            Icon(Icons.Outlined.History, "${progress.manga.title}的章节记录", Modifier.size(20.dp), tint = note)
+        }
+    }
     val paper = if (prominent) {
         val pigment = remember(progress.manga.coverUrl) { FeaturedCoverColors.get(progress.manga.coverUrl) } ?: colors.primary
         val tones = listOf(lerp(colors.surface, pigment, .15f), colors.surfaceContainerLow)
@@ -233,28 +293,33 @@ internal fun PhoneReadingRow(
         MangaCover(progress.manga, repository, Modifier.size(width, width * 1.45f)
             .mangaCoverCard(if (prominent) 10.dp else 7.dp, shadowRadius = 5.dp))
         Column(Modifier.weight(1f).padding(start = if (prominent) 14.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (prominent) 6.dp else 3.dp)) {
-            Text(progress.manga.title, style = if (prominent) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
-                color = colors.onSurface, maxLines = if (prominent || large) 2 else 1, overflow = TextOverflow.Ellipsis)
-            if (progress.chapterTitle.isNotBlank()) Text(progress.chapterTitle, color = note,
-                style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (prominent) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp), tint = colors.primary)
-                    if (!large) Text("续读", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+            verticalArrangement = Arrangement.spacedBy(if (prominent) 5.dp else 3.dp)) {
+            Text(progress.manga.title, Modifier.padding(end = if (prominent) 8.dp else 0.dp),
+                style = if (prominent) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
+                color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (progress.chapterTitle.isNotBlank()) Text(progress.chapterTitle, Modifier.padding(end = 6.dp), color = note,
+                style = MaterialTheme.typography.bodySmall, maxLines = if (large) 2 else 1, overflow = TextOverflow.Ellipsis)
+            // The history action shares the footer, leaving the full title and chapter width available.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (prominent) {
+                            Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp), tint = colors.primary)
+                            if (!large) Text("续读", color = colors.primary, style = MaterialTheme.typography.labelLarge)
+                        }
+                        Text(mangaNumberText(progress.phonePageNumber()), Modifier.weight(1f, fill = false),
+                            color = if (prominent) colors.primary else note, style = mangaMetricValueStyle(),
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    detailReadingFraction(progress)?.let { done ->
+                        ManagementProgressTrack(done, "本章阅读进度", colors.primary,
+                            Modifier.fillMaxWidth().height(if (prominent) 3.dp else 2.dp), interpolateSteps = false)
+                    }
                 }
-                Text(mangaNumberText(progress.phonePageNumber()), Modifier.weight(1f, fill = false),
-                    color = note, style = mangaMetricValueStyle(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            detailReadingFraction(progress)?.let { done ->
-                ManagementProgressTrack(done, "本章阅读进度", colors.primary,
-                    Modifier.fillMaxWidth().height(if (prominent) 3.dp else 2.dp), interpolateSteps = false)
+                if (prominent) historyButton()
             }
         }
-        MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(48.dp),
-            tooltip = "${progress.manga.title}的章节记录") {
-            Icon(Icons.Outlined.History, "${progress.manga.title}的章节记录", Modifier.size(20.dp), tint = note)
-        }
+        if (!prominent) historyButton()
     }
 }

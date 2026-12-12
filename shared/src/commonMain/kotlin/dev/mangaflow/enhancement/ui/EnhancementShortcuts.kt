@@ -7,6 +7,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -18,22 +19,41 @@ import dev.mangaflow.ui.motion.MotionButton
 @Composable
 internal fun MangaStart(center: EnhancementCenter, policy: EnhancementPolicy, inventory: EngineInventory,
     progress: Map<String, EngineProgress>, enabled: Boolean, onChange: (EnhancementPolicy) -> Unit) {
-    if (policy.modelId != null || policy.tier != QualityTier.ORIGINAL ||
-        inventory.engines.none { it.id == EnhancementEngineIds.MANGAJANAI || it.id == EnhancementEngineIds.ANDROID_ONNX }) return
-    val smart = policy.copy(tier = QualityTier.AUTO, scale = 2, style = ImageStyle.AUTO,
+    val starting = policy.tier == QualityTier.ORIGINAL
+    val local = policy.tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED) &&
+        policy.scale == 1 && policy.activeMangaModels.isEmpty()
+    if (policy.modelId != null || (!starting && !local)) return
+    val smart = policy.copy(tier = if (starting) QualityTier.AUTO else policy.tier, scale = 2,
         preparation = policy.preparation + PreparationMode.IMMEDIATE)
-    val covered = mangaStyles.all { style ->
-        runCatching { selectReaderEnhancementModel(inventory, smart, style.pageContent(EngineContent.BLACK_WHITE)) }.isSuccess
-    }
-    if (covered) {
-        MotionButton({ onChange(smart) }, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
-            Text(if (smart.activeMangaModels.isEmpty()) "智能增强 2×" else "恢复智能增强")
+    // A saved per-style choice can have a different native scale. Match the same
+    // content and model resolver as the engine before advertising a 2× shortcut.
+    val scales = remember(inventory, smart) {
+        val styles = if (smart.style == ImageStyle.AUTO) mangaStyles else listOf(smart.style)
+        styles.map { style ->
+            runCatching { selectReaderEnhancementModel(inventory, smart, style.pageContent(EngineContent.BLACK_WHITE)).scale }
+                .getOrNull()
         }
-        EnhancementQuiet("整本自动适配黑白正文和彩页，切换阅读方式不用重设。")
+    }
+    if (scales.none { it == null }) {
+        val double = scales.all { it == 2 }
+        MotionButton({ onChange(smart) }, modifier = Modifier.fillMaxWidth(), enabled = enabled) {
+            Text(when {
+                !double -> "恢复已选模型"
+                starting -> "开启 2× 超分"
+                else -> "切换到 2× 超分"
+            })
+        }
+        EnhancementQuiet(when {
+            !double -> "按已选模型的原生倍率处理，整本沿用。"
+            local -> "当前 1× 只增强线条。2× 会放大图像，处理时间和缓存用量会增加。"
+            smart.style != ImageStyle.AUTO -> "按${smart.style.label}处理整本漫画。"
+            else -> "整本自动适配黑白正文和彩页，切换阅读方式不用重设。"
+        })
         return
     }
+    if (inventory.engines.none { it.id == EnhancementEngineIds.MANGAJANAI || it.id == EnhancementEngineIds.ANDROID_ONNX }) return
     var setup by rememberSaveable { mutableStateOf(false) }
-    EnhancementDetailToggle(setup, { setup = !setup }, "准备智能增强 2×")
+    EnhancementDetailToggle(setup, { setup = !setup }, if (local) "从 1× 线条增强升级到 2× 超分" else "准备 2× 超分")
     if (!setup) return
     val desktop = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.MANGAJANAI }
     if (desktop != null) {
@@ -53,6 +73,10 @@ internal fun MangaStart(center: EnhancementCenter, policy: EnhancementPolicy, in
     val running = listOfNotNull(modelJob, runtimeJob).firstOrNull { it.installing() }
     val failure = listOfNotNull(modelJob, runtimeJob).firstOrNull { it.failed }
     val needsRuntime = runtime.readiness == EngineReadiness.NOT_INSTALLED || runtime.readiness == EngineReadiness.FAILED
+    if (installed && !needsRuntime && running == null) {
+        EnhancementQuiet("当前模型未覆盖所选页面类型，请在档位中检查首选模型。")
+        return
+    }
     MotionButton({
         if (needsRuntime && runtime.canInstall) center.installEngine(runtime.id)
         if (!installed) center.downloadModel(offer)

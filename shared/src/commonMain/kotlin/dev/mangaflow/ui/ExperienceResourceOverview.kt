@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -47,12 +48,19 @@ internal fun ExperienceResourceOverview(usage: ExperienceUsage, appliedBudget: E
             if (forecast.estimatedProcessPeakHighBytes != null) "估算" else if (forecast.decodeSampleCount == 0) "待样本" else "观测不足",
             enabled, "配置情景估算 ${resourceRange(forecast.estimatedProcessPeakLowBytes, forecast.estimatedProcessPeakHighBytes)}，不是应用内存的硬上限",
             accent = colors.primary) { onOpen("forecast") }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ResourceAllocation(Icons.Outlined.Image, "图片内存", usage.memoryBytes,
-                target.imageMemoryBudgetBytes, Modifier.weight(1f), enabled, draft) { onOpen("forecast") }
-            ResourceAllocation(Icons.Outlined.Storage, "缓存磁盘", forecast.diskCurrentBytes,
-                target.diskBudgetBytes, Modifier.weight(1f), enabled, draft,
-                resizePending = usage.diskResizePending) { onOpen("cache") }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val allocations: @Composable (Modifier) -> Unit = { modifier ->
+                ResourceAllocation(Icons.Outlined.Image, "图片内存", usage.memoryBytes,
+                    target.imageMemoryBudgetBytes, modifier, enabled, draft) { onOpen("forecast") }
+                ResourceAllocation(Icons.Outlined.Storage, "缓存磁盘", forecast.diskCurrentBytes,
+                    target.diskBudgetBytes, modifier, enabled, draft,
+                    resizePending = usage.diskResizePending) { onOpen("cache") }
+            }
+            if (maxWidth < 308.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+                Column(Modifier.fillMaxWidth()) { allocations(Modifier.fillMaxWidth()) }
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                allocations(Modifier.weight(1f))
+            }
         }
     }
 }
@@ -64,13 +72,19 @@ private fun ResourceMetricRow(icon: ImageVector, title: String, value: String, t
     MotionTextButton(onClick, enabled = enabled, contentPadding = PaddingValues(0.dp),
         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
             .semantics(mergeDescendants = true) { contentDescription = description }) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-            Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = accent)
-            Text(trailing, style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stack = maxWidth < 306.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (stack) Text(value, style = MaterialTheme.typography.bodyMedium, color = accent)
+                }
+                if (!stack) Text(value, Modifier.weight(1.7f), style = MaterialTheme.typography.bodyMedium, color = accent)
+                Text(trailing, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }

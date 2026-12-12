@@ -409,6 +409,7 @@ internal fun ReaderSeekBar(
     interactions: MutableInteractionSource = remember { MutableInteractionSource() },
     valueLabel: ((Float) -> String)? = null,
     pageCount: Int? = null,
+    currentPage: Int? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val pressed by interactions.collectIsPressedAsState()
@@ -443,7 +444,9 @@ internal fun ReaderSeekBar(
     val readyOriginals = if (lastHoverIndex > 0) rememberReadyOriginals() else emptyList()
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
         val index = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, (count - 1).coerceAtLeast(0))
-        if (readyOriginals.any { index in it }) "${index + 1} / $count · 已备原图" else "${index + 1} / $count"
+        val prefix = if (currentPage != null && (inspect || engaged) && index != currentPage) "预览 " else ""
+        val position = "$prefix${index + 1} / $count"
+        if (readyOriginals.any { index in it }) "$position · 已备原图" else position
     } ?: "${(fraction * 100f).roundToInt()}%"
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
@@ -607,6 +610,15 @@ internal fun ReaderSeekBar(
                     }
                     if (fraction > 0f) drawLine(foreground, Offset(start, middle),
                         Offset(start + (end - start) * fraction, middle), width, StrokeCap.Round)
+                    // Keep the visible page on the ruler as a reference until a scrub actually lands.
+                    if (currentPage != null && lastHoverIndex > 0 && currentPage in 0..lastHoverIndex) {
+                        val at = currentPage.toFloat() / lastHoverIndex
+                        if (kotlin.math.abs(at - fraction) * size.width > 15.dp.toPx()) {
+                            val anchor = Offset(start + (end - start) * at, middle)
+                            drawCircle(colors.surface, radius = 4.dp.toPx(), center = anchor)
+                            drawCircle(colors.onSurface, radius = 2.5.dp.toPx(), center = anchor)
+                        }
+                    }
                     if (inspect && hovering) drawCircle(colors.onSurface.copy(alpha = if (contrast) .80f else .52f),
                         radius = 2.5.dp.toPx(), center = Offset(start + (end - start) * bubbleFraction, middle))
                 }

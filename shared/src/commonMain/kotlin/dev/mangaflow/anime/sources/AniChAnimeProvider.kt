@@ -146,12 +146,10 @@ internal class AniChAnimeProvider(override val revision: String) : AnimeProvider
                     url = vodUrl(title.id, sort), number = sort.toDouble(), group = "自动线路",
                     playbackData = JSONObject().put("work", title.id).put("sort", sort).put("automatic", true).toString())
             }
-            if (episodes.isEmpty()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
-                "AniCh 未返回实际可选剧集，未按总集数补造。")
             checkRoute(http, AnimeSourceStage.CATALOG)
             // Identity evidence belongs to this exact work, never to the requested subject.
             // Search protobuf cards omit airdate; use the structured detail contract only.
-            val identity = try {
+            val (identity, description) = try {
                 val detail = withTimeoutOrNull(2_000L) {
                     val expected = animePublicUrl(detailUrl(title.id))
                     val response = http.request(expected, AnimeSourceStage.CATALOG,
@@ -161,12 +159,16 @@ internal class AniChAnimeProvider(override val revision: String) : AnimeProvider
                 } ?: JSONObject()
                 val detailName = detail.optString("title", "").trim()
                 val year = aniChAirdateYear(detail.optString("airdate", ""))
-                if (detailName == title.title.trim() && year != null && (title.year == null || title.year == year))
-                    title.copy(year = year) else title
+                val sameWork = detailName == title.title.trim() && (year == null || title.year == null || title.year == year)
+                val identity = if (sameWork && year != null) title.copy(year = year) else title
+                identity to if (sameWork) detail.workSynopsis("summary", "description", "intro", "desc") else ""
             } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { title } // Missing metadata must not hide the actual episode feed.
+            catch (_: Exception) { title to "" } // Missing metadata must not hide the actual episode feed.
             checkRoute(http, AnimeSourceStage.CATALOG)
-            AnimeSourceCatalog(identity, episodes)
+            if (episodes.isEmpty() && description.isBlank()) throw AnimeSourceException(id, AnimeSourceStage.CATALOG,
+                "AniCh 未返回实际可选剧集，未按总集数补造。")
+            AnimeSourceCatalog(identity, episodes, description = description,
+                notice = if (episodes.isEmpty()) "AniCh 暂未返回可选剧集。" else null)
         } finally { http.close() }
     }
 

@@ -891,7 +891,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     }
 
     suspend fun remove(id: String) {
-        mutate { current -> current.filterNot { it.id == id } }
+        mutate { current ->
+            check(id !in starting && id !in activeSessions) { "请先退出正在运行的游戏，再移出游戏库。" }
+            current.filterNot { it.id == id }
+        }
         autoSnapshotFailures = autoSnapshotFailures - id
     }
 

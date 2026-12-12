@@ -138,6 +138,7 @@ import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTabContent
 import dev.mangaflow.ui.motion.motionFocusVisible
@@ -153,6 +154,17 @@ import kotlinx.coroutines.sync.withPermit
 private data class ChapterLanding(val index: Int, val chapterId: String, val revision: Int)
 
 private class ChapterRun(val chapters: List<Chapter>, val volume: Boolean)
+
+/** Choose one stable title grid for a group, shared by detail and the reader. */
+internal fun chapterTitlesNeedRoom(chapters: Sequence<Chapter>): Boolean {
+    var count = 0
+    var descriptive = 0
+    for (chapter in chapters) {
+        count++
+        if (chapter.title.length > 7) descriptive++
+    }
+    return descriptive > 0 && descriptive * 4 >= count
+}
 
 /** Split once per catalogue change. Spans, content types and tiles all use the same classification. */
 private fun chapterRuns(chapters: List<Chapter>): List<ChapterRun> = buildList {
@@ -395,8 +407,17 @@ internal fun DetailCatalog(
                     }
                     Spacer(Modifier.weight(1f))
                 }
-                if (!desktop && resumeId != null) DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel",
-                    enabled = active && !sourcePresent, onClick = onLocate)
+                if (!desktop && resumeId != null) {
+                    if (groups.size <= 1 && !canBatch && LocalDensity.current.fontScale <= 1.3f) {
+                        TextButton(onClick = onLocate, enabled = active && !sourcePresent,
+                            modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(locateLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                    } else DetailAction(Icons.Outlined.MyLocation, "定位$locateLabel",
+                        enabled = active && !sourcePresent, onClick = onLocate)
+                }
             }
             if (!desktop && canBatch) {
                 val largeText = LocalDensity.current.fontScale > 1.3f
@@ -537,7 +558,6 @@ internal fun DetailCatalog(
             } else {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val showGroup = !searching && targetGroup == null && groups.size > 1
-                val tileHeight = ((if (desktop) 60f else 40f) * fontScale + 8f).dp
                 // Source groups are consecutive. Keep that exact order and give each run
                 // its own grid row so a book cover never stretches a normal chapter row.
                 val runs = remember(visibleChapters, searching) {
@@ -545,6 +565,13 @@ internal fun DetailCatalog(
                     if (searching) listOf(ChapterRun(visibleChapters, volume = false))
                     else chapterRuns(visibleChapters)
                 }
+                // Number-only chapters stay dense. Calculate once for the displayed
+                // group so scrolling, reordering and late progress never resize rows.
+                val longTitles = remember(runs, desktop, searching) {
+                    !desktop && !searching && chapterTitlesNeedRoom(
+                        runs.asSequence().filterNot { it.volume }.flatMap { it.chapters.asSequence() })
+                }
+                val tileHeight = ((if (desktop || longTitles) 60f else 40f) * fontScale + 8f).dp
                 val locateIndex = remember(runs, targetGroup, showGroup, locateChapter?.id) {
                     if (locateChapter == null || targetGroup != locateChapter.group) null else {
                         var itemIndex = 0
@@ -572,15 +599,19 @@ internal fun DetailCatalog(
                     }
                 }
                 BoxWithConstraints(Modifier.fillMaxSize()) {
-                    // Phones retain their compact four-column layout. Desktop uses the
-                    // remaining pane width, including the actual scrollbar gutter.
+                    // Volumes keep their own density even when chapter names wrap.
                     val gridWidth = (maxWidth - (if (desktop) 12.dp else 0.dp)).coerceAtLeast(1.dp)
-                    val chapterColumns = if (searching) 1 else if (desktop)
-                        MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
-                    else MangaLayout.columns(gridWidth, 4, 64.dp * fontScale, 6.dp, 16.dp)
-                    val volumeColumns = if (desktop && !searching)
-                        MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, 16.dp, 16.dp)
-                    else chapterColumns
+                    val chapterColumns = when {
+                        searching -> 1
+                        desktop -> MangaLayout.columns(gridWidth, 3, 235.dp * fontScale, 16.dp, 16.dp)
+                        longTitles -> MangaLayout.columns(gridWidth, 3, 132.dp * fontScale, 6.dp, 16.dp)
+                        else -> MangaLayout.columns(gridWidth, 4, 72.dp * fontScale, 6.dp, 16.dp)
+                    }
+                    val volumeColumns = when {
+                        searching -> 1
+                        desktop -> MangaLayout.columns(gridWidth, 6, 132.dp * fontScale, 16.dp, 16.dp)
+                        else -> MangaLayout.columns(gridWidth, 4, 64.dp * fontScale, 6.dp, 16.dp)
+                    }
                     // Separate book/text densities share one scroll state and full-width group breaks.
                     val gridUnits = detailCatalogGridUnits(chapterColumns, volumeColumns)
                     LazyVerticalGrid(
@@ -714,6 +745,7 @@ internal fun DetailCatalog(
                                     progress = saved,
                                     current = current,
                                     searchResult = searching,
+                                    longTitles = longTitles,
                                     searchGroup = if (searching && groups.size > 1) chapterGroupLabel(chapter.group) else null,
                                     progressKnown = chapterPositions != null,
                                     downloadMode = downloadMode,
@@ -1004,6 +1036,7 @@ private fun ChapterTile(
     progress: ReadingProgress?,
     current: Boolean,
     searchResult: Boolean,
+    longTitles: Boolean,
     searchGroup: String?,
     progressKnown: Boolean,
     downloadMode: Boolean,
@@ -1086,8 +1119,17 @@ private fun ChapterTile(
                         }
                         CatalogSourceEntry(chapter, Modifier.align(Alignment.CenterVertically), enabled = sourceEnabled,
                             onOpen = { anchor -> if (downloadMode) onDownload() else onSources(anchor) })
-                        if (hasDownloadMark) Box(Modifier.align(Alignment.CenterVertically)) {
+                        if (hasDownloadMark) Row(Modifier.align(Alignment.CenterVertically),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation)
+                            val failed = preparation?.phase == ChapterPreparationPhase.FAILED ||
+                                (preparation == null && entry?.status == DownloadStatus.FAILED)
+                            val label = if (failed && !downloadMode) "下载未完成"
+                                else chapterDownloadLabel(entry, preparation)
+                            if (label.isNotBlank()) Text(mangaNumberText(label),
+                                color = if (failed) colors.error else DetailSecondary,
+                                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -1126,24 +1168,34 @@ private fun ChapterTile(
                             Size(width, height), CornerRadius(width / 2f))
                     } else Modifier)
                     .padding(horizontal = 7.dp)) {
-                    Box(Modifier.fillMaxWidth().height((if (desktop) 24.dp else 20.dp) * fontScale), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.fillMaxWidth().height((if (longTitles) 40.dp else 20.dp) * fontScale),
+                        contentAlignment = Alignment.CenterStart) {
                         Text(
                             mangaNumberText(chapter.title), color = when {
                                 current -> readingColor
                                 complete -> DetailSecondary
                                 else -> DetailForeground
                             },
-                            fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1,
+                            fontSize = 14.sp, lineHeight = 20.sp, maxLines = if (longTitles) 2 else 1,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    Row(Modifier.fillMaxWidth().height((if (desktop) 32.dp else 20.dp) * fontScale), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().height(20.dp * fontScale), verticalAlignment = Alignment.CenterVertically) {
                         CatalogSourceEntry(chapter,
                             enabled = sourceEnabled,
                             onOpen = { anchor -> if (downloadMode) onDownload() else onSources(anchor) })
-                        Spacer(Modifier.weight(1f))
+                        val label = if (!longTitles) null else when {
+                            complete -> "已读完"
+                            current -> progress?.let(::detailReadingPage)?.let { "第 $it 页" } ?: "续读"
+                            progress != null -> detailReadingPercent(progress)?.let { "$it%" }
+                            else -> null
+                        }
+                        if (label == null) Spacer(Modifier.weight(1f))
+                        else Text(mangaNumberText(label), modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            color = if (current) readingColor else DetailSecondary)
                         Row(Modifier.width(markSize * 2f + 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(markSize), contentAlignment = Alignment.Center) {
@@ -1152,9 +1204,6 @@ private fun ChapterTile(
                             Box(Modifier.size(markSize), contentAlignment = Alignment.Center) {
                                 if (hasDownloadMark) ChapterDownloadMark(entry, downloadMode, size = markSize, preparation = preparation)
                             }
-                        }
-                        if (desktop) Box(Modifier.size(32.dp)) {
-                            DesktopMoreButton(desktopActions, label = chapter.title + "的操作")
                         }
                     }
                 }
@@ -1273,7 +1322,10 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
         label = "chapter-download-mark")
     MotionSwap(entry?.status to showDownload, Modifier.size(size)) { (status, showDownload) ->
         when (status) {
-            DownloadStatus.RUNNING -> Box(Modifier.size(size)) {
+            DownloadStatus.RUNNING -> if (fraction == null) {
+                MotionBusyIndicator(Modifier.size(size).semantics { contentDescription = "正在下载" },
+                    color = DetailSecondary, strokeWidth = 1.5.dp)
+            } else Box(Modifier.size(size)) {
                 Icon(Icons.Outlined.Download, "正在下载", tint = DetailMuted.copy(alpha = .3f), modifier = Modifier.size(size))
                 Icon(Icons.Outlined.Download, null, tint = DetailForeground,
                     modifier = Modifier.size(size).drawWithContent {

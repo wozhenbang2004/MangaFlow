@@ -8,7 +8,7 @@ import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 
-internal enum class ReaderLayerCoverage { OUTSIDE, PENDING, ORIGINAL, COMPARISON, SHOWN }
+internal enum class ReaderLayerCoverage { OUTSIDE, PENDING, UNCHANGED, ORIGINAL, COMPARISON, SHOWN }
 
 /** One owner per mounted layer, including overlapping old/new layouts during transitions. */
 internal class ReaderLayerReceipt(val page: Int, val asset: ReaderEnhancedPage?) {
@@ -40,6 +40,7 @@ internal class ReaderEnhancementDisplays {
         val pages = state.visiblePages.ifEmpty { setOf(state.currentPage) }
         var visible = 0
         var ready = 0
+        var unchanged = 0
         var shown = 0
         var comparing = false
         var original = false
@@ -54,6 +55,7 @@ internal class ReaderEnhancementDisplays {
             visible++
             if (asset != null) ready++
             when (result) {
+                ReaderLayerCoverage.UNCHANGED -> unchanged++
                 ReaderLayerCoverage.SHOWN -> shown++
                 ReaderLayerCoverage.COMPARISON -> comparing = true
                 ReaderLayerCoverage.ORIGINAL -> original = true
@@ -65,6 +67,7 @@ internal class ReaderEnhancementDisplays {
             shown > 0 && shown == visible -> EnhancementSignal.SHOWN
             shown > 0 -> EnhancementSignal.SOME_PAGES
             original -> EnhancementSignal.ORIGINAL
+            unchanged > 0 && unchanged == visible -> EnhancementSignal.UNCHANGED
             ready > 0 && ready == visible -> EnhancementSignal.READY
             else -> EnhancementSignal.ENABLED
         }

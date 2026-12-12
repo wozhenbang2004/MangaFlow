@@ -143,7 +143,7 @@ class DoubanAnimeRepository(context: PlatformContext) {
         val id = requireSubjectId(subject)
         val requestedRoute = route()
         val generation = cache.generation
-        val result = readSubject(id, requestedRoute, generation, forceRefresh)
+        val result = readSubject(id, requestedRoute, generation, forceRefresh, needSynopsis = true)
         if (!result.animation) throw AnimeMetadataIdentityException("该豆瓣条目的真实类型不是动画，请重新选择番剧。")
         checkScope(requestedRoute, generation)
         result.subject.retainObservedMetadata(subject)
@@ -215,9 +215,11 @@ class DoubanAnimeRepository(context: PlatformContext) {
     }
 
     private suspend fun readSubject(id: String, requestedRoute: DownloadRouteSnapshot, generation: Long,
-        forceRefresh: Boolean): DoubanSubjectDocument {
+        forceRefresh: Boolean, needSynopsis: Boolean = false): DoubanSubjectDocument {
         checkScope(requestedRoute, generation)
-        if (!forceRefresh) cachedSubject(id, requestedRoute, freshOnly = true)?.let {
+        if (!forceRefresh) cachedSubject(id, requestedRoute, freshOnly = true)?.takeIf {
+            !needSynopsis || !it.animation || it.subject.description.isNotBlank()
+        }?.let {
             checkScope(requestedRoute, generation)
             return it
         }
@@ -307,6 +309,8 @@ class DoubanAnimeRepository(context: PlatformContext) {
 
     private fun AnimeSubject.retainObservedMetadata(previous: AnimeSubject): AnimeSubject =
         copy(externalIds = previous.externalIds + externalIds,
+            description = description.ifBlank { previous.description },
+            originalTitle = originalTitle.ifBlank { previous.originalTitle },
             year = year ?: previous.year, format = format ?: previous.format,
             coverUrl = coverUrl.ifBlank { previous.coverUrl })
 

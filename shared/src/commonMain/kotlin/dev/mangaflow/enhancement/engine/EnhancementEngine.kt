@@ -203,13 +203,15 @@ data class EngineOutput(
     val elapsedMillis: Long,
     val gpuExecutionMillis: Double? = null,
     val video: EngineVideoMetadata? = null,
+    /** True only if the image engine compared every decoded input pixel with its output. */
+    val originalUnchanged: Boolean = false,
 )
 
 object EnhancementEngineIds {
     const val LOCAL_DETAIL = "local-detail-v1"
-    const val LOCAL_DETAIL_VERSION = "1.0.0"
-    /** Algorithm identity, not a claim that this non-neural filter has trained weights. */
-    const val LOCAL_DETAIL_DIGEST = "a9241c52aac7eecfb6b4ced9fdd587004da45864954d528047406ce3aa09b620"
+    const val LOCAL_DETAIL_VERSION = "2.0.0"
+    /** SHA-256 of the localDetailPixel function (UTF-8, LF), used to invalidate old rendered pages. */
+    const val LOCAL_DETAIL_DIGEST = "359ee88f0ae26299768f33735ef5bccdecb4707740062576c9d4b287f5c7907a"
     const val ANDROID_ONNX = "android-onnx"
     const val ANDROID_CUGAN = "android-realcugan-vulkan"
     const val ANDROID_CUGAN_VIDEO = "android-realcugan-video-vulkan"

@@ -1,6 +1,13 @@
 package dev.mangaflow.enhancement
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
@@ -28,6 +35,7 @@ internal enum class EnhancementSignal(
     OFF("增强已关闭", enabled = false),
     ENABLED("增强已开启，等待增强图"),
     READY("增强图已就绪，等待显示"),
+    UNCHANGED("与原图像素一致"),
     ORIGINAL("对比中，仅显示原图"),
     COMPARISON("原图与增强图对比中", showing = true, partial = true),
     SOME_PAGES("部分可见页已显示增强图", showing = true, partial = true),
@@ -57,6 +65,21 @@ internal fun EnhancementSignalMark(signal: EnhancementSignal, modifier: Modifier
         animationSpec = if (motion) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness) else snap(),
         label = "enhancement-signal",
     )
+    // Only the published state can light a star. Neither a menu opening nor a new frame
+    // with the same output status should repeatedly call attention to the badge.
+    val arrival = remember { Animatable(1f) }
+    val previous = remember { arrayOf(signal) }
+    LaunchedEffect(signal, motion) {
+        val from = previous[0]
+        previous[0] = signal
+        val enabledNow = !from.enabled && signal.enabled
+        val appliedNow = signal.showing && (!from.showing || from.partial && !signal.partial) &&
+            from != EnhancementSignal.ORIGINAL
+        if (motion && (enabledNow || appliedNow)) {
+            arrival.snapTo(0f)
+            arrival.animateTo(1f, tween(if (appliedNow) 520 else 380, easing = LinearEasing))
+        } else arrival.snapTo(1f)
+    }
     val ink = MaterialTheme.colorScheme.primary
     val base = MaterialTheme.colorScheme.surface
     val star = remember {
@@ -74,15 +97,30 @@ internal fun EnhancementSignalMark(signal: EnhancementSignal, modifier: Modifier
         val progress = if (motion) amount.value else target
         if (progress <= 0f) return@Canvas
         val unit = size.minDimension / 12f
-        scale(progress) {
+        val t = if (motion) arrival.value else 1f
+        val lift = if (t < .35f) t / .35f else (1f - t) / .65f
+        if (t < 1f && signal.showing) {
+            repeat(4) { side ->
+                rotate(45f + side * 90f + t * 32f) {
+                    drawLine(ink, center + Offset(unit * (6f + 4f * t), 0f),
+                        center + Offset(unit * (6f + 4f * t + 3f * lift), 0f),
+                        strokeWidth = 1.3f * unit, alpha = lift, cap = StrokeCap.Round)
+                }
+            }
+        }
+        scale(progress * (1f + .24f * lift)) {
             drawCircle(base, radius = 6f * unit)
             if (signal.showing) {
-                scale(unit, unit, pivot = Offset.Zero) {
-                    drawPath(star, ink)
-                    if (signal.partial) clipRect(right = 6f) { drawPath(star, base, alpha = .72f) }
+                rotate(-55f * (1f - t) * (1f - t)) {
+                    scale(unit, unit, pivot = Offset.Zero) {
+                        drawPath(star, ink)
+                        if (signal.partial) clipRect(right = 6f) { drawPath(star, base, alpha = .72f) }
+                    }
                 }
             } else {
-                drawCircle(ink, radius = 4f * unit, style = Stroke(1.8f * unit))
+                drawArc(ink, startAngle = -90f, sweepAngle = 100f + 260f * t, useCenter = false,
+                    topLeft = center - Offset(4f * unit, 4f * unit), size = Size(8f * unit, 8f * unit),
+                    style = Stroke(1.8f * unit, cap = StrokeCap.Round))
                 if (signal == EnhancementSignal.READY) drawCircle(ink, radius = 1.7f * unit)
             }
         }

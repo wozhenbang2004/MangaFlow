@@ -12,10 +12,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.gestures.stopScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -38,7 +41,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
@@ -57,11 +60,13 @@ import androidx.compose.material3.Text
 import dev.mangaflow.ui.motion.MotionTextButton as TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,6 +76,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -83,6 +96,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -122,6 +136,59 @@ import kotlinx.coroutines.launch
 private val CommunityWhite: Color @Composable get() = MaterialTheme.colorScheme.onSurface
 private val CommunityMuted: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
 private val CommunityProviders = dev.mangaflow.data.ReviewProviders.displayOrder
+
+/** Capture the button on click, before the reader can hide its controls. Both
+ * windows and the floating dock expose screen coordinates, including split view. */
+@Composable
+internal fun Modifier.commentEntrance(anchor: Rect?, fromBottom: Boolean, visible: Boolean = true): Modifier {
+    val motion = LocalMotionEnabled.current
+    val progress = remember { Animatable(if (motion && anchor != null) 0f else 1f) }
+    val pivot = remember { mutableFloatStateOf(if (fromBottom) .5f else .3f) }
+    LaunchedEffect(visible, motion) {
+        val end = if (visible) 1f else 0f
+        if (motion && anchor != null) progress.animateTo(end,
+            tween(if (visible) MangaMotion.Enter + MangaMotion.Quick else MangaMotion.Exit,
+                easing = if (visible) MangaMotion.EnterEasing else MangaMotion.ExitEasing))
+        else progress.snapTo(end)
+    }
+    if (!motion || anchor == null) return this
+    return onGloballyPositioned { coordinates ->
+        val topLeft = coordinates.localToScreen(Offset.Zero)
+        if (topLeft.isSpecified && topLeft.x.isFinite() && coordinates.size.width > 0) {
+            pivot.floatValue = ((anchor.center.x - topLeft.x) / coordinates.size.width).coerceIn(0f, 1f)
+        }
+    }.graphicsLayer {
+        val rest = 1f - progress.value
+        transformOrigin = TransformOrigin(pivot.floatValue, if (fromBottom) 1f else 0f)
+        scaleX = 1f - rest * if (fromBottom) .14f else .065f
+        scaleY = 1f - rest * if (fromBottom) .11f else .035f
+        translationY = rest * (if (fromBottom) 22.dp else (-12).dp).toPx()
+        alpha = 1f - rest * .38f
+    }
+}
+
+/** A single short cascade belongs to the first real rows, never to a recycled cell. */
+@Composable
+internal fun rememberCommentArrival(owner: Any, ready: Boolean): State<Float> {
+    val motion = LocalMotionEnabled.current
+    val arrival = remember(owner) { Animatable(if (motion) 0f else 1f) }
+    LaunchedEffect(arrival, ready, motion) {
+        if (!motion) arrival.snapTo(1f)
+        else if (ready && arrival.value < 1f) arrival.animateTo(1f,
+            tween(MangaMotion.Enter + MangaMotion.Content, easing = androidx.compose.animation.core.LinearEasing))
+    }
+    return arrival.asState()
+}
+
+internal fun Modifier.commentEntry(index: Int, arrival: State<Float>): Modifier {
+    if (index !in 0..3) return this
+    return graphicsLayer {
+        val fraction = ((arrival.value - index * .085f) / .745f).coerceIn(0f, 1f)
+        val rest = 1f - MangaMotion.EnterEasing.transform(fraction)
+        translationY = rest * 18.dp.toPx()
+        alpha = 1f - rest * .68f
+    }
+}
 
 /** Mix only confirmed reviews, keeping each source's native ID and pagination. */
 private data class ReviewRows(val sourceId: String, val subjectId: String, val reviews: List<MangaReview>)
@@ -272,6 +339,8 @@ internal fun CommunityPanel(
         it.status == ReviewStatus.UNAVAILABLE || it.reviewsError != null
     } }
     val allUnavailable = relevantSources.isNotEmpty() && unavailableSources.size == relevantSources.size
+    val arrival = rememberCommentArrival(Triple(mangaId, openRevision, selectedSource), clusters.isNotEmpty())
+    val loadingVisible = rememberDelayedBusy(relevantBusy && active)
     val resetPosition = { scope.launch { listState.scrollToItem(0) }; Unit }
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().then(if (captureBackdrop && (filterOpen || filterPresent) && acceptsInput)
@@ -287,13 +356,15 @@ internal fun CommunityPanel(
                 LazyColumn(state = listState, userScrollEnabled = acceptsInput,
                     modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 756.dp).fillMaxSize().motionInputGate(acceptsInput),
                     contentPadding = PaddingValues(start = 16.dp, end = if (desktop) 28.dp else 16.dp, bottom = bottomPadding)) {
-                    items(clusters, key = { it.key }) { cluster ->
-                        CuratedReviewCluster(mangaId, cluster, sourcesById, hidePromotions, loadReplies)
+                    itemsIndexed(clusters, key = { _, cluster -> cluster.key }) { index, cluster ->
+                        Box(Modifier.commentEntry(index, arrival)) {
+                            CuratedReviewCluster(mangaId, cluster, sourcesById, hidePromotions, loadReplies)
+                        }
                     }
                     item("mixed-footer") {
                         Column(Modifier.fillMaxWidth()) {
                             when {
-                                relevantBusy -> SmallLoading()
+                                relevantBusy -> if (loadingVisible) SmallLoading() else Spacer(Modifier.height(44.dp))
                                 clusters.isEmpty() && unavailableSources.isNotEmpty() ->
                                     CommentUnavailableNotice(unavailableSources, allUnavailable, onRetry)
                                 clusters.isEmpty() -> Text(if (selectedSource != null || longOnly) "暂没有符合筛选的评论" else "还没有可显示的评论",
@@ -324,8 +395,10 @@ private fun CuratedReviewCluster(
     var revealPromotion by rememberSaveable(mangaId, cluster.key) { mutableStateOf(false) }
     var showSimilar by rememberSaveable(mangaId, cluster.key) { mutableStateOf(false) }
     val concealed = hidePromotions && cluster.promotion && !revealPromotion
-    Column(Modifier.fillMaxWidth().animateContentSize(
-        animationSpec = if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap())) {
+    val motion = LocalMotionEnabled.current
+    val resize = if (cluster.rows.size > 1 || cluster.promotion) Modifier.animateContentSize(
+        animationSpec = if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap()) else Modifier
+    Column(Modifier.fillMaxWidth().then(resize)) {
         if (concealed) {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(role = Role.Button,
                 onClickLabel = "展开疑似推广原文") { revealPromotion = true }.padding(horizontal = 4.dp, vertical = 8.dp),
@@ -343,14 +416,17 @@ private fun CuratedReviewCluster(
                     CommunityDiscussionComment(source, row.review, loadReplies, comfortable = true)
                 }
             } }
-            Row(Modifier.padding(start = ComfortableCommentInset), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (cluster.rows.size > 1) Text(
-                    if (showSimilar) "收起相似内容" else "相似内容 ${cluster.rows.size} 条",
-                    color = CommunityMuted, fontSize = 11.sp, lineHeight = 16.sp,
-                    modifier = Modifier.clickable(role = Role.Button) { showSimilar = !showSimilar }.padding(vertical = 7.dp))
-                if (hidePromotions && cluster.promotion) Text("折叠推广", color = CommunityMuted,
-                    fontSize = 11.sp, lineHeight = 16.sp,
-                    modifier = Modifier.clickable(role = Role.Button) { revealPromotion = false }.padding(vertical = 7.dp))
+            if (cluster.rows.size > 1 || hidePromotions && cluster.promotion) Row(
+                Modifier.padding(start = ComfortableCommentInset), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (cluster.rows.size > 1) TextButton(onClick = { showSimilar = !showSimilar },
+                    modifier = Modifier.weight(1f, fill = false), contentPadding = PaddingValues(0.dp)) {
+                    Text(if (showSimilar) "收起相似内容" else "相似内容 ${cluster.rows.size} 条",
+                        color = CommunityMuted, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+                if (hidePromotions && cluster.promotion) TextButton(onClick = { revealPromotion = false },
+                    contentPadding = PaddingValues(0.dp)) {
+                    Text("折叠推广", color = CommunityMuted, fontSize = 12.sp, lineHeight = 16.sp)
+                }
             }
         }
     }
@@ -483,11 +559,10 @@ internal fun CommentSourceBadge(sourceId: String) {
         "copy" -> "拷贝"; "bangumi" -> "bgm"; "anilist" -> "AniList"
         else -> dev.mangaflow.data.ReviewProviders.find(sourceId)?.mark ?: providerName(sourceId)
     }
-    Text(name, modifier = Modifier.clip(RoundedCornerShape(5.dp))
-        .background(accent.copy(alpha = .085f)).padding(horizontal = 4.dp, vertical = 1.dp)
+    Text(name, modifier = Modifier.widthIn(max = 72.dp)
         .semantics { contentDescription = "评论来自" + providerName(sourceId) },
         color = accent, fontSize = 10.sp, lineHeight = 13.sp,
-        fontWeight = FontWeight.Medium, maxLines = 1)
+        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -502,8 +577,10 @@ private fun CommentFailure(message: String, busy: Boolean, retry: () -> Unit) {
 
 @Composable
 private fun SmallLoading() {
-    Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(Modifier.size(17.dp), color = CommunityMuted, strokeWidth = 1.5.dp)
+    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+        CircularProgressIndicator(Modifier.size(14.dp), color = CommunityMuted, strokeWidth = 1.5.dp)
+        Text("正在读取评论", color = CommunityMuted, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -534,6 +611,7 @@ private fun CommentContent(
     sourceId: String? = null,
     comfortable: Boolean = false,
     compactReply: Boolean = false,
+    replyControl: (@Composable () -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
     val text = review.body.ifBlank { review.summary }.trim()
@@ -551,7 +629,8 @@ private fun CommentContent(
     val revealed = presentation != CommentPresentation.HIDDEN
     val expanded = presentation == CommentPresentation.EXPANDED
     var overflows by remember(text) { mutableStateOf(false) }
-    val expandable = revealed && (conceal || overflows || expanded)
+    var headingOverflows by remember(reviewHeading) { mutableStateOf(false) }
+    val expandable = revealed && (conceal || overflows || headingOverflows || expanded)
     val toggleContent = {
         presentation = when (presentation) {
             CommentPresentation.HIDDEN, CommentPresentation.PREVIEW -> CommentPresentation.EXPANDED
@@ -577,11 +656,8 @@ private fun CommentContent(
             clipboardRequest++
         },
     ) else emptyList()
-    Row(modifier.fillMaxWidth().animateContentSize(
-        animationSpec = if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap())
-        .then(if (expandable && !desktop) Modifier.clickable(interactionSource = contentInteraction, indication = null,
-            role = Role.Button, onClickLabel = if (expanded) "收起评论" else "展开评论", onClick = toggleContent)
-            .motionPress(contentInteraction, pressedScale = .99f) else Modifier),
+    val motion = LocalMotionEnabled.current
+    Row(modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(if (comfortable) 10.dp else 8.dp)) {
         CommentAvatar(review, foreground, size = if (compactReply) 24.dp else if (comfortable) 32.dp else 28.dp)
         Column(Modifier.weight(1f)) {
@@ -618,11 +694,10 @@ private fun CommentContent(
                         }
                     }
                 }
-                if (canTranslate) CommentTranslationAction(translationText, muted)
                 if (actions.isNotEmpty()) DesktopMoreButton(actions, "评论操作")
             } else Row(Modifier.fillMaxWidth().heightIn(min = 18.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(review.author, color = foreground, fontSize = if (comfortable) 14.sp else 13.sp,
+                Text(review.author.ifBlank { "未署名" }, color = foreground, fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f))
                 if (sourceId != null) CommentSourceBadge(sourceId)
@@ -630,78 +705,86 @@ private fun CommentContent(
                     style = mangaMetricValueStyle(12.sp, 16.sp), fontWeight = FontWeight.Normal,
                     modifier = Modifier.widthIn(max = 90.dp).semantics { contentDescription = review.date },
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (canTranslate) CommentTranslationAction(translationText, muted)
-                if (expandable) Icon(
-                    if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
-                    null, tint = muted, modifier = Modifier.size(14.dp))
             }
-            Spacer(Modifier.height(if (compactReply) 2.dp else 5.dp))
+            Spacer(Modifier.height(if (compactReply) 2.dp else 4.dp))
             if (review.replyTo.isNotBlank()) {
                 Text("回复 ${review.replyTo}", color = muted, fontSize = 11.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 3.dp))
             }
-            if (!revealed) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(9.dp))
-                    .background(foreground.copy(alpha = .045f)).clickable(role = Role.Button,
-                        onClickLabel = "展开完整评论", onClick = toggleContent)
-                    .padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Outlined.VisibilityOff, null, tint = muted, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (review.kind == ReviewKind.REVIEW) "展开长评 · 可能涉及后续剧情" else "含剧透，点按查看",
-                        color = muted, fontSize = 12.sp, lineHeight = 19.sp, modifier = Modifier.weight(1f))
-                    Icon(Icons.Outlined.ChevronRight, null, tint = muted, modifier = Modifier.size(15.dp))
-                }
-            } else {
-                val body: @Composable () -> Unit = {
-                    Column {
-                        if (reviewHeading != null) {
-                            Text(reviewHeading, fontFamily = mangaFontFamily(MangaFontScene.READING), color = foreground,
-                                fontSize = if (comfortable) 18.sp else 15.sp, lineHeight = if (comfortable) 25.sp else 22.sp,
-                                fontWeight = FontWeight.SemiBold, maxLines = if (expanded) Int.MAX_VALUE else 2,
-                                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 5.dp))
-                        }
-                        Text(text, fontFamily = mangaFontFamily(MangaFontScene.READING), color = foreground.copy(alpha = .92f),
-                            fontSize = if (comfortable) 16.sp else 14.sp, lineHeight = if (comfortable) 27.sp else 22.sp,
-                            maxLines = if (expanded) Int.MAX_VALUE else if (comfortable) {
-                                if (review.kind == ReviewKind.REVIEW) 5 else 4
-                            } else 3, overflow = TextOverflow.Ellipsis,
-                            onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow })
+            Column(Modifier.fillMaxWidth().animateContentSize(
+                animationSpec = if (motion) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap())
+                .then(if (expandable && !desktop) Modifier.clickable(interactionSource = contentInteraction, indication = null,
+                    role = Role.Button, onClickLabel = if (expanded) "收起评论" else "展开评论", onClick = toggleContent)
+                    .motionPress(contentInteraction, pressedScale = .99f) else Modifier)) {
+                if (!revealed) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(9.dp))
+                        .background(foreground.copy(alpha = .045f)).clickable(role = Role.Button,
+                            onClickLabel = "展开完整评论", onClick = toggleContent)
+                        .padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.VisibilityOff, null, tint = muted, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (review.kind == ReviewKind.REVIEW) "展开长评 · 可能涉及后续剧情" else "含剧透，点按查看",
+                            color = muted, fontSize = 12.sp, lineHeight = 19.sp, modifier = Modifier.weight(1f))
+                        Icon(Icons.Outlined.ChevronRight, null, tint = muted, modifier = Modifier.size(15.dp))
                     }
+                } else {
+                    val body: @Composable () -> Unit = {
+                        Column {
+                            if (reviewHeading != null) {
+                                Text(reviewHeading, fontFamily = mangaFontFamily(MangaFontScene.READING), color = foreground,
+                                    fontSize = if (comfortable) 18.sp else 15.sp, lineHeight = if (comfortable) 25.sp else 22.sp,
+                                    fontWeight = FontWeight.SemiBold, maxLines = if (expanded) Int.MAX_VALUE else 2,
+                                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 5.dp),
+                                    onTextLayout = { if (!expanded) headingOverflows = it.hasVisualOverflow })
+                            }
+                            Text(text, fontFamily = mangaFontFamily(MangaFontScene.READING), color = foreground.copy(alpha = .95f),
+                                fontSize = if (comfortable) 15.sp else 14.sp, lineHeight = if (comfortable) 24.sp else 21.sp,
+                                maxLines = if (expanded) Int.MAX_VALUE else if (comfortable) {
+                                    if (review.kind == ReviewKind.REVIEW) 5 else 4
+                                } else 3, overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow })
+                        }
+                    }
+                    if (desktop) SelectionContainer { body() } else body()
                 }
-                if (desktop) SelectionContainer { body() } else body()
             }
             val hasFeedback = (review.upVotes ?: 0) > 0 || (review.downVotes ?: 0) > 0 ||
-                (revealed && conceal) || (desktop && expandable) ||
-                (showReplyCount && (review.replyCount ?: 0) > 0)
-            if (hasFeedback) Row(Modifier.fillMaxWidth().padding(top = 2.dp),
-                verticalAlignment = Alignment.Bottom) {
-                if (hasFeedback) FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if ((conceal && revealed) || (desktop && expandable)) {
+                expandable || replyControl != null || canTranslate || (showReplyCount && (review.replyCount ?: 0) > 0)
+            if (hasFeedback) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (replyControl != null) Box(Modifier.align(Alignment.CenterVertically)) { replyControl() }
+                    if (expandable) {
+                        val unfold = animateFloatAsState(if (expanded) 1f else 0f,
+                            if (motion) spring(MangaMotion.PressDamping, MangaMotion.GestureStiffness) else snap(),
+                            label = "comment-body-unfold")
                         val label = when {
                             !expanded -> "展开全文"
                             review.spoiler -> "隐藏剧透"
                             review.kind == ReviewKind.REVIEW -> "收起长评"
                             else -> "收起全文"
                         }
-                        TextButton(onClick = toggleContent, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                            Text(label, color = foreground, fontSize = 12.sp)
-                            Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
-                                null, Modifier.size(15.dp), tint = muted)
+                        TextButton(onClick = toggleContent, contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.align(Alignment.CenterVertically).heightIn(min = 44.dp)) {
+                            Text(label, color = muted, fontSize = 12.sp)
+                            Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(15.dp).graphicsLayer {
+                                rotationZ = 180f * unfold.value
+                            }, tint = muted)
                         }
                     }
                     review.upVotes?.takeIf { it > 0 }?.let {
-                        Text(mangaNumberText("${review.positiveVoteLabel} $it"), color = muted, fontSize = 12.sp,
-                            modifier = Modifier.align(Alignment.CenterVertically).padding(end = 4.dp))
+                        Text(mangaNumberText("${review.positiveVoteLabel} $it"), color = muted, fontSize = 11.sp,
+                            modifier = Modifier.align(Alignment.CenterVertically).padding(vertical = 3.dp))
                     }
                     review.downVotes?.takeIf { it > 0 }?.let {
-                        Text(mangaNumberText("踩 $it"), color = muted, fontSize = 12.sp,
-                            modifier = Modifier.align(Alignment.CenterVertically).padding(end = 4.dp))
+                        Text(mangaNumberText("踩 $it"), color = muted, fontSize = 11.sp,
+                            modifier = Modifier.align(Alignment.CenterVertically).padding(vertical = 3.dp))
                     }
                     if (showReplyCount && (review.replyCount ?: 0) > 0) {
-                        Text("${review.replyCount} 条回复", color = muted, fontSize = 11.sp,
-                            modifier = Modifier.align(Alignment.CenterVertically).padding(vertical = 4.dp))
+                        Text(mangaNumberText("${review.replyCount} 条回复"), color = muted, fontSize = 11.sp,
+                            modifier = Modifier.align(Alignment.CenterVertically).padding(vertical = 3.dp))
                     }
                 }
+                if (canTranslate) CommentTranslationAction(translationText, muted)
             }
         }
     }
@@ -716,8 +799,10 @@ internal fun CommentAvatar(review: MangaReview, foreground: Color, size: Dp = 28
         review.author.trim().takeIf { it.isNotEmpty() }
             ?.let { it.take(if (it.length > 1 && it[0].isHighSurrogate() && it[1].isLowSurrogate()) 2 else 1).uppercase() } ?: "·"
     }
-    val request = remember(review.avatarUrl, context) {
-        ImageRequest.Builder(imagePlatformContext(context)).data(review.avatarUrl).size(88).crossfade(100).build()
+    val motion = LocalMotionEnabled.current
+    val request = remember(review.avatarUrl, context, motion) {
+        ImageRequest.Builder(imagePlatformContext(context)).data(review.avatarUrl).size(88)
+            .crossfade(if (motion) MangaMotion.Quick else 0).build()
     }
     val desktop = platformKind == PlatformKind.DESKTOP
     val colors = MaterialTheme.colorScheme
@@ -745,19 +830,22 @@ internal fun CommunityDiscussionComment(
     foreground: Color = CommunityWhite,
     muted: Color = CommunityMuted,
     comfortable: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val hasReplies = ((source.id == "copy" && review.kind == ReviewKind.COMMENT) || source.supportsReplies) &&
         source.subjectId.isNotBlank() && (review.replyCount ?: if (review.canLoadReplies) 1 else 0) > 0
-    Column(Modifier.widthIn(max = if (comfortable) 684.dp else Dp.Infinity)
-        .fillMaxWidth().padding(vertical = if (comfortable) 11.dp else 7.dp)) {
-        CommentContent(review, Modifier, foreground, muted,
-            showReplyCount = !hasReplies, sourceId = source.id, comfortable = comfortable)
-        if (hasReplies) {
-            key(source.id, source.subjectId, review.id, source.externalIds) {
-                CommentReplies(source, review, loadReplies, foreground, muted,
-                    leadingInset = if (comfortable) ComfortableCommentInset else 36.dp)
-            }
+    Column(modifier.widthIn(max = if (comfortable) 684.dp else Dp.Infinity)
+        .fillMaxWidth().padding(top = if (comfortable) 10.dp else 8.dp, bottom = if (hasReplies) 1.dp else 7.dp)) {
+        val parent: @Composable ((@Composable () -> Unit)?) -> Unit = { control ->
+            CommentContent(review, Modifier, foreground, muted,
+                showReplyCount = !hasReplies, sourceId = source.id, comfortable = comfortable, replyControl = control)
         }
+        if (hasReplies) {
+            key(source.id, source.subjectId, review.id, review.url, source.externalIds) {
+                CommentReplies(source, review, loadReplies, foreground, muted,
+                    leadingInset = if (comfortable) ComfortableCommentInset else 36.dp, parent = parent)
+            }
+        } else parent(null)
     }
 }
 
@@ -769,6 +857,7 @@ private fun CommentReplies(
     foreground: Color,
     muted: Color,
     leadingInset: Dp,
+    parent: @Composable ((@Composable () -> Unit)?) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var rows by remember { mutableStateOf<List<MangaReview>>(emptyList()) }
@@ -783,8 +872,8 @@ private fun CommentReplies(
     val scope = rememberCoroutineScope()
     val fetchReplies by rememberUpdatedState(loadReplies)
     val motion = LocalMotionEnabled.current
-    val desktop = platformKind == PlatformKind.DESKTOP
-    val animateReplies by rememberUpdatedState(motion && desktop)
+    val animateReplies by rememberUpdatedState(motion)
+    val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f
 
     fun load(page: Int) {
         if (busy) return
@@ -800,7 +889,7 @@ private fun CommentReplies(
                         val existing = rows.mapTo(hashSetOf()) { it.id }
                         arriving = result.items.mapTo(linkedSetOf()) { it.id } - existing
                     }
-                    rows = (if (page == 0) result.items else rows + result.items).distinctBy { it.id }
+                    rows = (if (page == 0 && result.error == null) result.items else rows + result.items).distinctBy { it.id }
                     nextPage = result.nextPage
                     error = result.error
                     if (result.error != null) failedPage = page
@@ -821,64 +910,115 @@ private fun CommentReplies(
 
     val arrival = if (arriving.isNotEmpty() && motion) remember(arriving) { Animatable(0f) } else null
     if (arriving.isNotEmpty()) LaunchedEffect(arrival, motion) {
-        arrival?.animateTo(1f, tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
+        arrival?.animateTo(1f, tween(MangaMotion.Enter + MangaMotion.Content,
+            easing = androidx.compose.animation.core.LinearEasing))
         arriving = emptySet()
     }
-    val chevron = animateFloatAsState(if (expanded) 180f else 0f,
-        tween(if (motion) MangaMotion.Quick else 0), label = "comment-replies-chevron")
+    val reveal = animateFloatAsState(if (expanded) 1f else 0f,
+        if (motion) spring(MangaMotion.PressDamping, MangaMotion.GestureStiffness) else snap(),
+        label = "comment-replies-hinge")
     val interaction = remember { MutableInteractionSource() }
-    Row(Modifier.padding(start = leadingInset, top = 3.dp)
-        .clip(RoundedCornerShape(6.dp))
-        .semantics { stateDescription = if (expanded) "回复已展开" else "回复已收起" }
-        .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = {
-            expanded = !expanded
-            if (expanded && !loaded) load(0)
-            else if (!expanded) {
-                requestVersion++
-                request?.cancel()
-                busy = false
-                arriving = emptySet()
-            }
-        }).motionPress(interaction, pressedScale = .98f)
-        .heightIn(min = if (platformKind == PlatformKind.DESKTOP) 34.dp else 28.dp).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (expanded) "收起回复" else review.replyCount?.let { "$it 条回复" } ?: "查看回复",
-            color = muted, fontSize = 12.sp, lineHeight = 16.sp)
-        Spacer(Modifier.width(4.dp))
-        Icon(Icons.Outlined.KeyboardArrowDown,
-            null, tint = muted, modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevron.value })
+    val accent = MaterialTheme.colorScheme.primary
+    val disclosure = remember { BringIntoViewRequester() }
+    fun toggle() {
+        expanded = !expanded
+        if (expanded && !loaded) load(0)
+        else if (!expanded) {
+            requestVersion++
+            request?.cancel()
+            busy = false
+            arriving = emptySet()
+        }
+    }
+    parent {
+        val label = if (expanded) "收起回复" else review.replyCount?.let { "$it 条回复" } ?: "查看回复"
+        Row(Modifier.bringIntoViewRequester(disclosure)
+            .semantics { stateDescription = if (expanded) "回复已展开" else "回复已收起" }
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = ::toggle)
+            .motionPress(interaction, pressedScale = .96f)
+            .heightIn(min = 44.dp).drawBehind {
+                val amount = reveal.value.coerceIn(0f, 1f)
+                val sign = if (layoutDirection == LayoutDirection.Ltr) 1f else -1f
+                val start = if (sign > 0) 0f else size.width
+                val x = start - sign * leadingInset.toPx() * .5f
+                val ink = accent.copy(alpha = .20f + .48f * amount)
+                drawLine(ink, Offset(x, center.y), Offset(start - sign * 6.dp.toPx(), center.y),
+                    1.5.dp.toPx(), cap = StrokeCap.Round)
+                if (amount > 0f) drawLine(ink, Offset(x, center.y), Offset(x, center.y * (1f + amount)),
+                    1.5.dp.toPx(), cap = StrokeCap.Round)
+                drawCircle(accent.copy(alpha = .48f + .52f * amount), (1.5f + amount * 1.5f).dp.toPx(), Offset(x, center.y))
+            }, verticalAlignment = Alignment.CenterVertically) {
+            Text(mangaNumberText(label), color = if (expanded) accent else muted, fontSize = 12.sp,
+                lineHeight = 17.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.width(3.dp))
+            Icon(Icons.Outlined.KeyboardArrowDown, null, tint = if (expanded) accent else muted,
+                modifier = Modifier.size(17.dp).graphicsLayer {
+                    rotationZ = 180f * reveal.value
+                    translationY = 4.dp.toPx() * kotlin.math.sin(reveal.value * kotlin.math.PI.toFloat())
+                })
+        }
     }
     AnimatedVisibility(expanded,
-        enter = expandVertically(tween(if (motion) MangaMotion.Content else 0), expandFrom = Alignment.Top) +
-            fadeIn(tween(if (motion) MangaMotion.Quick else 0)),
-        exit = shrinkVertically(tween(if (motion) MangaMotion.Content else 0), shrinkTowards = Alignment.Top) +
+        enter = expandVertically(tween(if (motion) MangaMotion.Enter else 0,
+            easing = MangaMotion.EnterEasing), expandFrom = Alignment.Top) + fadeIn(tween(if (motion) MangaMotion.Content else 0)),
+        exit = shrinkVertically(tween(if (motion) MangaMotion.Exit else 0), shrinkTowards = Alignment.Top) +
             fadeOut(tween(if (motion) MangaMotion.Quick else 0))) {
-        Column(Modifier.fillMaxWidth().motionInputGate(expanded)
-            .padding(start = leadingInset, top = 4.dp, bottom = 2.dp)
-            .background(foreground.copy(alpha = .042f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            rows.forEach { reply ->
+        Column(Modifier.fillMaxWidth().motionInputGate(expanded)) {
+            val hasTail = error != null || busy || nextPage != null || rows.isEmpty()
+            val incoming = remember(arriving) { arriving.withIndex().associate { it.value to it.index } }
+            rows.forEachIndexed { index, reply ->
                 key(source.subjectId, review.id, reply.id) {
-                    val entrance = if (arrival != null && reply.id in arriving) Modifier.graphicsLayer {
-                        alpha = .68f + .32f * arrival.value
-                        translationY = (1f - arrival.value) * 5.dp.toPx()
+                    val order = incoming[reply.id]
+                    val entrance = if (arrival != null && order != null) Modifier.graphicsLayer {
+                        val local = ((arrival.value - order.coerceAtMost(3) * .085f) / .745f).coerceIn(0f, 1f)
+                        val rest = 1f - MangaMotion.EnterEasing.transform(local)
+                        alpha = 1f - .72f * rest
+                        translationX = direction * rest * 13.dp.toPx()
+                        translationY = -rest * 6.dp.toPx()
                     } else Modifier
-                    CommentContent(reply, entrance, foreground, muted, showReplyCount = true,
-                        sourceId = source.id, compactReply = true)
+                    Box(Modifier.fillMaxWidth().replyBranch(leadingInset, accent, index == rows.lastIndex && !hasTail)
+                        .padding(start = leadingInset, top = 6.dp, bottom = 8.dp)) {
+                        CommentContent(reply, entrance, foreground, muted, showReplyCount = true, compactReply = true)
+                    }
                 }
             }
-            if (error != null) CommentFailure(error.orEmpty(), busy) { load(failedPage) }
-            val showBusy = if (desktop) rememberDelayedBusy(busy) else busy
-            if (showBusy) SmallLoading()
-            else if (!busy && loaded && rows.isEmpty() && error == null) {
-                Text("暂无可展示的回复", color = muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
+            if (hasTail) Box(Modifier.fillMaxWidth().replyBranch(leadingInset, accent, true)
+                .padding(start = leadingInset).heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+                when {
+                    busy -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(14.dp), color = muted, strokeWidth = 1.5.dp)
+                        Text("正在读取回复", color = muted, fontSize = 12.sp)
+                    }
+                    error != null -> CommentFailure(error.orEmpty(), false) { load(failedPage) }
+                    nextPage != null -> TextButton(onClick = { nextPage?.let(::load) }, contentPadding = PaddingValues(0.dp)) {
+                        Text("更多回复", color = accent, fontSize = 12.sp)
+                    }
+                    loaded -> Text("暂无回复", color = muted, fontSize = 12.sp)
+                    else -> CommentFailure("未能读取回复", false) { load(0) }
+                }
             }
-            if (!busy && error == null && nextPage != null) TextButton(onClick = { nextPage?.let(::load) },
-                contentPadding = PaddingValues(end = 10.dp)) {
-                Text("更多回复", color = muted, fontSize = 12.sp)
+            if (rows.size >= 4) TextButton(onClick = {
+                toggle()
+                if (motion) scope.launch { disclosure.bringIntoView() }
+            }, modifier = Modifier.padding(start = leadingInset),
+                contentPadding = PaddingValues(0.dp)) {
+                Icon(Icons.Outlined.KeyboardArrowUp, null, Modifier.size(16.dp))
+                Text("收起回复", fontSize = 12.sp)
             }
         }
     }
+}
+
+private fun Modifier.replyBranch(inset: Dp, accent: Color, last: Boolean): Modifier = drawBehind {
+    val sign = if (layoutDirection == LayoutDirection.Ltr) 1f else -1f
+    val start = if (sign > 0) 0f else size.width
+    val x = start + sign * inset.toPx() * .5f
+    val y = minOf(size.height * .5f, 18.dp.toPx())
+    val color = accent.copy(alpha = .32f)
+    val width = 1.5.dp.toPx()
+    drawLine(color, Offset(x, 0f), Offset(x, if (last) y else size.height), width, cap = StrokeCap.Round)
+    drawLine(color, Offset(x, y), Offset(start + sign * (inset.toPx() - 5.dp.toPx()), y), width, cap = StrokeCap.Round)
+    drawCircle(accent.copy(alpha = .62f), 2.dp.toPx(), Offset(x, y))
 }
 
 private fun providerName(id: String): String = when (id) {

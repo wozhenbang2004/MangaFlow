@@ -70,7 +70,11 @@ internal fun ContentProfileAccountScreen(
     onOpenShelf: (String) -> Unit = {},
 ) {
     val installed = remember(sources) { sources.distinctBy { it.id } }
-    var selectedId by rememberSaveable(initialSourceId) { mutableStateOf(initialSourceId) }
+    var selectedId by rememberSaveable(initialSourceId) { mutableStateOf(initialSourceId ?: installed.firstOrNull()?.id) }
+    // A registry update must not quietly swap the account being edited.
+    LaunchedEffect(installed, selectedId) {
+        if (selectedId == null) selectedId = installed.firstOrNull()?.id
+    }
     var busy by remember { mutableStateOf(false) }
     val selected = if (selectedId == null) installed.firstOrNull() else installed.firstOrNull { it.id == selectedId }
     val enabled = active && !busy
@@ -92,7 +96,7 @@ internal fun ContentProfileAccountScreen(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).semantics { this.selected = current },
                             colors = ButtonDefaults.textButtonColors(
                                 contentColor = MaterialTheme.colorScheme.onSurface,
-                                containerColor = if (current) MaterialTheme.colorScheme.surface else Color.Transparent),
+                                containerColor = if (current) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
                         ) {
                             ChapterSourceLogo(source.id, source.name, Modifier.size(22.dp))
                             Text(source.name, Modifier.weight(1f).padding(horizontal = 8.dp),
@@ -105,18 +109,34 @@ internal fun ContentProfileAccountScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     BoxWithConstraints(Modifier.weight(1f)) {
                         val tabsWidth = maxWidth.coerceAtLeast(78.dp * densityScale * installed.size)
-                        Box(Modifier.horizontalScroll(rememberScrollState(), enabled = enabled)) {
-                            MotionTabs(selected = installed.indexOfFirst { it.id == selected?.id }.coerceAtLeast(0),
+                        val scroll = rememberScrollState()
+                        val index = installed.indexOfFirst { it.id == selected?.id }
+                        val density = LocalDensity.current
+                        val viewport = with(density) { maxWidth.roundToPx() }
+                        val cell = with(density) { tabsWidth.toPx() / installed.size }
+                        LaunchedEffect(index, viewport, cell, scroll.maxValue) {
+                            if (index < 0 || scroll.maxValue == Int.MAX_VALUE) return@LaunchedEffect
+                            val start = (index * cell).toInt()
+                            val end = ((index + 1) * cell).toInt()
+                            val target = when {
+                                cell >= viewport || start < scroll.value -> start
+                                end > scroll.value + viewport -> end - viewport
+                                else -> scroll.value
+                            }
+                            if (target != scroll.value) scroll.scrollTo(target.coerceIn(0, scroll.maxValue))
+                        }
+                        Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
+                            MotionTabs(selected = index.coerceAtLeast(0),
                                 labels = installed.map { it.name }, treatment = MotionTabTreatment.Underline,
-                                controlHeight = 44.dp, selectionVisible = selected != null,
+                                controlHeight = 48.dp, selectionVisible = selected != null,
                                 modifier = Modifier.width(tabsWidth).motionInputGate(enabled),
-                                tooltips = installed.map { it.name }, onSelect = { index ->
-                                    if (enabled) selectedId = installed.getOrNull(index)?.id
+                                tooltips = installed.map { it.name }, onSelect = { next ->
+                                    if (enabled) selectedId = installed.getOrNull(next)?.id
                                 })
                         }
                     }
                     MotionIconButton(onClick = onSources, enabled = enabled, tooltip = "管理来源",
-                        modifier = Modifier.size(44.dp)) { Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(18.dp)) }
+                        modifier = Modifier.size(48.dp)) { Icon(Icons.Outlined.Tune, "管理来源", Modifier.size(18.dp)) }
                 }
             }
         }) {

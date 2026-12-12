@@ -1,5 +1,14 @@
 # MangaFlow · current work
 
+## 双端界面、原生游戏窗口与增强对比 · 2026-12-12
+
+基于 main 的 ad0a759。覆盖至用户「而且这个漫画增强怎么感觉一点效果都没有啊」。对应[审美库 15 系统与点击反馈](../design/core-journeys-20261119.md)、[Windows 游戏窗口](../design/galgame-stage-20261129.md)、[播放中资料](../design/anime-redesign-20261119.md)和[漫画增强对比](../design/enhancement-v1-delivery-20261119.md)。
+
+- 主要路径包括五区切换、发现、资料、评论、阅读与播放。手机和桌面分开处理可用尺寸、按压、手势和键盘。数据结果、选中与手势有独立反馈。
+- Windows 主窗子视口按实际游戏进程保留。切区收起，返回复用，明确独立或应用退出时恢复。Unity 直启单独处理。外部启动器、其他进程和独占全屏不能保证嵌入。
+- 漫画 1× 增强线条、保留真实未变化回执，支持整本 2× 准备和按住原图。番剧补齐原始简介、资料关联及评论请求。跨季不明、缺少原始数据或网络不可用时保留明确原因和恢复操作。
+- 当前 Linux 工作区未连接 Windows 或 Android 设备。未原位替换启动、执行测试或验证实际画质与速度。按主线常规交付核对源码、差异和 CI 触发情况。
+
 ## 阅读体验策略、番剧自动加载与游戏窗口 · 2026-12-12
 
 基于 main 的 f2b19ae，包含用户追加「针对电脑和手机以及各种 uiux 和微动效微交互都做好和信息披露以及状态展示」。[READ-12A–E](../design/reader-prefetch-direction.md)、[DETAIL-12](../design/anime-redesign-20261119.md)、[增强提示](../design/enhancement-v1-delivery-20261119.md) 和 [GAL-12A/B](../design/galgame-stage-20261129.md) 记录需求、取舍及限制。

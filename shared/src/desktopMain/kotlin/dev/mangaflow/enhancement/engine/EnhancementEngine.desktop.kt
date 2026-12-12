@@ -62,7 +62,7 @@ private class DesktopEnhancementEngine(context: PlatformContext) : EnhancementEn
         EngineInventory(listOf(
             EngineDescriptor(EnhancementEngineIds.LOCAL_DETAIL, "轻量线条处理", EnhancementEngineIds.LOCAL_DETAIL_VERSION,
                 APP_DISPLAY_NAME, "https://github.com/wozhenbang2004/MangaFlow", EngineReadiness.BUILT_IN,
-                "1× 保守去噪，保留文字与细线；非 AI 超分", setOf(1),
+                "1× 线条增强，平坦区域轻降噪，保持原尺寸", setOf(1),
                 setOf(EngineContent.BLACK_WHITE, EngineContent.COLOR, EngineContent.WEBTOON)),
             descriptor(DesktopEnginePackages.manga, "MangaJaNai / IllustrationJaNai", false),
             descriptor(DesktopEnginePackages.video, "AnimeJaNai / RIFE 离线处理", true),
@@ -144,10 +144,13 @@ private class DesktopEnhancementEngine(context: PlatformContext) : EnhancementEn
         try {
             val output: File
             val sourceSize: Pair<Int, Int>
+            var originalUnchanged = false
             if (local) {
                 require(request.scale == 1) { "轻量处理仅支持 1×；2×/4× 需要真实超分模型" }
                 output = File(work, "result.png")
-                sourceSize = renderDetail(source, output, request.maximumWorkingBytes, progress)
+                val detail = renderDetail(source, output, request.maximumWorkingBytes, progress)
+                sourceSize = detail.width to detail.height
+                originalUnchanged = detail.unchanged
             } else {
                 require(request.engineId == EnhancementEngineIds.MANGAJANAI && windows)
                 val model = request.model ?: error("请安装或导入适合此页面的真实模型")
@@ -195,7 +198,7 @@ private class DesktopEnhancementEngine(context: PlatformContext) : EnhancementEn
             val result = EngineOutput(destination.canonicalPath, png.width, png.height, png.sha256, output.length(),
                 request.engineId, if (local) EnhancementEngineIds.LOCAL_DETAIL_VERSION else DesktopEnginePackages.manga.version,
                 if (local) EnhancementEngineIds.LOCAL_DETAIL_DIGEST else checkNotNull(request.model).sha256,
-                (System.nanoTime() - started) / 1_000_000)
+                (System.nanoTime() - started) / 1_000_000, originalUnchanged = originalUnchanged)
             currentCoroutineContext().ensureActive()
             moveNewEngineFile(output, destination, png.sha256)
             progress(EngineProgress(EngineStage.COMPLETE, 1, 1))
@@ -321,9 +324,11 @@ private fun prepareMangaJaNaiInput(source: File, work: File, budget: Long): Mang
         MangaJaNaiInput(alias, width, height)
     }
 
+private data class DetailResult(val width: Int, val height: Int, val unchanged: Boolean)
+
 private suspend fun renderDetail(
     source: File, output: File, budget: Long, progress: (EngineProgress) -> Unit,
-): Pair<Int, Int> = withImageReader(source) { reader ->
+): DetailResult = withImageReader(source) { reader ->
     val width = reader.getWidth(0)
     val height = reader.getHeight(0)
     require(width > 0 && height > 0)
@@ -341,6 +346,7 @@ private suspend fun renderDetail(
     val pixels = IntArray(width * pixelRows)
     val row = IntArray(width)
     val context = currentCoroutineContext()
+    var unchanged = true
     EnginePngWriter(output, width, height).use { png ->
         var top = 0
         while (top < height) {
@@ -370,15 +376,16 @@ private suspend fun renderDetail(
                     for (y in next until end) {
                         context.ensureActive()
                         for (x in 0 until width) row[x] = localDetailPixel(pixels, width, count, x, y - startRow)
+                        if (unchanged) unchanged = localDetailRowUnchanged(pixels, (y - startRow) * width, row)
                         png.row(row)
                     }
                     next = end
-                    progress(EngineProgress(EngineStage.PROCESS, next.toLong(), height.toLong(), detail = "1× 保守去噪"))
+                    progress(EngineProgress(EngineStage.PROCESS, next.toLong(), height.toLong(), detail = "1× 线条增强"))
                 }
             } finally { band.flush() }
             top = bottom
         }
         png.finish()
     }
-    width to height
+    DetailResult(width, height, unchanged)
 }

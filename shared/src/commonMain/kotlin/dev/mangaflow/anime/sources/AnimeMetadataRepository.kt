@@ -18,6 +18,7 @@ import dev.mangaflow.anime.canonicalBangumiId
 import dev.mangaflow.anime.canonicalDoubanId
 import dev.mangaflow.anime.enrichAnimeCatalogueSubject
 import dev.mangaflow.anime.projectAnimeMetadataEpisodes
+import dev.mangaflow.anime.sourceWorkName
 import dev.mangaflow.anime.verifiedNativeBangumiReference
 import dev.mangaflow.experience.ContentCacheKind
 import dev.mangaflow.json.JSONArray
@@ -69,6 +70,27 @@ class AnimeMetadataRepository(context: PlatformContext) {
                 .addPathSegment(id.toString()).build(), AnimeSourceStage.METADATA))
                 ?.takeIf { it.canonicalBangumiId() == id }
         } finally { http.close() }
+    }
+
+    /** Exact work-only read. It does not open the work, fetch episodes, or change playback. */
+    internal suspend fun readWorkSubject(subject: AnimeSubject, forceRefresh: Boolean): AnimeSubject {
+        if (subject.canonicalDoubanId() != null) return douban.detail(subject, forceRefresh)
+        val id = subject.canonicalBangumiId() ?: error("当前条目没有可核对的作品编号。")
+        val route = DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME)
+        val generation = cache.generation
+        if (!forceRefresh) cache.read("detail:${subject.id}")?.takeIf { cache.isFresh(it, ContentCacheKind.DETAILS) }
+            ?.let { saved ->
+                val cached = withContext(Dispatchers.Default) {
+                    runCatching { AnimeDocumentCodec.detail(JSONObject(saved.text)).subject }.getOrNull()
+                }
+                if (cached != null && cached.canonicalBangumiId() == id && cached.description.isNotBlank() &&
+                    generation == cache.generation && route == DownloadRoutingStore.activeSourceSnapshot(
+                        BANGUMI_PROVIDER, DownloadCategory.ANIME)) return cached
+            }
+        val fresh = subjectByBangumiId(id, route) ?: error("Bangumi 未返回这部动画的资料。")
+        check(generation == cache.generation && route == DownloadRoutingStore.activeSourceSnapshot(
+            BANGUMI_PROVIDER, DownloadCategory.ANIME)) { "资料线路或缓存已变化，请重新读取。" }
+        return fresh.copy(description = fresh.description.ifBlank { subject.description })
     }
 
     suspend fun cachedBrowse(mode: AnimeBrowseMode, query: String, page: Int, year: Int?, tag: String,
@@ -131,7 +153,9 @@ class AnimeMetadataRepository(context: PlatformContext) {
                 val rows = document.requiredArray("data", BANGUMI_PROVIDER, AnimeSourceStage.METADATA).objects()
                 val total = document.optLong("total", -1L)
                 check(rows.isNotEmpty() || total <= offset) { "Bangumi 资料分页尚未完整，请重新读取。" }
-                AnimeMetadataPage(rows.mapNotNull(::bangumiSubject), page,
+                val subjects = rows.mapNotNull(::bangumiSubject)
+                check(rows.isEmpty() || subjects.isNotEmpty()) { "Bangumi 没有返回有效的动画条目，请重新读取。" }
+                AnimeMetadataPage(subjects, page,
                     rows.isNotEmpty() && if (total >= 0) offset + rows.size < total else rows.size >= PAGE_SIZE)
             }
             checkRoute()
@@ -214,7 +238,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
                 val document = JSONObject(it.text)
                 if (document.optBoolean("hasSubjectEpisodeNumbers") &&
                     document.optBoolean("hasRatingCounts")) AnimeDocumentCodec.detail(document) else null
-            }.getOrNull()?.takeIf { detail -> detail.subject.id == subject.id }?.let { detail ->
+            }.getOrNull()?.takeIf { detail -> detail.subject.id == subject.id && detail.subject.description.isNotBlank() }?.let { detail ->
                     return@withContext AnimeMetadataDetailResult(detail.subject, detail.episodes)
                 }
         }
@@ -293,7 +317,12 @@ class AnimeMetadataRepository(context: PlatformContext) {
             if (reference == null) onReferenceAvailable(null)
             throw it
         }
-        val readPrimary = mainRead.getOrNull() ?: previous?.subject ?: cached?.subject ?: subject
+        val retained = previous?.subject ?: subject
+        val readPrimary = mainRead.getOrNull() ?: retained.copy(
+            description = retained.description.ifBlank { cached?.subject?.description.orEmpty() },
+            year = retained.year ?: cached?.subject?.year, format = retained.format ?: cached?.subject?.format,
+            originalTitle = retained.originalTitle.ifBlank { cached?.subject?.originalTitle.orEmpty() },
+        )
         val primary = if (reference == null && !allowAutoMatch)
             readPrimary.copy(externalIds = readPrimary.externalIds - "bangumi") else readPrimary
         val subjectError = mainRead.exceptionOrNull()?.message ?: if (mainRead.isFailure) "豆瓣作品资料未能读取。" else null
@@ -314,11 +343,15 @@ class AnimeMetadataRepository(context: PlatformContext) {
                 known ?: lookup(primary)
             }
         }
-        val selected = resolved.getOrNull() ?: return AnimeMetadataDetailResult(primary, null, subjectError,
-            resolved.exceptionOrNull()?.message ?: "补充资料未能匹配。")
+        val selected = resolved.getOrNull() ?: run {
+            onReferenceAvailable(null)
+            return AnimeMetadataDetailResult(primary, null, subjectError,
+                resolved.exceptionOrNull()?.message ?: "补充资料未能匹配。")
+        }
         // Work-level sections can now start. Nothing here maps a local episode.
         onReferenceAvailable(selected)
         fun complete(fresh: AnimeSubject) = fresh.copy(format = fresh.format ?: selected.format,
+            description = fresh.description.ifBlank { selected.description },
             aliases = (fresh.aliases + selected.aliases).distinct().take(64))
         val supplementary = catalogueRead { withTimeoutOrNull(15_000L) {
             detail(selected, forceRefresh = forceRefresh, onSubjectAvailable = { fresh, _ ->
@@ -398,52 +431,70 @@ class AnimeMetadataRepository(context: PlatformContext) {
         }
         if (!native && (primary.year == null || primary.format == null)) return null
         val names = (listOf(primary.originalTitle) + animeCatalogueNames(primary))
-            .map(String::trim).filter { it.isNotBlank() && it.length <= 500 }.distinct().take(3)
-        val candidates = linkedMapOf<String, AnimeSubject>()
-        for (name in names) {
-            for (page in 1..2) {
-                val result = browse(query = name, page = page, year = primary.year, forceRefresh = forceRefresh, route = route)
-                checkRoute()
-                result.items.filter { if (native) animeNativeMetadataSubjectCandidate(primary, it)
-                    else animeMetadataSubjectCandidate(primary, it) }.forEach { candidates[it.id] = it }
-                if (!result.hasMore) break
-                if (page == 2) error("同名资料检索尚未完整，暂不自动确认 Bangumi 条目。")
-            }
-        }
-        if (candidates.size > 6) error("同名资料候选不唯一，暂不自动关联其他季度。")
-        suspend fun inspect(rows: Collection<AnimeSubject>): List<AnimeSubject> = rows.chunked(3).flatMap { batch ->
-            coroutineScope {
-                batch.map { row -> async {
-                    val full = subjectByBangumiId(requireNotNull(row.canonicalBangumiId()), route)
-                    checkRoute()
-                    full?.takeIf {
-                        if (native) animeNativeMetadataSubjectsMatch(primary, it) else animeMetadataSubjectsMatch(primary, it)
-                    }
-                } }.awaitAll().filterNotNull()
-            }
-        }
-        val verified = inspect(candidates.values)
-        if (verified.isNotEmpty() || !native || primary.year == null || (primary.episodeCount ?: 0) <= 1)
-            return verified.singleOrNull()
-        // Broadcast catalogues may report the year of an advance screening. Inspect the complete
-        // records, because Bangumi search rows can omit the exact local-language alias.
-        val screeningCandidates = linkedMapOf<String, AnimeSubject>()
-        val searchResults = coroutineScope {
+            .map { if (native) sourceWorkName(it) else it.trim() }
+            .filter { it.isNotBlank() && it.length <= 500 }.distinct().take(3)
+        if (names.isEmpty()) return null
+
+        // A slow synonym used to consume the entire deadline before any detailed
+        // document was inspected. Query full names concurrently, keep the page
+        // boundary per name, and never certify a partial or ambiguous search.
+        suspend fun searchNames(year: Int?): List<AnimeSubject> = coroutineScope {
             names.map { name -> async {
-                val first = browse(query = name, forceRefresh = forceRefresh, route = route)
+                val first = browse(query = name, year = year, forceRefresh = forceRefresh, route = route)
                 checkRoute()
-                val second = if (first.hasMore) browse(query = name, page = 2, forceRefresh = forceRefresh, route = route) else null
+                val second = if (first.hasMore)
+                    browse(query = name, page = 2, year = year, forceRefresh = forceRefresh, route = route) else null
                 checkRoute()
-                if (second?.hasMore == true) null else first.items + second?.items.orEmpty()
-            } }.awaitAll()
+                check(second?.hasMore != true) { "同名资料检索尚未完整，暂不自动确认 Bangumi 条目。" }
+                first.items + second?.items.orEmpty()
+            } }.awaitAll().flatten().distinctBy(AnimeSubject::id)
         }
-        if (searchResults.any { it == null }) return null
-        searchResults.filterNotNull().flatten().filter { candidate ->
+        val rows = searchNames(primary.year)
+        val candidates = rows.filter {
+            if (native) animeNativeMetadataSubjectCandidate(primary, it) else animeMetadataSubjectCandidate(primary, it)
+        }.mapNotNull { it.canonicalBangumiId() }
+        // Native IDs are only hints. The retrieved animation must pass the same
+        // complete work/season checks, including the full search above.
+        val hinted = primary.externalIds["bangumi"]?.toIntOrNull()?.takeIf { it > 0 }
+        val inspected = mutableSetOf<Int>()
+        suspend fun inspect(ids: Collection<Int>): List<AnimeSubject> {
+            val fresh = ids.distinct().filterNot(inspected::contains)
+            check(fresh.size <= 6) { "同名资料候选不唯一，暂不自动关联其他季度。" }
+            inspected.addAll(fresh)
+            return fresh.chunked(3).flatMap { batch ->
+                coroutineScope {
+                    batch.map { id -> async {
+                        val full = subjectByBangumiId(id, route)
+                        checkRoute()
+                        full?.takeIf {
+                            if (native) animeNativeMetadataSubjectsMatch(primary, it) else animeMetadataSubjectsMatch(primary, it)
+                        }
+                    } }.awaitAll().filterNotNull()
+                }
+            }
+        }
+        val verified = inspect(candidates + listOfNotNull(hinted))
+        if (verified.isNotEmpty()) return verified.singleOrNull()
+        // Search rows may omit all localized aliases. Inspect a bounded, complete
+        // set of plausible full documents even when no display name survived the
+        // lightweight filter. A full document still has to prove the exact match.
+        val alternatives = rows.filter { candidate ->
+            (primary.year == null || candidate.year == null || primary.year == candidate.year) &&
+                (primary.format == null || candidate.format == null || primary.format == candidate.format) &&
+                (primary.episodeCount == null || candidate.episodeCount == null ||
+                    if (native) primary.episodeCount <= candidate.episodeCount else primary.episodeCount == candidate.episodeCount)
+        }.mapNotNull { it.canonicalBangumiId() }
+        if (alternatives.size <= 6) {
+            val complete = inspect(alternatives)
+            if (complete.isNotEmpty()) return complete.singleOrNull()
+        }
+        if (!native || primary.year == null || (primary.episodeCount ?: 0) <= 1) return null
+        // A verified complete catalogue can disambiguate an advance screening year.
+        val screening = searchNames(null).filter { candidate ->
             candidate.year?.let { it - primary.year in 0..2 } != false &&
                 (candidate.episodeCount == null || candidate.episodeCount >= requireNotNull(primary.episodeCount))
-        }.forEach { screeningCandidates[it.id] = it }
-        if (screeningCandidates.size > 6) return null
-        return inspect(screeningCandidates.values).singleOrNull()
+        }.mapNotNull { it.canonicalBangumiId() }
+        return inspect(screening).singleOrNull()
     }
 
     /** A supplementary service's identity/read failure never discards the primary catalogue. */
@@ -471,17 +522,23 @@ class AnimeMetadataRepository(context: PlatformContext) {
         if (!forceRefresh) cache.read(key)?.let { saved ->
             runCatching { decodeRelated(saved.text, subject.id) }.getOrNull()?.let { cached ->
                 checkRoute()
-                if (cache.isFresh(saved, ContentCacheKind.DETAILS)) return@withContext cached
+                if (cached.isNotEmpty() && cache.isFresh(saved, ContentCacheKind.DETAILS)) return@withContext cached
                 if (cached.isNotEmpty()) onCached(cached)
             }
         }
         val cacheGeneration = cache.generation
         val http = AnimeHttp(BANGUMI_PROVIDER, route)
         try {
-            val related = JSONArray(http.request(BANGUMI_API.newBuilder().addPathSegment("subjects").addPathSegment(id.toString())
-                .addPathSegment("subjects").build(), AnimeSourceStage.METADATA).text).objects()
-                .mapNotNull { row -> bangumiSubject(row)?.let { AnimeRelatedSubject(it, row.getString("relation")) } }
-                .filterNot { it.subject.id == subject.id }.distinctBy { it.subject.id to it.relation }
+            val response = JSONArray(http.request(BANGUMI_API.newBuilder().addPathSegment("subjects").addPathSegment(id.toString())
+                .addPathSegment("subjects").build(), AnimeSourceStage.METADATA).text)
+            val rows = response.objects()
+            val related = rows.mapNotNull { row ->
+                bangumiSubject(row)?.let { AnimeRelatedSubject(it, row.text("relation")) }
+            }.filterNot { it.subject.id == subject.id }.distinctBy { it.subject.id to it.relation }
+            check(related.isNotEmpty() || rows.size == response.length() &&
+                rows.none { it.optInt("type") == 2 && it.positiveInt("id") != id }) {
+                "Bangumi 返回了关联条目，但缺少可读取的动画资料。"
+            }
             checkRoute()
             cache.write(key, encodeRelated(subject.id, related), cacheGeneration)
             checkRoute()
