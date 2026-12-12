@@ -1,21 +1,16 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,113 +18,77 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.unit.dp
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
-import dev.mangaflow.ui.motion.LocalMotionEnabled
-import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
-import dev.mangaflow.ui.motion.MangaMotion
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.mangaflow.ui.motion.sceneMotionEnabled
+import kotlinx.coroutines.CompletableDeferred
 
 // Even a window restored halfway through its first animation has already had its entrance.
 private val FirstWindowOnly = Saver<Boolean, Boolean>(save = { false }, restore = { it })
-private const val PortraitDurationMs = 300
+internal val LocalReplayOpening = compositionLocalOf<(() -> Unit)?> { null }
+private const val OpeningMillis = 820
 
 @Composable
-internal fun AppLaunchReveal(play: Boolean, icon: Painter?, content: @Composable () -> Unit) {
-    if (platformKind == PlatformKind.IOS) {
-        IosContentReveal(play, content)
-        return
-    }
-    Box(Modifier.fillMaxSize()) {
-        content()
-        if (platformKind == PlatformKind.DESKTOP) DesktopLaunchPortrait(play, icon)
-    }
-}
+internal fun AppLaunchReveal(play: Boolean, icon: (@Composable () -> Painter?)?, content: @Composable () -> Unit) {
+    val scale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+    val enabled = icon != null && scale > 0f && sceneMotionEnabled()
+    var opening by rememberSaveable(stateSaver = FirstWindowOnly) { mutableStateOf(play && enabled) }
+    val replay: () -> Unit = remember { { opening = true } }
+    val finish: () -> Unit = remember { { opening = false } }
+    val painter = if (opening && enabled) icon?.invoke() else null
+    if (opening && painter == null) SideEffect(finish)
 
-@Composable
-private fun BoxScope.DesktopLaunchPortrait(play: Boolean, icon: Painter?) {
-    val accessibility = LocalPlatformAccessibilityPreferences.current
-    val durationScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
-    val eligible = play && icon != null && LocalMotionEnabled.current &&
-        durationScale > 0f && !accessibility.increaseContrast && !accessibility.touchExploration
-    var opening by rememberSaveable(stateSaver = FirstWindowOnly) { mutableStateOf(eligible) }
-    if (!opening) return
-    if (!eligible || icon == null) {
-        SideEffect { opening = false }
-        return
-    }
-    val clock = remember { Animatable(0f) }
-    LaunchedEffect(clock) {
-        clock.animateTo(PortraitDurationMs.toFloat(), tween(PortraitDurationMs, easing = LinearEasing))
-        opening = false
-    }
-    // Draw directly over live content. Only the small portrait needs an alpha layer.
-    val background = MaterialTheme.colorScheme.background
-    Canvas(Modifier.matchParentSize()) {
-        val uncover = FastOutSlowInEasing.transform((clock.value / 220f).coerceIn(0f, 1f))
-        drawRect(background, alpha = .72f * (1f - uncover))
-    }
-    Box(Modifier.align(Alignment.Center).size(108.dp).graphicsLayer {
-        val settle = MangaMotion.EnterEasing.transform(clock.value / PortraitDurationMs)
-        scaleX = 1f - .035f * settle
-        scaleY = scaleX
-        translationY = -3.dp.toPx() * settle
-        alpha = 1f - FastOutSlowInEasing.transform(((clock.value - 84f) / 216f).coerceIn(0f, 1f))
-    }) {
-        Image(icon, contentDescription = null, modifier = Modifier.matchParentSize(), contentScale = ContentScale.Fit)
-        Canvas(Modifier.matchParentSize()) {
-            val sweep = (clock.value - 34f) / 134f
-            if (sweep > 0f && sweep < 1f) {
-                val x = size.width * (.57f + .17f * MangaMotion.EnterEasing.transform(sweep))
-                val start = Offset(x, size.height * .027f)
-                val end = start + Offset(size.width * .13f, 0f)
-                val glow = 4f * sweep * (1f - sweep)
-                val lower = Offset(0f, .45.dp.toPx())
-                drawLine(Color(0xFF45464A), start + lower, end + lower, 1.45.dp.toPx(),
-                    cap = StrokeCap.Round, alpha = .16f * glow)
-                drawLine(Color.White, start, end, .8.dp.toPx(), cap = StrokeCap.Round, alpha = .70f * glow)
+    // Observe the very first gesture without consuming it. Only the overlay is
+    // removed. The actual app, keyboard focus and its scroll owners stay mounted.
+    val input = if (painter == null) Modifier else Modifier.onPreviewKeyEvent {
+        if (it.type == KeyEventType.KeyDown) finish()
+        false
+    }.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Press || event.type == PointerEventType.Scroll) {
+                    finish()
+                    break
+                }
             }
         }
     }
-}
-
-/**
- * The existing iOS content reveal uses beUI's saved morph easing and radius reveal.
- * Source: starc007/ui-components a866cb2, morphing-search.tsx / popover-morph.tsx.
- * This launch adaptation adds no loading route, bitmap, input gate or data-ready delay.
- */
-@Composable
-private fun IosContentReveal(play: Boolean, content: @Composable () -> Unit) {
-    val motion = LocalMotionEnabled.current
-    var completed by rememberSaveable { mutableStateOf(!play) }
-    val reveal = remember { Animatable(if (play && !completed) 0f else 1f) }
-    LaunchedEffect(play, motion) {
-        if (!play || !motion || completed) {
-            reveal.snapTo(1f)
-        } else {
-            reveal.animateTo(1f, tween(MangaMotion.SearchClip, easing = MangaMotion.SearchEasing))
+    Box(Modifier.fillMaxSize().then(input)) {
+        CompositionLocalProvider(LocalReplayOpening provides if (enabled) replay else null) {
+            content()
         }
-        completed = true
-    }
-    val opening = play && motion && !completed
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Box(Modifier.fillMaxSize().graphicsLayer {
-            val progress = if (opening) reveal.value else 1f
-            translationY = (1f - progress) * 8.dp.toPx()
-            clip = progress < 1f
-            if (clip) shape = RoundedCornerShape(
-                topStart = (20f * (1f - progress)).dp,
-                topEnd = (20f * (1f - progress)).dp,
-            )
-        }) { content() }
+        if (painter != null) {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            DisposableEffect(lifecycle) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) finish()
+                }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer) }
+            }
+            val painted = remember { CompletableDeferred<Unit>() }
+            val time = remember { Animatable(0f) }
+            LaunchedEffect(time) {
+                // First layout on a cold JVM can outlast the entire animation.
+                // Start the decorative clock only after the portrait was drawn.
+                painted.await()
+                time.animateTo(OpeningMillis.toFloat(), tween(OpeningMillis, easing = LinearEasing))
+                finish()
+            }
+            LaunchSignature(painter, time.asState(), Modifier.matchParentSize()) {
+                if (!painted.isCompleted) painted.complete(Unit)
+            }
+        }
     }
 }

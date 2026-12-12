@@ -219,6 +219,12 @@ UI-19 采用 Silent Nocturne 与 Still Water。沿用 InterfaceGradient、Motion
 
 Windows 圆球直径 46 dp，展开半径 120 dp，展开 260 ms、收起 180 ms，邻近选项最大 1.08 倍。按住沿方向选择，收回中心取消。保留 Alt+N、Esc、导航窗跟随和大字号横排。底色和正文采用交接稿最后一版。按纯色计算，静夜和静水的正文与底色对比分别为 15.10、12.08。抬升面上的小字强调色分别调整为 #F29BB1 和 #405D96，对比分别为 6.27、5.18。壁纸和玻璃叠加后的实际画面待核对。纯净级停用立绘及氛围层，音效默认关闭。静态插画由两端共用，位移和动效留给控件与环境光。
 
+### START-03 · 耳机与字标
+
+沿用 BRAND-02、START-02。以项目原有的白发耳机肖像为视觉锚点，保留眼睛与刘海的原始构图。窗口图标、任务栏、启动器和两套皮肤的图片不变。取用审美库 V54 的 [mascot](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=mascot)、[family](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=family) 和 [lenscut](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=lenscut)，对照 [icons、pet 与 sheet 实验](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js)。保留识别轮廓，按附属元素分层，配合 Kayo 原有的可中断开场。
+
+首帧直接显示原图。耳罩四角星亮起，右上方两道淡紫色记号先后回应，字标在下方形成，随后露出已经在渲染的工作区。只使用本地素材和有限时长的绘制，无声音、进度条、描边外框或额外路由。普通冷启动自动播放一次，恢复、外部打开、减少动态和读屏入口不强制播放。Android 12 及以上保留系统启动图衔接，设置中提供主动重播。核对触摸、滚轮、按键、快速重开和窗口尺寸变化，避免第二张启动图、残留遮挡和重复创建首页。
+
 ### UI-21 · 全模块体验
 
 2026-12-12 从 485b244 接续 UI-20。按 [V54 的 12 组问题、用例与限制](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions.json) 对照 [交互实现](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js) 与 [场景简报](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/studio.json)。首页沿用杂志编排，播放与游戏用主图承载氛围，密集列表以扫读为先。未采用整窗模糊、所有封面常动、滚动时逐项播放和长按即删除。下表是实施与体验要求，原站示例和代码审阅均不能代替实机体验。

@@ -46,7 +46,7 @@ fun MangaFlowHost(
     openDownloadsRequest: Int = 0,
     onRequestNotifications: () -> Unit = {},
     animateLaunch: Boolean = true,
-    launchIcon: Painter? = null,
+    launchIcon: (@Composable () -> Painter?)? = null,
     onModelReady: (MangaViewModel) -> Unit = {},
     localVideoPath: String? = null,
 ) {

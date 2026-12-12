@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -55,6 +56,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.SettingsDisclosure
+import dev.mangaflow.ui.LocalReplayOpening
 import dev.mangaflow.ui.SettingsChoices
 import dev.mangaflow.ui.SettingsToggle
 import dev.mangaflow.platform.PlatformKind
@@ -73,14 +75,21 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
     val changed = tone != InterfaceTone.MIST || depth != WashDepth.LOW
     val colors = MaterialTheme.colorScheme
     val showSkins = LocalSkinPainter.current != null
+    val replay = LocalReplayOpening.current
     // V54 blossom: hover is private to the sample. Only a click changes preferences.
     val solid = LocalGlassFinish.current == GlassFinish.SOLID
     val allowSample = expanded && !solid && platformKind == PlatformKind.DESKTOP
     var sampleTone by remember(allowSample, tone) { mutableStateOf<InterfaceTone?>(null) }
     // The pointer can be over a swatch while keyboard focus remains elsewhere.
     if (allowSample) BackHandler(sampleTone != null) { sampleTone = null }
-    SettingsDisclosure(if (showSkins) "主题与配色" else "渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
+    SettingsDisclosure(if (showSkins || replay != null) "主题与配色" else "渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
         onToggle, headerModifier = header, modified = changed) {
+        if (replay != null) {
+            MotionTextButton(onClick = replay, enabled = expanded) {
+                Icon(Icons.Outlined.Replay, null, Modifier.size(17.dp))
+                Text("重播开场", Modifier.padding(start = 6.dp))
+            }
+        }
         if (showSkins) {
             PersonaChoices(preference)
             if (tone.illustration != null) {

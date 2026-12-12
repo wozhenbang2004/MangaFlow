@@ -277,7 +277,7 @@ fun main(args: Array<String>) {
                                             animateLaunch = remember(window) {
                                                 initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
                                             },
-                                            launchIcon = appIcon,
+                                            launchIcon = { appIcon },
                                             onModelReady = { model = it; lastModel = it },
                                             localVideoPath = startup.localVideoPath.takeIf { initialWindow })
                                     }
