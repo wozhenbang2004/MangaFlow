@@ -23,7 +23,7 @@ targets:
         buildPhase: resources
       - path: Assets.xcassets
         buildPhase: resources
-      - path: ../app/src/main/res/drawable-nodpi/kayoko_launcher_portrait.webp
+      - path: ../app/src/main/res/drawable-nodpi/kayo_opening.webp
         buildPhase: resources
       - path: ../THIRD_PARTY_NOTICES.md
         buildPhase: resources

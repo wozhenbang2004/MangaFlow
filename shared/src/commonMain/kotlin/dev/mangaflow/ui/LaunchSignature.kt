@@ -14,11 +14,7 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -33,10 +29,8 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.dp
-import dev.mangaflow.platform.PlatformKind
-import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 
@@ -47,14 +41,10 @@ private fun Float.pulse(start: Int, length: Int): Float {
     return 4f * t * (1f - t)
 }
 
-/**
- * The original 512-unit launcher drawing supplies the pose, ear cup and lavender
- * marks. Only the light, the two accents and the lettering have their own tracks.
- */
+/** One local layer for the greeting. No video decoder or full-window blur. */
 @Composable
-internal fun LaunchSignature(portrait: Painter, time: State<Float>, modifier: Modifier, onPaint: () -> Unit) {
+internal fun LaunchSignature(art: ImageBitmap, time: State<Float>, modifier: Modifier, onPaint: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    // A glass window has a transparent background even with a light skin.
     val base = if (colors.background.alpha < 1f) colors.surface.copy(alpha = 1f) else colors.background
     val dark = base.luminance() < .5f
     val paper = lerp(base, if (dark) Color(0xFF17151F) else Color(0xFFFBF8FB), .80f)
@@ -64,77 +54,66 @@ internal fun LaunchSignature(portrait: Painter, time: State<Float>, modifier: Mo
     val solid = LocalPlatformAccessibilityPreferences.current.reduceTransparency
     val uncover = remember(time) {
         derivedStateOf(structuralEqualityPolicy()) {
-            FastOutSlowInEasing.transform(time.value.interval(510, 310))
+            FastOutSlowInEasing.transform(time.value.interval(1600, 290))
         }
     }
+    val rig = remember(art) { OpeningRig(art) }
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
-        val side = minOf(if (platformKind == PlatformKind.DESKTOP) 168.dp else 142.dp,
-            maxWidth * .54f, maxHeight * .60f)
-        // Keep the full-window wash out of the small translucent animation layer.
+        val side = minOf(660.dp, maxWidth, maxHeight)
         Box(Modifier.matchParentSize().drawWithCache {
-            val radius = (side.toPx() * 1.75f).coerceAtLeast(1f)
             val wash = Brush.radialGradient(
-                listOf(violet.copy(alpha = .16f), rose.copy(alpha = .055f), Color.Transparent),
-                center = Offset(size.width * .5f, size.height * .5f - side.toPx() * .16f), radius = radius)
+                listOf(violet.copy(alpha = .22f), rose.copy(alpha = .06f), Color.Transparent),
+                center = Offset(size.width * .5f, size.height * .46f),
+                radius = (side.toPx() * .71f).coerceAtLeast(1f))
             onDrawBehind {
                 val fade = uncover.value
                 drawRect(paper, alpha = 1f - fade)
                 if (!solid) drawRect(wash, alpha = 1f - fade)
             }
         })
-        Spacer(Modifier.size(side * 1.5f, side * 1.5f).graphicsLayer {
-            val ms = time.value
-            val exit = FastOutSlowInEasing.transform(ms.interval(540, 254))
-            translationY = (5f * (1f - ms.rise(0, 215)) - 9f * exit).dp.toPx()
-            alpha = 1f - exit
+        Spacer(Modifier.size(side).graphicsLayer {
+            alpha = 1f - FastOutSlowInEasing.transform(time.value.interval(1620, 240))
         }.drawWithCache {
-            val unit = size.minDimension / 768f
+            val unit = size.minDimension / 1934f
             val star = fourPoint()
             val letters = signatureLetters()
             val pen = Stroke(18f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            val shine = Brush.radialGradient(listOf(Color.White, Color(0xFFCFBDFF), Color.Transparent),
-                center = Offset(403f, 459f), radius = 57f)
-            val adaptiveMask = if (platformKind != PlatformKind.DESKTOP) Path().apply {
-                addRoundRect(RoundRect(Rect(0f, 0f, 512f, 512f), CornerRadius(102f)))
-            } else null
+            val silhouette = Path().apply {
+                moveTo(-455f, -475f)
+                lineTo(1479f, -475f)
+                lineTo(1479f, 674f)
+                cubicTo(1195f, 1175f, -171f, 1175f, -455f, 674f)
+                close()
+            }
             onDrawBehind {
                 val ms = time.value
                 scale(unit, pivot = Offset.Zero) {
-                    translate(128f, 44f) {
-                        if (adaptiveMask == null) {
-                            with(portrait) { draw(Size(512f, 512f)) }
-                        } else clipPath(adaptiveMask) {
-                            // export_brand.py keeps the Android adaptive foreground at
-                            // (90, 90)..(552, 552) inside its 648-pixel parallax canvas.
-                            drawRect(Color.White, size = Size(512f, 512f))
-                            val ratio = 512f / 462f
-                            translate(-90f * ratio, -90f * ratio) {
-                                with(portrait) { draw(Size(648f * ratio, 648f * ratio)) }
+                    translate(455f, 448f) {
+                        clipPath(silhouette) { rig.draw(this, ms) }
+                        // The first pair echoes the icon's lilac sound marks. A second
+                        // accent follows the turn of the raised hand during the wink.
+                        val note = ms.pulse(258, 485)
+                        if (note > 0f) drawLine(violet, Offset(1036f, 144f),
+                            Offset(1036f + 68f * note, 144f - 94f * note), 23f, StrokeCap.Round, alpha = note)
+                        val echo = ms.pulse(337, 503)
+                        if (echo > 0f) drawLine(violet, Offset(1097f, 218f),
+                            Offset(1097f + 113f * echo, 218f - 36f * echo), 23f, StrokeCap.Round, alpha = echo)
+                        sparkle(star, -150f, 220f, 67f * ms.pulse(514, 680), -15f, rose)
+                        sparkle(star, -57f, 125f, 29f * ms.pulse(623, 590), 14f, violet)
+                        sparkle(star, 1125f, 818f, 44f * ms.pulse(795, 590), 23f, violet)
+                        translate(102f, 248f) {
+                            scale(1.6f, pivot = Offset.Zero) {
+                                for (i in letters.indices) {
+                                    val draw = ms.rise(360 + 64 * i, 258)
+                                    if (draw > 0f) translate(top = 31f * (1f - draw)) {
+                                        drawPath(letters[i], ink, alpha = draw, style = pen)
+                                    }
+                                }
+                                val sign = ms.rise(660, 162)
+                                sparkle(star, 421f, 587f, sign * 16f + 7f * ms.pulse(680, 365),
+                                    -30f * (1f - sign), rose)
                             }
                         }
-                        val light = ms.pulse(0, 355)
-                        if (light > 0f) {
-                            drawCircle(shine, 57f, Offset(403f, 459f), alpha = .58f * light)
-                            sparkle(star, 403f, 459f, 34f * light, -24f + 33f * ms.rise(0, 330), Color.White)
-                        }
-                        // Echo the two strokes already in the portrait. Their anchors
-                        // stay on the illustration as their tips travel beyond it.
-                        val first = ms.pulse(78, 325)
-                        val second = ms.pulse(148, 340)
-                        if (first > 0f) drawLine(Color(0xFF9585D3), Offset(446f, 146f),
-                            Offset(462f + 21f * first, 121f - 34f * first), 14f, StrokeCap.Round, alpha = first)
-                        if (second > 0f) drawLine(Color(0xFF9585D3), Offset(462f, 166f),
-                            Offset(490f + 53f * second, 154f - 22f * second), 14f, StrokeCap.Round, alpha = second)
-                        sparkle(star, 529f, 73f, 22f * ms.pulse(158, 342), 12f, violet)
-                        sparkle(star, -28f, 362f, 14f * ms.pulse(230, 305), -9f, rose)
-                        for (i in letters.indices) {
-                            val draw = ms.rise(118 + 46 * i, 220)
-                            if (draw > 0f) translate(top = 27f * (1f - draw)) {
-                                drawPath(letters[i], ink, alpha = draw, style = pen)
-                            }
-                        }
-                        val sign = ms.rise(337, 154)
-                        sparkle(star, 421f, 587f, sign * 16f + 6f * ms.pulse(350, 190), -20f * (1f - sign), rose)
                     }
                 }
                 onPaint()

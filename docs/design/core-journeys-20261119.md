@@ -219,6 +219,14 @@ UI-19 采用 Silent Nocturne 与 Still Water。沿用 InterfaceGradient、Motion
 
 Windows 圆球直径 46 dp，展开半径 120 dp，展开 260 ms、收起 180 ms，邻近选项最大 1.08 倍。按住沿方向选择，收回中心取消。保留 Alt+N、Esc、导航窗跟随和大字号横排。底色和正文采用交接稿最后一版。按纯色计算，静夜和静水的正文与底色对比分别为 15.10、12.08。抬升面上的小字强调色分别调整为 #F29BB1 和 #405D96，对比分别为 6.27、5.18。壁纸和玻璃叠加后的实际画面待核对。纯净级停用立绘及氛围层，音效默认关闭。静态插画由两端共用，位移和动效留给控件与环境光。
 
+### START-04 · 看板娘招手
+
+本节替代 START-03 的静态肖像与短促装饰。原图来自项目的 BRAND-02 耳机头像。以 1024 单位原画和启动器的透明前景为基础拆分，补画被遮挡的衣领、袖口、手和表情。启动器图标不变。参考 [Live2D 关键帧](https://docs.live2d.com/en/cubism-editor-tutorials/animator/)、[分组与摆动](https://docs.live2d.com/en/cubism-editor-manual/physics-operation/)、[多段摆动](https://docs.live2d.com/en/cubism-editor-manual/physical-operation-setting/) 和 [眨眼参数](https://docs.live2d.com/en/cubism-editor-manual/eye-blink-settings/) 的组织方式。沿用 V54 的角色与图标分层原则，使用 Compose 本地绘制，不依赖外部角色 SDK。
+
+- 一张 1216 × 1143 透明图集共 14 个部件。OpeningRig 保留原画空间里的关节和时间键，用不等间隔的三次 Hermite 插值。手和耳机共用握点，挥手由肘、腕两个关节接力。眼睛和笑口按表情帧切换。
+- 普通速度 1,890 ms。前 280 ms 从画面下方探出并回弹，随后提起耳机举手，两次挥动中歪头眨眼，最后放下耳机回到原图姿势。马尾和鬓发与头部不同步，字标独立。只在绘制层读取姿势，结束释放图集引用。
+- 首次绘制后开始计时。冷启动长帧限制单步跨度，额外追赶最多 600 ms。Windows 原生设置查询未返回时允许短暂异步接续，先操作或过期即放弃自动播放。Android 系统开屏后直接交给同一动作，普通打开才自动播放。设置可主动重播。检查减少动态、通知和文件入口、切后台及中途打断。
+
 ### START-03 · 耳机与字标
 
 沿用 BRAND-02、START-02。以项目原有的白发耳机肖像为视觉锚点，保留眼睛与刘海的原始构图。窗口图标、任务栏、启动器和两套皮肤的图片不变。取用审美库 V54 的 [mascot](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=mascot)、[family](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=family) 和 [lenscut](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/?case=lenscut)，对照 [icons、pet 与 sheet 实验](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js)。保留识别轮廓，按附属元素分层，配合 Kayo 原有的可中断开场。

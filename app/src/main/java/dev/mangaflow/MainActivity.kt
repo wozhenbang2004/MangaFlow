@@ -1,15 +1,9 @@
 package dev.mangaflow
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -23,7 +17,8 @@ import androidx.core.content.ContextCompat
 import dev.mangaflow.MangaFlowHost
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.res.imageResource
 import coil3.compose.rememberAsyncImagePainter
 import dev.mangaflow.ui.glass.LocalSkinPainter
 import dev.mangaflow.ui.glass.LocalPersonaCue
@@ -34,10 +29,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.FrameMetrics
 import android.view.Window
-import android.view.accessibility.AccessibilityManager
-import android.view.animation.LinearInterpolator
-import androidx.annotation.RequiresApi
-import androidx.core.animation.doOnEnd
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -54,8 +45,6 @@ class MainActivity : ComponentActivity() {
     }
     private var openUpdatesRequest by mutableIntStateOf(0)
     private var openDownloadsRequest by mutableIntStateOf(0)
-    private var launchExitAllowed = false
-    private var launchExit: ValueAnimator? = null
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,10 +70,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         // Keep the real app visible behind three-button navigation as well as gestures.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && firstMainWindow &&
-            savedInstanceState == null && intent.isOrdinaryLauncherOpen()) {
-            installLaunchExit()
-        }
+        // The system hands off its own icon to the animated character, with no
+        // second stationary splash or wait for application data.
+        val ordinaryLaunch = firstMainWindow && savedInstanceState == null && intent.isOrdinaryLauncherOpen()
         consumeNavigationIntent(intent)
         (application as MangaFlowApplication).initializeServices()
         experience = ExperiencePolicyStore.get(this)
@@ -100,8 +88,8 @@ class MainActivity : ComponentActivity() {
                 LocalPersonaCue provides { view.playSoundEffect(android.view.SoundEffectConstants.CLICK) },
             ) {
                 MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
-                    ::requestNotificationPermission, animateLaunch = false,
-                    launchIcon = { painterResource(R.drawable.kayoko_launcher_portrait) })
+                    ::requestNotificationPermission, animateLaunch = ordinaryLaunch,
+                    openingArt = { ImageBitmap.imageResource(R.drawable.kayo_opening) })
             }
         }
     }
@@ -111,66 +99,6 @@ class MainActivity : ComponentActivity() {
         val returning = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
         return action == Intent.ACTION_MAIN && hasCategory(Intent.CATEGORY_LAUNCHER) && data == null &&
             (flags and returning) == 0 && !getBooleanExtra("open_updates", false) && !getBooleanExtra("open_downloads", false)
-    }
-
-    @RequiresApi(Build.VERSION_CODES.S)
-    private fun installLaunchExit() {
-        launchExitAllowed = true
-        splashScreen.setOnExitAnimationListener { splash ->
-            val portrait = splash.iconView
-            val accessibility = getSystemService(AccessibilityManager::class.java)
-            if (!launchExitAllowed || isFinishing || isDestroyed || portrait == null || portrait.width == 0 ||
-                portrait.height == 0 || !ValueAnimator.areAnimatorsEnabled() || accessibility?.isTouchExplorationEnabled == true) {
-                launchExitAllowed = false
-                splash.remove()
-                return@setOnExitAnimationListener
-            }
-            // Keep Android's own masked launcher. A second Compose portrait would
-            // jump between different device masks and replay the opening twice.
-            val echo = HeadphoneEcho(portrait)
-            val location = IntArray(2)
-            portrait.getLocationInWindow(location)
-            val origin = IntArray(2)
-            splash.getLocationInWindow(origin)
-            val x = location[0] - origin[0]
-            val y = location[1] - origin[1]
-            echo.layout(x, y, x + portrait.width, y + portrait.height)
-            splash.overlay.add(echo)
-            val exit = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 400L
-                interpolator = LinearInterpolator()
-                addUpdateListener { animation ->
-                    val fraction = animation.animatedFraction
-                    echo.phase = fraction
-                    echo.invalidate()
-                    val fade = ((fraction - .34f) / .66f).coerceIn(0f, 1f)
-                    splash.alpha = 1f - fade * fade * (3f - 2f * fade)
-                }
-                doOnEnd {
-                    launchExitAllowed = false
-                    launchExit = null
-                    splash.overlay.remove(echo)
-                    splash.remove()
-                }
-            }
-            launchExit = exit
-            exit.start()
-        }
-    }
-
-    private fun finishLaunchExit() {
-        launchExitAllowed = false
-        launchExit?.end()
-    }
-
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (launchExitAllowed && event.actionMasked == MotionEvent.ACTION_DOWN) finishLaunchExit()
-        return super.dispatchTouchEvent(event)
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (launchExitAllowed && event.action == KeyEvent.ACTION_DOWN) finishLaunchExit()
-        return super.dispatchKeyEvent(event)
     }
 
     override fun onResume() {
@@ -184,7 +112,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        finishLaunchExit()
         displayPreferenceActive = false
         if (frameObserverActive) {
             window.removeOnFrameMetricsAvailableListener(frameObserver)
@@ -234,7 +161,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        finishLaunchExit()
         setIntent(intent)
         consumeNavigationIntent(intent)
     }
@@ -254,31 +180,5 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         var mainWindowCreated = false
-    }
-}
-
-/** Two brief strokes just outside the safe circle of the adaptive icon. */
-private class HeadphoneEcho(portrait: View) : View(portrait.context) {
-    var phase = 0f
-    private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF9889CC.toInt()
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val side = minOf(width, height).toFloat()
-        ink.strokeWidth = side * .024f
-        val cx = width * .5f
-        val cy = height * .5f
-        fun beat(start: Float, x: Float, y: Float, dx: Float, dy: Float) {
-            val t = ((phase - start) / .61f).coerceIn(0f, 1f)
-            if (t <= 0f || t >= 1f) return
-            val pulse = 4f * t * (1f - t)
-            ink.alpha = (255f * pulse).toInt().coerceIn(0, 255)
-            canvas.drawLine(cx + x * side, cy + y * side, cx + (x + dx * pulse) * side,
-                cy + (y + dy * pulse) * side, ink)
-        }
-        beat(0f, .278f, -.246f, .058f, -.105f)
-        beat(.16f, .347f, -.174f, .106f, -.043f)
     }
 }

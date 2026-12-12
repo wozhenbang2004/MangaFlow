@@ -28,6 +28,7 @@ import dev.mangaflow.platform.storage.Preferences
 import dev.mangaflow.platform.storage.DesktopStorageLocation
 import dev.mangaflow.platform.storage.LocalDesktopStorageLocation
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpSize
@@ -271,13 +272,17 @@ fun main(args: Array<String>) {
                                 ProvideDesktopReaderKeyboard(context, readerKeys) {
                                     ProvideWindowsVideoDock(supportsLiveVideo) {
                                         val initialWindow = remember(window) { startup.claimWindow() }
+                                        val animateBrand by produceState<Boolean?>(remember(window) {
+                                            if (!initialWindow || afterInstall || windowState.isMinimized) false
+                                            else startup.launchDecision()
+                                        }, window) {
+                                            if (value == null) value = startup.awaitLaunchDecision()
+                                        }
                                         MangaFlowHost(context,
                                             openUpdatesRequest = if (initialWindow && startup.target == DesktopStartTarget.Updates) 1 else 0,
                                             openDownloadsRequest = if (initialWindow && startup.target == DesktopStartTarget.Downloads) 1 else 0,
-                                            animateLaunch = remember(window) {
-                                                initialWindow && !afterInstall && !windowState.isMinimized && startup.showLaunchBrand()
-                                            },
-                                            launchIcon = { appIcon },
+                                            animateLaunch = animateBrand,
+                                            openingArt = { remember { startup.loadAtlas() } },
                                             onModelReady = { model = it; lastModel = it },
                                             localVideoPath = startup.localVideoPath.takeIf { initialWindow })
                                     }
@@ -399,8 +404,22 @@ private class DesktopStartup(args: Array<String>) {
 
     fun claimWindow(): Boolean = firstWindow.getAndSet(false)
 
-    // Decoration gets one chance on the first frame. Never wait for a native preference read.
-    fun showLaunchBrand(): Boolean = presentation.getNow(null)?.animate == true
+    // A slow Windows settings read must not become a permanent "skip" decision.
+    fun launchDecision(): Boolean? = when {
+        !ordinary -> false
+        !presentation.isDone -> null
+        else -> presentation.getNow(null)?.animate == true
+    }
+
+    suspend fun awaitLaunchDecision(): Boolean = withContext(Dispatchers.IO) {
+        presentation.get()?.animate == true
+    }
+
+    fun loadAtlas() = runCatching {
+        val bytes = javaClass.getResourceAsStream("/kayo_opening.webp")?.use { it.readBytes() }
+            ?: return@runCatching null
+        org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap()
+    }.getOrNull()
 
     fun close() {
         presentation.thenAccept { it?.let { result -> Kernel32.INSTANCE.CloseHandle(result.instance) } }

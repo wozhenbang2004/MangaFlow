@@ -87,6 +87,7 @@ if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
     }
     tasks.processResources {
         dependsOn(buildWindowsBackdrop)
+        from(rootProject.file("app/src/main/res/drawable-nodpi/kayo_opening.webp"))
         from(backdropBinary) { into(backdropResources) }
     }
     val systemRoot = providers.environmentVariable("SystemRoot")

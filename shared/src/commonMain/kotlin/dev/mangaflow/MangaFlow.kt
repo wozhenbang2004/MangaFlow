@@ -5,7 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
-import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelStore
@@ -45,8 +45,8 @@ fun MangaFlowHost(
     openUpdatesRequest: Int = 0,
     openDownloadsRequest: Int = 0,
     onRequestNotifications: () -> Unit = {},
-    animateLaunch: Boolean = true,
-    launchIcon: (@Composable () -> Painter?)? = null,
+    animateLaunch: Boolean? = true,
+    openingArt: (@Composable () -> ImageBitmap?)? = null,
     onModelReady: (MangaViewModel) -> Unit = {},
     localVideoPath: String? = null,
 ) {
@@ -79,7 +79,7 @@ fun MangaFlowHost(
                 HazeProviders {
                     MangaAdaptiveLayout {
                         ScreenFitProvider {
-                            AppLaunchReveal(play = animateLaunch, icon = launchIcon) {
+                            AppLaunchReveal(play = animateLaunch, art = openingArt) {
                                 MangaFlowApp(openUpdatesRequest, openDownloadsRequest, onRequestNotifications, model, localVideoPath)
                             }
                         }
