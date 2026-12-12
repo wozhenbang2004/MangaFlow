@@ -112,7 +112,8 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
         require(policy.tier != QualityTier.ORIGINAL) { "请先在画质与性能选择增强档位" }
         policy.checked()
         val id = "chapter-enhancement:${content.directory}:" + EnhancedAssetIdentity.digest(
-            listOf(entry.id, entry.createdAt, policy.tier, policy.scale, policy.style, policy.modelId).joinToString("\u0000"))
+            (listOf(entry.id, entry.createdAt, policy.tier, policy.scale, policy.style, policy.modelId) +
+                mangaStyles.mapNotNull { style -> policy.activeMangaModels[style]?.let { "${style.name}=$it" } }).joinToString("\u0000"))
         synchronized(lock) {
             val existing = records[id]
             if (jobs[id]?.isActive == true) return id
@@ -250,13 +251,8 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
         val source = StorageFile(sourcePath)
         val stamp = source.length() to source.lastModified()
         val info = center.engine.describeImage(sourcePath)
-        val content = when (task.policy.style) {
-            ImageStyle.AUTO -> info.content
-            ImageStyle.MONOCHROME -> EngineContent.BLACK_WHITE
-            ImageStyle.COLOR -> EngineContent.COLOR
-            ImageStyle.WEBTOON -> EngineContent.WEBTOON
-        }
-        val model = selectReaderEnhancementModel(center, task.policy, content)
+        val content = task.policy.style.pageContent(info.content)
+        val model = selectReaderEnhancementModel(center.inventory.value, task.policy, content, info.height)
         val parameters = readerEnhancementParameters(center, model.engine, content)
         val digest = sha256File(sourcePath)
         check(stamp == (source.length() to source.lastModified())) { "原图在处理前发生变化" }
@@ -264,7 +260,7 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
             readerEnhancementSourceVersion(page), task.mangaId, task.chapterId,
             index.toString(), digest, model.model?.id ?: EnhancementEngineIds.LOCAL_DETAIL,
             model.model?.version ?: EnhancementEngineIds.LOCAL_DETAIL_VERSION,
-            model.model?.sha256 ?: EnhancementEngineIds.LOCAL_DETAIL_DIGEST, task.policy.scale,
+            model.model?.sha256 ?: EnhancementEngineIds.LOCAL_DETAIL_DIGEST, model.scale,
             parameters.cacheIdentity, "png")
         fun checkRetainedSize(bytes: Long) {
             check(bytes <= task.policy.cacheMiB.toLong() * 1024 * 1024) {
@@ -288,15 +284,15 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
             val workingBytes = readerEnhancementWorkingBytes(center)
             job.checkpoint()
             val output = center.engine.processImage(EngineImageRequest(input.path, temporary.output.path,
-                model.engine, content, task.policy.scale, model.model,
+                model.engine, content, model.scale, model.model,
                 tileSize = parameters.tileSize, overlap = parameters.overlap,
                 maximumOutputBytes = center.resources.state.value.runtime.maxImageBytes,
                 maximumWorkingBytes = workingBytes, expectedSourceSha256 = digest), job.progress)
             job.checkpoint()
             check(output.engineId == parameters.engineId &&
                 output.modelSha256 == identity.modelDigest && StorageFile(output.path) == temporary.output &&
-                output.width.toLong() == info.width.toLong() * task.policy.scale &&
-                output.height.toLong() == info.height.toLong() * task.policy.scale) { "增强输出身份或倍率不符" }
+                output.width.toLong() == info.width.toLong() * model.scale &&
+                output.height.toLong() == info.height.toLong() * model.scale) { "增强输出身份或倍率不符" }
             checkRetainedSize(output.bytes)
             cache.publish(temporary, output.width, output.height) { isCurrent(task.id, task.generation) }.close()
             center.telemetry.recordImage(task.id, task.content, output)
@@ -332,6 +328,7 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
                     .put("completedPages", item.completedPages).put("phase", item.phase.name)
                     .put("reason", item.reason).put("generation", item.generation).put("automatic", item.automatic)
                     .put("createdAt", item.createdAt).put("tier", item.policy.tier.name).put("scale", item.policy.scale)
+                    .put("mangaPresetModels", item.policy.encodeMangaPresets())
                     .put("style", item.policy.style.name).put("modelId", item.policy.modelId).put("cacheMiB", item.policy.cacheMiB))
             }
             val encoded = values.toString()
@@ -355,6 +352,7 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
                     val interrupted = savedPhase !in TERMINAL && savedPhase != EnhancementTaskPhase.PAUSED
                     val policy = EnhancementPolicy(tier = QualityTier.valueOf(item.getString("tier")),
                         scale = item.getInt("scale"), style = ImageStyle.valueOf(item.getString("style")),
+                        mangaPresetModels = item.decodeMangaPresets(),
                         modelId = item.optString("modelId").takeIf { it.isNotBlank() && it != "null" },
                         preparation = setOf(PreparationMode.COMPLETE), cacheMiB = item.optInt("cacheMiB", 1024)).checked()
                     ReaderChapterEnhancementTask(item.getString("id"), content, item.getString("mangaId"),

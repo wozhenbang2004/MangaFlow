@@ -35,7 +35,25 @@ internal class AndroidOnnxTiles(
     private val stepY = tileH - 2 * overlap
     private val blend = minOf(8, overlap / 2)
     val tileDescription: String get() = "${tileW}×${tileH}"
-    private val total = ((width.toLong() + stepX - 1) / stepX) * ((height.toLong() + stepY - 1) / stepY)
+    // Still pages have no neighbouring tile beyond the image. Those two outside margins can
+    // produce real pixels, including the last narrow strip that used to repeat a clamped tile.
+    private val outer = if (opaqueBitmapSource) overlap else 0
+    private fun tileCount(length: Int, step: Int) = maxOf(1L, (length.toLong() - 2 * outer + step - 1) / step)
+    private val total = tileCount(width, stepX) * tileCount(height, stepY)
+
+    private fun tileEnd(start: Int, length: Int, step: Int): Int {
+        val span = if (start == 0) step + outer else step
+        return if (length - start <= span + outer) length else start + span
+    }
+
+    private fun packedRows(tile: Int, padding: Int): Int {
+        val span = when {
+            !opaqueBitmapSource -> tile - 2 * padding
+            height <= tile -> height
+            else -> tile - padding
+        }
+        return minOf(outHeight, span * scale)
+    }
     private val inputShape = longArrayOf(1, channels.toLong(), tileH.toLong(), tileW.toLong())
     private val environment = OrtEnvironment.getEnvironment()
     private val data = ByteBuffer.allocateDirect(tileW * tileH * channels * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -44,7 +62,7 @@ internal class AndroidOnnxTiles(
     private val pixels = IntArray(regionW * regionH)
     private val sampleX = IntArray(tileW) { reflect(it, regionW) }
     private val sampleRow = IntArray(tileH) { reflect(it, regionH) * regionW }
-    private val middleRows = minOf(outHeight, stepY * scale)
+    private val middleRows = packedRows(tileH, overlap)
     private val seamWidth = 2 * blend * scale
     private val edgeRows = minOf(outHeight, seamWidth)
     private val middle = IntArray(Math.multiplyExact(outWidth, middleRows))
@@ -87,7 +105,7 @@ internal class AndroidOnnxTiles(
         onTile(0L, total)
         while (top < height) {
             checkActive()
-            val bottom = minOf(height, top + stepY)
+            val bottom = tileEnd(top, height, stepY)
             val bandTop = maxOf(0, top - blend) * scale
             val bandBottom = minOf(height, bottom + blend) * scale
             val middleStart = bandTop + leadingRows
@@ -97,7 +115,7 @@ internal class AndroidOnnxTiles(
             var left = 0
             while (left < width) {
                 checkActive()
-                val right = minOf(width, left + stepX)
+                val right = tileEnd(left, width, stepX)
                 val originX = (left - overlap).coerceIn(0, maxOf(0, width - tileW))
                 readRegion(originX, originY, regionW, regionH, pixels)
                 fillInput()
@@ -228,7 +246,7 @@ internal class AndroidOnnxTiles(
         val minimumDynamicSize = maxOf(64, padding * 4)
         while (true) {
             val fade = minOf(8, padding / 2)
-            val rows = minOf(outHeight, (tileHeight - 2 * padding) * scale)
+            val rows = packedRows(tileHeight, padding)
             val seam = 2 * fade * scale
             val sourceTile = minOf(width, tileWidth).toLong() * minOf(height, tileHeight)
             val inputFloats = tileWidth.toLong() * tileHeight * channels

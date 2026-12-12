@@ -25,8 +25,8 @@ internal fun BuiltInResourceCatalog(index: DocumentIndex) {
         Box(Modifier.size(0.dp).clipToBounds().clearAndSetSemantics {}) {
             DocumentReader(DefaultResourceDocument, reload = 0, scan = 0, visible = false,
                 modifier = Modifier.requiredSize(860.dp, 900.dp),
-                onLink = {}, onSnapshot = current::accept, onStatus = { _, _ -> },
-                automatic = true, onFinished = current::close)
+                onLink = {}, onSnapshot = current::accept, onStatus = { _, error -> error?.let(current::report) },
+                automatic = true, onFinished = current::finish)
         }
     }
 }

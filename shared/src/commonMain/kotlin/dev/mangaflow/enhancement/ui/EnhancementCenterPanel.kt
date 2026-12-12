@@ -195,7 +195,8 @@ internal fun EnhancementSettingsContent(
     var editSession by rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) }
     var animeStatusScope by rememberSaveable(content, sessionKey) { mutableIntStateOf(0) }
     var modelKey by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
-    var editingAnimePreset by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
+    var editingPreset by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
+    var presetStyleName by rememberSaveable(content, sessionKey) { mutableStateOf(ImageStyle.MONOCHROME.name) }
     var engineId by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     val activeKey = sessionKey.takeIf { editSession }
     var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
@@ -255,19 +256,26 @@ internal fun EnhancementSettingsContent(
     fun openModel(key: String) { modelKey = key; onPageChange(EnhancementPage.MODEL_DETAIL) }
     fun openEngine(id: String) { engineId = id; onPageChange(EnhancementPage.ENGINE_DETAIL) }
     val anime = content == EnhancementContent.ANIME
-    val presetTier = QualityTier.entries.firstOrNull { it.name == editingAnimePreset }
-    val modelDraft = if (presetTier == null) draft else draft.copy(
-        tier = presetTier, modelId = draft.animePresetModels[presetTier])
+    val presetTier = QualityTier.entries.firstOrNull { it.name == editingPreset }
+    val presetStyle = mangaStyles.firstOrNull { it.name == presetStyleName } ?: ImageStyle.MONOCHROME
+    val modelDraft = when {
+        presetTier == null -> draft
+        anime -> draft.copy(tier = presetTier, modelId = draft.animePresetModels[presetTier])
+        else -> draft.copy(tier = presetTier, style = presetStyle, modelId = draft.mangaPresetModels[presetTier]?.get(presetStyle))
+    }
     fun selectModel(selection: EnhancementPolicy) {
         if (selection.scale !in enhancementOutputScales(content, selection, center.inventory.value)) {
             notice = "模型能力已更新，请重新选择模型与倍率。"
             return
         }
         val selectedModel = selection.modelId
-        change(if (presetTier != null && selectedModel != null) draft.copy(
-            scale = selection.scale, animePresetModels = draft.animePresetModels + (presetTier to selectedModel))
-            else selection)
-        editingAnimePreset = null
+        change(when {
+            presetTier == null || selectedModel == null -> selection
+            anime -> draft.copy(scale = selection.scale, animePresetModels = draft.animePresetModels + (presetTier to selectedModel))
+            else -> draft.withMangaModel(presetTier, presetStyle, selectedModel).copy(
+                preparation = draft.preparation + PreparationMode.IMMEDIATE)
+        })
+        editingPreset = null
         onPageChange(EnhancementPage.QUALITY)
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -283,6 +291,9 @@ internal fun EnhancementSettingsContent(
                 else "选用模型后开启增强，按模型支持的倍率处理。")
         when (page) {
             EnhancementPage.QUALITY -> {
+                if (!anime) MangaStart(center, draft, inventory, progress, pending == 0, ::change)
+                if (anime && platformKind == PlatformKind.DESKTOP)
+                    DesktopCombination(draft, inventory, progress, pending == 0, { center.installEngine(it) }, ::change)
                 val mobileVideo = animePlayback?.takeIf { current ->
                     anime && platformKind == PlatformKind.ANDROID && activeKey != null && current.assetKey != null &&
                         activeKey == animeEnhancementSessionKey(current)
@@ -305,9 +316,14 @@ internal fun EnhancementSettingsContent(
                         "手动调整画质 · $mode")
                 }
                 if (mobileVideo == null || manualVideoSettings) EnhancementQuality(content, draft, inventory, ::change,
-                    onOpenModels = { editingAnimePreset = null; onPageChange(EnhancementPage.MODELS) },
+                    onOpenModels = { editingPreset = null; onPageChange(EnhancementPage.MODELS) },
                     onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
-                    onEditAnimePreset = { editingAnimePreset = it.name; onPageChange(EnhancementPage.MODELS) })
+                    onEditPreset = {
+                        editingPreset = it.name
+                        presetStyleName = draft.style.takeUnless { style -> style == ImageStyle.AUTO }?.name
+                            ?: ImageStyle.MONOCHROME.name
+                        onPageChange(EnhancementPage.MODELS)
+                    })
                 if (anime && animePlayback != null && sessionKey != null && sessionKey == animeEnhancementSessionKey(animePlayback)) {
                     val currentPolicy = sessions[sessionKey]?.takeIf { it.content == content }?.policy
                         ?: saved.getValue(content)
@@ -348,6 +364,14 @@ internal fun EnhancementSettingsContent(
                         task?.phase == EnhancementTaskPhase.QUEUED -> "等待处理 · 原图可读"
                         else -> "原图可读 · 等待增强"
                     })
+                    if (enabled && readerState?.currentEnhanced == true) {
+                        val page = readerState.assets[readerState.currentPage]
+                        if (page != null) {
+                            val scale = page.identity.scale
+                            val timing = if (page.cacheHit) "缓存" else "${page.elapsedMillis} ms"
+                            EnhancementQuiet("${page.width / scale} × ${page.height / scale} → ${page.width} × ${page.height} · $timing")
+                        }
+                    }
                     if (enabled && readerState?.currentEnhanced != true) {
                         (readerState?.detail ?: task?.reason ?: task?.progress?.detail)
                             ?.takeIf { it.isNotBlank() }?.let { EnhancementQuiet(it, error = failure != null) }
@@ -371,7 +395,7 @@ internal fun EnhancementSettingsContent(
                     }
                     AnimeEnhancementNavigation(Icons.Outlined.Compare, "原图 / 增强对比",
                         when {
-                            onCompare != null -> "拖动竖线比较当前页，复用已完成结果"
+                            onCompare != null -> "拖动竖线，看小字、细线和网点是否保真"
                             failure != null -> "本页增强失败，取得增强结果后才能对比"
                             readerState?.currentTask?.phase == EnhancementTaskPhase.RUNNING -> "本页增强完成后可对比"
                             else -> "当前页尚无增强结果，完成增强后可对比"
@@ -515,17 +539,20 @@ internal fun EnhancementSettingsContent(
             EnhancementPage.MODELS -> EnhancementModelList(inventory, progress, content, modelDraft,
                 onSelectModel = ::selectModel, onOpenModel = ::openModel,
                 onUsePresets = {
-                    change(if (presetTier == null) draft.copy(modelId = null)
-                        else draft.copy(animePresetModels = draft.animePresetModels - presetTier))
-                    editingAnimePreset = null
+                    change(when {
+                        presetTier == null -> draft.copy(modelId = null)
+                        anime -> draft.copy(animePresetModels = draft.animePresetModels - presetTier)
+                        else -> draft.withMangaModel(presetTier, presetStyle, null)
+                    })
+                    editingPreset = null
                     onPageChange(EnhancementPage.QUALITY)
                 },
                 onOpenEngines = { onPageChange(EnhancementPage.ENGINES) },
                 onImport = { onPageChange(EnhancementPage.IMPORT) }, onRefresh = { center.refreshInventory() },
-                presetTier = presetTier)
+                presetTier = presetTier, onStyle = { presetStyleName = it.name })
             EnhancementPage.MODEL_DETAIL -> EnhancementModelDetail(inventory, progress, content, modelKey,
                 modelDraft, onSelectModel = ::selectModel,
-                center = center, onOpenEngine = ::openEngine)
+                center = center, onOpenEngine = ::openEngine, mangaTier = !anime && presetTier != null)
             EnhancementPage.ENGINES, EnhancementPage.FRAME_ENGINES -> EnhancementEngineList(inventory, progress, content,
                 frames = page == EnhancementPage.FRAME_ENGINES, onOpenEngine = ::openEngine,
                 onImport = { onPageChange(EnhancementPage.IMPORT) }, onRefresh = { center.refreshInventory() })
@@ -821,7 +848,7 @@ private fun AndroidCombinedPlayback(
             Spacer(Modifier.width(8.dp))
             Text("清晰 + 流畅")
         }
-        EnhancementQuiet("本番自动补帧。720p 及以下尝试放大 2×，更高清或持续掉帧时改为原尺寸修复。")
+        EnhancementQuiet("本番自动补帧。Anime4K S/S + RIFE 4.6。720p 及以下尝试放大 2×，更高清或持续掉帧时改为原尺寸修复。")
     }
     EnhancementDivider()
 }

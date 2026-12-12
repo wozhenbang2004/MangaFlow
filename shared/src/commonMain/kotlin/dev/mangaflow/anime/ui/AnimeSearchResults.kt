@@ -1,6 +1,7 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -47,6 +48,11 @@ import dev.mangaflow.anime.AnimeSourceTitle
 import dev.mangaflow.anime.AnimeSubject
 import dev.mangaflow.anime.AnimeUnifiedSearchState
 import dev.mangaflow.anime.canLoadMoreSearch
+import dev.mangaflow.anime.cloud.IndexState
+import dev.mangaflow.anime.cloud.ShareHint
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.DesktopContextMenuArea
@@ -141,10 +147,67 @@ private fun AnimeSearchTerms(
     }
 }
 
+/** Shares can be opened even if no catalogue has matched. No automatic episode binding here. */
+@Composable
+private fun SearchShareResults(result: IndexState, active: Boolean, backdrop: HazeState, retry: () -> Unit) {
+    val rows = result.rows
+    var showing by remember { mutableStateOf(false) }
+    val status = when {
+        rows.isNotEmpty() -> "${rows.size} 个分享" + if (result.busy) " · 继续查找中" else ""
+        result.busy -> "查找中"
+        result.error != null -> "查找未完成"
+        else -> "暂无匹配"
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
+            AnimePaneChoice("网盘资源", false, { if (active) showing = true }, Icons.Outlined.Cloud, detail = status)
+        }
+        if (result.busy) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+        else MotionIconButton(retry, enabled = active, modifier = Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
+            Icon(Icons.Outlined.Refresh, "重新查找网盘资源")
+        }
+    }
+    if (!showing) return
+    MotionBottomSheet(onDismissRequest = { showing = false }, backdrop = backdrop, desktopWidth = 700.dp) { dismiss ->
+        AnimeSearchSheetHeading("网盘资源", status, dismiss)
+        result.error?.let { error ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                AnimeQuietLabel(error, Modifier.weight(1f))
+                MotionTextButton(retry, enabled = active && !result.busy) { Text("重试") }
+            }
+        }
+        val list = androidx.compose.foundation.lazy.rememberLazyListState()
+        AnimeScrollableList(Modifier.fillMaxWidth().heightIn(max = 480.dp), state = list,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+            items(rows.size, key = { i -> dev.mangaflow.anime.sources.animeHash(rows[i].website?.identity ?: "share-$i") }) { index ->
+                SearchShareRow(rows[index], active)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchShareRow(hint: ShareHint, active: Boolean) {
+    val site = hint.website ?: return
+    val context = LocalMangaContext.current
+    var message by remember(site) { mutableStateOf<String?>(null) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
+            AnimePaneChoice(hint.label.ifBlank { site.provider }, false, {
+                if (active && !openPlatformUrl(context, site.url)) message = "无法打开官方网盘"
+            }, Icons.Outlined.Cloud, detail = message ?: "${site.provider} · 在官方网盘打开")
+        }
+        if (site.code.isNotEmpty()) MotionTextButton({
+            message = if (copyText(context, "网盘提取码", site.code)) "提取码已复制" else "未能复制提取码"
+        }, enabled = active) { Text("复制提取码") }
+    }
+}
+
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
     onOpenGroup: (AnimeSearchGroup) -> Unit, onManage: (AnimeSubject) -> Unit,
     onShowSources: () -> Unit, pull: BottomPullLoadState, twoColumns: Boolean = false,
+    shares: IndexState?, onRetryShares: () -> Unit, backdrop: HazeState,
     onBrowseVersions: ((AnimeSearchGroup) -> Unit)? = null,
 ) {
     val groups = search.groups
@@ -221,9 +284,13 @@ internal fun LazyListScope.animeSearchResults(
             }
         }
     }
-    if (groups.isEmpty() && !loading) item(key = "search-status") {
+    if (shares != null) item(key = "cloud-search") {
+        key(search.query) { SearchShareResults(shares, active, backdrop, onRetryShares) }
+    }
+    val noShares = shares?.busy != true && shares?.rows.isNullOrEmpty() && shares?.error == null
+    if (groups.isEmpty() && !loading && (failureCount > 0 || waiting || noShares)) item(key = "search-status") {
         when {
-            failureCount > 0 -> AnimeMessage("暂未取得匹配结果", "有来源未能完成搜索。", action = "重试",
+            failureCount > 0 -> AnimeMessage("部分番剧来源未响应", "可以单独重试未完成的来源。", action = "重试",
                 icon = Icons.Outlined.Search, onAction = controller::retrySearch)
             waiting -> AnimeMessage("暂未取得匹配结果", "还有来源没有返回。", icon = Icons.Outlined.Search)
             search.canPageSearch -> AnimeMessage("当前结果没有匹配", icon = Icons.Outlined.Search)

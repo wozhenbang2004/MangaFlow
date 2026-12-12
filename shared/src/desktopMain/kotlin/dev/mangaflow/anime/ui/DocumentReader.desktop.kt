@@ -112,16 +112,30 @@ private class DesktopDocument(
     private val settled = PauseTransition(Duration.millis(480.0)).apply {
         setOnFinished { capture() }
     }
+    private val waitingForDocument = PauseTransition(Duration.seconds(3.0)).apply {
+        setOnFinished {
+            if (!disposed && !origin.loaded(engine?.location.orEmpty())) {
+                status(false, "内嵌资源需要登录或访问权限。")
+                finishRead()
+            }
+        }
+    }
     private val sweep = Timeline(KeyFrame(Duration.millis(750.0), EventHandler<ActionEvent> { advance() })).apply {
-        cycleCount = 44
-        setOnFinished { finishRead() }
+        // The shared index owns the deadline. A fixed number of steps cuts off long catalogues.
+        cycleCount = javafx.animation.Animation.INDEFINITE
     }
 
     private fun advance() {
         val browser = engine ?: return
         if (disposed || !origin.loaded(browser.location.orEmpty())) return
         capture()
-        val moved = runCatching { browser.executeScript(documentAdvanceScript) == true }.getOrDefault(false)
+        val moved = runCatching { browser.executeScript(documentAdvanceScript) as? Boolean }.getOrNull()
+        if (moved == null) {
+            sweep.stop()
+            status(false, "网盘资源读取中断，请重试。")
+            finishRead()
+            return
+        }
         atEnd = if (moved) 0 else atEnd + 1
         if (atEnd >= 15) {
             sweep.stop()
@@ -211,7 +225,7 @@ private class DesktopDocument(
                         status(false)
                         if (origin.loaded(browser.location.orEmpty())) {
                             if (automatic) sweep.playFromStart() else initial.playFromStart()
-                        }
+                        } else if (automatic) waitingForDocument.playFromStart()
                     }
                 }
                 Worker.State.FAILED -> {
@@ -263,9 +277,9 @@ private class DesktopDocument(
             if (manual) status(false, "请在文档正文加载后再试。")
             return
         }
-        val json = runCatching { browser.executeScript(documentSnapshotScript) as? String }.getOrNull()
+        val json = runCatching { browser.executeScript(if (automatic) automaticDocumentSnapshotScript else documentSnapshotScript) as? String }.getOrNull()
         if (json == null) {
-            if (manual) status(false, "暂时无法读取正文，请滚动文档后重试。")
+            if (manual || automatic) status(false, "暂时无法读取正文，请重试。")
         } else if (manual || json != lastSnapshot) {
             lastSnapshot = json
             publish { onSnapshot(json) }
@@ -277,6 +291,7 @@ private class DesktopDocument(
         initial.stop()
         settled.stop()
         sweep.stop()
+        waitingForDocument.stop()
         atEnd = 0
         lastSnapshot = null
         document?.removeEventListener("click", click, true)

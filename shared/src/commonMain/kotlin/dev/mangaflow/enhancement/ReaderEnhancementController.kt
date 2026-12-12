@@ -77,6 +77,8 @@ internal class ReaderEnhancementController(
     private val loader = SingletonImageLoader.get(imagePlatformContext(context))
     private val lock = StorageLock()
     private val originals = mutableMapOf<Int, Original>()
+    private data class PageChoice(val info: EngineImageInfo, val selection: ReaderEnhancementModel)
+    private val choices = mutableMapOf<Int, PageChoice>()
     private val pending = mutableMapOf<Int, Pending>()
     private val lastAttempts = mutableMapOf<Int, Attempt>()
     private val manuallyStopped = mutableMapOf<Int, Attempt>()
@@ -132,8 +134,29 @@ internal class ReaderEnhancementController(
             center.scheduler.state.map { tasks -> tasks.filter { it.sessionKey == sessionKey } }
                 .distinctUntilChanged().collect { synchronized(lock) { if (!closed) publishLocked() } }
         }
-        scope.launch { center.inventory.collect {
-            synchronized(lock) { if (!closed) clearFailuresLocked() }
+        scope.launch { center.inventory.collect { inventory ->
+            synchronized(lock) {
+                if (closed) return@synchronized
+                clearFailuresLocked()
+                cacheMisses.clear()
+                // A newly installed height or colour model can supersede a prepared page. An
+                // unrelated runtime update must not restart the reader or a manually stopped job.
+                val changed = choices.filter { (index, previous) ->
+                    index in wanted && index !in manuallyStopped && runCatching {
+                        val info = previous.info
+                        selectReaderEnhancementModel(inventory, policy, policy.style.pageContent(info.content), info.height)
+                    }.getOrNull() != previous.selection
+                }.keys
+                for (index in changed) {
+                    cancelPendingLocked(index, "页面适用模型已更新")
+                    releaseHeldLocked(index)
+                    choices.remove(index)
+                    pageOutputBytes.remove(index)
+                    details.remove(index)
+                }
+                if (changed.isNotEmpty()) clearBudgetWaitsLocked()
+                publishLocked()
+            }
             retryUseful()
         } }
         scope.launch { cache.revision.map { it[content.directory] }.distinctUntilChanged().collect {
@@ -233,7 +256,8 @@ internal class ReaderEnhancementController(
                 setOfNotNull(leadingEdge?.plus(direction)?.takeIf { it in 0 until totalPages })
             }
             val pixelsChanged = selected.tier != policy.tier || selected.scale != policy.scale ||
-                selected.style != policy.style || selected.modelId != policy.modelId
+                selected.style != policy.style || selected.modelId != policy.modelId ||
+                selected.activeMangaModels != policy.activeMangaModels
             val processingChanged = selected.allowsReaderProcessing() != policy.allowsReaderProcessing()
             val cacheBudgetChanged = selected.cacheMiB != policy.cacheMiB
             // Scheduling, cache and unrelated video options are still saved, without discarding pixels.
@@ -243,7 +267,7 @@ internal class ReaderEnhancementController(
                 pending.keys.toList().forEach { cancelPendingLocked(it, "画质设置已变更") }
                 held.values.forEach(EnhancedAssetLease::close); held.clear(); heldBytes.clear(); assets.clear()
                 details.clear(); failed.clear(); cacheMisses.clear(); waitingOriginals.clear()
-                pageOutputBytes.clear()
+                pageOutputBytes.clear(); choices.clear()
                 lastAttempts.clear(); manuallyStopped.clear()
             } else if (processingChanged) {
                 pending.keys.toList().forEach { cancelPendingLocked(it, "即时处理模式已变更") }
@@ -288,7 +312,7 @@ internal class ReaderEnhancementController(
             retainWithinBudgetLocked()
             // Keep only nearby identity observations. The original prefetcher remains responsible for fetching.
             originals.keys.filter { it !in wanted && abs(it - page) > 16 }.forEach { index ->
-                originals.remove(index); lastAttempts.remove(index); failed.remove(index); pageOutputBytes.remove(index)
+                originals.remove(index); choices.remove(index); lastAttempts.remove(index); failed.remove(index); pageOutputBytes.remove(index)
                 cacheMisses.remove(index); waitingOriginals.remove(index); details.remove(index); manuallyStopped.remove(index)
             }
             val relevant = wanted.sortedWith(compareBy<Int> {
@@ -333,6 +357,7 @@ internal class ReaderEnhancementController(
             if (closed) return
             if (originals[index]?.identity != original.identity) {
                 cancelPendingLocked(index, "原图身份已更新")
+                choices.remove(index)
                 releaseHeldLocked(index)
                 pageOutputBytes.remove(index)
                 failed.remove(index); cacheMisses.remove(index); waitingOriginals.remove(index)
@@ -351,7 +376,7 @@ internal class ReaderEnhancementController(
 
     fun invalidate(index: Int) = synchronized(lock) {
         cancelPendingLocked(index, "本页正在重新加载")
-        originals.remove(index); releaseHeldLocked(index); pageOutputBytes.remove(index)
+        originals.remove(index); choices.remove(index); releaseHeldLocked(index); pageOutputBytes.remove(index)
         failed.remove(index); cacheMisses.remove(index); waitingOriginals.remove(index)
         lastAttempts.remove(index); details.remove(index); manuallyStopped.remove(index)
         publishLocked()
@@ -481,13 +506,12 @@ internal class ReaderEnhancementController(
                     val before = withContext(Dispatchers.IO) { sourceFile.length() to sourceFile.lastModified() }
                     val info = center.engine.describeImage(source.path)
                     task.checkpoint()
-                    val imageContent = when (selected.style) {
-                        ImageStyle.AUTO -> info.content
-                        ImageStyle.MONOCHROME -> EngineContent.BLACK_WHITE
-                        ImageStyle.COLOR -> EngineContent.COLOR
-                        ImageStyle.WEBTOON -> EngineContent.WEBTOON
+                    val imageContent = selected.style.pageContent(info.content)
+                    val selection = synchronized(lock) {
+                        if (!valid(index, id, epoch, original)) throw CancellationException("页面已更新")
+                        selectReaderEnhancementModel(center.inventory.value, selected, imageContent, info.height)
+                            .also { choices[index] = PageChoice(info, it) }
                     }
-                    val selection = selectReaderEnhancementModel(center, selected, imageContent)
                     val parameters = readerEnhancementParameters(center, selection.engine, imageContent)
                     val originalDigest = withContext(Dispatchers.IO) { sha256File(source.path) }
                     check(withContext(Dispatchers.IO) { sourceFile.length() to sourceFile.lastModified() } == before) {
@@ -499,7 +523,7 @@ internal class ReaderEnhancementController(
                         selection.model?.id ?: EnhancementEngineIds.LOCAL_DETAIL,
                         selection.model?.version ?: EnhancementEngineIds.LOCAL_DETAIL_VERSION,
                         selection.model?.sha256 ?: EnhancementEngineIds.LOCAL_DETAIL_DIGEST,
-                        selected.scale, parameters.cacheIdentity, "png")
+                        selection.scale, parameters.cacheIdentity, "png")
                     val cached = cache.acquireForReader(identity)
                     synchronized(lock) { cacheLookups++; if (cached != null) cacheHits++; publishLocked() }
                     center.telemetry.recordCacheLookup(sessionKey, content, cached != null)
@@ -534,7 +558,7 @@ internal class ReaderEnhancementController(
                     val workingBytes = readerEnhancementWorkingBytes(center)
                     task.checkpoint()
                     val output = center.engine.processImage(EngineImageRequest(input.path, currentWork.output.path,
-                        engineId = selection.engine, content = imageContent, scale = selected.scale, model = selection.model,
+                        engineId = selection.engine, content = imageContent, scale = selection.scale, model = selection.model,
                         tileSize = parameters.tileSize, overlap = parameters.overlap,
                         maximumOutputBytes = center.resources.state.value.runtime.maxImageBytes,
                         maximumWorkingBytes = workingBytes, expectedSourceSha256 = originalDigest), task.progress)
@@ -543,8 +567,8 @@ internal class ReaderEnhancementController(
                         output.modelSha256 == identity.modelDigest && StorageFile(output.path) == currentWork.output) {
                         "增强模型或输出身份不匹配"
                     }
-                    check(output.width.toLong() == info.width.toLong() * selected.scale &&
-                        output.height.toLong() == info.height.toLong() * selected.scale) { "增强输出倍率与请求不符" }
+                    check(output.width.toLong() == info.width.toLong() * selection.scale &&
+                        output.height.toLong() == info.height.toLong() * selection.scale) { "增强输出倍率与请求不符" }
                     completedLease?.close()
                     completedLease = cache.publish(currentWork, output.width, output.height, cacheBudgetBytes()) {
                         valid(index, id, epoch, original)
@@ -669,7 +693,7 @@ internal class ReaderEnhancementController(
             closed = true; generation++
             validity = validity.copy(closed = true, generation = generation)
             center.scheduler.cancelSession(sessionKey, "阅读已结束")
-            held.values.forEach(EnhancedAssetLease::close); held.clear(); heldBytes.clear(); assets.clear(); originals.clear()
+            held.values.forEach(EnhancedAssetLease::close); held.clear(); heldBytes.clear(); assets.clear(); originals.clear(); choices.clear()
             budgetDeferred.clear(); pageOutputBytes.clear()
             pending.values.forEach { it.job.cancel() }; pending.clear()
             lastAttempts.clear(); failed.clear(); cacheMisses.clear(); waitingOriginals.clear()
@@ -686,7 +710,9 @@ private fun EnhancementPolicy.allowsReaderProcessing(): Boolean =
 
 internal val LocalReaderEnhancement = staticCompositionLocalOf<ReaderEnhancementController?> { null }
 
-internal data class ReaderEnhancementModel(val engine: String, val model: EngineModel?)
+internal data class ReaderEnhancementModel(val engine: String, val model: EngineModel?) {
+    val scale: Int get() = model?.nativeScale ?: 1
+}
 
 internal data class ReaderEnhancementParameters(
     val engineId: String,
@@ -725,7 +751,9 @@ internal fun readerEnhancementParameters(center: EnhancementCenter, engineId: St
         EnhancementEngineIds.MANGAJANAI -> 128
         else -> 32
     }
-    val identity = listOf("algorithm" to "reader-image-v2-adaptive-tiles", "engine" to engine.id,
+    val algorithm = if (engine.id == EnhancementEngineIds.ANDROID_ONNX)
+        "reader-image-v3-outer-margins" else "reader-image-v2-adaptive-tiles"
+    val identity = listOf("algorithm" to algorithm, "engine" to engine.id,
         "engineVersion" to engine.version, "content" to content.name,
         "tile" to tile.toString(), "overlap" to overlap.toString()).joinToString("") { (key, value) ->
         "${key.length}:$key${value.length}:$value"
@@ -733,18 +761,23 @@ internal fun readerEnhancementParameters(center: EnhancementCenter, engineId: St
     return ReaderEnhancementParameters(engine.id, engine.version, tile, overlap, identity)
 }
 
-internal fun selectReaderEnhancementModel(center: EnhancementCenter, selected: EnhancementPolicy,
-    image: EngineContent): ReaderEnhancementModel = selectReaderEnhancementModel(center.inventory.value, selected, image)
-
 internal class IncompatibleReaderModel(message: String, val pageSpecific: Boolean = false) :
     IllegalArgumentException(message)
 
 internal fun selectReaderEnhancementModel(inventory: EngineInventory, selected: EnhancementPolicy,
-    image: EngineContent): ReaderEnhancementModel {
+    image: EngineContent, originalHeight: Int? = null): ReaderEnhancementModel {
     val explicit = selected.modelId?.let { id -> inventory.models.firstOrNull { it.id == id }
         ?: error("所选模型尚未安装，请打开画质与性能安装模型") }
+    val preferred = selected.activeMangaModels[image.mangaStyle()]
+    if (preferred != null) {
+        val pinned = inventory.models.firstOrNull { it.id == preferred && image in it.contents }
+        if (pinned != null && inventory.engines.any {
+            it.id == pinned.engineId && image in it.contents && pinned.nativeScale in it.supportedScales &&
+                it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL)
+        }) return ReaderEnhancementModel(pinned.engineId, pinned)
+    }
     val automaticModel = selected.tier in setOf(QualityTier.FINE, QualityTier.ULTRA) ||
-        selected.tier in setOf(QualityTier.AUTO, QualityTier.BALANCED) && selected.scale > 1
+        selected.tier in setOf(QualityTier.AUTO, QualityTier.BALANCED, QualityTier.LIGHT) && selected.scale > 1
     val compatible = if (explicit == null && automaticModel)
         inventory.models.filter { it.nativeScale == selected.scale && image in it.contents } else emptyList()
     val ready = compatible.filter { candidate ->
@@ -752,10 +785,7 @@ internal fun selectReaderEnhancementModel(inventory: EngineInventory, selected: 
             it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) &&
             selected.scale in it.supportedScales }
     }
-    val preferVulkan = selected.tier == QualityTier.AUTO && selected.scale == 2 &&
-        (image == EngineContent.COLOR || image == EngineContent.WEBTOON)
-    val model = explicit ?: (if (preferVulkan) ready.firstOrNull { it.engineId == EnhancementEngineIds.ANDROID_CUGAN } else null)
-        ?: ready.firstOrNull()
+    val model = explicit ?: chooseMangaModel(ready, selected, image, originalHeight)
     if (model != null) {
         if (image !in model.contents) {
             val content = when (image) {
@@ -785,7 +815,8 @@ internal fun selectReaderEnhancementModel(inventory: EngineInventory, selected: 
             }
             error("兼容模型已安装，但当前增强引擎不可用：$reason")
         }
-        error("尚无支持当前图片类型与 ${selected.scale}× 倍率的可用模型，请打开画质与性能准备兼容模型")
+        throw IncompatibleReaderModel("此类图片缺少 ${selected.scale}× 模型，保留原图",
+            pageSpecific = selected.style == ImageStyle.AUTO)
     }
     check(selected.tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED)) {
         "请先选择并安装兼容的${selected.tier.label}模型"

@@ -256,6 +256,11 @@ private fun DockPictureOptions(
                 EnhancementQuiet("所选模型按这部番剧保存")
                 EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
                 AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", selected, enabled = !pending) { choosingModel = true }
+                val center = EnhancementCenter.get(LocalMangaContext.current)
+                val progress by center.engineProgress.collectAsStateWithLifecycle()
+                DesktopCombination(policy, inventory, progress, !pending, { center.installEngine(it) }) { choice ->
+                    change { saved -> if (saved == policy) choice else saved }
+                }
                 val scales = enhancementOutputScales(EnhancementContent.ANIME, policy, inventory)
                 if (scales.isNotEmpty()) {
                     Text("倍率", style = MaterialTheme.typography.labelMedium)

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
+import dev.mangaflow.anime.cloud.IndexState
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.LocalMangaContext
@@ -46,6 +47,7 @@ import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.platform.PlatformNotices
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.map
 
 private data class AnimeRoute(
     val key: String,
@@ -210,6 +212,19 @@ private fun AnimeWorkspaceContent(
     var consumedSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     var consumedBackRequest by rememberSaveable { mutableIntStateOf(0) }
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var shareRefresh by remember(search.query) { mutableIntStateOf(0) }
+    val searchIndex = controller.cloud?.index?.takeIf { active && searchExpanded && !tagSearchMode &&
+        !search.indexOnly && search.query.isNotBlank() && search.query == query.trim() }
+    var publicShares by remember(searchIndex, search.query) { mutableStateOf(IndexState(busy = searchIndex != null)) }
+    val serviceRevision = searchIndex?.changes?.collectAsStateWithLifecycle()?.value
+    LaunchedEffect(searchIndex, search.query, serviceRevision, shareRefresh) {
+        if (searchIndex == null) return@LaunchedEffect
+        val submitted = search.query
+        val aliases = controller.searchState.map { state ->
+            if (state.query == submitted && !state.indexOnly) state.index.searchTerms else emptyList()
+        }
+        searchIndex.watchQuery(submitted, shareRefresh > 0, aliases).collect { publicShares = it }
+    }
     var followSearchStart by rememberSaveable { mutableStateOf(true) }
     var returnToSearch by rememberSaveable { mutableStateOf(false) }
     var focusSearchInput by rememberSaveable { mutableStateOf(true) }
@@ -411,6 +426,7 @@ private fun AnimeWorkspaceContent(
             followSearchStart = true
             searchScroll.requestScrollToItem(0)
         }
+        if (!matchingReference && previous.query == next && searchIndex != null) shareRefresh++
         controller.search(next, indexOnly = matchingReference, provider = provider)
     }
     fun openTagSearch() {
@@ -1176,7 +1192,7 @@ private fun AnimeWorkspaceContent(
                         val first = searchScroll.layoutInfo.visibleItemsInfo.firstOrNull { it.index == searchScroll.firstVisibleItemIndex }
                         val index = search.groups.indexOfFirst { it.key == first?.key }
                         if (index < 0) null else {
-                            val headingCount = if (matchingReference) 2 else 1
+                            val headingCount = if (matchingReference || searchIndex != null) 2 else 1
                             val columns = if (twoColumns) 2 else 1
                             (headingCount + index / columns) to searchScroll.firstVisibleItemScrollOffset
                         }
@@ -1214,6 +1230,8 @@ private fun AnimeWorkspaceContent(
                             AnimeDiscoveryLoading("正在查找番剧")
                         }
                         else -> animeSearchResults(search, controller, matchingReference, inputActive,
+                            shares = publicShares.takeIf { searchIndex != null && !matchingReference },
+                            onRetryShares = { shareRefresh++ }, backdrop = backdrop,
                             onOpenGroup = { openSearchResult(it) }, onManage = ::showWorkActions,
                             onShowSources = { releaseSearchInput(); searchProgressVisible = true }, pull = searchPull,
                             onBrowseVersions = if (platformKind != PlatformKind.ANDROID || matchingReference) null else { selected ->
@@ -1310,7 +1328,8 @@ private fun AnimeWorkspaceContent(
         val live = controller.state.value.detail?.takeIf { it.subject.id == pickerSubjectId } ?: return null
         return live.episodes.firstOrNull { it.id == id && it.subjectId == live.subject.id }
     }
-    if (active && state.detail != null) controller.cloud?.let { BuiltInResourceCatalog(it.index.documents) }
+    if (active && (state.detail != null || searchIndex != null))
+        controller.cloud?.let { BuiltInResourceCatalog(it.index.documents) }
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
         overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,

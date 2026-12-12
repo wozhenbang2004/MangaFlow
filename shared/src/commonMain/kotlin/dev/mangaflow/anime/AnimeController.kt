@@ -1930,9 +1930,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         ) }
                         rebuildOptions()
                     }
-                    val catalog = withTimeoutOrNull(15_000L) {
-                        sources.catalog(provider, reference, forceRefresh = forceSourceRefresh || cached != null)
-                    } ?: error("来源目录读取超时，请重试。")
+                    val catalog = sources.catalog(provider, reference, forceRefresh = forceSourceRefresh || cached != null)
                     check(catalog.title.sourceId == sourceId && catalog.title.id == reference.id && catalog.title.url == reference.url) {
                         "原始目录身份已变化，请重新搜索。"
                     }
@@ -2683,7 +2681,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             fun current() = generation == searchGeneration && sourceSearchRequests[sourceId] == request &&
                 currentDetail(owner, detail.subject.id) && epoch == library.state.value.restoreEpoch
             try {
-                val items = sources.search(provider, keyword, page, forceRefresh).distinctBy { it.id to it.url }
+                val terms = if (append) listOf(previous.matchedTerm ?: keyword)
+                    else withContext(Dispatchers.Default) { animeSearchTerms(keyword, detail.subject) }
+                val target = detail.subject.takeIf { !append && terms.size > 1 &&
+                    animeCatalogueNames(it).any { title -> animeWorkTitleKey(title) == animeWorkTitleKey(keyword) } }
+                val (matchedTerm, results) = searchAnimeVariants(terms, target) { term, timeout ->
+                    if (!current()) throw CancellationException("搜索目标已变化")
+                    sources.search(provider, term, page, forceRefresh, timeout)
+                }
+                val items = results.distinctBy { it.id to it.url }
                 check(items.all { it.sourceId == sourceId }) { "来源搜索返回了不同来源的条目。" }
                 if (!current()) return@launch
                 if (!append && items.isEmpty() && previous.items.isNotEmpty()) {
@@ -2695,7 +2701,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val added = if (append) items.filter { (it.id to it.url) !in seen } else items
                 updateSourceResult(AnimeSourceResult(provider.id, provider.name,
                     items = if (append) previous.items + added else items, page = page,
-                    hasMore = provider.supportsSearchPagination && added.isNotEmpty()))
+                    matchedTerm = matchedTerm, overlappingPage = added.isEmpty() && items.isNotEmpty(),
+                    hasMore = provider.supportsSearchPagination && items.isNotEmpty() &&
+                        (added.isNotEmpty() || !previous.overlappingPage)))
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (current()) updateSourceResult(previous.copy(loading = false, loadingMore = false,
@@ -3921,13 +3929,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         return@launch
                     }
                     var declined: AnimeSourceException? = null
-                    suspend fun <T> readSource(searching: Boolean = false, read: suspend () -> T): T? {
+                    suspend fun <T> readSource(read: suspend () -> T): T? {
                         if (!current()) return null
                         declined?.let { throw it }
                         if (mutableState.value.sourceAggregation[sourceId]?.phase != AnimeAssociationPhase.SEARCHING)
                             report(AnimeAssociationPhase.SEARCHING)
                         return try {
-                            if (searching) read() else withTimeoutOrNull(15_000L) { read() }
+                            read()
                         } catch (failure: AnimeSourceException) {
                             if (failure.stopsAutomaticDiscovery && current()) {
                                 declined = failure
@@ -4009,6 +4017,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             var searchFailure: String? = null
                             val seenByKeyword = keywords.associateWith { mutableSetOf<Pair<String, String>>() }
                             val finishedKeywords = mutableSetOf<String>()
+                            val overlapping = mutableSetOf<String>()
                             val catalogues = mutableMapOf<Pair<String, String>, Result<AnimeSourceCatalog>>()
                             val searched = mutableSetOf<String>()
                             var inspectedEarly = false
@@ -4065,7 +4074,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                         if (!current()) return@recall false
                                         searched += keyword
                                         val page = try {
-                                            readSource(searching = true) {
+                                            readSource {
                                                 sources.search(provider, keyword, pageNumber, forceRefresh = refresh || retrySource)
                                             }
                                                 ?.also { searchSucceeded = true } ?: run {
@@ -4085,7 +4094,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                         check(page.all { it.sourceId == sourceId }) { "来源搜索身份不一致。" }
                                         val seen = seenByKeyword.getValue(keyword)
                                         val fresh = page.distinctBy { it.id to it.url }.filter { seen.add(it.id to it.url) }
-                                        if (fresh.isEmpty()) finishedKeywords += keyword
+                                        if (fresh.isNotEmpty()) overlapping.remove(keyword)
+                                        else if (page.isEmpty() || !overlapping.add(keyword)) finishedKeywords += keyword
                                         fresh.forEach { found ->
                                             // The fresh row may carry evidence missing from the staged row.
                                             val index = rows.indexOfFirst { it.id == found.id && it.url == found.url }

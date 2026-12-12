@@ -2288,7 +2288,8 @@ private data class ReaderComparisonTarget(
         asset != null && asset.identity == this.asset.identity &&
         asset.sourceCacheIdentity == this.asset.sourceCacheIdentity &&
         this.policy.tier == policy.tier && this.policy.scale == policy.scale &&
-        this.policy.style == policy.style && this.policy.modelId == policy.modelId
+        this.policy.style == policy.style && this.policy.modelId == policy.modelId &&
+        this.policy.activeMangaModels == policy.activeMangaModels
 }
 
 /** Only this small control and the comparison drawing read the changing fraction. */

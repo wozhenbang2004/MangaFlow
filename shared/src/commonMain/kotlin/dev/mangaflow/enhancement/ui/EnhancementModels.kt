@@ -37,6 +37,10 @@ import dev.mangaflow.enhancement.EnhancementCenter
 import dev.mangaflow.enhancement.EnhancementContent
 import dev.mangaflow.enhancement.EnhancementPolicy
 import dev.mangaflow.enhancement.QualityTier
+import dev.mangaflow.enhancement.ImageStyle
+import dev.mangaflow.enhancement.mangaStyles
+import dev.mangaflow.enhancement.pageContent
+import dev.mangaflow.enhancement.mangaTrainingHeight
 import dev.mangaflow.enhancement.enhancementModelSelectionPolicy
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.platform.PlatformKind
@@ -69,6 +73,7 @@ private data class ModelChoice(
     val selectionId: String? get() = model?.id ?: profile?.id?.takeIf { builtIn }
     val scales: Set<Int> get() = bundledModel?.let { setOf(it.nativeScale) } ?: profile?.supportedScales
         ?: setOf(model?.nativeScale ?: checkNotNull(offer).scale)
+    val trainingHeight: Int? get() = offer?.pageHeight ?: mangaTrainingHeight(title)
     val scaleLabel: String get() = scales.sorted().joinToString(" / ") { "$it×" }
     val sizeLabel: String? get() = model?.let { enhancementBytes(it.bytes) } ?: offer?.sizeLabel
         ?: profile?.downloadBytes?.let { bytes ->
@@ -145,11 +150,11 @@ private fun modelChoices(inventory: EngineInventory, content: EnhancementContent
     } + files
 }
 
-private fun EngineProgress.installing(): Boolean = !failed && stage in setOf(
+internal fun EngineProgress.installing(): Boolean = !failed && stage in setOf(
     EngineStage.DOWNLOAD, EngineStage.VERIFY, EngineStage.INSTALL,
 )
 
-private fun EngineProgress.shortProgress(): String {
+internal fun EngineProgress.shortProgress(): String {
     if (failed) return "未完成 · 可重试"
     val percent = total?.takeIf { it > 0L }?.let { ((completed.toDouble() / it) * 100).toInt().coerceIn(0, 100) }
     return engineStageLabel(stage) + if (percent != null && stage != EngineStage.COMPLETE) " $percent%" else ""
@@ -223,6 +228,25 @@ internal fun GuidedPlaybackModelRow(
     }
 }
 
+/** Cost and supported operation, never a benchmark or a ranking by file size. */
+private fun ModelChoice.suggestedTier(): QualityTier? {
+    val id = model?.id ?: bundledModel?.id
+    return when {
+        engineId == EnhancementEngineIds.ANIME4K_SMALL -> QualityTier.LIGHT
+        engineId == EnhancementEngineIds.ANIME4K_MEDIUM || engineId == EnhancementEngineIds.ANDROID_CUGAN ||
+            id == "artcnn:C4F16" || title.contains("AnimeSharp", true) -> QualityTier.BALANCED
+        engineId == "anime4k-optional-l" || id == "animejanai-live:performance" ||
+            id == "animejanai-live:temporalfix-s1" || engineId == EnhancementEngineIds.ANDROID_CUGAN_VIDEO ||
+            title.contains("V3denoise", true) -> QualityTier.FINE
+        engineId == "anime4k-optional-vl" || engineId == "anime4k-optional-ul" ||
+            engineId == EnhancementEngineIds.DESKTOP_ANIME4K_CASCADE || id == "artcnn:C4F32" ||
+            id == "animejanai-live:balanced" || title.contains("V3detail", true) || 4 in scales -> QualityTier.ULTRA
+        trainingHeight != null || title.contains("IllustrationJaNai", true) -> QualityTier.FINE
+        scales == setOf(1) -> QualityTier.LIGHT
+        else -> null
+    }
+}
+
 @Composable
 internal fun EnhancementModelList(
     inventory: EngineInventory,
@@ -236,32 +260,69 @@ internal fun EnhancementModelList(
     onImport: () -> Unit,
     onRefresh: () -> Unit,
     presetTier: QualityTier? = null,
+    onStyle: (ImageStyle) -> Unit,
 ) {
-    val choices = remember(inventory, content) { modelChoices(inventory, content) }
+    val mangaTier = content != EnhancementContent.ANIME && presetTier != null
+    val choices = remember(inventory, content, mangaTier, policy.style, presetTier) {
+        modelChoices(inventory, content).filter { choice ->
+            !mangaTier || policy.style.pageContent(EngineContent.BLACK_WHITE) in
+                (choice.model?.contents ?: choice.offer?.contents ?: choice.profile?.contents.orEmpty())
+        }.sortedBy { if (it.suggestedTier() == presetTier) 0 else 1 }
+    }
     val selectedModel = policy.modelId
     var modelFilter by rememberSaveable(content) { mutableIntStateOf(0) }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val visibleChoices = if (!desktop || modelFilter == 0) choices else choices.filter {
+    val candidates = if (!desktop || modelFilter == 0) choices else choices.filter {
         (it.selectionId != null) == (modelFilter == 1)
     }
-    ModelChoiceRow(if (presetTier == null) "使用预设" else "恢复${presetTier.label}档默认模型",
-        if (presetTier == null) "返回画质页选择预设算法；保留 ${policy.scale}× 输出设置" else "恢复此档位的内置算法",
+    var allTiers by rememberSaveable(content, presetTier, policy.style, modelFilter) { mutableStateOf(false) }
+    val suggested = candidates.filter { it.suggestedTier() == presetTier ||
+        (it.selectionId != null && it.selectionId == selectedModel) }
+    val canExpand = presetTier != null && presetTier != QualityTier.AUTO && suggested.size < candidates.size
+    val ranked = if (canExpand && !allTiers) suggested else candidates
+    var allHeights by rememberSaveable(content, presetTier, policy.style, modelFilter) { mutableStateOf(false) }
+    // Keep the installed weights and one starting point per scale. Other training heights are optional.
+    val weights = ranked.filter { it.trainingHeight != null }
+    val featured = weights.groupBy { it.engineId to it.scales }.values.flatMap { group ->
+        group.filter { it.selectionId != null || it.progress(progress, null) != null }
+            .ifEmpty { listOf(group.firstOrNull { it.trainingHeight == 1600 } ?: group.first()) }
+    }
+    val visibleChoices = if (allHeights) ranked else ranked.filter { it !in weights || it in featured }
+    if (mangaTier) {
+        EnhancementChoices(mangaStyles, policy.style, label = {
+            when (it) { ImageStyle.MONOCHROME -> "黑白"; ImageStyle.COLOR -> "彩色"; else -> "条漫" }
+        }, onSelect = onStyle, description = "设置整本漫画中不同类型的首选模型")
+    }
+    ModelChoiceRow(if (presetTier == null) "使用预设" else if (mangaTier)
+        "${policy.style.label} · 自动匹配" else "恢复${presetTier.label}档默认模型",
+        if (presetTier == null) "返回画质页选择预设算法；保留 ${policy.scale}× 输出设置" else if (mangaTier)
+            "沿用本档策略，自动适配不同章节与阅读布局" else "恢复此档位的内置算法",
         selectedModel == null, true, onClick = onUsePresets)
-    ModelListTools("可选模型", onImport, onRefresh)
+    ModelListTools(if (presetTier == null || presetTier == QualityTier.AUTO) "可选模型" else "${presetTier.label}档 · 可选模型", onImport, onRefresh)
+    if (canExpand && suggested.isEmpty()) EnhancementQuiet(when {
+        mangaTier && presetTier == QualityTier.LIGHT -> "轻量档默认使用内置 1× 修复。"
+        else -> "当前没有同档可选模型，可展开其他档位。"
+    })
+    if (canExpand) EnhancementDetailToggle(allTiers, { allTiers = !allTiers }, "查看其他档位的模型")
+    if (featured.size < weights.size)
+        EnhancementDetailToggle(allHeights, { allHeights = !allHeights }, "MangaJaNai 全部训练规格")
     if (desktop && choices.isNotEmpty()) {
         val local = choices.count { it.selectionId != null }
         MotionTabs(modelFilter, listOf("全部 ${choices.size}", "本机 $local", "未安装 ${choices.size - local}"),
             onSelect = { modelFilter = it }, modifier = Modifier.fillMaxWidth(),
             controlHeight = 40.dp, treatment = MotionTabTreatment.Soft)
     }
-    EnhancementQuiet(if (presetTier == null) "选用后按具体模型处理。通过「使用预设」切回档位选择。"
-        else "模型将用于${presetTier.label}档；其他档位与自选模型保持独立。")
-    if (content != EnhancementContent.ANIME)
-        EnhancementQuiet("先按黑白／彩色与原图尺寸选。MB、MiB 是文件体积，不是画质排名；放大更多也不代表细节一定更准。")
+    EnhancementQuiet(when {
+        presetTier == null -> "选用后按具体模型处理。通过「使用预设」切回档位选择。"
+        mangaTier -> "仅设置${presetTier.label}档的${policy.style.label}模型和倍率，其他类型与档位保持不变。"
+        else -> "模型将用于${presetTier.label}档，其他档位与自选模型保持独立。"
+    })
+    if (content != EnhancementContent.ANIME && !mangaTier)
+        EnhancementQuiet("固定模型仅处理支持的页面。整本混有彩页和黑白正文时，建议使用预设。")
     if (content == EnhancementContent.ANIME && choices.any { it.engineId == EnhancementEngineIds.ANIME4K_MEDIUM && it.builtIn })
         EnhancementQuiet("日常观看可先选均衡（Anime4K M/M）。掉帧时试轻量（S/S）；有性能余量再比较其他模型。")
     if (choices.isEmpty()) EnhancementQuiet("还没有可选模型，可先准备运行组件或导入模型。")
-    else if (visibleChoices.isEmpty()) EnhancementQuiet(if (modelFilter == 1) "本机还没有此类模型。" else "列表中的模型均已在本机。")
+    else if (candidates.isEmpty()) EnhancementQuiet(if (modelFilter == 1) "本机还没有此类模型。" else "列表中的模型均已在本机。")
     visibleChoices.forEach { choice ->
         val engine = choice.profile ?: inventory.engines.firstOrNull { it.id == choice.engineId }
         val pending = choice.progress(progress, engine)
@@ -276,7 +337,7 @@ internal fun EnhancementModelList(
         }
         val status = if (unavailable && !engine.needsMangaRuntime() && engine?.readiness != EngineReadiness.UNSUPPORTED)
             "当前不可选" else choice.stateLabel(selectedModel, pending, engine)
-        val summary = listOfNotNull(backend, choice.scaleLabel, choice.sizeLabel, status).joinToString(" · ")
+        val summary = listOfNotNull(choice.suggestedTier()?.label, backend, choice.scaleLabel, choice.sizeLabel, status).joinToString(" · ")
         key(choice.key) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 ModelChoiceRow(choice.title, summary, selected, selection != null,
@@ -287,6 +348,7 @@ internal fun EnhancementModelList(
                             pending?.installing() != true -> "安装"
                         selection == null -> null
                         content != EnhancementContent.ANIME && policy.tier == QualityTier.ORIGINAL -> "选用并开启 ${selection.scale}×"
+                        mangaTier -> "选用 ${selection.scale}×"
                         selection.scale != policy.scale -> "选用并改为 ${selection.scale}×"
                         else -> null
                     },
@@ -331,7 +393,7 @@ private fun animeModelGuidance(choice: ModelChoice): ModelGuidance? {
         "artcnn:C4F32" -> ModelGuidance("实时 2× 亮度超分 · ArtCNN 细节版",
             "比 C4F16 使用更多特征通道，适合显卡有余量时比较纹理。与补帧同时开时，留意掉帧。", artCnnSource)
         "animejanai-live:performance" -> ModelGuidance("实时 2× 动画修复 · 优先速度",
-            "走 DirectML，适合先试 AnimeJaNai。若 1080p 需要同时补帧，可试均衡补帧；想用 NVIDIA 轻量补帧时，画质改选 Anime4K 或 ArtCNN。", animeJaNaiSource)
+            "同步补帧可选 RIFE Lite。1080p 轻量补帧需要可用的 NVIDIA 硬解和兼容的输出通道，DirectML 轻量补帧上限为 720p。", animeJaNaiSource)
         "animejanai-live:balanced" -> ModelGuidance("实时 2× 动画修复 · 侧重细节",
             "走 DirectML，计算开销高于 Performance，适合有余量时比较细线和纹理。1080p 可配均衡补帧，实际流畅度取决于显卡和片源。", animeJaNaiSource)
         "animejanai-live:temporalfix-s1" -> ModelGuidance("实时 1× 时序修复 · 原尺寸",
@@ -395,13 +457,11 @@ private fun mangaModelGuidance(choice: ModelChoice): ModelGuidance? {
                 "需要降噪时比较 denoise，原图干净时比较 detail。SPAN、FDAT、DAT、HAT 是不同网络，不能按 MB 排名。" +
                 "先用同一页对比文字、颜色和纹理，再按本机耗时决定。", "$mangaSource/releases")
         }
-        choice.engineId == EnhancementEngineIds.MANGAJANAI && title.contains("MangaJaNai", true) -> {
-            val height = Regex("(?:^|[_ -])(1200|1300|1400|1500|1600|1920|2048)p(?:[_ -]|$)",
-                RegexOption.IGNORE_CASE).find(title)?.groupValues?.get(1)
+        title.contains("MangaJaNai", true) -> {
+            val height = choice.trainingHeight
             ModelGuidance(if (height != null) "黑白漫画 · 原图高度约 ${height}px" else "黑白漫画 · 按原图高度选",
-                "1200p、1600p、2048p 等表示适合的原图整页高度，选最接近原图高度的型号，不是数字越大越好。" +
-                    "不要用分块高度或增强后尺寸来选。这个系列针对黑白漫画的文字与网点；彩页应比较 IllustrationJaNai。" +
-                    "同系列 2× 可先用于连续阅读，4× 留给需要更大输出且能接受处理等待的情况。", mangaSource)
+                "1200p、1600p、2048p 表示训练时的整页高度。自动匹配会从已安装的型号中选择接近原稿的规格。" +
+                    "手动选定后，同类内容始终优先用这个型号。2× 适合连续阅读，4× 输出更大，处理和缓存开销也更高。", mangaSource)
         }
         else -> null
     }
@@ -495,6 +555,7 @@ internal fun EnhancementModelDetail(
     onSelectModel: (EnhancementPolicy) -> Unit,
     center: EnhancementCenter,
     onOpenEngine: (String) -> Unit,
+    mangaTier: Boolean,
 ) {
     val choice = remember(inventory, content, modelKey) {
         modelChoices(inventory, content).firstOrNull { choice ->
@@ -514,7 +575,7 @@ internal fun EnhancementModelDetail(
     val selectionId = choice.selectionId
     val selectedModel = policy.modelId
     val selection = selectionId?.let { enhancementModelSelectionPolicy(content, policy, inventory, it) }
-    val selected = selectionId != null && selectionId == selectedModel && selection?.scale == policy.scale
+    val selected = selectionId != null && selectionId == selectedModel && selection != null && (mangaTier || selection.scale == policy.scale)
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
     var downloading by remember(modelKey) { mutableStateOf(false) }
@@ -533,6 +594,7 @@ internal fun EnhancementModelDetail(
             Text(when {
                 selection == null -> "当前无法选用"
                 selected -> "已选用此模型"
+                mangaTier -> "用于${policy.style.label} · ${selection.scale}×"
                 selection.scale != policy.scale -> "选用并改为 ${selection.scale}×"
                 else -> "使用此模型"
             })
@@ -587,6 +649,7 @@ internal fun EnhancementModelDetail(
         model != null && needsRuntime && engine != null -> if (choice.profile == null) EnhancementQuiet(engine.detail)
         selectionId != null && selection == null ->
             EnhancementQuiet("模型与当前内容或运行组件不兼容；请检查适用内容与运行组件，原设置会保留。")
+        mangaTier -> EnhancementQuiet("仅调整${policy.tier.label}档的${policy.style.label}模型，其他类型的倍率不变。")
         selection != null && selection.scale != policy.scale ->
             EnhancementQuiet("当前输出为 ${policy.scale}×；点击选用会同时保存此模型与 ${selection.scale}× 输出。")
         policy.scale !in choice.scales ->

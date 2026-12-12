@@ -41,9 +41,10 @@ internal class DocumentSource(val url: String, val title: String = "金山文档
     }
 
     // The web page is untrusted even when the page itself has a valid KDocs address.
-    fun capture(raw: String): DocumentSource {
+    fun capture(raw: String, onTruncated: (() -> Unit)? = null): DocumentSource {
         require(raw.length <= 2_000_000)
         val snapshot = Json.parseToJsonElement(raw).jsonObject
+        if (snapshot["truncated"]?.jsonPrimitive?.contentOrNull == "true") onTruncated?.invoke()
         val name = snapshot["title"]?.jsonPrimitive?.contentOrNull?.trim()?.take(100).orEmpty()
         val incoming = snapshot.getValue("links").jsonArray.take(DOCUMENT_LINK_LIMIT).mapNotNull { row ->
             val fields = row as? JsonArray ?: return@mapNotNull null
@@ -98,7 +99,15 @@ internal class DocumentCatalog(val sources: List<DocumentSource> = emptyList(), 
 internal class BuiltInCatalogRead {
     internal val snapshots = Channel<String>(48)
 
-    fun accept(json: String) { snapshots.trySend(json) }
+    private val problem = MutableStateFlow<String?>(null)
+    private val finished = MutableStateFlow(false)
+    val reachedEnd get() = finished.value
+    val error get() = problem.value
+    fun report(message: String) { problem.value = message }
+    fun accept(json: String) {
+        if (snapshots.trySend(json).isFailure) report("部分网盘资源未能处理，请重试")
+    }
+    fun finish() { finished.value = true; close() }
     fun close() { snapshots.close() }
 }
 
@@ -110,6 +119,8 @@ internal class DocumentIndex(private val context: PlatformContext, private val s
     private val scanLock = StorageLock()
     private val scan = MutableStateFlow<BuiltInCatalogRead?>(null)
     val builtInRead = scan.asStateFlow()
+    private val scanError = MutableStateFlow<String?>(null)
+    val readError = scanError.asStateFlow()
     private var lastAttempt = -1L
     private var completedRead = false
     private val restore = scope.launch(Dispatchers.IO) {
@@ -121,10 +132,11 @@ internal class DocumentIndex(private val context: PlatformContext, private val s
     }
 
     fun refreshBuiltIn(force: Boolean = false) = synchronized(scanLock) {
-        val interval = if (completedRead) 30 * 60_000L else 90_000L
+        val interval = if (completedRead) 30 * 60_000L else 5_000L
         if (scan.value != null || !force && lastAttempt >= 0L &&
             monotonicTimeMillis() - lastAttempt < interval) return@synchronized
         val read = BuiltInCatalogRead()
+        scanError.value = null
         scan.value = read
         scope.launch(Dispatchers.IO) { collectBuiltIn(read) }
     }
@@ -134,10 +146,20 @@ internal class DocumentIndex(private val context: PlatformContext, private val s
         var changed = false
         try {
             restore.join()
-            withTimeoutOrNull(40_000L) {
+            // The visible reader owns the scan. Stop at the actual end or at a bounded wall clock,
+            // never treat a partial virtualised document as a complete 30-minute cache.
+            withTimeoutOrNull(120_000L) {
                 for (raw in read.snapshots) {
-                    val part = runCatching { DocumentSource(DefaultResourceDocument).capture(raw) }.getOrNull()
-                    if (part == null || part.links.isEmpty()) continue
+                    val part = runCatching {
+                        DocumentSource(DefaultResourceDocument).capture(raw) {
+                            read.report("内嵌资源较多，部分内容未读完")
+                        }
+                    }.getOrNull()
+                    if (part == null) {
+                        read.report("部分网盘资源未能解析，请重试")
+                        continue
+                    }
+                    if (part.links.isEmpty()) continue
                     arrived = true
                     mutex.withLock {
                         val current = state.value
@@ -150,20 +172,27 @@ internal class DocumentIndex(private val context: PlatformContext, private val s
                         }
                     }
                 }
-            }
+                true
+            } ?: read.report("网盘资源读取超时，已保留找到的结果")
         } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { /* Keep already published rows when the site cannot be read further. */ }
+        catch (_: Exception) { read.report("部分网盘资源未能读取，请重试") }
         finally {
             read.close()
             try {
                 if (changed) mutex.withLock {
                     val current = state.value
                     if (!current.unavailable) runCatching { persist(current.sources) }
+                        .onFailure { read.report("已找到资源，本次未能更新本地缓存") }
                 }
             } finally {
                 synchronized(scanLock) {
                     lastAttempt = monotonicTimeMillis()
-                    completedRead = arrived
+                    scanError.value = read.error ?: when {
+                        !read.reachedEnd -> "网盘资源读取中断，已保留找到的结果"
+                        !arrived -> "未能读取内嵌资源，请检查网络或分享权限"
+                        else -> null
+                    }
+                    completedRead = scanError.value == null
                     if (scan.value == read) scan.value = null
                 }
             }

@@ -144,7 +144,14 @@ private class DocumentWebView(
             override fun onPageFinished(view: WebView, url: String) {
                 if (failed || !scope.isActive || url.substringBefore('#') != view.url?.substringBefore('#')) return
                 status(false, null)
-                if (!origin.loaded(url)) return
+                if (!origin.loaded(url)) {
+                    // A successful sign-in redirect starts a new page and cancels this wait.
+                    if (automatic) idle = scope.launch {
+                        delay(3_000)
+                        if (!origin.loaded(view.url.orEmpty())) fail("内嵌资源需要登录或访问权限")
+                    }
+                    return
+                }
                 if (automatic) {
                     if (paging == null) paging = scope.launch { readPages() }
                     return
@@ -211,19 +218,28 @@ private class DocumentWebView(
         val owner = page
         delay(1_000)
         var atEnd = 0
-        repeat(44) {
+        // The shared index owns the deadline. Do not truncate long virtualised catalogues.
+        while (scope.isActive) {
             if (owner != page || !origin.loaded(url.orEmpty())) return
-            val raw = evaluate(documentSnapshotScript)
+            val raw = evaluate(automaticDocumentSnapshotScript)
             val json = withContext(Dispatchers.Default) {
                 if (raw?.firstOrNull() != '"') null
                 else runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
             }
             if (owner != page) return
-            if (json != null && json != lastSnapshot) {
+            if (json == null) {
+                fail("暂时无法读取网盘资源，请重试")
+                return
+            }
+            if (json != lastSnapshot) {
                 lastSnapshot = json
                 snapshot(json)
             }
-            val moved = evaluate(documentAdvanceScript) == "true"
+            val moved = when (evaluate(documentAdvanceScript)) {
+                "true" -> true
+                "false" -> false
+                else -> { fail("网盘资源读取中断，请重试"); return }
+            }
             atEnd = if (moved) 0 else atEnd + 1
             if (atEnd >= 8) {
                 finished()
@@ -231,7 +247,6 @@ private class DocumentWebView(
             }
             delay(if (moved) 500 else 1_400)
         }
-        finished()
     }
 
     private suspend fun evaluate(script: String): String? = suspendCancellableCoroutine { continuation ->

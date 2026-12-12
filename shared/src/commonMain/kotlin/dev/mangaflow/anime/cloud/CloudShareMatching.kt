@@ -21,7 +21,7 @@ internal class CloudShareMatching(detail: AnimeDetail) {
         detail.metadataSubject?.title, detail.metadataSubject?.originalTitle).filter(String::isNotBlank)
     private val targetSeason = leadingNames.firstNotNullOfOrNull(::cloudTitleSeason)
     private val scopedNames = names.filter { targetSeason != null && cloudTitleSeason(it) == targetSeason }
-    private val nameKeys = names.map(::animeWorkTitleKey).filter { it.length >= 3 }.toSet()
+    private val nameKeys = names.map(::animeWorkTitleKey).filter { it.length >= 3 || it.length == 2 && it.any { c -> c in '一'..'鿿' } }.toSet()
     private val displayKeys = names.flatMap(::animeWorkDisplayKeys).toSet()
     private val scopedKeys = scopedNames.map(::animeWorkTitleKey).toSet()
 

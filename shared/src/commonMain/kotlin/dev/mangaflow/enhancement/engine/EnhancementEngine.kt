@@ -79,7 +79,21 @@ data class EnhancementModelOffer(
     val scale: Int,
     val contents: Set<EngineContent>,
     val license: String,
+    val pageHeight: Int? = null,
 )
+
+private fun mangaJaNaiOffer(scale: Int, height: Int, steps: Int, digest: String): EnhancementModelOffer {
+    val repo = "https://huggingface.co/haesslerian/MangaJaNai_V1_ONNX"
+    val revision = "2f67ff30209f2e0c75b7c55e6f3ffc3adbc960f7"
+    val file = "${scale}x_MangaJaNai_${height}p_V1_ESRGAN_${steps}k.onnx"
+    return EnhancementModelOffer(
+        "mangajanai-v1-$height-$scale", "MangaJaNai · ${height}p · $scale×",
+        "黑白漫画专用，侧重小字、网点与线稿。手机 CPU 分块处理，适合提前准备。",
+        EnhancementEngineIds.ANDROID_ONNX, "$repo/tree/$revision", "$repo/resolve/$revision/$file",
+        digest, "约 67.2 MB", scale, setOf(EngineContent.BLACK_WHITE),
+        "CC BY-NC 4.0 · the-database · 非商用 · haesslerian 导出 ONNX", pageHeight = height,
+    )
+}
 
 /** Pinned published model files. Installation is not proof of runtime compatibility. */
 val enhancementModelOffers = listOf(
@@ -103,6 +117,20 @@ val enhancementModelOffers = listOf(
         "约 18.4 MB", 4, setOf(EngineContent.BLACK_WHITE, EngineContent.COLOR, EngineContent.WEBTOON),
         "Real-ESRGAN BSD-3-Clause · 第三方 ONNX 导出",
     ),
+    mangaJaNaiOffer(2, 1200, 70, "c985d6b78ed1a659867cd5697ce80743ad9ddd73868f463e69c824f15f169eb0"),
+    mangaJaNaiOffer(2, 1300, 75, "583086ad4ba014d4e02e233b7fb5ded17807dc3bdb867f68730b5a50665dcf68"),
+    mangaJaNaiOffer(2, 1400, 70, "c52ceffe091e640072e936e1e30bef8889ae35aa1ecad71c52efb46bb96d399f"),
+    mangaJaNaiOffer(2, 1500, 90, "329398fcf537697e291c206fb5d44a3c9a8d55d7b777fc3bd437401ba3b3baca"),
+    mangaJaNaiOffer(2, 1600, 90, "214a387e64a71c1e41751453269ee2ff1ee9f33b32429c615dc7ea91238d9ee0"),
+    mangaJaNaiOffer(2, 1920, 70, "1d4becf9357b7f80568f48cd96d63aa120e5ca43964d8132820ae198ba725656"),
+    mangaJaNaiOffer(2, 2048, 95, "ca0477a8c7fd5e694f147ed5b4c40e851ddbde785cb8c4a76d78f35a97cecb4c"),
+    mangaJaNaiOffer(4, 1200, 70, "0f7d03fb8841e87d2f841aa066a7b81a8dfc11a7ff86af689b7f6827731dbfeb"),
+    mangaJaNaiOffer(4, 1300, 75, "962d130fa05c2c4e08e253b2120d7f523c5d09a8e14a026e9f3afff8e2d83d93"),
+    mangaJaNaiOffer(4, 1400, 105, "91f6f381d2864635fb39143837f4d5e1a47c9b7e36ed4e9ecf6a7c0d342dfebe"),
+    mangaJaNaiOffer(4, 1500, 105, "59d7c57a8b227331e11f164fbbf7b84f906a75bdd66afb9d7fe7319c43592fe2"),
+    mangaJaNaiOffer(4, 1600, 70, "96889eba011e903e8fe9927ca44aaa51c6452774328cfdd253906e516f37d4e0"),
+    mangaJaNaiOffer(4, 1920, 105, "b4cf96bc3a2c0b82b53870856affc96a2b7988efe4f2ad8933dfe9cbd00b3d7e"),
+    mangaJaNaiOffer(4, 2048, 70, "a04de0738d9bb19131e0d39896ca79bff718ba3dd33d29b4b981c456cf6e30a8"),
 )
 
 /** FPS is completed processing throughput, never display FPS or hardware GPU utilization. */

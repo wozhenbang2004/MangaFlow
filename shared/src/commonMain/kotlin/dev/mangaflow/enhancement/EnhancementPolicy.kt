@@ -57,12 +57,17 @@ data class EnhancementPolicy(
     val animePresetModels: Map<QualityTier, String> = emptyMap(),
     /** Opt-in for the Android combined preset. Manual scales remain fixed. */
     val adaptiveVideoScale: Boolean = false,
+    /** Saved with the work or default policy. Unassigned content kinds follow the tier automatically. */
+    val mangaPresetModels: Map<QualityTier, Map<ImageStyle, String>> = emptyMap(),
 ) {
     fun checked(): EnhancementPolicy = apply {
         require(scale > 0) { "放大倍率须大于零" }
         require(customFps > 0) { "目标帧率须大于零" }
         require(cacheMiB >= 0) { "缓存预算不能为负" }
         require(modelId == null || modelId.length in 1..256) { "模型身份无效" }
+        require(mangaPresetModels.all { (tier, models) ->
+            tier != QualityTier.ORIGINAL && models.all { (kind, id) -> kind != ImageStyle.AUTO && id.length in 1..256 }
+        }) { "漫画档位的模型身份无效" }
         require(animePresetModels.all { (tier, id) -> tier != QualityTier.ORIGINAL && id.length in 1..256 }) {
             "预设模型身份无效"
         }
@@ -303,6 +308,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
         .put("realtimeEnhancementEnabled", p.realtimeEnhancementEnabled)
         .put("realtimeInterpolationEnabled", p.realtimeInterpolationEnabled)
         .put("adaptiveVideoScale", p.adaptiveVideoScale)
+        .put("mangaPresetModels", p.encodeMangaPresets())
         .put("animePresetModels", JSONObject().apply { p.animePresetModels.forEach { (tier, id) -> put(tier.name, id) } })
         .put("enhanceAfterDownload", p.enhanceAfterDownload).put("cacheMiB", p.cacheMiB).toString()
 
@@ -327,6 +333,7 @@ class EnhancementSettingsStore(context: PlatformContext) {
             realtimeEnhancementEnabled = j.optBoolean("realtimeEnhancementEnabled", PreparationMode.IMMEDIATE in preparation),
             realtimeInterpolationEnabled = j.optBoolean("realtimeInterpolationEnabled", PreparationMode.IMMEDIATE in preparation),
             adaptiveVideoScale = j.optBoolean("adaptiveVideoScale", false),
+            mangaPresetModels = j.decodeMangaPresets(),
             animePresetModels = j.optJSONObject("animePresetModels")?.let { models ->
                 QualityTier.entries.filter { it != QualityTier.ORIGINAL }.mapNotNull { tier ->
                     models.optString(tier.name).takeIf { it.length in 1..256 }?.let { tier to it }

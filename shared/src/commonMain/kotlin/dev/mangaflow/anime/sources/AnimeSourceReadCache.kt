@@ -40,6 +40,8 @@ internal class AnimeSourceReadCache(
     private val searches = Reads<List<AnimeSourceTitle>>(context, ContentCacheKind.SEARCH)
     private val catalogues = Reads<AnimeSourceCatalog>(context, ContentCacheKind.DETAILS)
 
+    private class ReadTimeout(val budget: Long, message: String) : IllegalStateException(message)
+
     private data class Owner(val sourceId: String, val revision: String,
         val route: DownloadRouteSnapshot, val generation: Long, val restoreEpoch: Long)
     private data class Key(val owner: Owner, val query: String? = null, val page: Int? = null,
@@ -82,13 +84,13 @@ internal class AnimeSourceReadCache(
     suspend fun search(provider: AnimeProvider, query: String, page: Int,
         forceRefresh: Boolean, timeoutMillis: Long): List<AnimeSourceTitle> = withContext(Dispatchers.Default) {
         val key = Key(owner(provider), query = query, page = page)
-        searches.read(key, forceRefresh, { checkCurrent(key.owner) }, { rows ->
+        searches.read(key, forceRefresh, { checkCurrent(key.owner) }, timeoutMillis, { rows ->
             // An empty response can be transient. Share it with concurrent readers only.
             if (rows.isEmpty()) null else rows.sumOf(::titleBytes)
         }) {
             fetch(key.owner) {
                 withTimeoutOrNull(timeoutMillis) { provider.search(query, page) }
-                    ?: error("来源搜索超时，请重试。")
+                    ?: throw ReadTimeout(timeoutMillis, "来源搜索超时，请重试。")
             }.also { rows ->
                 check(rows.all { it.sourceId == provider.id &&
                     (it.sourceRevision == null || it.sourceRevision == key.owner.revision) }) {
@@ -114,14 +116,17 @@ internal class AnimeSourceReadCache(
         // Refresh a saved native identity with this provider revision, without changing its id or URL.
         val requested = title.copy(sourceRevision = owner.revision)
         val key = Key(owner, catalogId = title.id, catalogUrl = title.url)
-        catalogues.read(key, forceRefresh, { checkCurrent(key.owner) }, { catalog ->
+        catalogues.read(key, forceRefresh, { checkCurrent(key.owner) }, 15_000L, { catalog ->
             if (catalog.notice != null || catalog.episodes.isEmpty()) null else
                 titleBytes(catalog.title) + catalog.description.length.toLong() * 2 + catalog.episodes.sumOf { episode ->
                     128L + 2L * (episode.id.length.toLong() + episode.title.length + episode.url.length +
                         episode.group.length + episode.edition.length + (episode.playbackData?.length ?: 0))
                 }
         }) {
-            fetch(owner) { provider.catalog(requested) }.also { catalog ->
+            fetch(owner) {
+                withTimeoutOrNull(15_000L) { provider.catalog(requested) }
+                    ?: throw ReadTimeout(15_000L, "来源目录读取超时，请重试。")
+            }.also { catalog ->
                 check(catalog.title.sourceId == provider.id && catalog.title.id == title.id && catalog.title.url == title.url &&
                     (catalog.title.sourceRevision == null || catalog.title.sourceRevision == key.owner.revision)) {
                     "来源目录身份已变化，请重新读取。"
@@ -161,7 +166,7 @@ internal class AnimeSourceReadCache(
             value?.takeIf { policy.enabled && wallTimeMillis() - it.savedAt in 0..policy.retentionMillis }?.value
         }
 
-        suspend fun read(key: Key, forceRefresh: Boolean, checkCurrent: () -> Unit,
+        suspend fun read(key: Key, forceRefresh: Boolean, checkCurrent: () -> Unit, timeoutMillis: Long,
             cacheBytes: (T) -> Long?, fetch: suspend () -> T): T {
             val (gate, requestedVersion) = synchronized(lock) {
                 val policy = contentCachePreferences(context)
@@ -175,7 +180,9 @@ internal class AnimeSourceReadCache(
                     // The joining reader may outlive a disabled, full or invalidated LRU.
                     // A cancellation never publishes a result: the next live reader takes over.
                     val joined = synchronized(lock) { gate.outcome?.takeIf { gate.completed > requestedVersion } }
-                    if (joined != null) return@withLock joined.getOrThrow()
+                    val timeout = joined?.exceptionOrNull() as? ReadTimeout
+                    if (joined != null && (timeout == null || timeout.budget >= timeoutMillis))
+                        return@withLock joined.getOrThrow()
                     val cached = synchronized(lock) {
                         val policy = contentCachePreferences(context)
                         if (!policy.enabled) entries.clear()

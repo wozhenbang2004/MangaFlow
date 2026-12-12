@@ -67,7 +67,7 @@ internal fun enhancementOutputScales(content: EnhancementContent, policy: Enhanc
     if (content != EnhancementContent.ANIME) {
         if (tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED) &&
             engines.any { it.id == EnhancementEngineIds.LOCAL_DETAIL && 1 in it.supportedScales }) scales += 1
-        if (tier != QualityTier.LIGHT) inventory.models.forEach { model ->
+        inventory.models.forEach { model ->
             scales += modelScales(model.id).filter {
                 it > 1 || tier in setOf(QualityTier.FINE, QualityTier.ULTRA)
             }
@@ -192,7 +192,9 @@ internal fun enhancementPresetDescription(content: EnhancementContent, policy: E
         }
         val choices = types.map { type -> type to runCatching { selectReaderEnhancementModel(inventory, policy, type) } }
         fun title(choice: Result<ReaderEnhancementModel>): String = choice.getOrNull()?.let {
-            it.model?.title ?: "本地 1× 轻量修复"
+            val title = it.model?.title ?: return@let "本地 1× 轻量修复"
+            if (policy.modelId == null && mangaTrainingHeight(title) != null &&
+                it.model.id !in policy.activeMangaModels.values) "MangaJaNai · 按原图高度" else title
         } ?: "暂无兼容模型"
         val titles = choices.map { title(it.second) }.distinct()
         val algorithm = if (titles.size == 1) titles.single() else choices.joinToString("；") { (type, choice) ->
@@ -204,19 +206,26 @@ internal fun enhancementPresetDescription(content: EnhancementContent, policy: E
             }
             "$typeLabel：${title(choice)}"
         }
-        val reason = choices.mapNotNull { it.second.exceptionOrNull()?.message }.distinct().joinToString("；")
+        val missing = choices.filter { it.second.isFailure }
+        val reason = when {
+            missing.isEmpty() -> ""
+            missing.size == choices.size -> missing.mapNotNull { it.second.exceptionOrNull()?.message }.distinct().joinToString("，")
+            else -> missing.joinToString("、") { it.first.mangaStyle().label } + "暂时保留原图。"
+        }
         val behavior = when {
             policy.modelId != null -> "使用已选模型的原生倍率处理其支持的页面类型。"
-            policy.tier == QualityTier.LIGHT || policy.scale == 1 && policy.tier in setOf(QualityTier.AUTO, QualityTier.BALANCED) ->
+            policy.activeMangaModels.isNotEmpty() -> if (choices.any { (kind, choice) ->
+                val id = policy.activeMangaModels[kind.mangaStyle()]
+                id != null && choice.getOrNull()?.model?.id != id
+            }) "部分首选暂不可用，对应类型将尝试自动匹配。" else "首选模型沿用各自的倍率，其他类型使用默认倍率。"
+            policy.scale == 1 && policy.tier in setOf(QualityTier.LIGHT, QualityTier.AUTO, QualityTier.BALANCED) ->
                 "1× 本地修复，保留原尺寸。"
-            platformKind == PlatformKind.ANDROID && policy.tier == QualityTier.AUTO && policy.scale == 2 ->
-                "彩页和条漫优先使用已就绪的 Vulkan Real-CUGAN，其他页面按图片类型匹配已就绪的 2× 模型。"
-            policy.tier in setOf(QualityTier.FINE, QualityTier.ULTRA) ->
-                "精细与极致共用兼容模型选择。可通过自选模型更换算法。"
-            else -> "按图片类型和输出倍率匹配已就绪模型。"
+            policy.tier == QualityTier.FINE -> "黑白页按原图高度匹配。彩页优先柔和修复或清理网点噪声。"
+            policy.tier == QualityTier.ULTRA -> "优先匹配网点和纹理。可用模型相同时，不同档位的结果相同。"
+            else -> "整本沿用此档，单页、双页和连续滚动共用增强结果。"
         }
         return EnhancementPresetDescription(algorithm, listOf(behavior, reason).filter { it.isNotBlank() }.joinToString("\n"),
-            choices.any { it.second.isFailure })
+            missing.size == choices.size)
     }
     fun profile(id: String, fallback: String, detail: String): EnhancementPresetDescription {
         val engine = inventory.engines.firstOrNull { it.id == id }

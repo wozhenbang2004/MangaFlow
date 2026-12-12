@@ -79,7 +79,7 @@ internal class DesktopAnimeJaNai(private val root: File) {
             when {
                 !hostInstalled -> "首次安装播放内核后需重新打开应用。"
                 missing.isNotEmpty() -> "可补齐剩余的补帧模型，已就绪的档位仍可使用。"
-                else -> "轻量档使用 RIFE v4.22 Lite，支持 720p 以内与最高 2× 帧率。均衡档使用完整模型。"
+                else -> "轻量档使用 RIFE v4.22 Lite，DirectML 支持至 720p，兼容的 NVIDIA 硬解路径支持至 1080p。均衡档使用完整模型。"
             },
             setOf(1), setOf(EngineContent.VIDEO), canInstall = supported && (!hostInstalled || missing.isNotEmpty()),
             supportsInterpolation = true, realtime = true,
