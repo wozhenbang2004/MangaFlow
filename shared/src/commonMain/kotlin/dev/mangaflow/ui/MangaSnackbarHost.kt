@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -143,16 +144,16 @@ private fun OperationNotice(data: SnackbarData, active: Boolean) {
                 }
             }, shape = shape, color = surface,
             contentColor = colors.onSurface, tonalElevation = 0.dp, shadowElevation = 6.dp) {
-            if (stacked) {
-                Column(Modifier.padding(start = 14.dp, top = 10.dp, end = 6.dp, bottom = 2.dp)) {
-                    Text(data.visuals.message, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
-                    Box(Modifier.align(Alignment.End)) { NoticeActions(data, active, progress) }
-                }
-            } else Row(Modifier.padding(start = 15.dp, end = if (hasAction) 4.dp else 15.dp),
+            Row(Modifier.padding(start = 14.dp, end = if (hasAction) 4.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(data.visuals.message, Modifier.weight(1f, fill = false).padding(vertical = 11.dp),
-                    style = MaterialTheme.typography.bodyMedium)
-                if (hasAction) NoticeActions(data, active, progress)
+                Icon(Icons.Outlined.Info, null, Modifier.align(Alignment.Top).padding(top = 12.dp).size(18.dp),
+                    tint = colors.onSurfaceVariant)
+                Column(Modifier.weight(1f, fill = false)) {
+                    Text(data.visuals.message, Modifier.padding(top = 11.dp, bottom = if (stacked) 2.dp else 11.dp),
+                        style = MaterialTheme.typography.bodyMedium)
+                    if (stacked) Box(Modifier.align(Alignment.End)) { NoticeActions(data, active, progress) }
+                }
+                if (hasAction && !stacked) NoticeActions(data, active, progress)
             }
         }
     }

@@ -59,6 +59,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ViewList
@@ -1871,14 +1872,13 @@ private fun GalCover(
     val motion = LocalMotionEnabled.current
     val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
     var focused by remember { mutableStateOf(false) }
-    val outline by animateFloatAsState(
+    val emphasis = animateFloatAsState(
         when {
             focused || selected -> 1f
             hovered && enabled -> .50f
-            highContrast -> .35f
-            else -> .16f
+            else -> 0f
         }, if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
-        label = "gal-cover-outline",
+        label = "gal-cover-emphasis",
     )
     val cover = game.cover?.takeUnless(String::isBlank)
     val backdrop = game.artwork?.takeUnless(String::isBlank)
@@ -1915,7 +1915,7 @@ private fun GalCover(
                         if (image == main) mainFailed = true
                     },
                     modifier = Modifier.fillMaxSize().graphicsLayer {
-                        val zoom = if (motion && image != cover) 1f + .025f * outline else 1f
+                    val zoom = if (motion && image != cover && !highContrast) 1f + .035f * emphasis.value else 1f
                         scaleX = zoom
                         scaleY = zoom
                     })
@@ -1938,8 +1938,12 @@ private fun GalCover(
                     Icon(Icons.Outlined.Favorite, "已收藏", Modifier.size(if (compact) 10.dp else 14.dp), tint = GalAccent)
                 }
             }
-            Box(Modifier.fillMaxSize().border(if (focused) 3.dp else if (selected) 2.dp else 1.dp,
-                GalAccent.copy(alpha = outline), shape))
+            if (selected) Box(Modifier.align(Alignment.TopStart).padding(5.dp)
+                .size(if (compact) 16.dp else 20.dp).clip(RoundedCornerShape(50))
+                .background(GalAccent), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Check, null, Modifier.size(if (compact) 12.dp else 15.dp), tint = GalOnAccent)
+            }
+            if (focused) Box(Modifier.fillMaxSize().border(2.dp, GalAccent, shape))
         }
     }
     if (caption != null) {

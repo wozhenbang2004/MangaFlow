@@ -18,16 +18,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.motion.paneChange
 
 /** Both slots keep their composition (including an active credential form) across a window resize. */
 @Composable
@@ -49,7 +50,7 @@ internal fun AccountWorkspace(
         val wide = desktop && allowSplit && constraints.hasBoundedHeight &&
             maxWidth - inset * 2 >= 728.dp * scale
         val width = if (wide) maxWidth else if (desktop) 624.dp * scale else mobileWidth
-        val rule = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .44f)
+        val entrance = rememberSceneArrival(Unit)
         val scroll = key(if (desktop) detailKey else null) { rememberScrollState() }
         val overviewScroll = rememberScrollState()
         val detailScroll = key(detailKey) { rememberScrollState() }
@@ -58,15 +59,13 @@ internal fun AccountWorkspace(
             Layout(modifier = layoutBounds.padding(
                 start = inset, end = inset, top = if (wide) top + 12.dp else top, bottom = bottom),
                 content = {
-                    AccountLane(wide, overviewScroll) {
-                        Box(if (wide) Modifier.fillMaxWidth().drawBehind {
-                            val x = if (layoutDirection == LayoutDirection.Ltr) size.width - .5.dp.toPx() else .5.dp.toPx()
-                            drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-                        }.padding(end = 8.dp, top = 4.dp, bottom = 8.dp) else Modifier) { overview(wide) }
+                AccountLane(wide, overviewScroll, Modifier.sceneArrival(entrance, 0)) {
+                    Box(if (wide) Modifier.fillMaxWidth().padding(end = 8.dp, top = 4.dp, bottom = 8.dp)
+                        else Modifier) { overview(wide) }
                     }
-                    AccountLane(wide, detailScroll, content)
+                AccountLane(wide, detailScroll, Modifier.sceneArrival(entrance, 2).paneChange(detailKey), content)
                 }) { slots, bounds ->
-                val gap = if (wide) 18.dp.roundToPx() else 0
+                val gap = if (wide) 24.dp.roundToPx() else 0
                 val overviewWidth = if (wide) ((bounds.maxWidth - gap) / 3).coerceAtMost((292.dp * scale).roundToPx())
                     else bounds.maxWidth
                 val detailWidth = if (wide) (bounds.maxWidth - gap - overviewWidth).coerceAtMost((760.dp * scale).roundToPx())
@@ -85,8 +84,8 @@ internal fun AccountWorkspace(
 }
 
 @Composable
-private fun AccountLane(wide: Boolean, scroll: ScrollState, content: @Composable () -> Unit) {
-    Box {
+private fun AccountLane(wide: Boolean, scroll: ScrollState, modifier: Modifier, content: @Composable () -> Unit) {
+    Box(modifier) {
         Column(if (wide) Modifier.fillMaxWidth().verticalScroll(scroll).padding(end = 10.dp) else Modifier.fillMaxWidth()) {
             content()
         }

@@ -20,7 +20,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -203,7 +204,7 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                     if (profile != null)
                         MotionTextButton(onClick = { edit(comment) }, enabled = !posting,
                             modifier = Modifier.padding(start = if (desktop) 44.dp else 36.dp)) { Text("回复") }
-                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = .55f))
+                    Spacer(Modifier.height(4.dp))
                 }
                 pagination(pages, "正在读取小说评论…", "暂无评论") { load() }
             }

@@ -219,6 +219,39 @@ UI-19 采用 Silent Nocturne 与 Still Water。沿用 InterfaceGradient、Motion
 
 Windows 圆球直径 46 dp，展开半径 120 dp，展开 260 ms、收起 180 ms，邻近选项最大 1.08 倍。按住沿方向选择，收回中心取消。保留 Alt+N、Esc、导航窗跟随和大字号横排。底色和正文采用交接稿最后一版。按纯色计算，静夜和静水的正文与底色对比分别为 15.10、12.08。抬升面上的小字强调色分别调整为 #F29BB1 和 #405D96，对比分别为 6.27、5.18。壁纸和玻璃叠加后的实际画面待核对。纯净级停用立绘及氛围层，音效默认关闭。静态插画由两端共用，位移和动效留给控件与环境光。
 
+### UI-21 · 全模块体验
+
+2026-12-12 从 485b244 接续 UI-20。按 [V54 的 12 组问题、用例与限制](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions.json) 对照 [交互实现](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js) 与 [场景简报](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/studio.json)。首页沿用杂志编排，播放与游戏用主图承载氛围，密集列表以扫读为先。未采用整窗模糊、所有封面常动、滚动时逐项播放和长按即删除。下表是实施与体验要求，原站示例和代码审阅均不能代替实机体验。
+
+| 系统与案例 | 问题与取用位置 | 体验核对 |
+| --- | --- | --- |
+| 配色 · aura、gray、blossom | 作品色与主题试色留在内容背景。常规、焦点、选中、失败有分开的视觉信号 | 浅色、深色和高对比均能认出当前项 |
+| 形状 · round、dropdown | 弹层高亮按内距校正，去掉常驻描边，保留必要的键盘提示 | 首尾行与边缘等距，触摸目标不缩小 |
+| 空间 · grid、fog | 书架、榜单、账号、管理和游戏资料以留白与列对齐区分组 | 长标题不挤走进度和操作 |
+| 排版 · mixed、onefont | 阅读页码、播放器时码与任务值沿用数字字形，标题分级 | 09:59 到 10:00 保持基线，放大文字可读 |
+| 组件 · fold、backup | 设置折叠分开处理空间与内容。进度来自真实任务 | 关闭过程不可误触，等待不冒充百分比 |
+| 动效 · episode、lenscut | 页面先给定位，再给行动和内容。按目的地控制，切换中断可以接管 | 刷新、进度更新、列表滚动不重演，减少动态直接就位 |
+| 图标 · family、knob | 导航和工具动作留在图形内，音量按实际档位显示 | 静音与零音量有可读名称 |
+| 媒体 · crate、ticks | 封面只响应当前对象，拖动时在候选值附近放大视觉刻度 | 不改变点击定位、预览和提交坐标 |
+| 导航 · return、drop | 分区与标签保留既有历史、对象键和位置，工具层返回原对象 | 连续切换只让当前目标接收操作 |
+| 跨端 · reflow | 账号、工具及导航按可用宽度与字号分栏，输入方式独立于版式 | 窄宽切换不清草稿，键盘仍可操作 |
+| 材质 · glow、prism | 接触光仅在当前控件内，结束后停止。阅读和表格不叠加常驻光效 | 快速重复输入没有整页闪光或文字抖动 |
+| 文案 · retry、toast | 下载、账号和通知按真实状态说明可做的下一步 | 不改用户数据，不为不可恢复的问题提供无效重试 |
+
+#### UI-21 模块核对与落点 · 2026-12-13
+
+| 范围 | 代码落点与本批变化 | 仍要在实际操作中核对 |
+| --- | --- | --- |
+| 公共导航 | SceneArrival 共用三组节拍，桌面 38 ms 间隔、204 ms 行程，移动端 56 ms、282 ms。MotionTabContent 桌面全页按目的地更换内容，快速连选略过重复过渡。MotionTabs 跳过无用按压时钟。MangaMotion 使用触点局部光，取消无释放回执 | 快速连按、切后台、触摸拖出、键盘连续跳转，观察标题和邻近区域 |
+| 漫画、成人漫画 | DiscoverScreen 搜索与 DesktopMangaIndex 共用无分隔线列表。LibraryScreen 按实际书架来源切换，既有收藏、历史及分区状态独立。SiteRankingsScreen 进场与网络返回脱钩，MangaAwardsScreen 保持年份和位置。AdultZoneScreen 按来源反馈重读 | 异步刷新不重播标题，来源切换与退回不串内容 |
+| 阅读器 | ReaderControls 与 NovelReaderPane 只在当前页、段落附近画最多 11 个刻度，保留原始页码、页组、原图提示和松手提交。ChapterSearch、章节讨论、完章浮层及增强面板以表面和间距分组 | 横向、逆向阅读、双页、长章节、键盘和减少动态 |
+| 番剧 | AnimePanelLayout 移动同一内容，保留宽窄切换时的编辑和列表。AnimePlayerPane 固定时码宽度、音量按实际值绘制、时间线局部刻度。AnimeDownloadsPanel 与游戏用同一百分比取整规则。未改播放器输出及解码 | 静音、拖动、字幕可读性、打开工具后改变窗口宽度 |
+| Galgame | GalgameDetailLayout 标题、操作、资料分组，GalgameStage 封面状态改用选中标记，保留焦点。下载队列用真实阶段和可用字节计量，评分、游戏列表、版本、评论等以间距分组 | 选中与收藏能分别识别，排队和解压不显示虚假进度 |
+| 轻小说 | NovelBrowsePane 单本封面抬起，NovelWorkspace 书签与下载筛选按选择过渡，阅读器的翻章、查找、目录与下载图标分别反馈。导入、同步和目录保留原有数据路径 | 换书、搜索、返回书签与原文落点 |
+| 账号、设置、任务 | AccountWorkspace 保留双栏和单栏状态。SettingsDisclosure 空间与内容共用可逆进度。主题试色只影响样板，提交才保存。CompactGlassPopover 与父层内距相配。DownloadBookRow、ManagementStatusMark、MangaSnackbarHost 使用固定槽位、明确状态与操作 | 导入中收起再打开、试色退出、屏幕阅读、长错误文本与取消操作 |
+
+依据还包括网站的 [输入反馈](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/input-response.json)、[列表返回](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/list-return.json)、[任务状态](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/task-progress.json) 和 [窄屏适配](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/guides/small-width.json)。这些时长是配置值。帧耗时、点击到绘制和最终显示需分别采集。
+
 ### UI-20 · 观察室在 Kayo 中的应用
 
 2026-12-12，用户要求「在我们 的  软件上进行实践，不用另开版本直接在新版上直接改」。从 6cc6fb1 接续。依据 [审美库 V54 交互观察室](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/) b23f325，读取 [54 条案例](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions.json)、[实验 JS](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js) 和 [样式](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.css)。以下仅适配站内独立实验，原帖视频、外部原生实现及新效果的用户认可均未核验。

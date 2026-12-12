@@ -19,7 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -359,7 +360,7 @@ internal fun NovelTrackingSheet(
                         }
                     }
                     if (bound != null) item(key = "automatic") {
-                        HorizontalDivider(color = colors.outline.copy(alpha = .12f))
+                        Spacer(Modifier.height(6.dp))
                         Text("自动回写进度", style = MaterialTheme.typography.titleSmall)
                         val automatic = bound.automatic
                         if (automatic == null) {
@@ -402,7 +403,7 @@ internal fun NovelTrackingSheet(
                         }, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
                             Text("打开已确认位置 · " + knownPosition.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        HorizontalDivider(color = colors.outline.copy(alpha = .12f))
+                        Spacer(Modifier.height(6.dp))
                         MotionTextButton(onClick = {
                             if (!confirmUnlink) confirmUnlink = true
                             else { confirmUnlink = false; controller.unlink(provider) }

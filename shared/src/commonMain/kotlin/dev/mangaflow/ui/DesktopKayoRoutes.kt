@@ -9,6 +9,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.ui.draw.drawBehind
+import dev.mangaflow.ui.motion.ZoneGlyph
+import dev.mangaflow.ui.motion.sceneMotionEnabled
+import dev.mangaflow.ui.motion.motionFocusVisible
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -127,7 +133,7 @@ private fun DesktopKayoRoute(
         opaque -> colors.surface
         else -> Color.Transparent
     }
-    val surface by animateColorAsState(tint,
+    val surface = animateColorAsState(tint,
         if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "route-highlight")
     val face = RoundedCornerShape(11.dp)
     Box(Modifier.fillMaxWidth().height(48.dp)
@@ -135,13 +141,16 @@ private fun DesktopKayoRoute(
         .semantics { contentDescription = title; if (role == Role.Tab || isSelected) selected = isSelected },
         contentAlignment = Alignment.Center) {
         Row(Modifier.then(if (expanded) Modifier.fillMaxWidth().height(40.dp) else Modifier.size(34.dp))
-            .clip(face).background(surface)
+            .clip(face).drawBehind { drawRect(surface.value) }
             .then(if (access.increaseContrast && isSelected) Modifier.border(1.dp, ink, face) else Modifier)
             .motionPress(interaction, pressedScale = MangaMotion.IconPressScale, feedbackInk = ink)
             .clearAndSetSemantics { }, verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center) {
             if (expanded) Spacer(Modifier.width(10.dp))
-            Icon(icon, null, Modifier.size(if (role == Role.Tab) 20.dp else 17.dp), tint = ink)
+            if (role == Role.Tab) {
+                val focus = motionFocusVisible(interaction.collectIsFocusedAsState().value)
+                ZoneGlyph(icon, hovered || focus, sceneMotionEnabled(), ink)
+            } else Icon(icon, null, Modifier.size(17.dp).desktopGlyphMotion(interaction, true), tint = ink)
             if (expanded) {
                 Spacer(Modifier.width(8.dp))
                 Text(title, Modifier.weight(1f).padding(end = 5.dp), color = ink,

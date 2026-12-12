@@ -393,8 +393,9 @@ internal fun MotionTabs(
                 val localFeedback = movingGroupFill || !desktop && (inGlassGroup || pageTabs)
                 val focused = enabled && localFeedback && motionFocusVisible(interaction.collectIsFocusedAsState().value)
                 val hovered = enabled && (localFeedback || inGlassGroup) && interaction.collectIsHoveredAsState().value
-                val pressAlpha = animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
-                    if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
+                val pressAlpha = if (desktop && !inGlassGroup) null else
+                    animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
+                        if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
                 // Reserve both weights so selecting a compact tab cannot shift its neighbours.
                 val labelWidth = if (compact && itemContent == null) with(density) {
                     labelWidths[i].toDp()
@@ -436,7 +437,7 @@ internal fun MotionTabs(
                             Offset((size.width - markerWidth) / 2f, size.height - 2f * stroke),
                             Size(markerWidth, stroke), cornerRadius = CornerRadius(stroke / 2f))
                     }
-                    val touchAlpha = if (!movingGroupFill || !isSelected) pressAlpha.value else 0f
+                    val touchAlpha = if (!movingGroupFill || !isSelected) pressAlpha?.value ?: 0f else 0f
                     if (touchAlpha > 0f || focused) {
                         val x = if (movingGroupFill) GlassTabHorizontalInset.toPx() else 0f
                         val y = if (movingGroupFill) GlassTabVerticalInset.toPx() else 0f

@@ -129,7 +129,7 @@ internal fun ContentProfileAccountScreen(
                             MotionTabs(selected = index.coerceAtLeast(0),
                                 labels = installed.map { it.name }, treatment = MotionTabTreatment.Underline,
                                 controlHeight = 48.dp, selectionVisible = selected != null,
-                                modifier = Modifier.width(tabsWidth).motionInputGate(enabled),
+                    modifier = Modifier.width(tabsWidth).motionInputGate(enabled), enabled = enabled, hoverLens = true,
                                 tooltips = installed.map { it.name }, onSelect = { next ->
                                     if (enabled) selectedId = installed.getOrNull(next)?.id
                                 })
@@ -189,8 +189,10 @@ internal fun ContentProfileAccountScreen(
                     val current = account
                     when {
                         accountReadError -> Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text("账号状态未能读取", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            MotionTextButton(onClick = { refreshAccount++ }, enabled = enabled) { Text("重试") }
+                Text("${source.name} 的账号状态暂时无法读取", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                MotionTextButton(onClick = {
+                    if (accountReadError) { accountReadError = false; refreshAccount++ }
+                }, enabled = enabled) { Text("重新读取") }
                         }
                         current == null -> SourceAccountLoading("正在读取账号状态…")
                         else -> SourceAccountControls(source, repository, offered, current, enabled = enabled,
@@ -209,7 +211,9 @@ internal fun ContentProfileAccountScreen(
                         Text(if (embeddedWebsite) "本机账号选项暂未读取" else "暂时无法核对这个来源的账号能力",
                             Modifier.weight(1f),
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        MotionTextButton(onClick = { retryCapabilities++ }, enabled = enabled) { Text("重试") }
+            MotionTextButton(onClick = {
+                if (capabilityUnavailable) { capabilityUnavailable = false; retryCapabilities++ }
+            }, enabled = enabled) { Text("重新核对") }
                     }
                 } else SourceAccountLoading("正在核对来源账号…")
 

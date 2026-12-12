@@ -141,6 +141,7 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
@@ -720,7 +721,7 @@ private fun NovelChapterReadingSurface(
                                                     pendingSeek = null
                                                     if (destination != null) goToBlock(destination)
                                                 }, modifier = Modifier.weight(1f), label = "章内阅读进度", enabled = interactive,
-                                                valueRange = 0f..lastIndex.toFloat(),
+                            valueRange = 0f..lastIndex.toFloat(), paragraphCount = document.blocks.size,
                                                 valueLabel = { "${it.roundToInt() + 1} / ${lastIndex + 1}" })
                                         }
                                         if (returnAfterFind != null) {
@@ -960,7 +961,17 @@ private fun NovelReaderAction(
     onClick: () -> Unit,
 ) {
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
-    MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled && !busy, tooltip = label) {
+    val glyph = when (icon) {
+        Icons.AutoMirrored.Rounded.ArrowBack, Icons.AutoMirrored.Rounded.KeyboardArrowLeft, Icons.Outlined.Undo -> GlyphMotion.Back
+        Icons.AutoMirrored.Rounded.KeyboardArrowRight -> GlyphMotion.Forward
+        Icons.Outlined.Search -> GlyphMotion.Search
+        Icons.Rounded.Tune -> GlyphMotion.Filter
+        Icons.AutoMirrored.Outlined.MenuBook -> GlyphMotion.Bookmark
+        Icons.Outlined.FileDownload -> GlyphMotion.Download
+        else -> GlyphMotion.Lift
+    }
+    MotionIconButton(onClick, modifier = Modifier.size(ReaderDockActionSize), enabled = enabled && !busy,
+        tooltip = label, glyphMotion = glyph) {
         if (busy) MotionBusyIndicator(Modifier.size(21.dp).semantics { contentDescription = label }, color = tint, strokeWidth = 2.dp)
         else Icon(icon, label, Modifier.size(21.dp), tint = tint)
     }

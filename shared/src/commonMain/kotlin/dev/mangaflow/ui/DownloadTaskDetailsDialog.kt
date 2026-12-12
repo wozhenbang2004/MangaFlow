@@ -19,7 +19,6 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -222,7 +221,7 @@ internal fun DownloadTaskDetails(
                         else -> "后台任务由系统调度；系统暂停时保留已保存内容和可用断点。"
                     }, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                     if (shown.status == DownloadStatus.COMPLETED || enhanced != null) {
-                        HorizontalDivider(color = colors.onSurface.copy(alpha = .08f))
+                        Spacer(Modifier.height(6.dp))
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)

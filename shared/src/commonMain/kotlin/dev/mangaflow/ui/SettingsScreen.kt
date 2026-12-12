@@ -124,8 +124,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -313,7 +311,7 @@ fun SettingsScreen(
         foundSetting = key
         findRequest++
     }
-    val settingsScene = rememberSceneArrival(Unit, screenActive)
+    val settingsScene = rememberSceneArrival(settingsCategory, screenActive)
     fun searchTarget(key: String): Modifier = if (desktop && key == foundSetting) {
         Modifier.bringIntoViewRequester(foundHeader)
             .then(if (key in focusableSearchHeaders) Modifier.focusRequester(foundHeaderFocus) else Modifier)
@@ -321,10 +319,6 @@ fun SettingsScreen(
             val amount = arrival.value
             if (amount > 0f) {
                 drawRoundRect(colors.primary.copy(alpha = .10f * amount), cornerRadius = CornerRadius(8.dp.toPx()))
-                val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - 2.dp.toPx() else 2.dp.toPx()
-                val inset = minOf(8.dp.toPx(), size.height / 3f)
-                drawLine(colors.primary.copy(alpha = amount), Offset(x, inset), Offset(x, size.height - inset),
-                    strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
             }
         }
     } else Modifier.sceneArrival(settingsScene, when (key) {
@@ -1377,7 +1371,13 @@ internal fun SettingsDisclosure(
                 .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)) {
-                SettingsRowIcon(icon, selected = expanded)
+                Box(Modifier.graphicsLayer {
+                    val t = reveal.value.coerceIn(0f, 1f)
+                    val lift = if (motion) 4f * t * (1f - t) else 0f
+                    translationY = -1.8.dp.toPx() * lift
+                    scaleX = 1f + .08f * lift
+                    scaleY = scaleX
+                }) { SettingsRowIcon(icon, selected = expanded) }
                 if (stacked) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(title, style = MaterialTheme.typography.titleSmall,
@@ -1416,9 +1416,12 @@ internal fun SettingsDisclosure(
                     val extent = reveal.value.coerceIn(0f, 1f)
                     layout(body.width, (body.height * extent).toInt().coerceAtLeast(0)) {
                         body.placeRelativeWithLayer(0, 0) {
-                            // Let the first line unfold immediately beneath its own header.
-                            translationY = if (motion) -6.dp.toPx() * (1f - extent) else 0f
-                            alpha = (extent / .62f).coerceIn(0f, 1f)
+                            // V54 fold: move the space first, then its contents. One
+                            // reversible position owns both, even on a rapid second tap.
+                            val phase = ((extent - .16f) / .72f).coerceIn(0f, 1f)
+                            val ink = phase * phase * (3f - 2f * phase)
+                            translationY = if (motion) -5.dp.toPx() * (1f - ink) else 0f
+                            alpha = ink
                         }
                     }
                 }

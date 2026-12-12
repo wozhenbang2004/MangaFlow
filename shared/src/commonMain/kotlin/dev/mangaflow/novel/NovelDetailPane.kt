@@ -48,7 +48,6 @@ import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.ViewList
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -103,7 +102,6 @@ import dev.mangaflow.ui.DetailBackground
 import dev.mangaflow.ui.DetailDockContent
 import dev.mangaflow.ui.DetailDockOption
 import dev.mangaflow.ui.DetailForeground
-import dev.mangaflow.ui.DetailLine
 import dev.mangaflow.ui.DetailSecondary
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaLayout
@@ -408,7 +406,7 @@ internal fun NovelDetailPane(
                             if (split) Spacer(Modifier.height(1.dp)) else summary()
                         }
                         item("catalogue") {
-                            if (!split) HorizontalDivider(Modifier.padding(top = 12.dp, bottom = 4.dp), color = DetailLine)
+                            if (!split) Spacer(Modifier.height(16.dp))
                             if (offlineDirectory) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(if (onRetryDirectory == null) "已显示离线章节，正在更新目录" else "仅显示已下载的章节",
@@ -782,5 +780,5 @@ private fun NovelChapterRow(
             else -> DetailAction(Icons.Outlined.Download, "下载${chapter.title}", onClick = onDownload)
         }
     }
-    HorizontalDivider(color = DetailLine)
+    Spacer(Modifier.height(4.dp))
 }

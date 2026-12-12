@@ -15,7 +15,6 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Icon
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -60,7 +59,6 @@ internal fun PreferenceWorkspace(
         } else {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (desktop) 16.dp else 8.dp)) {
                 showPreview()
-                if (desktop) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .38f))
                 showControls()
             }
         }
@@ -74,7 +72,6 @@ internal fun PreferenceSectionLabel(title: String, modifier: Modifier = Modifier
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold, color = colors.onSurfaceVariant)
-        HorizontalDivider(Modifier.weight(1f), color = colors.outlineVariant.copy(alpha = .38f))
     }
 }
 

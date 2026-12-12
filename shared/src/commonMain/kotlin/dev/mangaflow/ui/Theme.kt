@@ -10,6 +10,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Dp
 import dev.mangaflow.typography.MangaFontScene
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -41,6 +45,20 @@ fun mangaMetricValueStyle(size: TextUnit = 12.sp, lineHeight: TextUnit = 16.sp):
     fontSize = if (size.value < 12f) 12.sp else size,
     lineHeight = lineHeight, letterSpacing = 0.sp, fontFeatureSettings = "tnum",
 )
+
+/** Measure a stable slot for a changing value. Observe resolved fonts and density,
+ * never use the live progress text as a layout key. */
+@Composable
+internal fun metricSlotWidth(pattern: String, style: TextStyle): Dp {
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    return remember(pattern, style, density, measurer) {
+        derivedStateOf {
+            val width = measurer.measure(pattern, style, maxLines = 1).size.width
+            with(density) { (width + 1).toDp() }
+        }
+    }.value
+}
 
 // Neutral paper and graphite leave the strongest colours to the actual cover.
 // Slate blue marks selection and the next action across phone and desktop.

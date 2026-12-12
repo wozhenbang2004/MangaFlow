@@ -9,7 +9,6 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -310,8 +309,7 @@ private fun FloatingCommentBubble(
             scaleX = .94f + .06f * enter
             scaleY = scaleX
         }.clip(RoundedCornerShape(13.dp))
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = .94f))
-            .border(.5.dp, foreground.copy(alpha = .06f), RoundedCornerShape(13.dp)),
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = .94f)),
     ) {
         // The preview has no pointer handler; scrolling the artwork passes straight through it.
         Row(Modifier.padding(horizontal = 7.dp, vertical = 4.dp),

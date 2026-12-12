@@ -6,7 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -182,7 +183,7 @@ private fun GalLibraryTransferTools(library: GalGameLibrary, enabled: Boolean) {
             }
         }
     }
-    HorizontalDivider()
+    Spacer(Modifier.height(6.dp))
     Text("游戏库备份", style = MaterialTheme.typography.titleSmall)
     Text("迁移收藏、状态、标签、备注和游玩记录。游戏目录和存档可在新设备重新关联。",
         style = MaterialTheme.typography.bodySmall)
@@ -227,7 +228,7 @@ internal fun GalLibraryRecordControls(game: GalGame, library: GalGameLibrary, en
     var locks by remember(game.id, open) { mutableStateOf(game.lockedMetadata) }
     var busy by remember(game.id) { mutableStateOf(false) }
     val allowed = enabled && !busy
-    HorizontalDivider()
+    Spacer(Modifier.height(6.dp))
     MotionTextButton(onClick = { open = !open }, enabled = allowed) {
         Text(if (open) "收起游玩记录" else "游玩记录 · ${game.playStatus.title}" +
             (game.personalScore?.let { " · $it/10" } ?: "") + if (game.hidden) " · 已隐藏" else "")

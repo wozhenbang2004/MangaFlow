@@ -3,7 +3,8 @@ package dev.mangaflow.galgame
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -98,7 +99,7 @@ private fun GalKungalWallPanel(wall: GalKungalWall) {
         for ((root, thread) in groups) {
             key(root) {
                 for (post in thread) key(post.id) { GalKungalWallRow(wall, post) }
-                HorizontalDivider()
+                Spacer(Modifier.height(4.dp))
             }
         }
         val nextPage = next

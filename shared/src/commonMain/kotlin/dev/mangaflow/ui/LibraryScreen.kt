@@ -155,6 +155,7 @@ import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.motionPress
@@ -650,7 +651,7 @@ fun LibraryScreen(
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(perShelf),
                             state = favoritesPosition,
-                            modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().paneChange(coverPlacement),
                             contentPadding = PaddingValues(start = shelfInset, end = shelfInset,
                                 top = headerPadding + if (desktop) 16.dp else 8.dp, bottom = 32.dp + bottomInset),
                             horizontalArrangement = Arrangement.spacedBy(gap),

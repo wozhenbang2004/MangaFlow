@@ -129,7 +129,6 @@ import dev.mangaflow.data.Manga
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
@@ -693,8 +692,7 @@ private fun LandscapeToolsPanel(
         }
         val footer: @Composable () -> Unit = {
             if (shortcuts.isNotEmpty()) {
-                HorizontalDivider(Modifier.padding(horizontal = 7.dp), color = colors.outlineVariant.copy(
-                    alpha = if (accessibility.increaseContrast) 1f else .45f))
+                Spacer(Modifier.height(6.dp))
                 Row(Modifier.fillMaxWidth().focusGroup()) {
                     shortcuts.forEach { link(it, Modifier.weight(1f), true) }
                 }

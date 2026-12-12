@@ -187,6 +187,8 @@ import dev.mangaflow.ui.motion.bottomPullLoad
 import dev.mangaflow.ui.motion.rememberBottomPullLoadState
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.desktopGlyphMotion
+import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.delay
@@ -776,7 +778,7 @@ internal fun DiscoverySearchResults(
                                             } }
                                         } else null,
                                         desktop = desktopSearch, index = index, query = search.query, phone = phoneSearch,
-                                        tagPanel = tagPanel, paired = paired,
+                        tagPanel = tagPanel,
                                         onRatings = if (desktopSearch && !adultProfile) ({
                                             if (contentActive) ratingSelection = manga
                                         }) else null,
@@ -1889,13 +1891,13 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     alignedSources: List<Manga> = emptyList(), tagSearch: Boolean = false,
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "", phone: Boolean = false,
-    tagPanel: Boolean = false, paired: Boolean = false, onRatings: (() -> Unit)? = null,
+    tagPanel: Boolean = false, onRatings: (() -> Unit)? = null,
     phoneRecord: ReadingProgress? = null, fullRowActions: Boolean = false, lastSelected: Boolean = false,
     resume: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
     val interaction = remember { MutableInteractionSource() }
     val target = modifier.fillMaxWidth()
-        .catalogueRowFeedback(interaction, chosen = lastSelected, rule = !paired)
+        .catalogueRowFeedback(interaction, chosen = lastSelected)
         .then(if (lastSelected) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
         .browseIntentWarmup(manga, repository, interaction)
         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
@@ -1908,6 +1910,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     val cover: @Composable () -> Unit = {
         MangaCover(manga, repository, (if (phone) PhoneSearchCoverFrame else SearchResultCoverFrame)
             .mangaSharedCover(manga.id, placement)
+            .desktopGlyphMotion(interaction, desktop, GlyphMotion.Cover)
             .mangaCoverCard(if (desktop) 5.dp else 8.dp, shadowRadius = if (desktop) 3.dp else 6.dp))
     }
     val accent = MaterialTheme.colorScheme.primary
@@ -2360,7 +2363,7 @@ private fun RankRow(manga: Manga, repository: MangaRepository, period: RankPerio
             }, onOpen = onClick)
         return
     }
-    Row(modifier.fillMaxWidth().catalogueRowFeedback(interaction, rule = true)
+    Row(modifier.fillMaxWidth().catalogueRowFeedback(interaction)
         .browseIntentWarmup(manga, repository, interaction)
         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看${manga.title}", onClick = {

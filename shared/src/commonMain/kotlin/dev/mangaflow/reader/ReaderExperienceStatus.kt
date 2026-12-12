@@ -17,7 +17,6 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -302,7 +301,7 @@ internal fun ReaderExperienceStatus(
                         }
                         closeButton()
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .075f))
+                    Spacer(Modifier.height(4.dp))
                     MotionTabContent(selected = section, contentKey = { it }, order = { it.ordinal },
                         modifier = Modifier.weight(1f, fill = false), fillContent = false) { shownSection ->
                         val bodyEnabled = panelOpen && section == shownSection

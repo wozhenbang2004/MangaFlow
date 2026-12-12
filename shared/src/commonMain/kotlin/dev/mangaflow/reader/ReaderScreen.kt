@@ -70,7 +70,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -5188,8 +5187,7 @@ private fun ReaderPageNavigatorDialog(
                             val shape = RoundedCornerShape(10.dp)
                             Column(cell.clip(shape)
                                 .then(when {
-                                    selected -> Modifier.background(colors.primary.copy(alpha = .09f))
-                                        .border(1.5.dp, colors.primary, shape)
+                                    selected -> Modifier.background(colors.primary.copy(alpha = .18f))
                                     hovered -> Modifier.background(colors.onSurface.copy(alpha = .06f))
                                     else -> Modifier
                                 })

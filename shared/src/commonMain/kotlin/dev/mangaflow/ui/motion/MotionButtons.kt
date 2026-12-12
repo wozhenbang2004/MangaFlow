@@ -96,7 +96,7 @@ internal fun MotionButton(
     Surface(bounds
         .clickable(enabled = enabled, role = Role.Button, interactionSource = interaction,
             indication = null, onClick = onClick)
-        .motionPress(interaction, enabled, pressedScale = .955f, feedbackInk = colors.contentColor), shape = shape,
+        .motionPress(interaction, enabled, pressedScale = .955f, feedbackInk = colors.contentColor, command = true), shape = shape,
         color = if (enabled) colors.containerColor else colors.disabledContainerColor,
         contentColor = if (enabled) colors.contentColor else colors.disabledContentColor,
         border = border) {

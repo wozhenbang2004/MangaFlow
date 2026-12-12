@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -132,8 +131,7 @@ internal fun ChapterDiscussion(
                         CommunityDiscussionComment(row.source.source, row.review, state::replies,
                             foreground = foreground, muted = muted, comfortable = desktop,
                             modifier = Modifier.commentEntry(index, arrival))
-                        HorizontalDivider(Modifier.padding(start = if (desktop) 42.dp else 36.dp),
-                            color = foreground.copy(alpha = .065f), thickness = .5.dp)
+                        Spacer(Modifier.height(4.dp))
                     }
                     items(notices, key = { "notice:${it.key}" }) { source ->
                         DiscussionNotice(source, foreground, busy) { state.retry(source.key) }

@@ -174,7 +174,7 @@ internal fun DesktopNavigationIcon(icon: ImageVector, source: MutableInteraction
     }
 }
 
-internal enum class GlyphMotion { Lift, Back, Forward, Bookmark, Search, Filter, Rotate, Cover }
+internal enum class GlyphMotion { Lift, Back, Forward, Bookmark, Search, Filter, Rotate, Cover, Download }
 
 @Composable
 internal fun Modifier.desktopGlyphMotion(
@@ -207,6 +207,7 @@ internal fun Modifier.desktopGlyphMotion(
                 translationY = searchY.sample(amount) * size.height / 32f
             }
             GlyphMotion.Filter -> scaleX = 1f + amount * .20f
+            GlyphMotion.Download -> translationY = 2.dp.toPx() * amount
             GlyphMotion.Cover, GlyphMotion.Lift -> {
                 val cover = glyph == GlyphMotion.Cover
                 translationY = -1.dp.toPx() * amount

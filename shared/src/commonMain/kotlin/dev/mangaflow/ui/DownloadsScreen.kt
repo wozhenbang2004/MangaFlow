@@ -85,7 +85,6 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material3.ButtonDefaults
 import dev.mangaflow.ui.motion.MotionBusyIndicator as CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
@@ -958,8 +957,7 @@ fun DownloadsScreen(
                                         }
                                     }
                                 }
-                                HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                    color = foreground.copy(alpha = .07f))
+                                Spacer(Modifier.height(8.dp))
                                 if (localImportAllowed && compactImport) {
                                     CompactMenuAction(Icons.Outlined.Add, "导入漫画", enabled = !importBusy) {
                                         showQueueActions = false
@@ -994,8 +992,7 @@ fun DownloadsScreen(
                                     }
                                 }
                                 if (canManageSaved) {
-                                    HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                        color = foreground.copy(alpha = .07f))
+                                    Spacer(Modifier.height(8.dp))
                                     CompactMenuAction(Icons.Outlined.DeleteOutline,
                                         if (searching) "清理匹配的已下载章节" else "清理已下载", destructive = true) {
                                         showQueueActions = false; pendingDeletion = DownloadDeletionRequest(completedEntries, completedOnly = true)
@@ -1356,10 +1353,9 @@ fun DownloadsScreen(
                                 }
                             }
                             item(key = "space:$mangaId", contentType = "download-separator") {
-                                HorizontalDivider(Modifier.animateItem(fadeInSpec = null,
+                                Spacer(Modifier.animateItem(fadeInSpec = null,
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
-                                    fadeOutSpec = null).padding(start = 60.dp, top = 2.dp, bottom = 2.dp),
-                                    color = foreground.copy(alpha = .05f))
+                                    fadeOutSpec = null).height(8.dp))
                             }
                         }
                     }
@@ -1697,7 +1693,7 @@ private fun DownloadQueueSummary(
             action("继续", resumable, onResume)
             action("重试失败的", retryable, onRetry)
         }
-        HorizontalDivider(color = colors.outlineVariant.copy(alpha = .45f))
+        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -1838,7 +1834,7 @@ private fun DesktopDownloadChapterPane(
                 Text("下载状态", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 Text("操作", Modifier.width(76.dp), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             }
-            HorizontalDivider(color = colors.onSurface.copy(alpha = .09f))
+            Spacer(Modifier.height(4.dp))
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (inspection != null) {

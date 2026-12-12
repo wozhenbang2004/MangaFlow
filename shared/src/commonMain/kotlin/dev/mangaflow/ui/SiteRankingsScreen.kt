@@ -72,7 +72,6 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -524,15 +523,17 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
         (state.entries.maxOfOrNull { it.position } ?: 0).toString().length.coerceAtLeast(2)
     }
     val ordinalStyle = mangaMetricValueStyle(16.sp, 22.sp).copy(fontWeight = FontWeight.SemiBold)
-    val widest = rememberTextMeasurer().measure("8".repeat(digits), ordinalStyle, maxLines = 1).size.width
-    val ordinalWidth = with(LocalDensity.current) { (widest.toDp() + 9.dp).coerceAtLeast(if (indexed) 44.dp else 0.dp) }
+    val widest = metricSlotWidth(remember(digits) { "8".repeat(digits) }, ordinalStyle)
+    val ordinalWidth = (widest + 9.dp).coerceAtLeast(if (indexed) 44.dp else 0.dp)
     val tail = remember(state.entries) { browsePageTail(state.entries) { it.work.key } }
     BrowseGridPagination(grid, selectionKey, state.fetchedAt, state.entries.size, tail, "native-ranking",
         enabled = active && state.hasMore && !state.loading && !state.loadingMore && !state.refreshing &&
             state.error == null && state.failedPage == null, fillViewport = true, onMore = onMore)
+    // The header is present during loading. Never restart it on the network response.
+    val sequence = rememberSceneArrival(selectionKey, active).takeIf { indexed }
     Column(Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(active)) {
         val selection = state.selection
-        if (indexed) Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 26.dp, top = 12.dp)) {
+        if (indexed) Column(Modifier.fillMaxWidth().sceneArrival(sequence, 0).padding(start = 20.dp, end = 26.dp, top = 12.dp)) {
             Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 6.dp, bottom = 9.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -550,7 +551,7 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             DesktopIndexLabels(rankingValueLabel(selection.kind),
                 if (selection.kind == SiteRankingKind.NEWEST) "站点评分" else "首发日期", ordinalWidth)
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(Modifier.weight(1f).fillMaxWidth().sceneArrival(sequence, 2, 5.dp)) {
         LazyVerticalGrid(columns = if (indexed) GridCells.Fixed(1)
             else GridCells.Adaptive(344.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)),
             state = grid, modifier = Modifier.fillMaxSize(),

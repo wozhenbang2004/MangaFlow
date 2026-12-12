@@ -51,6 +51,7 @@ import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.storage.ChapterProgress
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.paneChange
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.motionInputGate
@@ -249,9 +250,10 @@ fun AccountScreen(
                     }
                 }
             }
+            val formMotion = Modifier.paneChange(selectedInput)
             if (showLoginChoices && selectedInput != CopyAccountInput.TOKEN &&
                 (!desktop || selectedInput == CopyAccountInput.PASSWORD)) Column(
-                Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
+                Modifier.fillMaxWidth().then(formMotion).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val formActive = active
                 val passwordFocus = remember { FocusRequester() }
@@ -283,7 +285,7 @@ fun AccountScreen(
                     Text("登录线路", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                     MotionTabs(loginRoute.ordinal, CopyLoginRoute.entries.map { it.label },
                         onSelect = { if (formActive && !busy) loginRoute = CopyLoginRoute.entries[it] },
-                        modifier = Modifier.motionInputGate(formActive && !busy),
+                    modifier = Modifier.motionInputGate(formActive && !busy), enabled = formActive && !busy, hoverLens = true,
                         track = colors.surfaceVariant, indicator = colors.surface,
                         controlHeight = 44.dp, treatment = MotionTabTreatment.Soft,
                         fullWidthIndicator = true, role = Role.RadioButton)
@@ -297,11 +299,11 @@ fun AccountScreen(
                         .heightIn(min = 48.dp), shape = RoundedCornerShape(if (desktop) 12.dp else 16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary,
                         disabledContainerColor = colors.surfaceVariant, disabledContentColor = colors.onSurfaceVariant),
-                ) { Text("登录") }
+                ) { Text(if (submitting) "正在登录…" else "登录") }
             }
             if (showLoginChoices && selectedInput == CopyAccountInput.TOKEN) {
                 Column(
-                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    Modifier.fillMaxWidth().then(formMotion).padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     MangaFormField(
@@ -323,7 +325,7 @@ fun AccountScreen(
                         enabled = active && !busy && token.isNotBlank(),
                         modifier = Modifier.align(Alignment.End).widthIn(min = 136.dp).heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp),
-                    ) { Text("验证并登录") }
+                ) { Text(if (submitting) "正在验证…" else "验证并登录") }
                 }
             }
             CopyShelfReveal(state.busy) {

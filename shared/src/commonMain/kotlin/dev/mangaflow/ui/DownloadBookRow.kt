@@ -98,6 +98,8 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.desktopGlyphMotion
+import dev.mangaflow.ui.motion.GlyphMotion
 import kotlinx.coroutines.launch
 
 /** One cover per actual work; disclosure and queue actions keep separate tap targets. */
@@ -140,8 +142,9 @@ internal fun DownloadBookRow(
     val manga = entries.first().manga
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val coverFrame = if (inspectMode) Modifier.size(42.dp, 58.dp).mangaCoverCard(6.dp, shadowRadius = 2.dp)
-        else Modifier.size(52.dp, 74.dp).mangaCoverCard(9.dp, shadowRadius = 6.dp)
+    val coverBounds = if (inspectMode) Modifier.size(42.dp, 58.dp) else Modifier.size(52.dp, 74.dp)
+    val coverFrame = coverBounds.desktopGlyphMotion(interaction, active && !managing, GlyphMotion.Cover)
+        .mangaCoverCard(if (inspectMode) 6.dp else 9.dp, shadowRadius = if (inspectMode) 2.dp else 6.dp)
     val chosen = if (managing) selected else expanded
     val directoryRow = if (!inspectMode && !managing) Modifier else {
         val reveal = animateFloatAsState(if (chosen) 1f else 0f,
@@ -637,8 +640,11 @@ internal fun DownloadProgressLine(entries: List<DownloadEntry>) {
             horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             ManagementProgressTrack(knownProgress, "当前图片接收进度", mangaStatusColors().activity,
                 Modifier.weight(1f).height(3.dp).semantics { stateDescription = "$percent%" }, interpolateSteps = false)
-            Text(mangaNumberText("当前页 $percent%"), Modifier.clearAndSetSemantics {},
-                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            val caption = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
+            Text(mangaNumberText("当前页 $percent%"),
+                Modifier.width(metricSlotWidth(mangaNumberText("当前页 100%"), caption)).clearAndSetSemantics {},
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                style = caption, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
     }
 }

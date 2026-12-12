@@ -1,7 +1,6 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -158,8 +157,8 @@ internal fun ChapterSearchField(
     val desktop = platformKind == PlatformKind.DESKTOP
     val fieldSurface = if (desktop) Modifier.background(colors.surfaceContainerLow, shape)
         .desktopFieldFocusLine(focused && active, colors.primary)
-    else Modifier.background(colors.onSurface.copy(alpha = .045f), shape)
-        .border(1.dp, if (focused) colors.primary.copy(alpha = .70f) else colors.onSurface.copy(alpha = .10f), shape)
+    else Modifier.background(if (focused && active) colors.primary.copy(alpha = .13f)
+        else colors.onSurface.copy(alpha = .055f), shape)
     Row(modifier.heightIn(min = if (showKeyboardOnOpen) 48.dp else 36.dp)
         .then(fieldSurface)
         .padding(start = 10.dp, end = 3.dp), verticalAlignment = Alignment.CenterVertically) {

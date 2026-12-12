@@ -166,11 +166,12 @@ internal fun Modifier.interfaceWash(
     glass: Boolean = false,
     preview: Boolean = false,
     strength: Float = 1f,
+    previewTone: InterfaceTone? = null,
 ): Modifier {
     val preference = LocalInterfaceGradient.current ?: return this
     val access = LocalPlatformAccessibilityPreferences.current
     if (access.increaseContrast || LocalGlassFinish.current == GlassFinish.SOLID) return this
-    val tone = preference.tone
+    val tone = if (preview) previewTone ?: preference.tone else preference.tone
     val dark = glass || MaterialTheme.colorScheme.surface.luminance() < .5f
     val amount = preference.depth.amount * strength * when {
         glass -> .16f

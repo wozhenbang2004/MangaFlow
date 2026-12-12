@@ -18,6 +18,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -38,6 +40,9 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.desktopGlyphMotion
+import dev.mangaflow.ui.motion.paneChange
+import dev.mangaflow.ui.mangaMetricValueStyle
 
 internal val animePanelDialogProperties = DialogProperties(usePlatformDefaultWidth = platformKind != PlatformKind.DESKTOP)
 
@@ -57,6 +62,11 @@ internal fun AnimePaneLayout(
     content: @Composable ColumnScope.(wide: Boolean) -> Unit,
 ) {
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    // Move the same editor / list when crossing the sidebar breakpoint.
+    val body = rememberUpdatedState(content)
+    val placeBody = remember {
+        movableContentOf<ColumnScope, Boolean> { column, split -> body.value.invoke(column, split) }
+    }
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = showSidebar && platformKind == PlatformKind.DESKTOP && constraints.hasBoundedHeight &&
             maxWidth >= minimumWidth * fontScale && maxHeight >= 224.dp * fontScale
@@ -68,11 +78,13 @@ internal fun AnimePaneLayout(
                 Column(Modifier.width(side).fillMaxHeight().clip(RoundedCornerShape(17.dp))
                     .background(MaterialTheme.colorScheme.onSurface.copy(alpha = .035f))
                     .selectableGroup().padding(6.dp), content = sidebar)
-                Column(Modifier.weight(1f).fillMaxHeight().mediaSettingsPage(selectionKey ?: Unit, true)) { content(true) }
+                Column(Modifier.weight(1f).fillMaxHeight().mediaSettingsPage(selectionKey ?: Unit, true)) {
+                    placeBody(this, true)
+                }
             }
         } else Column(Modifier.fillMaxWidth()) {
             compactHeader()
-            content(false)
+            Column(Modifier.fillMaxWidth().paneChange(selectionKey)) { placeBody(this, false) }
         }
     }
 }
@@ -90,7 +102,8 @@ internal fun AnimePaneChoice(label: String, selected: Boolean, onSelect: () -> U
             role = Role.Tab, onClick = onSelect)
         .motionPress(input, enabled, pressedScale = .985f).padding(horizontal = 9.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        if (icon != null) Icon(icon, null, Modifier.size(17.dp), tint = if (selected) colors.primary else colors.onSurfaceVariant)
+        if (icon != null) Icon(icon, null, Modifier.size(17.dp).desktopGlyphMotion(input, enabled),
+            tint = if (selected) colors.primary else colors.onSurfaceVariant)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, color = if (selected) colors.onSurface else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -99,7 +112,7 @@ internal fun AnimePaneChoice(label: String, selected: Boolean, onSelect: () -> U
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (count != null) Text(count, color = if (selected) colors.primary else colors.onSurfaceVariant,
-            style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            style = mangaMetricValueStyle(), maxLines = 1)
     }
 }
 

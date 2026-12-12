@@ -182,8 +182,9 @@ internal fun Modifier.motionPress(
     pressedScale: Float = MangaMotion.SurfacePressScale,
     showKeyboardFocus: Boolean = true,
     feedbackInk: Color = MaterialTheme.colorScheme.onSurface,
+    command: Boolean = false,
 ): Modifier = motionPressFeedback(interaction, enabled, pressedScale, icon = false,
-    showKeyboardFocus = showKeyboardFocus, feedbackColor = feedbackInk)
+    showKeyboardFocus = showKeyboardFocus, feedbackColor = feedbackInk, command = command)
 
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */
@@ -210,7 +211,8 @@ private fun heldPressState(source: MutableInteractionSource, enabled: Boolean,
                     // Only a real Foundation release gets the travelling accent. Scrolling a list
                     // cancels Press and does not synthesize a tap or a completion indicator.
                     if (motion) glow = launch {
-                        animate(0f, 1f, animationSpec = tween(MangaMotion.ReleaseLight,
+                        val duration = if (platformKind == PlatformKind.DESKTOP) 188 else MangaMotion.ReleaseLight
+                        animate(0f, 1f, animationSpec = tween(duration,
                             easing = androidx.compose.animation.core.LinearEasing)) { value, _ ->
                             light.floatValue = value
                         }
@@ -251,15 +253,17 @@ private fun Modifier.motionPressFeedback(
     showKeyboardFocus: Boolean = true,
     feedbackColor: Color = MaterialTheme.colorScheme.onSurface,
     iconFocus: DesktopHoverFocus? = null,
+    command: Boolean = false,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
     val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val windowActive = (!desktop && !keyboard) || LocalWindowInfo.current.isWindowFocused
     val feedbackEnabled = enabled && windowActive
     val motion = LocalMotionEnabled.current
-    val light = remember(interaction, feedbackEnabled, motion) { mutableFloatStateOf(1f) }
-    val interactionPressed by heldPressState(interaction, feedbackEnabled, motion && !desktop, light)
     val accessibility = LocalPlatformAccessibilityPreferences.current
+    val accent = motion && (!desktop || (!accessibility.increaseContrast && !accessibility.reduceTransparency))
+    val light = remember(interaction, feedbackEnabled, accent) { mutableFloatStateOf(1f) }
+    val interactionPressed by heldPressState(interaction, feedbackEnabled, accent, light)
     val hovered = desktop && (iconFocus?.hovered ?: interaction.collectIsHoveredAsState().value)
     val focused = desktop && (iconFocus?.focused ?: motionFocusVisible(interaction.collectIsFocusedAsState().value)) &&
         (showKeyboardFocus || accessibility.increaseContrast || accessibility.touchExploration)
@@ -377,14 +381,29 @@ private fun Modifier.motionPressFeedback(
             val ink = if (focused) .18f else hover * if (contrast) .14f else .075f
             drawCircle(feedbackColor.copy(alpha = ink),
                 radius = minOf(14.dp.toPx(), size.minDimension / 2f))
-        } else if (!glyph && (hover > 0f || focused)) {
+        } else if (!glyph && !command && (hover > 0f || focused)) {
             val ink = if (focused) .15f else hover * if (contrast) .09f else .055f
             drawRoundRect(feedbackColor.copy(alpha = ink), cornerRadius = corner)
         }
         drawContent()
+        // An opaque Surface covers ink drawn below it. Keep the contact on the
+        // command itself and leave adjacent labels and their layout untouched.
+        if (command && (hover > 0f || focused)) {
+            val pill = CornerRadius(minOf(16.dp.toPx(), size.minDimension / 2f))
+            drawRoundRect(feedbackColor, cornerRadius = pill, alpha = if (focused) .13f else .075f * hover)
+        }
         val amount = if (motion) maxOf(if (pressed) .45f else 0f, pressure.value.coerceIn(0f, 1f))
             else if (pressed) 1f else 0f
         drawContactLight(contactBrush, contact, if (glyph) 16.dp else 38.dp, amount, motion)
+        // V54 glow / prism. One soft release, bounded to the original contact.
+        // A new down cancels this sweep. A drag cancel never starts one.
+        val phase = light.floatValue
+        if (accent && !cancelledContact && phase < 1f) {
+            val reach = if (glyph) 18.dp else 46.dp
+            val shift = if (glyph) 0f else (phase - .5f) * minOf(.36f, 42.dp.toPx() / size.width.coerceAtLeast(1f))
+            val spot = TransformOrigin((contact.pivotFractionX + shift).coerceIn(0f, 1f), contact.pivotFractionY)
+            drawContactLight(contactBrush, spot, reach, 3.1f * phase * (1f - phase), true)
+        }
         if (focused && (contrast || accessibility.touchExploration)) {
             val stroke = (if (contrast) 2.dp else if (glyph) 1.dp else 1.25.dp).toPx()
             val width = if (glyph && !contrast) minOf(34.dp.toPx(), size.minDimension - stroke) else size.width - stroke
@@ -515,7 +534,7 @@ internal fun MotionIconButton(
         .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true, iconFocus = focus),
         contentAlignment = Alignment.Center) {
         Box(Modifier.desktopGlyphMotion(interaction, enabled, glyphMotion, focus?.engaged)
-            .graphicsLayer { alpha = if (enabled) 1f else .38f },
+            .then(if (enabled) Modifier else Modifier.graphicsLayer { alpha = .38f }),
             contentAlignment = Alignment.Center) { content() }
         DesktopIconTooltip(tooltip, interaction, enabled, iconEngaged = focus?.engaged)
     }
@@ -567,20 +586,27 @@ internal fun <T> MotionTabContent(
     soft: Boolean = false,
     content: @Composable (T) -> Unit,
 ) {
-    val motion = LocalMotionEnabled.current
-    val desktopPane = platformKind == PlatformKind.DESKTOP && fillContent
+    val motion = sceneMotionEnabled()
+    if (platformKind == PlatformKind.DESKTOP && fillContent) {
+        // Retire the old list immediately. AnimatedContent otherwise keeps both
+        // effects and image requests alive even with an instantaneous fadeOut.
+        val target = contentKey(selected)
+        val index = order(selected)
+        val previous = remember { intArrayOf(index) }
+        val direction = index.compareTo(previous[0])
+        SideEffect { previous[0] = index }
+        Box(modifier.clipToBounds().paneChange(target, direction), contentAlignment = Alignment.TopStart) {
+            key(target) { Box(Modifier.fillMaxSize()) { content(selected) } }
+        }
+        return
+    }
     val distance = with(LocalDensity.current) { (if (soft) 10.dp else 18.dp).roundToPx() }
     val layoutDirection = LocalLayoutDirection.current
     AnimatedContent(targetState = selected, contentKey = contentKey, modifier = modifier.clipToBounds(),
         contentAlignment = Alignment.TopStart,
         transitionSpec = {
             val transform = if (!motion) fadeIn(snap()) togetherWith fadeOut(snap())
-            else if (desktopPane) {
-                // The selected item and its new content own the motion. Retiring an entire
-                // grid immediately avoids compositing two active lists behind moving text.
-                fadeIn(tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing), initialAlpha = .86f) togetherWith
-                    fadeOut(snap())
-            } else {
+            else {
                 val step = order(targetState).compareTo(order(initialState))
                 val direction = if (layoutDirection == LayoutDirection.Rtl) -step else step
                 // Full panes cover the backdrop; clear transparent list rows sooner to keep text legible.

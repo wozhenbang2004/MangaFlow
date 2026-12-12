@@ -30,7 +30,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -1325,7 +1324,7 @@ private fun GalgameEditor(
     @Composable
     fun RecordDetails() {
         if (saves != null) CompositionLocalProvider(LocalGalWebsiteOpener provides openWebsite) { saves() }
-        HorizontalDivider()
+        Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("封面与原画", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             if (!editingUrls) MotionTextButton(onClick = { editingUrls = true }) { Text("通过网址换图") }
@@ -1358,7 +1357,7 @@ private fun GalgameEditor(
             }
         }
 
-        HorizontalDivider()
+        Spacer(Modifier.height(6.dp))
         Text("作品资料", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             draft.game.catalogReference?.let { ref ->

@@ -81,6 +81,7 @@ import dev.mangaflow.ui.motion.anchoredMenuReveal
 import dev.mangaflow.ui.motion.surfaceReveal
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 
 private val DesktopMenuRowHeight = 34.dp
 private val DesktopMenuInset = 5.dp
@@ -286,7 +287,9 @@ internal fun ActionMenuRow(action: ActionMenuEntry, modifier: Modifier = Modifie
     val iconSize = if (compact) 17.dp else 18.dp
     val rowHeight = if (compact) DesktopMenuRowHeight else 48.dp
     val selectedFill = if (accented) colors.primary.copy(alpha = .11f) else colors.secondaryContainer
-    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(if (compact) 9.dp else 10.dp))
+    val corner = if (compact) (DesktopFloatKind.Menu.radius - DesktopMenuInset).coerceAtLeast(0.dp)
+        else 18.dp - 7.dp
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(corner))
         .then(if (selectedRow) Modifier.background(selectedFill) else Modifier)
         .then(action.selected?.let { choice -> Modifier.semantics {
             if (multiple) toggleableState = if (choice) ToggleableState.On else ToggleableState.Off
@@ -302,14 +305,18 @@ internal fun ActionMenuRow(action: ActionMenuEntry, modifier: Modifier = Modifie
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 9.dp else 11.dp)) {
         if (reserveIcon) Box(Modifier.size(iconSize), contentAlignment = Alignment.Center) {
-            action.icon?.let { Icon(it, null, Modifier.size(iconSize), tint = iconInk.copy(alpha = alpha)) }
+            action.icon?.let {
+                val glyph = Modifier.size(iconSize)
+                Icon(it, null, if (compact && action.enabled && !action.destructive)
+                    glyph.desktopGlyphMotion(interaction, true) else glyph, tint = iconInk.copy(alpha = alpha))
+            }
         }
         Text(action.label, Modifier.weight(1f), color = ink.copy(alpha = alpha),
             style = MaterialTheme.typography.bodyMedium)
         if (reserveCheck) Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-            if (multiple) MotionSwap(selectedRow) { marked ->
+            if (action.selected != null) MotionSwap(selectedRow) { marked ->
                 if (marked) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = ink.copy(alpha = alpha))
-            } else if (selectedRow) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = ink.copy(alpha = alpha))
+            }
         }
     }
 }

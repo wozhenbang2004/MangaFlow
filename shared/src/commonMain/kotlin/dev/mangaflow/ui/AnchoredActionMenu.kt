@@ -8,7 +8,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MoreHoriz
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -154,9 +155,7 @@ internal fun AnchoredActionMenu(
             val reserveCheck = entries.any { it.selected != null }
             entries.forEachIndexed { index, action ->
                 if (ordinary.isNotEmpty() && destructive.isNotEmpty() && index == ordinary.size) {
-                    val separator = MaterialTheme.colorScheme.outlineVariant
-                    HorizontalDivider(Modifier.padding(horizontal = 10.dp, vertical = if (desktop) 3.dp else 4.dp),
-                        color = if (desktop && !access.increaseContrast) separator.copy(alpha = .66f) else separator)
+                    Spacer(Modifier.height(if (desktop) 6.dp else 8.dp))
                 }
                 ActionMenuRow(action, modifier = Modifier.focusRequester(requesters[index]).onFocusChanged {
                     if (it.isFocused) focused = index else if (focused == index) focused = -1

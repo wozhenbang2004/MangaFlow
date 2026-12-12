@@ -7,7 +7,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -110,7 +111,7 @@ internal fun GalPublisherEditions(game: GalOnlineGame, catalog: GalEditionCatalo
     if (catalog.pending) Text("正在读取发行版本…", color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (catalog.failed) MotionTextButton(onClick = catalog.retry) { Text("发行目录暂时无法读取 · 重试") }
     catalog.loadMore?.let { onClick -> MotionTextButton(onClick = onClick) { Text("加载更多发行版本") } }
-    HorizontalDivider()
+    Spacer(Modifier.height(6.dp))
 }
 
 @OptIn(ExperimentalLayoutApi::class)

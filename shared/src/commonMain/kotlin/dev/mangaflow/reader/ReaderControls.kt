@@ -104,6 +104,7 @@ import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.drawInspectionTicks
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.MotionSwitchThumb
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -423,6 +424,7 @@ internal fun ReaderSeekBar(
     pageCount: Int? = null,
     currentPage: Int? = null,
     collections: Set<PageSpread> = emptySet(),
+    paragraphCount: Int? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val pressed by interactions.collectIsPressedAsState()
@@ -682,7 +684,12 @@ internal fun ReaderSeekBar(
                     }
                     if (fraction > 0f) drawLine(foreground, Offset(start, middle),
                         Offset(start + (end - start) * fraction, middle), width, StrokeCap.Round)
-                    if (lastHoverIndex > 0 && currentPage != null) {
+                if (paragraphCount != null && paragraphCount > 1) {
+                    drawInspectionTicks(start, end, fraction, engagement.value, foreground, paragraphCount - 1)
+                }
+                if (lastHoverIndex > 0 && currentPage != null) {
+                    drawInspectionTicks(start, end, bubbleFraction, if (inspect) 1f else engagement.value,
+                        foreground, lastHoverIndex)
                         val stepPx = (end - start) / lastHoverIndex
                         if (target > 0f && currentPage in originals.visible && !engaged && value.roundToInt() == currentPage) {
                             // Shrinking or expiring a range is immediate. A changing

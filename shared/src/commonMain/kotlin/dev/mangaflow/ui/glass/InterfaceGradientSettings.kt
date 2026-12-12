@@ -5,6 +5,8 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,6 +31,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +44,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import dev.mangaflow.ui.motion.BackHandler
+import androidx.compose.ui.text.style.TextOverflow
+import dev.mangaflow.ui.motion.motionFocusVisible
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +73,12 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
     val changed = tone != InterfaceTone.MIST || depth != WashDepth.LOW
     val colors = MaterialTheme.colorScheme
     val showSkins = LocalSkinPainter.current != null
+    // V54 blossom: hover is private to the sample. Only a click changes preferences.
+    val solid = LocalGlassFinish.current == GlassFinish.SOLID
+    val allowSample = expanded && !solid && platformKind == PlatformKind.DESKTOP
+    var sampleTone by remember(allowSample, tone) { mutableStateOf<InterfaceTone?>(null) }
+    // The pointer can be over a swatch while keyboard focus remains elsewhere.
+    if (allowSample) BackHandler(sampleTone != null) { sampleTone = null }
     SettingsDisclosure(if (showSkins) "主题与配色" else "渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
         onToggle, headerModifier = header, modified = changed) {
         if (showSkins) {
@@ -102,13 +119,15 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
                 InterfaceTone.entries.filter { it.illustration == null }.chunked(columns).forEach { row ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.forEach { choice ->
-                            ToneChoice(choice, choice == tone, Modifier.weight(1f)) { preference.select(choice) }
+                    ToneChoice(choice, choice == tone, Modifier.weight(1f), allowSample,
+                        onPreview = { hovering ->
+                            if (hovering) sampleTone = choice else if (sampleTone == choice) sampleTone = null
+                        }) { preference.select(choice) }
                         }
                     }
                 }
             }
         }
-        val solid = LocalGlassFinish.current == GlassFinish.SOLID
         if (!solid) {
             // This sample uses the same light sources as the workspace. It stays visible
             // when the user's photo or video overrides the background.
@@ -118,12 +137,13 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
                 // Capture the swatch itself below the moving lens. Text and hit areas are siblings.
                 Box(Modifier.matchParentSize().mangaHazeSource(sample)
                     .background(if (glass) colors.surface else colors.background)
-                    .interfaceWash(glass = glass, preview = true))
+                    .interfaceWash(glass = glass, preview = true, previewTone = sampleTone))
                 Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) {
                     Row(Modifier.fillMaxWidth().padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Text("渐变浓度", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
-                            color = colors.onSurface)
+                        Text(sampleTone?.let { "试色 · ${it.label}" } ?: "渐变浓度", Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleSmall, color = colors.onSurface,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         MotionTextButton({ preference.select(InterfaceTone.MIST, WashDepth.LOW) }, enabled = changed) {
                             Text("恢复默认")
                         }
@@ -151,9 +171,17 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
 }
 
 @Composable
-private fun ToneChoice(item: InterfaceTone, selected: Boolean, modifier: Modifier, choose: () -> Unit) {
+private fun ToneChoice(item: InterfaceTone, selected: Boolean, modifier: Modifier, allowSample: Boolean,
+    onPreview: (Boolean) -> Unit, choose: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val source = remember(item) { MutableInteractionSource() }
+    if (allowSample && !selected) {
+        val hover by source.collectIsHoveredAsState()
+        val focus = motionFocusVisible(source.collectIsFocusedAsState().value)
+        val previewNow by rememberUpdatedState(onPreview)
+        LaunchedEffect(hover, focus) { previewNow(hover || focus) }
+        DisposableEffect(item) { onDispose { previewNow(false) } }
+    }
     val brush = remember(item) { Brush.linearGradient(listOf(item.start, item.end)) }
     val fraction = animateFloatAsState(if (selected) 1f else 0f,
         if (LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness)
@@ -165,7 +193,7 @@ private fun ToneChoice(item: InterfaceTone, selected: Boolean, modifier: Modifie
         Box(Modifier.fillMaxWidth().height(36.dp).graphicsLayer {
             scaleX = .93f + .07f * fraction.value
             scaleY = .89f + .11f * fraction.value
-        }.background(brush, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+        }.background(brush, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
             Box(Modifier.size(21.dp).graphicsLayer {
                 alpha = fraction.value.coerceIn(0f, 1f)
                 scaleX = .6f + .4f * fraction.value

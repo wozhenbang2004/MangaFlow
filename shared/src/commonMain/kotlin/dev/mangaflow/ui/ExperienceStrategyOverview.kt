@@ -6,7 +6,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -159,7 +158,7 @@ internal fun ExperienceStrategyPanel(preview: ExperienceBudget, applied: Experie
             Icon(Icons.Outlined.ExpandMore, null, Modifier.size(19.dp).graphicsLayer { rotationZ = rotation.value })
         }
         ExperienceReveal(details) {
-            HorizontalDivider(color = colors.outlineVariant.copy(alpha = .42f))
+            Spacer(Modifier.height(8.dp))
             if (pending) Text("保存后预计 · 前方 ${prefetchPageLabel(preview.prefetchAhead)} · 预解码 ${prefetchPageLabel(preview.decodedPrefetchPages)}",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             StrategyLine("阅读", if (previous == null) "模式目标" else "目标变化", "当前生效", heading = true)

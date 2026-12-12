@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -317,7 +317,7 @@ internal fun GalProfileScores(game: GalOnlineGame) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (LocalGalCompactDetail.current) 14.dp else 22.dp)) {
         if (scores.isNotEmpty()) GalProfileGroup("来源评分") {
             scores.forEachIndexed { index, score ->
-                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (index > 0) Spacer(Modifier.height(4.dp))
                 GalProfileScore(score)
             }
         }
@@ -383,7 +383,7 @@ internal fun GalProfileEditions(editions: List<GalWorkEdition>) {
     val compact = LocalGalCompactDetail.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
         editions.forEachIndexed { index, edition ->
-            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (index > 0) Spacer(Modifier.height(4.dp))
             Column(Modifier.fillMaxWidth().padding(vertical = if (compact) 2.dp else 3.dp),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
                 Text(edition.title, style = MaterialTheme.typography.titleMedium)

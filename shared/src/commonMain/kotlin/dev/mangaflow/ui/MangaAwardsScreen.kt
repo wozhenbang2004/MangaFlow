@@ -302,7 +302,9 @@ private fun DesktopAwardArchive(selection: AwardCatalogueSelection, rows: List<M
             else -> 1
         }
         val margin = if (columns == 1) 15.dp else 24.dp
-        LazyVerticalGrid(GridCells.Fixed(columns), state = state, modifier = Modifier.align(Alignment.TopCenter).width(width).fillMaxHeight(),
+        val entrance = rememberSceneArrival(selection.key, enabled)
+        LazyVerticalGrid(GridCells.Fixed(columns), state = state, modifier = Modifier.align(Alignment.TopCenter)
+            .width(width).fillMaxHeight().sceneArrival(entrance, 2, 5.dp),
             contentPadding = PaddingValues(start = margin, end = margin + 8.dp, top = 12.dp, bottom = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             item("scope", span = { GridItemSpan(maxLineSpan) }) {
@@ -310,7 +312,8 @@ private fun DesktopAwardArchive(selection: AwardCatalogueSelection, rows: List<M
                     Text(selection.year?.let { "${it} 年获奖作品" } ?: "历年获奖作品",
                         Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                     Text(listOf(selection.award?.title ?: "全部奖项", "${rows.size} 条获奖记录").joinToString(" · "),
-                        style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                        color = colors.onSurfaceVariant)
                 }
             }
             yearly.forEach { (year, groups) ->

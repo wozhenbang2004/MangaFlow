@@ -5,8 +5,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Alignment
+import dev.mangaflow.ui.ManagementSignal
+import dev.mangaflow.ui.ManagementStatusMark
+import dev.mangaflow.ui.ManagementProgressTrack
+import dev.mangaflow.ui.mangaMetricValueStyle
+import dev.mangaflow.ui.measuredTransferPercent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,14 +72,30 @@ internal fun GalDownloadQueue(
                 GalDownloadPhase.READY -> if (game?.folderUri != null) "已入库" else "已下载"
                 GalDownloadPhase.FAILED -> "下载失败"
             }
-            val received = (state.received.takeIf { it > 0 }?.let { " · ${it / 1_048_576} MB" }).orEmpty()
-            Text(phase + received, style = MaterialTheme.typography.bodySmall)
-            if (active) {
-                val total = state.total?.takeIf { it > 0 }
-                if (total == null) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                else LinearProgressIndicator(progress = { (state.received.toDouble() / total).toFloat().coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth())
+            val signal = when (state.phase) {
+                GalDownloadPhase.WAITING -> ManagementSignal.QUEUED
+                GalDownloadPhase.TRANSFERRING, GalDownloadPhase.PREPARING -> ManagementSignal.WORKING
+                GalDownloadPhase.READY -> ManagementSignal.COMPLETE
+                GalDownloadPhase.FAILED -> ManagementSignal.ATTENTION
             }
+            val total = state.total?.takeIf { it > 0 && state.phase == GalDownloadPhase.TRANSFERRING }
+            val amount = when {
+                total != null -> "${measuredTransferPercent(state.received, total)}%"
+                state.received >= 1_048_576L -> "${state.received / 1_048_576} MiB"
+                state.received >= 1024L -> "${state.received / 1024} KiB"
+                state.received > 0 -> "${state.received} B"
+                else -> null
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ManagementStatusMark(signal, Modifier.size(18.dp))
+                Text(phase, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                if (amount != null) Text(amount, style = mangaMetricValueStyle())
+            }
+            if (total != null) ManagementProgressTrack(
+                (state.received.toDouble() / total).toFloat().coerceIn(0f, 1f),
+                phase, MaterialTheme.colorScheme.primary, Modifier.fillMaxWidth().height(4.dp),
+                interpolateSteps = false)
             state.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (prepare && enterPassword) {
                 MangaFormField(password, { password = it.take(200) }, label = { Text("解压密码") },
@@ -124,7 +148,7 @@ internal fun GalDownloadQueue(
                     }
                 }
             }
-            HorizontalDivider()
+            Spacer(Modifier.height(6.dp))
         }
     }
 }

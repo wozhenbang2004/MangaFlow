@@ -79,6 +79,8 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.motion.paneChange
+import dev.mangaflow.ui.motion.GlyphMotion
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -903,7 +905,8 @@ private fun NovelPersonalPane(
                 MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
                 }
-                if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing, modifier = Modifier.size(44.dp), tooltip = "检查追更") {
+                if (library.following.isNotEmpty()) MotionIconButton(onClick = onCheckFollowing,
+                    modifier = Modifier.size(44.dp), tooltip = "检查追更", glyphMotion = GlyphMotion.Rotate) {
                     Icon(Icons.Outlined.Refresh, "检查追更")
                 }
                 MotionIconButton(onClick = onOpenTools, modifier = Modifier.size(44.dp), tooltip = "轻小说书架工具") {
@@ -912,7 +915,8 @@ private fun NovelPersonalPane(
             }
             val searchLabel = if (query == null) "查找${tab.label}" else "关闭查找"
             MotionIconButton(onClick = { if (query == null) onFind() else onQuery(null) },
-                modifier = Modifier.size(44.dp), tooltip = searchLabel) {
+                modifier = Modifier.size(44.dp), tooltip = searchLabel,
+                glyphMotion = if (query == null) GlyphMotion.Search else GlyphMotion.Lift) {
                 Icon(if (query == null) Icons.Outlined.Search else Icons.Outlined.Close, searchLabel)
             }
         })
@@ -952,8 +956,9 @@ private fun NovelPersonalPane(
             NovelTab.DOWNLOADS -> workKeys.isNotEmpty()
             else -> false
         }
+        val collection = Modifier.paneChange(if (tab == NovelTab.HISTORY) bookmarkTab else downloadFilter)
         if (library.readUnavailable || importing || !populated) {
-            Box(Modifier.fillMaxSize().sceneArrival(arrival, 3), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize().then(collection).sceneArrival(arrival, 4), contentAlignment = Alignment.Center) {
                 when {
                     library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
                     importing -> QuietLoading("正在导入轻小说")
@@ -968,7 +973,7 @@ private fun NovelPersonalPane(
             }
         } else LazyColumn(
             Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxSize().mangaHazeSource(backdrop)
-                .padding(horizontal = 16.dp).sceneArrival(arrival, 3),
+                .padding(horizontal = 16.dp).then(collection).sceneArrival(arrival, 4),
             state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             when (tab) {

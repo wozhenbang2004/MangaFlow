@@ -3,7 +3,9 @@ package dev.mangaflow.galgame
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -87,7 +89,7 @@ internal fun GalTrackingControls(game: GalGame, library: GalGameLibrary, enabled
         }
     }
 
-    HorizontalDivider()
+    Spacer(Modifier.height(6.dp))
     MotionTextButton(onClick = { expanded = !expanded }, enabled = enabled && !busy) {
         Text("Bangumi 游玩状态")
     }

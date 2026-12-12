@@ -27,7 +27,7 @@ import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.NewReleases
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -333,7 +333,7 @@ internal fun GalKungalReleaseCalendar(onWork: (GalOnlineGame) -> Unit, onDismiss
                         GalPanelClose(onDismiss)
                     }
                     if (!inlineTabs) Tabs(Modifier.fillMaxWidth())
-                    HorizontalDivider()
+                    Spacer(Modifier.height(6.dp))
                     if (split) {
                         Row(Modifier.fillMaxWidth().weight(1f, fill = false), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                             GalPanelColumn(Modifier.weight(1.2f), calendarScroll) { CalendarOptions() }

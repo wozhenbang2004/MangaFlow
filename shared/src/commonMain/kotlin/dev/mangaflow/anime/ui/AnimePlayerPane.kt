@@ -1818,8 +1818,11 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                     val timeStyle = MaterialTheme.typography.labelSmall.copy(fontFamily = mangaFontFamily(MangaFontScene.NUMBERS),
                         fontFeatureSettings = "tnum", fontSize = 12.sp, lineHeight = 18.sp)
                     val position = seekPreview.value?.positionMs?.takeIf { state.owns(current) } ?: current.positionMs
-                    AnimeGlassLabel(animeTime(position), style = timeStyle.copy(
-                        fontSize = if (desktop) 12.sp else 14.sp, fontWeight = FontWeight.Medium),
+                    val currentStyle = timeStyle.copy(fontSize = if (desktop) 12.sp else 14.sp,
+                        fontWeight = FontWeight.Medium)
+                    val template = remember(duration) { animeTime(duration).map { if (it.isDigit()) '8' else it }.joinToString("") }
+                    AnimeGlassLabel(animeTime(position),
+                        modifier = Modifier.width(dev.mangaflow.ui.metricSlotWidth(template, currentStyle)), style = currentStyle,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
                     MaterialTheme(colorScheme = MaterialTheme.colorScheme.copy(surface = MaterialTheme.colorScheme.onSurface)) {
                         val restoreFocus = timelineFocused
@@ -1846,7 +1849,7 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                                     },
                                     valueRange = 0f..duration.toFloat(),
                                     bufferedRange = bufferedRange, trackOutline = trackOutline,
-                                    showValueBubble = false,
+                                    showValueBubble = false, timeline = true,
                                     onValueChangeFinished = {
                                         if (editOpen) {
                                             val requested = seekPreview.value
@@ -2101,8 +2104,7 @@ private fun DesktopAnimeVolume(observations: State<AnimePlayerState>, wide: Bool
         MotionIconButton(onClick = { onVolume(null); onInteraction() }, modifier = Modifier.size(42.dp)
             .semantics { stateDescription = "音量 $percent%" },
             tooltip = if (wide) "$label · M，↑ ↓ 调音量" else null, interactionSource = trigger) {
-            AnimeGlassIcon(if (level == 0f) Icons.Outlined.VolumeOff else if (level < .5f) Icons.Outlined.VolumeDown else Icons.Outlined.VolumeUp,
-                label, Modifier.size(19.dp))
+            VolumeGlyph(level, label)
         }
         if (!wide) CompactGlassPopover(visible, backdrop, onDismiss = { expanded = false },
             aboveAnchor = true, alignToStart = true, maximumWidth = 178.dp,

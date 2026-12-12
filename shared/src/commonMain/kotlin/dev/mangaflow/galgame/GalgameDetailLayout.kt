@@ -43,7 +43,6 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -116,6 +115,8 @@ import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.useLandscapeDestinationTabs
 import kotlin.math.roundToInt
@@ -180,6 +181,8 @@ internal fun GalWorkDetailLayout(
     body: @Composable () -> Unit,
 ) {
     var paneChoice by rememberSaveable(visitId) { mutableStateOf<Boolean?>(null) }
+    // Keep one arrival across the narrow/wide layout breakpoint and tab changes.
+    val entrance = rememberSceneArrival(visitId, active)
     val currentPrimary by rememberUpdatedState(primary)
     val placePrimary = remember { movableContentOf<Boolean, () -> Unit> { visible, open -> currentPrimary(visible, open) } }
     val currentSecondary by rememberUpdatedState(secondary)
@@ -192,7 +195,7 @@ internal fun GalWorkDetailLayout(
     val currentWorkspace by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
         state.SaveableStateProvider("${game.stageId}:${tab.name}") {
             val compact = LocalGalCompactDetail.current
-            Column(frame.then(tabArrival).verticalScroll(rememberScrollState()).padding(
+        Column(frame.then(tabArrival).sceneArrival(entrance, 4).verticalScroll(rememberScrollState()).padding(
                 top = if (compact) 9.dp else 16.dp, bottom = if (compact) 14.dp else 24.dp,
             ), verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp)) {
                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) { body() }
@@ -293,8 +296,8 @@ internal fun GalWorkDetailLayout(
                             modifier = Modifier.fillMaxSize().windowInsetsPadding(insets),
                             paneOpen = paneOpen, paneVisited = paneVisited, fullReader = fullReader, readerWidth = readerWidth,
                             stage = {
-                                Column(Modifier.fillMaxSize().padding(
-                                    start = edge, end = if (compact) edge else 24.dp,
+                    Column(Modifier.fillMaxSize().sceneArrival(entrance, 0, 5.dp).padding(
+                        start = edge, end = if (compact) edge else 24.dp,
                                     top = if (compact) 2.dp else 12.dp, bottom = if (compact) 4.dp else 20.dp,
                                 )) {
                                     GalDetailStageControls(back, closesPane, compact, paneOpen, solid, expandFocus, { setPane(true) }) {
@@ -302,7 +305,9 @@ internal fun GalWorkDetailLayout(
                                     }
                                     GalLandscapeDetailStage(game, artwork, compact, short, showMetadata,
                                         Modifier.fillMaxWidth().weight(1f)) {
-                                        placePrimary(paneOpen && tab == GalDetailTab.EDITIONS, openEditions)
+                            Box(Modifier.sceneArrival(entrance, 2, 4.dp)) {
+                                placePrimary(paneOpen && tab == GalDetailTab.EDITIONS, openEditions)
+                            }
                                     }
                                 }
                             },
@@ -336,8 +341,8 @@ internal fun GalWorkDetailLayout(
                                 }
                             }
                             GalDetailScene(game, compact, short || narrow || reading, showMetadata, edge,
-                                modifier = Modifier.fillMaxWidth().height(sceneHeight)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                    modifier = Modifier.fillMaxWidth().height(sceneHeight).sceneArrival(entrance, 0, 5.dp)) {
+                    Row(Modifier.sceneArrival(entrance, 2, 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                     placePrimary(tab == GalDetailTab.EDITIONS, openEditions)
                                     if (!narrow) placeSecondary(false, tab == GalDetailTab.EDITIONS)
                                 }
@@ -462,7 +467,7 @@ private fun GalDetailPanel(
                     Icon(Icons.Outlined.Close, "收起作品资料", Modifier.size(18.dp))
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (solid) .32f else .12f))
+            Spacer(Modifier.height(4.dp))
             workspace(Modifier.fillMaxWidth().weight(1f).padding(horizontal = if (compact) 13.dp else 22.dp))
         }
     }

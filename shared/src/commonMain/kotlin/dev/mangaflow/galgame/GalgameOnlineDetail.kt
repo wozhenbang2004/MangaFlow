@@ -25,7 +25,6 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -270,7 +269,7 @@ internal fun GalOnlinePanel(
                                 }
                             }
                         }
-                        HorizontalDivider()
+                        Spacer(Modifier.height(6.dp))
                     }
                     val cnGalEditionsLoaded = game.source == GalSource.CNGAL && (detailLoading || editionCatalog.editions.isNotEmpty())
                     val hasDownloads = device != null && !cnGalEditionsLoaded &&

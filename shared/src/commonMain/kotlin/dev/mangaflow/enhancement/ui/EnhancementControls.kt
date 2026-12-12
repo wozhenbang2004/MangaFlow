@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -137,7 +136,7 @@ internal fun EnhancementValue(name: String, value: String, detail: String? = nul
 }
 
 @Composable
-internal fun EnhancementDivider() = HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .07f))
+internal fun EnhancementDivider() = Spacer(Modifier.height(6.dp))
 
 internal fun enhancementBytes(bytes: Long?): String = when {
     bytes == null -> "不可用"

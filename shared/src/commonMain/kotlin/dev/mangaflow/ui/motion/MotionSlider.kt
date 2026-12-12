@@ -111,6 +111,7 @@ internal fun MotionSlider(
     bufferedRange: ClosedFloatingPointRange<Float>? = null,
     trackOutline: Color = Color.Unspecified,
     showValueBubble: Boolean = true,
+    timeline: Boolean = false,
 ) {
     require(valueRange.start.isFinite() && valueRange.endInclusive.isFinite() &&
         valueRange.start <= valueRange.endInclusive) { "Slider range must be finite and ordered" }
@@ -306,6 +307,8 @@ internal fun MotionSlider(
                     }
                     drawLine(colors.onSurface.copy(alpha = if (!available) .20f else if (outlined) .94f else .62f),
                         start, thumb, strokeWidth = stroke, cap = StrokeCap.Round)
+                if (timeline && available) drawInspectionTicks(start.x, end.x, fraction,
+                    if (motion) stretch.value else if (tracking) 1f else 0f, colors.onSurface, 60)
                 }
             })
     }

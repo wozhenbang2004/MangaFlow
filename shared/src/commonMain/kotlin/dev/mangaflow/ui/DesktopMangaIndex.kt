@@ -62,7 +62,7 @@ import dev.mangaflow.ui.motion.motionPress
 /** The return position uses a tinted wash. Desktop hover and keyboard focus belong to motionPress. */
 @Composable
 internal fun Modifier.catalogueRowFeedback(
-    interaction: MutableInteractionSource, chosen: Boolean = false, rule: Boolean = false,
+    interaction: MutableInteractionSource, chosen: Boolean = false,
 ): Modifier {
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
@@ -85,8 +85,6 @@ internal fun Modifier.catalogueRowFeedback(
         }
         if (keyboard) drawRoundRect(ink, cornerRadius = corner,
             style = androidx.compose.ui.graphics.drawscope.Stroke(if (contrast) 2.dp.toPx() else 1.dp.toPx()))
-        else if (rule && !chosen) drawLine(colors.onSurface.copy(alpha = if (contrast) .24f else .08f),
-            Offset(8.dp.toPx(), size.height), Offset(size.width - 8.dp.toPx(), size.height), 1f)
     }
 }
 
@@ -160,7 +158,7 @@ internal fun DesktopBrowseIndexRow(
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
-    DesktopIndexColumns(modifier.catalogueRowFeedback(interaction, rule = true)
+    DesktopIndexColumns(modifier.catalogueRowFeedback(interaction)
         .browseIntentWarmup(manga, repository, interaction)
         .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
             onClickLabel = "查看${manga.title}", onLongClickLabel = if (onLongClick != null) "漫画操作" else null,

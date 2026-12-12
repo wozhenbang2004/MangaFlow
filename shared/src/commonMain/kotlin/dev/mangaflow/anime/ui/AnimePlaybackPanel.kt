@@ -75,12 +75,6 @@ private val VideoGlassWash = Brush.verticalGradient(
     .66f to Color.White.copy(alpha = .10f),
     1f to VideoControlGlass.copy(alpha = .21f),
 )
-private val VideoControlRim = Brush.linearGradient(
-    0f to Color.White.copy(alpha = .78f),
-    .34f to Color.White.copy(alpha = .21f),
-    .70f to Color(0xFF45525C).copy(alpha = .16f),
-    1f to Color.White.copy(alpha = .56f),
-)
 private val VideoPlayWash = Brush.verticalGradient(listOf(Color.White.copy(alpha = .78f), VideoControlGlass.copy(alpha = .54f)))
 private val GlyphEdge = Color.White.copy(alpha = .91f)
 private val GlyphEdgeFilter = ColorFilter.tint(GlyphEdge)
@@ -122,7 +116,7 @@ internal fun AnimeGlassIcon(image: ImageVector, description: String?, modifier: 
 internal fun AnimePlayFace(modifier: Modifier, content: @Composable (Color) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val clear = LocalClearVideoGlass.current
-    val face = if (clear) Modifier.background(VideoPlayWash, CircleShape).border(Dp.Hairline, VideoControlRim, CircleShape)
+    val face = if (clear) Modifier.background(VideoPlayWash, CircleShape)
         else Modifier.background(colors.onSurface, CircleShape)
     Box(modifier.then(face), contentAlignment = Alignment.Center) {
         content(if (clear) VideoControlInk else colors.surface)
@@ -239,7 +233,6 @@ internal fun AnimePlaybackSurface(
     }
     val edge = when {
         accessibility.showBorders || accessibility.increaseContrast -> Modifier.border(1.dp, ink.copy(alpha = .65f), shape)
-        clearVideo -> Modifier.border(Dp.Hairline, VideoControlRim, shape)
         else -> Modifier
     }
     MaterialTheme(colorScheme = controls) {

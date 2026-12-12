@@ -20,7 +20,6 @@ import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -301,7 +300,7 @@ internal fun MangaTrackingSheet(
                         TrackingHint("账号连接后，可在任意普通漫画的详情页打开进度同步，确认条目后对照。")
                     }
                     if (account != null && work != null) {
-                        if (!inspectVersion) item { HorizontalDivider(color = colors.outline.copy(alpha = .12f)) }
+                        if (!inspectVersion) item { Spacer(Modifier.height(6.dp)) }
                         if (!inspectVersion && bound != null) {
                             item {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -472,7 +471,7 @@ internal fun MangaTrackingSheet(
                     }
                     if (!inspectVersion && pending.isNotEmpty()) {
                         item {
-                            HorizontalDivider(color = colors.outline.copy(alpha = .12f))
+                            Spacer(Modifier.height(6.dp))
                             Text("待核对的同步记录 · " + pending.size, style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.padding(top = 12.dp))
                         }

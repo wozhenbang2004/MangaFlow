@@ -4,7 +4,9 @@ import dev.mangaflow.ui.motion.MotionCheckOption
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -80,7 +82,7 @@ internal fun GalSaveControls(game: GalGame, library: GalGameLibrary, enabled: Bo
         if (uri != null && id != null) perform("备份已导出。") { library.exportSaveBackup(game.id, id, uri) }
     }
 
-    HorizontalDivider()
+    Spacer(Modifier.height(6.dp))
     val minutes = game.playtimeMillis / 60_000L
     if (minutes > 0) Text("游玩时长 ${minutes / 60} 小时 ${minutes % 60} 分钟", style = MaterialTheme.typography.bodySmall)
     if (automaticBackupRunning) Text("正在自动备份存档", style = MaterialTheme.typography.bodySmall)

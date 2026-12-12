@@ -9,6 +9,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -774,7 +775,12 @@ private fun NovelDiscoverArtwork(
                 val candidateKey = novelResultKey(candidate)
                 val chosen = candidateKey == selectedKey
                 val interaction = remember { MutableInteractionSource() }
-                val lift = animateFloatAsState(if (chosen) 1f else 0f,
+                val hover = interaction.collectIsHoveredAsState()
+                val lift = animateFloatAsState(when {
+                    chosen -> 1f
+                    hover.value && motion -> .65f
+                    else -> 0f
+                },
                     if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
                     label = "novel-preview-selection")
                 Column(Modifier.width(if (compact) 48.dp else 58.dp)
@@ -789,11 +795,13 @@ private fun NovelDiscoverArtwork(
                     .semantics { selected = chosen; contentDescription = candidate.title },
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     NovelCover(candidate, Modifier.padding(top = 3.dp).width(if (compact) 41.dp else 54.dp)
-                        .aspectRatio(2f / 3f).graphicsLayer { translationY = -3.dp.toPx() * lift.value }
+                    .aspectRatio(2f / 3f).graphicsLayer {
+                        if (motion) translationY = -3.dp.toPx() * lift.value
+                        alpha = if (chosen) 1f else .79f + .21f * lift.value
+                    }
                         .clip(RoundedCornerShape(5.dp)), miniature = true)
-                    Spacer(Modifier.padding(top = 2.dp).width(22.dp).height(2.dp)
-                        .graphicsLayer { alpha = lift.value; scaleX = .35f + .65f * lift.value }
-                        .background(colors.primary, RoundedCornerShape(2.dp)))
+                Spacer(Modifier.padding(top = 2.dp).size(5.dp)
+                    .background(if (chosen) colors.primary else Color.Transparent, RoundedCornerShape(50)))
                 }
             }
         }

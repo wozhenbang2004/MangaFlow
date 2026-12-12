@@ -135,7 +135,8 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MotionTabs(filter, listOf("全部", "待完成", "可离线"), onSelect = { filter = it; selectedSubjectId = null },
                     modifier = Modifier.weight(1f).motionInputGate(!actionsPresent), controlHeight = 44.dp,
-                    treatment = MotionTabTreatment.Soft, fullWidthIndicator = true)
+                treatment = MotionTabTreatment.Soft, fullWidthIndicator = true, hoverLens = true,
+                enabled = !actionsPresent)
                 Box {
                     MotionIconButton(onClick = { actionsOpen = true }, enabled = !actionsPresent,
                         modifier = Modifier.size(44.dp), tooltip = "下载选项") {
@@ -375,7 +376,7 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
             animeDownloadBytes(entry.downloadedBytes) + " / " + animeDownloadBytes(total)
         } else entry.downloadedBytes.takeIf { it > 0L }?.let(::animeDownloadBytes)
         val progressLabel = listOfNotNull(
-            byteFraction?.takeIf { !completed }?.let { "${(it * 100).toInt()}%" },
+        total?.takeIf { !completed }?.let { "${dev.mangaflow.ui.measuredTransferPercent(entry.downloadedBytes, it)}%" },
             sizeLabel,
             files?.let { "${entry.completedFiles} / $it 个文件" },
         ).joinToString(" · ")
