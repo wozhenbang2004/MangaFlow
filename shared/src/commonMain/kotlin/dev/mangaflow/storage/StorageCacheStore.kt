@@ -21,6 +21,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okio.FileSystem
 
 internal enum class CacheArea(val label: String) {
     ANIME("番剧缓冲"), READING("阅读图片"), ARTWORK("封面与头像"), DATA("资料与列表"), PANELS("分镜结果"), ENHANCEMENT("增强结果"),
@@ -66,10 +67,10 @@ internal data class StorageCacheSnapshot(val items: List<StoredCacheItem>, val c
     val auxiliaryBytes: Long, val catalogBytes: Long, val catalogReclaimableBytes: Long,
     val indexBytes: Long, val temporaryBytes: Long, val budgetBytes: Long, val pending: Boolean, val legacyReclaimable: Boolean,
     val legacyRevision: Long, val legacyStamp: String) {
-    val totalBytes: Long get() = items.sumOf { it.bytes } + coilUnclassifiedBytes + auxiliaryBytes + catalogBytes + indexBytes + temporaryBytes
-    val reclaimableBytes: Long get() = items.filterNot { it.protected }.sumOf { it.bytes } +
+    val totalBytes: Long = items.sumOf { it.bytes } + coilUnclassifiedBytes + auxiliaryBytes + catalogBytes + indexBytes + temporaryBytes
+    val reclaimableBytes: Long get() = items.sumOf { if (it.protected) 0L else it.bytes } +
         (if (legacyReclaimable) coilUnclassifiedBytes else 0L) + catalogReclaimableBytes
-    fun areaBytes(area: CacheArea): Long = items.filter { it.resource.area == area }.sumOf { it.bytes } +
+    fun areaBytes(area: CacheArea): Long = items.sumOf { if (it.resource.area == area) it.bytes else 0L } +
         if (area == CacheArea.DATA) auxiliaryBytes + catalogBytes else 0L
 }
 internal data class CacheClearResult(val freedBytes: Long, val skipped: Int, val failed: Int, val removedKeys: Set<String>)
@@ -459,7 +460,7 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             else -> return null
         }
         val extension = when (resource.backend) { CacheBackend.SCRIPT -> "img"; CacheBackend.JM -> "jpg"; else -> "json" }
-        if (!resource.key.matches(Regex("[a-f0-9]{64}\\.$extension"))) return null
+        if (!resource.key.endsWith(".$extension") || !resource.key.matches(managedFilename)) return null
         return StorageFile(StorageFile(root, folder), resource.key)
     }
 
@@ -513,15 +514,23 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             present += resource.id
             items += StoredCacheItem(resource, bytes, data.lastModifiedAtMillis ?: 0L, synchronized(lock) { protected(resource, now) })
         }
+        var temporaryBytes = 0L
         listOf(CacheBackend.SCRIPT, CacheBackend.JM, CacheBackend.PANEL).forEach { backend ->
             val folder = when (backend) { CacheBackend.SCRIPT -> "script-decoded"; CacheBackend.JM -> "jm-decoded"; else -> "reader-panels" }
-            StorageFile(root, folder).listFiles().orEmpty().forEach { file ->
-                val id = identity(backend, file.name)
-                val resource = synchronized(lock) { records[id] } ?: CacheResource(id, backend, file.name,
+            StorageFile(root, folder).listFiles().orEmpty().forEach fileLoop@{ file ->
+                val info = FileSystem.SYSTEM.metadataOrNull(file.nativePath) ?: return@fileLoop
+                val name = file.name
+                if (!managedFilename.matches(name)) {
+                    temporaryBytes += info.size ?: 0L
+                    return@fileLoop
+                }
+                val id = identity(backend, name)
+                val resource = synchronized(lock) { records[id] } ?: CacheResource(id, backend, name,
                     if (backend == CacheBackend.PANEL) CacheArea.PANELS else CacheArea.READING)
-                if (fileFor(resource) == null || !file.isFile) return@forEach
+                if (fileFor(resource) == null || !info.isRegularFile) return@fileLoop
                 present += id
-                items += StoredCacheItem(resource, file.length(), file.lastModified(), synchronized(lock) { protected(resource, now) })
+                items += StoredCacheItem(resource, info.size ?: 0L, info.lastModifiedAtMillis ?: 0L,
+                    synchronized(lock) { protected(resource, now) })
             }
         }
         val diskSize = cleanFiles.values.sumOf { it.size ?: 0L }
@@ -533,14 +542,15 @@ class StorageCacheStore private constructor(context: PlatformContext) {
         val catalogOwner = catalogStore.cacheOwner
         val owners = synchronized(lock) { auxiliaryOwners.values.toList() } + catalogOwner
         for (owner in owners) {
+            val catalogue = owner.ownerId == "catalog"
+            val backend = if (catalogue) CacheBackend.CATALOG else CacheBackend.AUXILIARY
+            val area = if (owner.ownerId in enhancementOwners) CacheArea.ENHANCEMENT else CacheArea.DATA
             for (entry in owner.snapshot()) {
-                val catalogue = owner.ownerId == "catalog"
-                val backend = if (catalogue) CacheBackend.CATALOG else CacheBackend.AUXILIARY
+                val manga = entry.content == "manga" || entry.content == "adult_manga"
                 val key = owner.ownerId + ":" + entry.key
-                val resource = CacheResource(identity(backend, key), backend, key,
-                    if (owner.ownerId in setOf("enhancement-v1", "enhanced-video-v1", "anime-online-windows")) CacheArea.ENHANCEMENT else CacheArea.DATA,
-                    mangaId = if (catalogue) entry.key else if (entry.content in setOf("manga", "adult_manga")) entry.workId else "",
-                    chapterId = if (entry.content in setOf("manga", "adult_manga")) entry.partId else "", sourceId = entry.sourceId,
+                val resource = CacheResource(identity(backend, key), backend, key, area,
+                    mangaId = if (catalogue) entry.key else if (manga) entry.workId else "",
+                    chapterId = if (manga) entry.partId else "", sourceId = entry.sourceId,
                     accessedAt = if (catalogue)
                         catalogAccess(entry.key).takeIf { it > 0L } ?: entry.modifiedAt else entry.modifiedAt,
                     used = true, auxiliaryOwnerId = owner.ownerId)
@@ -559,7 +569,7 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             (measured - items.filter { it.resource.auxiliaryOwnerId == ownerId }.sumOf { it.bytes }).coerceAtLeast(0L)
         }
         // A cold owner or an unfinished write still owns its files; counting never grants deletion permission.
-        listOf("enhancement-v1", "enhanced-video-v1", "anime-online-windows").forEach { ownerId ->
+        enhancementOwners.forEach { ownerId ->
             val remaining = (ownedVideoBytes(StorageFile(root, ownerId)) -
                 items.filter { it.resource.auxiliaryOwnerId == ownerId }.sumOf { it.bytes }).coerceAtLeast(0L)
             if (remaining > 0L) {
@@ -570,12 +580,9 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             }
         }
         val total = StorageCacheSnapshot(items, unknown, auxiliary, catalogBytes, 0L,
-            index.baseFile.length(), imageFiles.entries.sumOf { (name, meta) -> if (name !in cleanFiles) meta.size ?: 0L else 0L } +
-                listOf("script-decoded", "jm-decoded", "reader-panels").sumOf { folder ->
-                    StorageFile(root, folder).listFiles().orEmpty().filter { file ->
-                        !file.name.matches(Regex("[a-f0-9]{64}\\.(img|jpg|json)"))
-                    }.sumOf { it.length() }
-                }, synchronized(lock) { budget }, error || disk?.resizePending == true || (video == null && videoBytes > 0L),
+            index.baseFile.length(), temporaryBytes + imageFiles.entries.sumOf { (name, meta) ->
+                if (name !in cleanFiles) meta.size ?: 0L else 0L
+            }, synchronized(lock) { budget }, error || disk?.resizePending == true || (video == null && videoBytes > 0L),
             synchronized(lock) { windows.isEmpty() && leases.isEmpty() && revision == scanRevision } && !DownloadStore.get(app).loading.value &&
                 DownloadStore.get(app).entries.value.none { it.status != DownloadStatus.COMPLETED } && items.none { it.resource.backend == CacheBackend.COIL && it.protected },
             scanRevision, legacyStamp)
@@ -851,20 +858,28 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                                 legacyStamp = afterExpiry.legacyStamp, maintenanceFence = fence, bytesNeeded = excess)
                         }
                     }
-                    catalogStore.trimToSize(policy.catalogMiB?.toLong()?.times(MIB)
+                    val catalogFreed = catalogStore.trimToSize(policy.catalogMiB?.toLong()?.times(MIB)
                         ?: (limit / 16).coerceAtMost(32L * MIB), expire = policy.automaticCleanup) { owner ->
                             !synchronized(lock) { maintenanceAllowed(fence) } || protectedCatalog(owner)
                         }
-                    val beforeVideo = snapshot()
-                    val videoBytes = beforeVideo.items.filter { it.resource.backend == CacheBackend.ANIME }.sumOf { it.bytes }
-                    synchronized(lock) { animeCache }?.resize(
-                        (limit - (beforeVideo.totalBytes - videoBytes)).coerceAtLeast(0L),
-                        canResize = { synchronized(lock) { maintenanceAllowed(fence) } },
-                        commitResize = { publish -> synchronized(lock) {
-                            if (!maintenanceAllowed(fence)) false else { publish(); true }
-                        } })
+                    // The expiry snapshot is still current when no owner wrote or trimmed anything.
+                    // Recheck under the mutation lock. A video resize can itself evict data.
+                    fun unchanged() = synchronized(lock) {
+                        excess == 0L && catalogFreed == 0L && !maintenanceRequested && !afterExpiry.pending &&
+                            sampledSnapshot === afterExpiry && revision == afterExpiry.legacyRevision && maintenanceAllowed(fence)
+                    }
+                    val videoOwner = synchronized(lock) { animeCache }
+                    if (videoOwner != null) {
+                        val beforeVideo = if (unchanged()) afterExpiry else snapshot()
+                        val videoBytes = beforeVideo.items.sumOf { if (it.resource.backend == CacheBackend.ANIME) it.bytes else 0L }
+                        videoOwner.resize((limit - (beforeVideo.totalBytes - videoBytes)).coerceAtLeast(0L),
+                            canResize = { synchronized(lock) { maintenanceAllowed(fence) } },
+                            commitResize = { publish -> synchronized(lock) {
+                                if (!maintenanceAllowed(fence)) false else { publish(); true }
+                            } })
+                    }
                     val current = mutation.withLock {
-                        val measured = scan()
+                        val measured = if (videoOwner == null && unchanged()) afterExpiry else scan()
                         persist()
                         measured
                     }
@@ -905,7 +920,13 @@ class StorageCacheStore private constructor(context: PlatformContext) {
     /** Cold caches are measured but protected until their native journal owner is attached. */
     private fun ownedVideoBytes(directory: StorageFile): Long =
         directory.listFiles().orEmpty().sumOf { file ->
-            if (file.isDirectory) ownedVideoBytes(file) else if (file.isFile) file.length() else 0L
+            val info = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
+            when {
+                info == null -> 0L
+                info.isDirectory -> ownedVideoBytes(file)
+                info.isRegularFile -> info.size ?: 0L
+                else -> 0L
+            }
         }
 
     private fun persist() {
@@ -926,6 +947,8 @@ class StorageCacheStore private constructor(context: PlatformContext) {
     }
 
     companion object {
+        private val enhancementOwners = listOf("enhancement-v1", "enhanced-video-v1", "anime-online-windows")
+        private val managedFilename = Regex("[a-f0-9]{64}\\.(img|jpg|json)")
         private const val MIB = 1024L * 1024
         private const val MAX_ENTRIES = 20_000
         private const val MAX_DETACHED_ENTRIES = 2_048
@@ -939,7 +962,7 @@ class StorageCacheStore private constructor(context: PlatformContext) {
         fun get(context: PlatformContext): StorageCacheStore = synchronized(instancesLock) {
             instances.getOrPut(cacheDirectory(context).path) { StorageCacheStore(context) }
         }
-        private fun hash(value: String) = sha256(value.encodeToByteArray()).joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+        private fun hash(value: String) = sha256(value.encodeToByteArray()).toHexString()
         private fun identity(backend: CacheBackend, key: String) = backend.name + ":" + hash(key)
     }
 }

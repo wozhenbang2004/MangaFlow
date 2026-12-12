@@ -183,13 +183,18 @@ internal fun NovelWorkspace(
 
     val typedQuery = query.trim()
     val requestQuery = if (typedQuery.isBlank()) "" else committedQuery
-    val eligibleSources = services.online.filter { source ->
-        if (requestQuery.isNotBlank()) source.canSearch else (tab.feed ?: NovelFeed.DISCOVER) in source.feeds
-    }.map { it.id }
-    val scopeKey = NovelCatalogueKey(tab.feed ?: NovelFeed.DISCOVER, requestQuery,
-        eligibleSources.filter { selectedSources.isEmpty() || it in selectedSources })
-    val sourceOptions = services.online.map { source ->
-        NovelSourceOption(source.id, source.label, if (typedQuery.isNotBlank()) source.canSearch else tab.feed in source.feeds)
+    val scopeKey = remember(services.online, tab.feed, requestQuery, selectedSources) {
+        val feed = tab.feed ?: NovelFeed.DISCOVER
+        val ids = services.online.mapNotNull { source ->
+            val available = if (requestQuery.isNotBlank()) source.canSearch else feed in source.feeds
+            source.id.takeIf { available && (selectedSources.isEmpty() || it in selectedSources) }
+        }
+        NovelCatalogueKey(feed, requestQuery, ids)
+    }
+    val sourceOptions = remember(services.online, tab.feed, typedQuery.isNotBlank()) {
+        services.online.map { source ->
+            NovelSourceOption(source.id, source.label, if (typedQuery.isNotBlank()) source.canSearch else tab.feed in source.feeds)
+        }
     }
     LaunchedEffect(typedQuery) {
         if (typedQuery.isNotBlank() && typedQuery != committedQuery) delay(300)
@@ -548,9 +553,11 @@ internal fun NovelWorkspace(
                     canDownload = target.book.sourceId != services.local.id &&
                         library.downloads.none { it.book.key == target.book.key && it.chapter.id == target.chapter.id } &&
                         transfers[NovelChapterKey(target.book.key, target.chapter.id)]?.isActive != true,
-                    bookmarkedPositions = library.bookmarks.filter {
-                        it.book.key == target.book.key && it.chapter.id == target.chapter.id
-                    }.mapTo(mutableSetOf()) { it.blockIndex },
+                    bookmarkedPositions = remember(library.bookmarks, target.book.key, target.chapter.id) {
+                        library.bookmarks.asSequence().filter {
+                            it.book.key == target.book.key && it.chapter.id == target.chapter.id
+                        }.mapTo(mutableSetOf()) { it.blockIndex }
+                    },
                     onBookmark = { index, marked -> runWork("无法保存书签") {
                         services.library.setBookmark(target.book, target.volumeId, target.chapter, index, marked)
                     } },
@@ -566,8 +573,10 @@ internal fun NovelWorkspace(
                     onOpenSources = openSources)
             } else saveable.SaveableStateProvider("detail/" + detail.book.sourceId + "/" + detail.book.id) {
                 val resume = resumableBooks[detail.book.key]
-                val workTransfers = transfers.filterKeys { it.book == detail.book.key }
-                val offline = library.downloads.filter { it.book.key == detail.book.key }.mapTo(mutableSetOf()) { it.chapter.id }
+                val workTransfers = remember(transfers, detail.book.key) { transfers.filterKeys { it.book == detail.book.key } }
+                val offline = remember(library.downloads, detail.book.key) {
+                    library.downloads.asSequence().filter { it.book.key == detail.book.key }.mapTo(mutableSetOf()) { it.chapter.id }
+                }
                 val local = detail.book.sourceId == services.local.id
                 NovelDetailPane(
                     detail = detail, sourceCount = current.alternatives.size, openVolume = volumeId, chapters = chapters,

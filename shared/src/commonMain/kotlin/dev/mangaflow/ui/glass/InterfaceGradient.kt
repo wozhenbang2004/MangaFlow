@@ -33,6 +33,7 @@ internal enum class InterfaceTone(
     val label: String,
     val start: Color, val end: Color,
     val lightInk: Color, val darkInk: Color,
+    val illustration: String? = null,
 ) {
     MIST("雾蓝", Color(0xFF7CA9E7), Color(0xFF86CFDB), Color(0xFF385E80), Color(0xFFA7CAF0)),
     TIDE("海盐", Color(0xFF31B4AD), Color(0xFF82B4F9), Color(0xFF086562), Color(0xFF81DDD4)),
@@ -41,13 +42,23 @@ internal enum class InterfaceTone(
     BLOOM("樱霞", Color(0xFFEC87A9), Color(0xFFFFBD8D), Color(0xFF92415F), Color(0xFFFFB2CA)),
     AMBER("琥珀", Color(0xFFE49459), Color(0xFFF3CD75), Color(0xFF85491B), Color(0xFFF9C18D)),
     AURORA("极光", Color(0xFF68DFC0), Color(0xFF9577F2), Color(0xFF414F9A), Color(0xFFB7C4FF)),
-    GRAPHITE("石墨", Color(0xFF8594A6), Color(0xFFB2AFB3), Color(0xFF465363), Color(0xFFCAD3DC));
+    GRAPHITE("石墨", Color(0xFF8594A6), Color(0xFFB2AFB3), Color(0xFF465363), Color(0xFFCAD3DC)),
+    KAYOKO("佳代子", Color(0xFFC76B83), Color(0xFFA39AC1), Color(0xFF912942), Color(0xFFF29BB1), "kayoko"),
+    REI("绫波丽", Color(0xFF526CA5), Color(0xFF93B8E2), Color(0xFF405D96), Color(0xFFA0DAFF), "rei");
+
+    val skinTitle: String get() = when (this) {
+        KAYOKO -> "静夜"
+        REI -> "静水"
+        else -> label
+    }
+
+    val ground: Color get() = if (this == KAYOKO) Color(0xFF111116) else Color(0xFFEDF1F6)
 
     fun accent(base: ColorScheme, dark: Boolean): ColorScheme {
         if (this == MIST) return base
         val primary = if (dark) darkInk else lightInk
         val onDarkInk = lerp(Color(0xFF0C1117), lightInk, .32f)
-        return base.copy(
+        val palette = base.copy(
             primary = primary,
             onPrimary = if (dark) onDarkInk else Color.White,
             primaryContainer = if (dark) lerp(Color(0xFF14181F), lightInk, .50f)
@@ -56,6 +67,23 @@ internal enum class InterfaceTone(
             inversePrimary = if (dark) lightInk else darkInk,
             surfaceTint = primary,
         )
+        if (illustration == null) return palette
+        val night = this == KAYOKO
+        val paper = if (night) Color(0xFF202029) else Color(0xFFFAFBFE)
+        val raised = if (night) Color(0xFF30303A) else Color(0xFFDFE6F0)
+        val text = if (night) Color(0xFFE8E5EC) else Color(0xFF252D42)
+        val secondaryText = if (night) Color(0xFFC6BED0) else Color(0xFF495879)
+        val container = if (night) Color(0xFF542C40) else Color(0xFFD6E4FA)
+        return palette.copy(
+            background = if (base.background.alpha == 0f) Color.Transparent else ground,
+            onBackground = text, surface = paper, onSurface = text, surfaceVariant = raised,
+            surfaceContainerLowest = ground, surfaceContainerLow = lerp(ground, paper, .65f),
+            surfaceContainer = paper, surfaceContainerHigh = lerp(paper, raised, .65f),
+            surfaceContainerHighest = raised, onSurfaceVariant = secondaryText,
+            primaryContainer = container, onPrimaryContainer = text,
+            secondaryContainer = raised, onSecondaryContainer = text,
+            secondary = if (night) end else Color(0xFF526CA5),
+        )
     }
 }
 
@@ -63,7 +91,36 @@ internal enum class WashDepth(val label: String, val amount: Float) {
     FLAT("纯色", 0f), LOW("轻柔", .53f), NORMAL("适中", 1f), RICH("浓郁", 1.52f)
 }
 
+internal enum class PersonaLevel(val label: String) {
+    CLEAN("纯净"), COMPANION("陪伴"), IMMERSIVE("沉浸")
+}
+
+internal data class PersonaOptions(
+    val level: PersonaLevel = PersonaLevel.COMPANION,
+    val artwork: Boolean = true,
+    val ambient: Boolean = true,
+    val pointer: Boolean = true,
+    val sound: Boolean = false,
+)
+
 internal class InterfaceGradient(private val prefs: Preferences) {
+    var persona by mutableStateOf(PersonaOptions(
+        level = PersonaLevel.entries.firstOrNull { it.name == prefs.getString("personaLevel") }
+            ?: PersonaLevel.COMPANION,
+        artwork = prefs.getBoolean("personaArtwork", true),
+        ambient = prefs.getBoolean("personaAmbient", true),
+        pointer = prefs.getBoolean("personaPointer", true),
+        sound = prefs.getBoolean("personaSound", false),
+    ))
+        private set
+
+    fun configure(next: PersonaOptions) {
+        if (next == persona) return
+        prefs.edit().putString("personaLevel", next.level.name)
+            .putBoolean("personaArtwork", next.artwork).putBoolean("personaAmbient", next.ambient)
+            .putBoolean("personaPointer", next.pointer).putBoolean("personaSound", next.sound).apply()
+        persona = next
+    }
     var tone by mutableStateOf(InterfaceTone.entries.firstOrNull { it.name == prefs.getString("tone") }
         ?: InterfaceTone.MIST)
         private set
@@ -80,6 +137,21 @@ internal class InterfaceGradient(private val prefs: Preferences) {
 }
 
 internal val LocalInterfaceGradient = staticCompositionLocalOf<InterfaceGradient?> { null }
+val LocalPersonaCue = staticCompositionLocalOf<((Boolean) -> Unit)?> { null }
+
+@Composable
+internal fun rememberPersonaCue(): () -> Unit {
+    val appearance = LocalInterfaceGradient.current
+    val play = LocalPersonaCue.current
+    return androidx.compose.runtime.remember(appearance, play) {
+        {
+            if (appearance != null && appearance.tone.illustration != null && appearance.persona.sound) {
+                play?.invoke(appearance.tone == InterfaceTone.KAYOKO)
+            }
+            Unit
+        }
+    }
+}
 
 /** Animate only the two brushes on a palette edit. Lists, text and video have no frame clock. */
 @Composable

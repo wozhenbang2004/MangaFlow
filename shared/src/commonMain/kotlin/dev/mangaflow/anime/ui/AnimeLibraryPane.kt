@@ -198,12 +198,18 @@ internal fun AnimeLibrary(
     }
     val showContinuation = filter == 0 && folder == null && order == 0 && !state.libraryReadUnavailable
     val continuation = remember(entries, showContinuation, controller, state.detail) {
-        if (!showContinuation) null else entries.asSequence().filter { it.resume != null }
-            .sortedByDescending { it.resume?.updatedAt }.firstOrNull { entry ->
-                val progress = entry.resume ?: return@firstOrNull false
-                !progress.completed ||
-                    controller.continuationEpisode(entry.subject.id)?.id?.let { it != progress.episodeId } == true
+        if (!showContinuation) return@remember null
+        var latest: AnimeLibraryEntry? = null
+        for (entry in entries) {
+            val progress = entry.resume ?: continue
+            if (latest != null && progress.updatedAt <= (latest.resume?.updatedAt ?: 0L)) continue
+            if (progress.completed) {
+                val next = controller.continuationEpisode(entry.subject.id) ?: continue
+                if (next.id == progress.episodeId) continue
             }
+            latest = entry
+        }
+        latest
     }
     val works = remember(entries, continuation) {
         if (continuation == null) entries else entries.filterNot { it.subject.id == continuation.subject.id }

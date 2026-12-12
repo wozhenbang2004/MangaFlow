@@ -222,6 +222,7 @@ import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.glass.LocalInterfaceGradient
+import dev.mangaflow.ui.glass.PersonaBackdrop
 import dev.mangaflow.ui.glass.WashDepth
 import dev.mangaflow.ui.glass.interfaceWash
 import dev.chrisbanes.haze.rememberHazeState
@@ -835,8 +836,7 @@ private fun Modifier.desktopSectionArrival(profile: String, index: Int, availabl
     val moving by remember(travel) { derivedStateOf { travel.value != 0f } }
     return if (!motion || !available || !moving) this else graphicsLayer {
         val fraction = travel.value
-        translationY = 10.dp.toPx() * fraction
-        alpha = 1f - .18f * kotlin.math.abs(fraction)
+        alpha = 1f - .08f * kotlin.math.abs(fraction)
     }
 }
 
@@ -1285,7 +1285,8 @@ private fun MangaFlowContent(
     SideEffect {
         ordinaryBrowse.setActive(contentProfile == ContentProfile.ORDINARY)
         scopedBrowse.updateSources(usableScopedSources, unavailableReason = scopedUnavailableReason)
-        scopedBrowse.setActive(restrictedMode && (section == Section.DISCOVER || tagSearchVisible) &&
+        scopedBrowse.setActive(restrictedMode && (section == Section.DISCOVER || tagSearchVisible ||
+            platformKind == PlatformKind.DESKTOP && searchExpanded) &&
             reading == null && (detail == null || tagSearchVisible))
     }
     LaunchedEffect(usableScopedSources, sourceLoginBrowseTarget, restrictedMode) {
@@ -1337,7 +1338,7 @@ private fun MangaFlowContent(
                 if (drawerAction !== action || reading != null || detail != null) return@LaunchedEffect
                 model.cancelLibraryReading()
                 drawerRootTransition = destinationSection
-                if (motion) rootOpacity.snapTo(minOf(rootOpacity.value, MangaMotion.RootEntryAlpha))
+                if (motion && !desktop) rootOpacity.snapTo(minOf(rootOpacity.value, MangaMotion.RootEntryAlpha))
                 // A click commits its content scope before the shared foreground settles.
                 ordinaryBrowse.setActive(destinationProfile == ContentProfile.ORDINARY)
                 scopedBrowse.setActive(destinationProfile == ContentProfile.RESTRICTED && destinationSection == Section.DISCOVER)
@@ -1352,6 +1353,14 @@ private fun MangaFlowContent(
             action.animeDestination?.let {
                 animeRequestedDestinationName = it.name
                 animeNavigationRequest++
+            }
+            // Desktop buttons already sit outside the drawer. Commit the new route now,
+            // leaving the drawer and its frame barrier to actual drawer gestures.
+            if (desktop && action.target == DrawerValue.Closed && !drawer.isOpen &&
+                !drawer.isAnimationRunning && drawer.targetValue == DrawerValue.Closed) {
+                action.rootCommitted = true
+                if (action.openExperience) experienceOpen = true
+                return@LaunchedEffect
             }
             coroutineScope {
                 launch {
@@ -1744,7 +1753,9 @@ private fun MangaFlowContent(
             tagSearchVisible = false
             recentReadingOpen = false
             drawerAction = null
-            sectionName = Section.DISCOVER.name
+            // A desktop search floats above the section that opened it.
+            if (!desktop || frame !is Frame.Root) sectionName = Section.DISCOVER.name
+            if (desktop && restrictedMode) scopedBrowse.setActive(true)
             browseActions.resumeBrowseSearch()
             searchExpanded = true
             desktopSearchRequest++
@@ -1907,10 +1918,12 @@ private fun MangaFlowContent(
     val animeOwnsBack = section == Section.ANIME && (animeNestedBack || animeImmersive)
     val novelOwnsBack = section == Section.NOVEL && novelNestedBack
     val galOwnsBack = section == Section.GALGAME && galNestedBack
+    val desktopSearchOpen = desktop && frame is Frame.Root && searchExpanded &&
+        !animeMode && !galMode && section != Section.NOVEL
     val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
-        galOwnsBack || section == Section.DISCOVER && searchExpanded || previousSection != null
+        galOwnsBack || desktopSearchOpen || previousSection != null
     val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack && !novelOwnsBack && !galOwnsBack &&
-        (section != Section.DISCOVER || !searchExpanded) && nextSection != null
+        !desktopSearchOpen && nextSection != null
     fun revisitRoot(step: Int) {
         val page = rootTrail.request(step) ?: return
         copyExploreOpen = false
@@ -1929,7 +1942,7 @@ private fun MangaFlowContent(
             copyExploreOpen -> backFromCopyExplore()
             animeOwnsBack -> animeBackRequest++
             novelOwnsBack -> novelBackRequest++
-            section == Section.DISCOVER && searchExpanded -> {
+            desktopSearchOpen -> {
                 searchExpanded = false
                 browseActions.suspendBrowseSearch()
                 focus.clearFocus(force = true)
@@ -1951,7 +1964,7 @@ private fun MangaFlowContent(
         val destination = desktopSections[index]
         if (destination == pendingSidebarDestination) return@navigate
         if (destination == desktopSelection && frame is Frame.Root && !destination.experience && !animeOwnsBack && !novelOwnsBack) {
-            if (section == Section.DISCOVER && searchExpanded) desktopBack()
+            if (desktopSearchOpen) desktopBack()
             if (floating) drawerAction = DrawerAction(DrawerValue.Closed)
             return@navigate
         }
@@ -1968,7 +1981,13 @@ private fun MangaFlowContent(
             if (destination.anime != null) navigateAnime(destination.anime)
             else {
                 if (!animeMode) searchExpanded = destination.section == Section.DISCOVER && browse.isSearch
-                changeSection(destination.section)
+                // Local tabs can switch in the input event itself. Cross-profile switches,
+                // open drawers and pending route changes still use the coordinated handoff.
+                if (desktopRoot && !floating && !animeMode && !galMode && !drawerVisible &&
+                    drawerAction == null && destination.section.availableIn(contentProfile)) {
+                    model.cancelLibraryReading()
+                    sectionName = destination.section.name
+                } else changeSection(destination.section)
             }
         }
     }
@@ -2000,7 +2019,9 @@ private fun MangaFlowContent(
         @Composable {
             host(desktopShortcutsActive) { open, toggle, dismiss ->
                 DesktopExteriorNavigation(desktopZones, onOpenSettings = openDesktopSettings, open = open,
-                    toggle = toggle, dismiss = dismiss)
+                    toggle = toggle, dismiss = dismiss, status = {
+                        CoreActivity(model.downloads, compactController, profileIncludes, profileExcludes)
+                    })
             }
         }
     }
@@ -2026,6 +2047,9 @@ private fun MangaFlowContent(
                 active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
             else if (desktopRoot && !desktopGlass && section != Section.GALGAME && !(section == Section.ANIME && animeImmersive))
                 Box(Modifier.fillMaxSize().interfaceWash())
+            if (desktopRoot && !hasWallpaper && section != Section.GALGAME && !animeImmersive) {
+                PersonaBackdrop(section)
+            }
         }, navigation = { desktopNavigation(it, false) },
         exteriorNavigation = exteriorNavigation,
         localNavigation = localDesktopNavigation,
@@ -2321,7 +2345,7 @@ private fun MangaFlowContent(
                         (selection.profile == null || selection.profile.key == current.profile)) {
                         // Only the foreground reveal waits for a committed target frame.
                         // Native drawer travel has already started independently.
-                        if (motion) withFrameNanos { }
+                        if (motion && !desktop) withFrameNanos { }
                         selection.rootCommitted = true
                     }
                 }
@@ -2723,6 +2747,7 @@ private fun MangaFlowContent(
                                     underCatalogue = current.section.usesCatalogueVeil)
                             } else if (!playerOwnsScreen && !desktopGlass && current.section != Section.GALGAME) {
                                 Box(Modifier.fillMaxSize().interfaceWash())
+                                PersonaBackdrop(current.section)
                             }
                         }
                         val contentBounds = when {
@@ -2797,101 +2822,59 @@ private fun MangaFlowContent(
                                 savedState.SaveableStateProvider(current.key) {
                                 when (current.section) {
                                     Section.DISCOVER -> {
-                                        val gallery: @Composable () -> Unit = {
-                                            val sourceControls = if (restrictedMode) scopedBrowse.controls.collectAsStateWithLifecycle().value else null
-                                            val retrySourceFilters: (() -> Unit)? = if (!browse.isSearch && sourceControls?.error != null &&
-                                                !sourceControls.loading) scopedBrowse::refresh else null
-                                            DiscoverScreen(
-                                                state = browse, repository = model.repository,
-                                                history = if (restrictedMode) emptyList() else ordinaryHistory,
-                                                onContinue = { model.continueReading(it) },
-                                                discoverColumns = if (platformKind == PlatformKind.DESKTOP)
-                                                    preferences.desktopDiscoverColumns else preferences.discoverColumns,
-                                                updateColumns = if (platformKind == PlatformKind.DESKTOP)
-                                                    preferences.desktopUpdateColumns else preferences.updateColumns,
-                                                onDiscoverColumnsChange = { columns ->
-                                                    val current = model.library.preferences.value
-                                                    model.library.updatePreferences(if (platformKind == PlatformKind.DESKTOP)
-                                                        current.copy(desktopDiscoverColumns = columns) else current.copy(discoverColumns = columns))
-                                                },
-                                                onUpdateColumnsChange = { columns ->
-                                                    val current = model.library.preferences.value
-                                                    model.library.updatePreferences(if (platformKind == PlatformKind.DESKTOP)
-                                                        current.copy(desktopUpdateColumns = columns) else current.copy(updateColumns = columns))
-                                                },
-                                                backgroundState = discoveryBackground,
-                                                searchExpanded = if (desktop) false else searchVisible,
-                                                searchBackdrop = searchBackdrop,
-                                                backgroundInParent = true,
-                                                contentTopPadding = chromePadding,
-                                                active = discoveryInputActive && (!desktop || !searchVisible),
-                                                canAutoAdvance = discoveryInputActive && !searchVisible,
-                                                onRefresh = browseActions::refresh,
-                                                onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
-                                                prepareNextPage = if (restrictedMode) null else model::prepareDiscoveryPage,
-                                                onManageSources = if (restrictedMode) manageProfileSources else null,
-                                                onExplore = if (restrictedMode) null else {
-                                                    {
-                                                        selectedCover = null
-                                                        copyExploreReturnManga = null
-                                                        copyExploreOpen = true
-                                                        searchExpanded = false
-                                                    }
-                                                },
-                                                adultProfile = restrictedMode,
-                                                sourceControls = if (restrictedMode) { { paneActive, onPresence ->
-                                                    SourceCapabilityBrowseControls(scopedBrowse,
-                                                        model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
-                                                        backdrop = searchBackdrop, active = paneActive && !searchVisible,
-                                                        onSearchTag = openScopedTagSearch, onPresenceChange = onPresence,
-                                                        onOpenSourceAccount = recoverProfileAccount)
-                                                } } else null,
-                                                onRetrySourceFilters = retrySourceFilters,
-                                                onOpen = { model.openManga(it) },
-                                                isFavorite = { manga -> manga.id in favoriteIds },
-                                                onToggleFavorite = model::toggleFavorite,
-                                            )
-                                        }
-                                        if (desktop) DesktopDiscoveryWorkspace(desktopSearchContent, browse = gallery, results = {
-                                            BoxWithConstraints(Modifier.fillMaxSize().padding(top = chromePadding)
-                                                .mangaHazeSource(searchBackdrop)) {
-                                                DiscoverySearchResults(
-                                                    state = browse, expanded = true, active = discoveryInputActive,
-                                                    sourceControls = if (restrictedMode) { { onPresence -> SourceCapabilityBrowseControls(scopedBrowse,
-                                                        model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
-                                                        backdrop = searchBackdrop, active = discoveryInputActive, onSearchTag = openScopedTagSearch,
-                                                        onPresenceChange = onPresence, inSearch = true,
-                                                        onOpenSourceAccount = recoverProfileAccount) } } else null,
-                                                    maxHeight = maxHeight, repository = model.repository,
-                                                    backdrop = searchBackdrop, scopeInToolbar = true, translationGroupAvailable = !restrictedMode,
-                                                    recentCopyGroupTerms = if (copyGroupEnabled) copyGroupTerms else emptyList(),
-                                                    onCopyGroupTerm = if (copyGroupEnabled) model::chooseRecentCopyGroupTerm else null,
-                                                    onClearCopyGroupTerms = if (copyGroupEnabled) model::clearRecentCopyGroupTerms else null,
-                                                    desktopMainContent = true, onEditQuery = { desktopSearchRequest++ },
-                                                    onRefresh = browseActions::refresh, history = ordinaryHistory,
-                                                    onContinue = { record ->
-                                                        focus.clearFocus(force = true)
-                                                        model.continueReading(record)
-                                                    },
-                                                    desktopActions = { manga -> listOf(
-                                                        DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = {
-                                                            if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
-                                                            model.openManga(manga)
-                                                        }),
-                                                        desktopShelfAction(manga.id in favoriteIds) { model.toggleFavorite(manga) },
-                                                    ) },
-                                                    onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
-                                                    onTarget = browseActions::setSearchTarget, onTag = browseActions::toggleSearchTag,
-                                                    onRetryTags = browseActions::retrySearchTags,
-                                                    onOpen = { manga ->
-                                                        if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
-                                                        keyboard?.hide()
-                                                        focus.clearFocus(force = true)
-                                                        model.openManga(manga)
-                                                    },
-                                                )
-                                            }
-                                        }) else gallery()
+                                        val sourceControls = if (restrictedMode) scopedBrowse.controls.collectAsStateWithLifecycle().value else null
+                                        val retrySourceFilters: (() -> Unit)? = if (!browse.isSearch && sourceControls?.error != null &&
+                                            !sourceControls.loading) scopedBrowse::refresh else null
+                                        DiscoverScreen(
+                                            state = if (desktop) displayedDiscovery else browse, repository = model.repository,
+                                            history = if (restrictedMode) emptyList() else ordinaryHistory,
+                                            onContinue = { model.continueReading(it) },
+                                            discoverColumns = if (platformKind == PlatformKind.DESKTOP)
+                                                preferences.desktopDiscoverColumns else preferences.discoverColumns,
+                                            updateColumns = if (platformKind == PlatformKind.DESKTOP)
+                                                preferences.desktopUpdateColumns else preferences.updateColumns,
+                                            onDiscoverColumnsChange = { columns ->
+                                                val current = model.library.preferences.value
+                                                model.library.updatePreferences(if (platformKind == PlatformKind.DESKTOP)
+                                                    current.copy(desktopDiscoverColumns = columns) else current.copy(discoverColumns = columns))
+                                            },
+                                            onUpdateColumnsChange = { columns ->
+                                                val current = model.library.preferences.value
+                                                model.library.updatePreferences(if (platformKind == PlatformKind.DESKTOP)
+                                                    current.copy(desktopUpdateColumns = columns) else current.copy(updateColumns = columns))
+                                            },
+                                            backgroundState = discoveryBackground,
+                                            searchExpanded = if (desktop) false else searchVisible,
+                                            searchBackdrop = searchBackdrop,
+                                            backgroundInParent = true,
+                                            contentTopPadding = chromePadding,
+                                            active = discoveryInputActive && (!desktop || !searchVisible),
+                                            canAutoAdvance = discoveryInputActive && !searchVisible,
+                                            onRefresh = browseActions::refresh,
+                                            onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
+                                            prepareNextPage = if (restrictedMode) null else model::prepareDiscoveryPage,
+                                            onManageSources = if (restrictedMode) manageProfileSources else null,
+                                            onExplore = if (restrictedMode) null else {
+                                                {
+                                                    selectedCover = null
+                                                    copyExploreReturnManga = null
+                                                    copyExploreOpen = true
+                                                    searchExpanded = false
+                                                }
+                                            },
+                                            adultProfile = restrictedMode,
+                                            sourceControls = if (restrictedMode) { { paneActive, onPresence ->
+                                                SourceCapabilityBrowseControls(scopedBrowse,
+                                                    model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
+                                                    backdrop = searchBackdrop, active = paneActive && !searchVisible,
+                                                    onSearchTag = openScopedTagSearch, onPresenceChange = onPresence,
+                                                    onOpenSourceAccount = recoverProfileAccount)
+                                            } } else null,
+                                            onRetrySourceFilters = retrySourceFilters,
+                                            onOpen = { model.openManga(it) },
+                                            isFavorite = { manga -> manga.id in favoriteIds },
+                                            onToggleFavorite = model::toggleFavorite,
+                                        )
                                     }
                                     Section.NOVEL -> NovelWorkspace(
                                         services = model.services.novels, tracking = model.services.novelTracking,
@@ -3167,44 +3150,15 @@ private fun MangaFlowContent(
                                         .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
                                         .padding(horizontal = 8.dp, vertical = 2.dp))
                             } else if (current.section == Section.DISCOVER && desktop) {
-                                val editSearch: () -> Unit = {
-                                    if (!searchExpanded) {
-                                        browseActions.resumeBrowseSearch()
-                                        searchExpanded = true
-                                    }
-                                }
                                 DesktopDiscoveryHeader(
                                     title = if (restrictedMode) "成人漫画" else "发现漫画",
-                                    searching = desktopSearchContent, editingSearch = searchVisible, tabLabels = discoveryLabels,
+                                    tabLabels = discoveryLabels,
                                     selectedTab = discoveryModes.indexOf(displayedDiscovery.mode).coerceAtLeast(0),
                                     onSelectTab = { index ->
-                                        if (discoveryModes[index] != displayedDiscovery.mode) {
-                                            if (searchVisible) closeSearch()
+                                        if (discoveryModes[index] != displayedDiscovery.mode)
                                             browseActions.selectDiscovery(discoveryModes[index], clearQuery = true)
-                                        }
-                                    }, onEnterSearch = { editSearch(); desktopSearchRequest++ },
-                                    onLeaveSearch = closeSearch, navigation = navigation,
+                                    }, onEnterSearch = openWorkspaceSearch, navigation = navigation,
                                     searchInTopBar = localDesktopNavigation != null,
-                                    input = { inputModifier ->
-                                        DesktopSearchField(
-                                            query = browse.query, target = browse.searchTarget,
-                                            copyOnly = false,
-                                            active = rootActive,
-                                            focusRequest = desktopSearchRequest.takeIf { it > desktopSearchAppliedRequest } ?: 0,
-                                            takeFocusRequest = { request ->
-                                                (request == desktopSearchRequest && request > desktopSearchAppliedRequest).also {
-                                                    if (it) desktopSearchAppliedRequest = request
-                                                }
-                                            },
-                                            modifier = inputModifier,
-                                            showScopeSelector = true, translationGroupAvailable = !restrictedMode,
-                                            onOpen = editSearch,
-                                            onQuery = browseActions::setQuery,
-                                            onSubmit = browseActions::submitSearch,
-                                            onTarget = browseActions::setSearchTarget,
-                                            onClear = browseActions::clearSearch,
-                                        )
-                                    },
                                     recent = {
                                         if (restrictedMode || ordinaryHistory.isNotEmpty()) MotionIconButton(
                                             modifier = Modifier.size(36.dp), tooltip = "最近阅读",
@@ -3282,6 +3236,68 @@ private fun MangaFlowContent(
                                     }
                                 }
                             }
+                        if (desktop && !animeMode && !galMode && current.section != Section.NOVEL) {
+                            DesktopSearchOverlay(
+                                visible = desktopSearchOpen && rootActive && !shellOverlayOpen,
+                                showResults = desktopSearchContent,
+                                onClose = closeSearch,
+                                input = { inputModifier ->
+                                    DesktopSearchField(
+                                        query = browse.query, target = browse.searchTarget,
+                                        copyOnly = false,
+                                        active = rootActive && searchVisible,
+                                        focusRequest = desktopSearchRequest.takeIf { it > desktopSearchAppliedRequest } ?: 0,
+                                        takeFocusRequest = { request ->
+                                            (request == desktopSearchRequest && request > desktopSearchAppliedRequest).also {
+                                                if (it) desktopSearchAppliedRequest = request
+                                            }
+                                        },
+                                        modifier = inputModifier,
+                                        showScopeSelector = true, translationGroupAvailable = !restrictedMode,
+                                        onQuery = browseActions::setQuery,
+                                        onSubmit = browseActions::submitSearch,
+                                        onTarget = browseActions::setSearchTarget,
+                                        onClear = browseActions::clearSearch,
+                                    )
+                                },
+                            ) { maxHeight ->
+                                DiscoverySearchResults(
+                                    state = browse, expanded = searchVisible, active = discoveryInputActive && searchVisible,
+                                    sourceControls = if (restrictedMode) { { onPresence -> SourceCapabilityBrowseControls(scopedBrowse,
+                                        model.repository, manageProfileSources, { id -> sourceDetailsManga = null; sourceDetailsId = id }, model.starterSources,
+                                        backdrop = searchBackdrop, active = discoveryInputActive && searchVisible, onSearchTag = openScopedTagSearch,
+                                        onPresenceChange = onPresence, inSearch = true,
+                                        onOpenSourceAccount = recoverProfileAccount) } } else null,
+                                    maxHeight = maxHeight, repository = model.repository,
+                                    backdrop = searchBackdrop, scopeInToolbar = true, translationGroupAvailable = !restrictedMode,
+                                    recentCopyGroupTerms = if (copyGroupEnabled) copyGroupTerms else emptyList(),
+                                    onCopyGroupTerm = if (copyGroupEnabled) model::chooseRecentCopyGroupTerm else null,
+                                    onClearCopyGroupTerms = if (copyGroupEnabled) model::clearRecentCopyGroupTerms else null,
+                                    desktopMainContent = true, onEditQuery = { desktopSearchRequest++ },
+                                    onRefresh = browseActions::refresh, history = ordinaryHistory,
+                                    onContinue = { record ->
+                                        focus.clearFocus(force = true)
+                                        model.continueReading(record)
+                                    },
+                                    desktopActions = { manga -> listOf(
+                                        DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = {
+                                            if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
+                                            model.openManga(manga)
+                                        }),
+                                        desktopShelfAction(manga.id in favoriteIds) { model.toggleFavorite(manga) },
+                                    ) },
+                                    onRetry = browseActions::retryBrowse, onMore = browseActions::loadMore,
+                                    onTarget = browseActions::setSearchTarget, onTag = browseActions::toggleSearchTag,
+                                    onRetryTags = browseActions::retrySearchTags,
+                                    onOpen = { manga ->
+                                        if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
+                                        keyboard?.hide()
+                                        focus.clearFocus(force = true)
+                                        model.openManga(manga)
+                                    },
+                                )
+                            }
+                        }
                         if (current.section == Section.DISCOVER && !desktop) ExpandingSearchBar(
                             expanded = searchExpanded,
                             query = browse.query,

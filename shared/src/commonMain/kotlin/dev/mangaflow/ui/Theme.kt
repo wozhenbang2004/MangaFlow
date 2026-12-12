@@ -25,6 +25,7 @@ import dev.mangaflow.ui.glass.DesktopGlassColors
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.InterfaceGradient
+import dev.mangaflow.ui.glass.InterfaceTone
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.glass.LocalInterfaceGradient
@@ -155,9 +156,7 @@ private fun readerTypography(family: FontFamily): Typography {
 fun MangaFlowTheme(content: @Composable () -> Unit) {
     MangaFontProvider {
         val family = mangaFontFamily(MangaFontScene.INTERFACE)
-        val typography = remember(family) { readerTypography(family) }
         val desktopGlass = platformKind == PlatformKind.DESKTOP && LocalDesktopLiveGlass.current
-        val dark = desktopGlass || isSystemInDarkTheme()
         // Desktop chrome and the nested content theme must observe one choice.
         val context = LocalMangaContext.current
         val appearance = LocalInterfaceGradient.current ?: remember(context) {
@@ -166,6 +165,20 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
         val tone = appearance.tone
         val access = LocalPlatformAccessibilityPreferences.current
         val highContrast = access.increaseContrast
+        val character = tone.illustration != null && !highContrast
+        val dark = if (character) tone == InterfaceTone.KAYOKO else desktopGlass || isSystemInDarkTheme()
+        val typography = remember(family, tone) {
+            val type = readerTypography(family)
+            when (tone) {
+                InterfaceTone.KAYOKO -> type.copy(
+                    titleLarge = type.titleLarge.copy(letterSpacing = (-.42f).sp, fontWeight = FontWeight.SemiBold),
+                    titleMedium = type.titleMedium.copy(letterSpacing = (-.18f).sp))
+                InterfaceTone.REI -> type.copy(
+                    titleLarge = type.titleLarge.copy(letterSpacing = .18.sp, fontWeight = FontWeight.Medium),
+                    labelMedium = type.labelMedium.copy(fontFeatureSettings = "tnum"))
+                else -> type
+            }
+        }
         val finish = when {
             highContrast || access.reduceTransparency -> GlassFinish.SOLID
             LocalDesktopGlassAppearance.current?.material == DesktopGlassMaterial.FROSTED -> GlassFinish.SOFT
@@ -173,6 +186,7 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
         }
         val colors = remember(dark, highContrast, desktopGlass, tone) {
             val base = when {
+                desktopGlass && !dark -> desktopLightColors.copy(background = Color.Transparent)
                 desktopGlass -> DesktopGlassColors.copy(background = Color.Transparent)
                 dark -> MangaDarkColorScheme
                 platformKind == PlatformKind.DESKTOP -> desktopLightColors

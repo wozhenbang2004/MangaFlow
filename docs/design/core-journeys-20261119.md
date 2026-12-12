@@ -209,6 +209,34 @@ UI-13 续接「拖动后不更手以及换到其他专区这个独立窗口就�
 
 交付核对限源码、语法、差异和主线工作流。待安装确认手感、低端设备开销、实际游戏窗口层级和网络结果。
 
+## 漫画榜单与图标反馈
+
+### 角色主题与圆球
+
+UI-19 采用 Silent Nocturne 与 Still Water。沿用 InterfaceGradient、Motion、Haze、窗口外导航和真实下载队列。主题选择保存到当前设备。纯净、陪伴、沉浸共用版式，调节立绘、环境和反馈。阅读与播放保留作品本色。参考 [Doki 的装饰层](https://github.com/doki-theme/doki-theme-jetbrains)、[BA 风格首页](https://github.com/sf-yuzifu/BA-style-homepage/blob/main/shots/zh/pic1.png) 与 [Animeko](https://github.com/open-ani/animeko/blob/main/.readme/images/features/subject-collection.png) 的封面与主要动作关系。
+
+窗口外圆球保留原有焦点、回退、分区和贴边处理。参考 [Kando 方向选择](https://kando.menu/usage/) 及 [Clean Circle 和 Neon Lights](https://kando.menu/menu-themes/) 的图层与相邻放大，按可用区域决定展开方向，键盘与鼠标都可撤销。优先显示当前范围内一项真实下载，其次为播放状态。
+
+Windows 圆球直径 46 dp，展开半径 120 dp，展开 260 ms、收起 180 ms，邻近选项最大 1.08 倍。按住沿方向选择，收回中心取消。保留 Alt+N、Esc、导航窗跟随和大字号横排。底色和正文采用交接稿最后一版。按纯色计算，静夜和静水的正文与底色对比分别为 15.10、12.08。抬升面上的小字强调色分别调整为 #F29BB1 和 #405D96，对比分别为 6.27、5.18。壁纸和玻璃叠加后的实际画面待核对。纯净级停用立绘及氛围层，音效默认关闭。静态插画由两端共用，位移和动效留给控件与环境光。
+
+### 桌面导航与榜单
+
+UI-16D 桌面主导航以 [Lucide Animated 固定源](https://github.com/pqoqubbw/icons/tree/0f9920917a5d45d1d263299d56f9015c69c21b70/icons) 替代第一轮 Material 图案的切片位移。Compass 圆环内转针，Download 固定托盘，ChartColumnIncreasing 保留轴与错峰柱长，Bookmark 复用双轴关键帧。Search 路径和 RefreshCW 弹簧适配现有图标。鼠标离开可打断，禁用动态时显示静态路径。沿用 [Emil 的连续性与响应建议](https://emilkowal.ski/ui/great-animations)，取消整行缩放、桌面标签弹起和重复的整屏退让。待用户实机确认。
+
+UI-17 桌面漫画用独立的搜索浮层，保留所在页和原列表位置，提供关闭、Esc、外部点击与再次 Ctrl+K。顶栏承载页面导航，页内标签降低权重，阅读工具以页码和翻页为主，增强状态退居辅助。按审美库的渐进披露、按下反馈和空间分组复核。
+
+UI-18 角色主题联动导航、图标、浮层与阅读工具。外观选择支持减少动态与高对比偏好。
+
+桌面「设置 → 外观 → 主题与配色」复用 InterfaceGradient 的选择、保存、浓度与恢复默认。内置 imagegen 插画位于 desktopApp/src/main/resources/skins，佳代子用夜雨绯红和双弧光环，绫波丽用月夜冰蓝与珍珠核心。原画只用于预览和工作区背景，圆球图形与浮动导航同步，强调色、选中底色、搜索与阅读工具共用色板。已有个人壁纸优先。高对比或减少透明效果时收起背景装饰，减少动态时直接切换。待检查多尺寸下的可读性与个人偏好。
+
+Windows 的夸克入口提供扫码与官网方式。官网方式复用 CloudSharePane，在提供方页面完成登录后返回分享选片。扫码可继续当前转存。桌面番剧使用 NativeAnimeSurface 承载可移动窗口内的画面，全屏时才允许独立的 Vulkan 呈现，离开全屏经原有渲染器恢复路径回到内嵌。切换后的实际播放、增强性能与拖动仍待体验。
+
+UI-16D 沿用 UI-14、UI-15 与 RANK-DISCOVERY 的组件和数据归属。榜单取消常驻的逐行横线、表头分隔线和侧栏硬切。
+
+- UIX-02/03/05 · 桌面榜单与获奖沿用同一工作区底色。标题、站点、表头和作品靠间距、固定列及字重对齐。详细筛选靠组间距。鼠标经过仅响应当前行，键盘焦点与上次选择可辨。[空间与密度](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/studies/space-density.html)
+- UIX-06/07 · 复用 Ovio 的 MotionNavigationColumn 与 MotionTabs。站点选中底片移动，勾在原位出现。结合 Lucide Animated 及 Compose Material Icons 1.7.3，方向箭头沿轴、指南针旋转、柱形图分栏起伏、书签倾动、下载箭头下探。只变换图形，命中区与文字稳定。[图标系统](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/studies/icon-system.html)
+- UIX-08/10 · 按网站 Josh 中性版的按下与释放关系及 Open Props 1.7.23 spring-2 的小幅超调，适配共享 Motion 输入和绘制层。检查短按、取消、快速切换、真实刷新状态、禁用和减少动态。复核宽窄窗口与返回位置。此次组合待用户体验。[按下与确认](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/studies/motion-system.html#feedback)
+
 ## 渐变配色、玻璃和操作反馈 · 2026-12-12
 
 UI-14 续接「微动效……才这么点吗」和「我们软件的渐变你觉得要不要再做多点其他颜色？以及一些液态玻璃也做好点」。沿用[审美库](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/)的配色实验室、材质与阴影、动效与过渡、控件与状态、液态玻璃研究。主线起点 7226652。

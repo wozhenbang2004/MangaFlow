@@ -103,7 +103,7 @@ internal fun RankingCatalogueHeader(title: String, backdrop: HazeState, navigati
     val top = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
     if (platformKind == PlatformKind.DESKTOP) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        DesktopManagementToolbar(title, top.background(MaterialTheme.colorScheme.surface), navigation,
+        DesktopManagementToolbar(title, top, navigation,
             minimumToolsWidth = if (summary != null) 400.dp else 250.dp) {
             if (summary != null) Box(Modifier.width(130.dp * scale)) { summary() }
             Spacer(Modifier.weight(1f))
@@ -193,7 +193,7 @@ internal fun SiteRankingsScreen(
     BoxWithConstraints(Modifier.fillMaxSize()) {
     val indexed = fitsDesktopIndex(maxWidth, 900.dp)
     val compactRows = maxWidth < 154.dp + 190.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-    RankingPageFrame(Modifier.fillMaxSize().background(colors.background.copy(alpha = .97f))
+    RankingPageFrame(Modifier.fillMaxSize().rankingCanvas()
         .semantics { paneTitle = "漫画榜单" }, header = {
         Column {
             RankingCatalogueHeader("漫画榜单", backdrop,
@@ -212,7 +212,7 @@ internal fun SiteRankingsScreen(
                         if (state.refreshing) MotionBusyIndicator(Modifier.size(17.dp))
                         else MotionIconButton(onClick = controller::refresh,
                             enabled = contentReady && !state.loading && !state.loadingMore,
-                            modifier = Modifier.size(44.dp), tooltip = "刷新当前榜单") {
+                            modifier = Modifier.size(44.dp), tooltip = "刷新当前榜单", glyphMotion = GlyphMotion.Rotate) {
                             Icon(Icons.Outlined.Refresh, "刷新当前榜单", Modifier.size(19.dp))
                         }
                     }
@@ -226,7 +226,8 @@ internal fun SiteRankingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RankingSourceTabs(selection.site, contentReady, !state.restoringSelection,
                     onSelect = controller::selectSite, modifier = Modifier.weight(1f))
-                MotionTextButton(onClick = openFilters, enabled = contentReady,
+                val filterInteraction = remember { MutableInteractionSource() }
+                MotionTextButton(onClick = openFilters, enabled = contentReady, interactionSource = filterInteraction,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     colors = ButtonDefaults.textButtonColors(
                         containerColor = colors.onSurface.copy(alpha = if (conditionCount == 0) .06f else .11f),
@@ -236,7 +237,8 @@ internal fun SiteRankingsScreen(
                         stateDescription = if (state.restoringSelection) "正在恢复筛选"
                             else "$orderLabel，${selection.scopeLabel}，${conditionCount} 项附加条件"
                     }) {
-                    Icon(Icons.Outlined.FilterList, null, Modifier.size(16.dp))
+                    Icon(Icons.Outlined.FilterList, null, Modifier.size(16.dp)
+                        .desktopGlyphMotion(filterInteraction, contentReady, GlyphMotion.Filter))
                     Text(if (conditionCount > 0 && !state.restoringSelection) "筛选 $conditionCount" else "筛选",
                         Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Medium, maxLines = 1)
@@ -332,9 +334,12 @@ private fun DesktopRankingSidebar(state: SiteRankingsState, controller: SiteRank
     DesktopCatalogueSidebar(modifier) {
         Column {
             DesktopFilterHeading("榜单站点")
-            RankingSite.entries.forEach { site ->
+            val sites = RankingSite.entries
+            MotionNavigationColumn(sites.indexOf(selection.site), sites.size,
+                selectionVisible = !state.restoringSelection) { index, cell ->
+                val site = sites[index]
                 RankingMenuChoice(site.title, !state.restoringSelection && selection.site == site, enabled,
-                    sourceId = site.id) { controller.selectSite(site) }
+                    sourceId = site.id, modifier = cell) { controller.selectSite(site) }
             }
         }
         val kinds = selection.availableKinds
@@ -354,8 +359,11 @@ private fun DesktopRankingSidebar(state: SiteRankingsState, controller: SiteRank
             }
         }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            MotionTextButton(onClick = onFilters, enabled = enabled, contentPadding = PaddingValues(horizontal = 5.dp)) {
-                Icon(Icons.Outlined.FilterList, null, Modifier.size(17.dp))
+            val filterInteraction = remember { MutableInteractionSource() }
+            MotionTextButton(onClick = onFilters, enabled = enabled, interactionSource = filterInteraction,
+                contentPadding = PaddingValues(horizontal = 5.dp)) {
+                Icon(Icons.Outlined.FilterList, null, Modifier.size(17.dp)
+                    .desktopGlyphMotion(filterInteraction, enabled, GlyphMotion.Filter))
                 Text("详细筛选", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodyMedium)
             }
             if (selection.activeFilterCount > 0) {
@@ -383,7 +391,8 @@ private fun RankingSourceTabs(
     val scale = density.fontScale.coerceAtLeast(1f)
     val scroll = rememberScrollState()
     val index = sites.indexOf(selected)
-    val selectionColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .52f)
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val selectionColor = MaterialTheme.colorScheme.onSurface.copy(alpha = if (desktop) .085f else .52f)
     BoxWithConstraints(modifier) {
         val width = maxWidth.coerceAtLeast(78.dp * scale * sites.size)
         LaunchedEffect(index, width, maxWidth, density, scroll.maxValue) {
@@ -401,16 +410,17 @@ private fun RankingSourceTabs(
         Box(Modifier.horizontalScroll(scroll, enabled = enabled)) {
             MotionTabs(index, labels, onSelect = { if (enabled) onSelect(sites[it]) },
                 modifier = Modifier.width(width).motionInputGate(enabled),
-                treatment = MotionTabTreatment.Underline, indicator = selectionColor, controlHeight = 44.dp, fontSize = 12.sp,
-                role = Role.Tab, selectionVisible = selectionVisible,
-                tooltips = sites.map { it.title }, itemContent = { index, chosen, color ->
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        ReviewSourceMark(sites[index].id, size = 15.dp)
-                        Text(labels[index], style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                            color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
+                indicator = selectionColor, controlHeight = 44.dp, fontSize = 12.sp,
+                role = Role.Tab, selectionVisible = selectionVisible, enabled = enabled,
+                tooltips = sites.map { it.title },
+                leadingIcon = { index, interaction, _ ->
+                    ReviewSourceMark(sites[index].id, Modifier.desktopGlyphMotion(interaction, enabled), size = 15.dp)
+                },
+                itemContent = { index, chosen, color ->
+                    Text(labels[index], style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                        color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 })
         }
     }
@@ -423,29 +433,37 @@ internal fun RankingMenuChoice(
     selected: Boolean,
     enabled: Boolean,
     sourceId: String? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-        .background(colors.onSurface.copy(alpha = if (selected) .07f else 0f))
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+        .then(if (selected && sourceId == null) Modifier.background(colors.onSurface.copy(alpha = .07f)) else Modifier)
         .selectable(selected, enabled = enabled, role = Role.RadioButton,
             interactionSource = interaction, indication = null, onClick = onClick)
         .motionPress(interaction, enabled, pressedScale = .98f)
         .heightIn(min = 44.dp).padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (sourceId != null) {
-            ReviewSourceMark(sourceId, size = 18.dp)
+            ReviewSourceMark(sourceId, Modifier.desktopGlyphMotion(interaction, enabled, GlyphMotion.Bookmark), size = 18.dp)
             Spacer(Modifier.width(10.dp))
         }
         Text(label, Modifier.weight(1f), fontSize = 13.sp, lineHeight = 19.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
         Box(Modifier.padding(start = 8.dp).size(18.dp), contentAlignment = Alignment.Center) {
-            if (selected) Icon(Icons.Outlined.Check, null, Modifier.size(17.dp), tint = colors.onSurface)
+            MotionSwap(selected) { checked ->
+                if (checked) Icon(Icons.Outlined.Check, null, Modifier.size(17.dp), tint = colors.primary)
+            }
         }
     }
 }
+
+/** DesktopNavigationWorkspace already paints the palette or veiled wallpaper under all three regions. */
+@Composable
+internal fun Modifier.rankingCanvas(): Modifier =
+    if (platformKind == PlatformKind.DESKTOP) this else background(MaterialTheme.colorScheme.background.copy(alpha = .97f))
 
 /** Adapt AccountScreen's same-pass header/content measurement, without a deferred inset update. */
 @Composable
@@ -628,7 +646,7 @@ private fun DesktopRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, se
                 .then(if (marked) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
                 .combinedClickable(role = Role.Button, interactionSource = interaction,
                 indication = null, onClickLabel = "打开${work.manga.title}", onLongClickLabel = "作品资料与阅读来源",
-                onLongClick = inspect, onClick = open).motionPress(interaction, pressedScale = .997f).padding(vertical = 7.dp),
+                onLongClick = inspect, onClick = open).motionPress(interaction, pressedScale = 1f).padding(vertical = 9.dp),
                 ordinalWidth = ordinalWidth,
                 ordinal = { Text(entry.position.toString().padStart(2, '0'),
                     Modifier.fillMaxWidth().padding(end = 9.dp).semantics { contentDescription = "第${entry.position}位" },
@@ -636,7 +654,8 @@ private fun DesktopRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, se
                     fontWeight = if (entry.position in 1..3) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (entry.position in 1..3) colors.primary else colors.onSurfaceVariant) },
                 work = { DesktopIndexWork(work.manga, cover = { frame ->
-                    CatalogueCover(work.manga, frame.mangaSharedCover(work.manga.id, placement).mangaCoverCard(5.dp))
+                    CatalogueCover(work.manga, frame.mangaSharedCover(work.manga.id, placement)
+                        .desktopGlyphMotion(interaction, true, GlyphMotion.Cover).mangaCoverCard(5.dp))
                 }, subtitle = work.manga.authors.take(3).joinToString(" / ")) },
                 detail = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -649,10 +668,10 @@ private fun DesktopRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, se
                 figure = { DesktopIndexNote((if (kind == SiteRankingKind.NEWEST) score else work.publishedDate) ?: "—") },
                 action = { MotionIconButton(onClick = inspect, modifier = Modifier.size(34.dp),
                     tooltip = if (linked) "已关联 · 查看或更换阅读来源" else "作品资料与阅读来源") {
-                    Icon(if (linked) Icons.Outlined.Link else Icons.Outlined.Info, "作品资料与阅读来源", Modifier.size(16.dp))
+                    Icon(if (linked) Icons.Outlined.Link else Icons.Outlined.Info, "作品资料与阅读来源",
+                        Modifier.size(17.dp), tint = if (linked) colors.primary else colors.onSurfaceVariant)
                 } })
         }
-        androidx.compose.material3.HorizontalDivider(color = colors.onSurface.copy(alpha = .065f))
     }
 }
 
@@ -714,7 +733,7 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
             }
         }
     }
-    Column(modifier.fillMaxWidth().catalogueRowFeedback(interaction, chosen = marked, rule = true)
+    Column(modifier.fillMaxWidth().catalogueRowFeedback(interaction, chosen = marked)
         .then(if (marked) Modifier.semantics { stateDescription = "上次选择" } else Modifier)
         .combinedClickable(role = Role.Button, interactionSource = interaction, indication = null,
             onClickLabel = "打开${w.manga.title}", onLongClickLabel = "作品资料与阅读来源",
@@ -730,6 +749,7 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
                 fontWeight = if (entry.position <= 3) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (entry.position <= 3) colors.primary else colors.onSurfaceVariant)
             CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
+                .desktopGlyphMotion(interaction, true, GlyphMotion.Cover)
                 .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
             Column(Modifier.weight(1f).padding(start = if (compact) 10.dp else 14.dp).heightIn(min = coverHeight),
                 verticalArrangement = if (compact) Arrangement.Center else Arrangement.SpaceBetween) {

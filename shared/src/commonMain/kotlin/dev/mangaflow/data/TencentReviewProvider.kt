@@ -66,13 +66,17 @@ internal class TencentReviewProvider(private val http: ReviewProviderHttp) : Ext
             ProviderCandidate(
                 match = ReviewMatch(hit.id, detail.title, detail.authors.joinToString(" · "), comicUrl(hit.id)),
                 titles = listOf(hit.title, detail.title).distinct(), authors = detail.authors,
+                resolvedSubject = reviewSource(hit.id, detail),
             )
         }
     }
 
     override suspend fun subject(id: String, includeComments: Boolean): ReviewSource {
         val comicId = requireId(id)
-        val detail = detail(comicId)
+        return reviewSource(comicId, detail(comicId))
+    }
+
+    private fun reviewSource(comicId: String, detail: TencentDetail): ReviewSource {
         return ReviewSource(
             id = this.id, name = name, status = ReviewStatus.READY,
             url = comicUrl(comicId), matchedTitle = detail.title, subjectId = comicId,

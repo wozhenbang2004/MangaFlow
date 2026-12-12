@@ -263,10 +263,22 @@ private fun AnimeDiscoveryHome(state: AnimeScreenState, controller: AnimeControl
             }.toList()
     }
     val recent = remember(state.library, state.libraryReadUnavailable, overview) {
-        if (!overview || state.libraryReadUnavailable) emptyList() else state.library.asSequence()
-            .filter { it.resume?.belongsToWatchHistory(it.subject.id) == true }
-            .sortedByDescending { it.resume?.updatedAt ?: 0L }
-            .take(WATCH_HISTORY_PREVIEW).toList()
+        if (!overview || state.libraryReadUnavailable) emptyList() else {
+            // Only the first eight slots are visible. Preserve library order on equal timestamps.
+            val latest = ArrayList<AnimeLibraryEntry>(WATCH_HISTORY_PREVIEW)
+            for (entry in state.library) {
+                val resume = entry.resume ?: continue
+                if (!resume.belongsToWatchHistory(entry.subject.id)) continue
+                val position = latest.indexOfFirst { (it.resume?.updatedAt ?: 0L) < resume.updatedAt }
+                if (position < 0) {
+                    if (latest.size < WATCH_HISTORY_PREVIEW) latest.add(entry)
+                } else {
+                    if (latest.size == WATCH_HISTORY_PREVIEW) latest.removeAt(latest.lastIndex)
+                    latest.add(position, entry)
+                }
+            }
+            latest
+        }
     }
     AnimeDiscoveryFeedGrid(key, feed, state.discoveryColumns, scrolls, contentBottomPadding,
         modifier = Modifier.fillMaxSize().mangaHazeSource(backdrop).motionInputGate(contentActive), active = contentActive,

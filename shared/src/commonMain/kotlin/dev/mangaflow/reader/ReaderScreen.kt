@@ -313,6 +313,8 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.GlyphMotion
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.CompactDownloadIcon
 import dev.mangaflow.ui.CompactDownloadState
@@ -902,7 +904,7 @@ fun ReaderScreen(
             }
         }
     }
-    val readerDockWidth = if (desktop) 916.dp else 440.dp
+    val readerDockWidth = if (desktop) 820.dp else 440.dp
     val touchExploration = rememberReaderTouchExploration()
     val chapterWaitVisible = readerForeground && !leavingReader && !panelBlocksReading && !showPanelModels &&
         !showComments && !showSpreadAdjustment && !pageNavigatorBlocking && !sourcePickerBlocking
@@ -1438,7 +1440,7 @@ fun ReaderScreen(
             .mangaHazeSource(readerBackdrop).graphicsLayer {
             alpha = .90f + .10f * sourceArrival.value
             translationX = (1f - sourceArrival.value) * 6.dp.toPx()
-        }.background(if (windowGlass) Color.Transparent else background).drawWithContent {
+        }.background(if (windowGlass) background.copy(alpha = .88f) else background).drawWithContent {
             drawContent()
             val dim = dimPreview.value ?: preferences.dimAmount
             if (dim > 0f) drawRect(Color.Black.copy(alpha = dim))
@@ -1881,7 +1883,7 @@ fun ReaderScreen(
                     interactionSource = bottomChromeInteraction,
                     softCard = true,
                     modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 28.dp,
+                    cornerRadius = if (desktop) 20.dp else 28.dp,
                 ) {
                     Column(Modifier.fillMaxWidth().motionInputGate(interactive).readerControlContact(chromeContacts)
                         .hoverable(bottomChromeInteraction, enabled = desktop && interactive)) {
@@ -5420,35 +5422,42 @@ private fun ReaderEnhancementReceipt(
     val amount = animateFloatAsState(if (holding) 1f else 0f,
         if (motion) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(),
         label = "original-hold")
-    val signalInk = if (failure) colors.error else if (signal.showing) colors.primary else colors.onSurfaceVariant
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val signalInk = when {
+        failure -> colors.error
+        signal.showing && !desktop -> colors.primary
+        else -> colors.onSurfaceVariant
+    }
     DisposableEffect(focused, canCompare) { onDispose { focused.value = false } }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 15.dp, end = 10.dp, top = 4.dp)) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val holdWidth = minOf(116.dp * fontScale, maxWidth * .50f)
+        val holdWidth = minOf((if (desktop) 96.dp else 116.dp) * fontScale, maxWidth * .50f)
+        val receiptHeight = if (desktop) 34.dp else ReaderDockActionSize
         val dimension = state.assets[page]?.takeIf {
             signal == EnhancementSignal.SHOWN && state.visiblePages.size <= 1 &&
                 it.width > 0 && it.height > 0 && maxWidth > 396.dp * fontScale
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.weight(1f).heightIn(min = ReaderDockActionSize)
+            Row(Modifier.weight(1f).heightIn(min = receiptHeight)
                 .then(if (!canCompare) Modifier else Modifier.clickable(
                     interactionSource = detailInteraction, indication = null, enabled = interactive,
                     role = Role.Button, onClickLabel = "查看画质与性能", onClick = onDetails)
                     .motionPress(detailInteraction, enabled = interactive, pressedScale = .985f)),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(19.dp).desktopGlyphMotion(detailInteraction, interactive && canCompare),
+                    contentAlignment = Alignment.Center) {
                     EnhancementSignalMark(signal)
                 }
                 MotionSwap(label, modifier = Modifier.weight(1f, fill = false), scaleContent = false) { text ->
-                    Text(text, color = signalInk, style = MaterialTheme.typography.labelMedium,
+                    Text(text, color = signalInk, style = if (desktop) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (dimension != null) Text(mangaNumberText("${dimension.width} × ${dimension.height}"),
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
             if (canCompare) {
-                Box(Modifier.width(holdWidth).heightIn(min = ReaderDockActionSize)
+                Box(Modifier.width(holdWidth).heightIn(min = receiptHeight)
                     .onFocusChanged { focused.value = it.hasFocus }
                     .hoverable(hover, enabled = interactive)
                     .readerHoldOriginal(peek, enabled = interactive),
@@ -5459,9 +5468,8 @@ private fun ReaderEnhancementReceipt(
                         scaleY = scaleX
                     }.clip(RoundedCornerShape(18.dp))
                         .background(if (holding) colors.inverseSurface else
-                            colors.primary.copy(alpha = if (hovered || focused.value) .19f else .105f))
-                        .then(if (focused.value) Modifier.border(1.5.dp, colors.primary, RoundedCornerShape(18.dp)) else Modifier)
-                        .padding(horizontal = 6.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
+                            colors.primary.copy(alpha = if (hovered || focused.value) .19f else if (desktop) .06f else .105f))
+                        .padding(horizontal = 6.dp, vertical = if (desktop) 5.dp else 7.dp), contentAlignment = Alignment.Center) {
                         Text(if (holding) "松开恢复" else "按住看原图",
                             color = if (holding) colors.inverseOnSurface else colors.primary,
                             style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -6088,8 +6096,17 @@ private fun ReaderIcon(icon: ImageVector, label: String, enabled: Boolean = true
     // MotionIconButton supplies the disabled opacity for the entire glyph.
     val tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled && interactive) emphasis else 1f)
     val actionFinished = LocalReaderActionFinished.current
+    val glyph = when (icon) {
+        Icons.AutoMirrored.Rounded.ArrowBack, Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+        Icons.Outlined.SkipPrevious -> GlyphMotion.Back
+        Icons.AutoMirrored.Rounded.KeyboardArrowRight, Icons.Outlined.SkipNext -> GlyphMotion.Forward
+        Icons.Rounded.Refresh, Icons.Rounded.AutoAwesome -> GlyphMotion.Rotate
+        Icons.Outlined.Search -> GlyphMotion.Search
+        Icons.AutoMirrored.Outlined.MenuBook -> GlyphMotion.Bookmark
+        else -> GlyphMotion.Lift
+    }
     MotionIconButton(onClick = { onClick(); actionFinished() }, enabled = enabled && interactive,
-        modifier = Modifier.size(buttonSize), tooltip = label) {
+        modifier = Modifier.size(buttonSize), tooltip = label, glyphMotion = glyph) {
         Icon(icon, label, Modifier.size(21.dp), tint = tint)
     }
 }

@@ -18,9 +18,9 @@ internal fun Modifier.desktopGlassBody(): Modifier = drawWithCache {
     val tint = Brush.linearGradient(
         0f to Color(0xFA08090B),
         .27f to Color(0xF3090B10),
-        .55f to Color(0xCA10141D),
-        .79f to Color(0xB8151B26),
-        1f to Color(0xA31A2230),
+        .55f to Color(0xF010141D),
+        .79f to Color(0xEE151B26),
+        1f to Color(0xEB1A2230),
         start = Offset(0f, height * .14f),
         end = Offset(.195f * height * height / width, height * .95f),
     )

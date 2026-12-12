@@ -4,6 +4,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.player.DesktopAnime4KShaderStore
 
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.readArgbRows
 import com.luciad.imageio.webp.WebPReadParam
 import java.awt.Rectangle
 import java.io.File
@@ -372,7 +373,7 @@ private suspend fun renderDetail(
                     val startRow = maxOf(0, next - 1)
                     val endRow = if (end == height) end else end + 1
                     val count = endRow - startRow
-                    band.getRGB(0, startRow - from, width, count, pixels, 0, width)
+                    band.readArgbRows(startRow - from, count, pixels)
                     for (y in next until end) {
                         context.ensureActive()
                         for (x in 0 until width) row[x] = localDetailPixel(pixels, width, count, x, y - startRow)

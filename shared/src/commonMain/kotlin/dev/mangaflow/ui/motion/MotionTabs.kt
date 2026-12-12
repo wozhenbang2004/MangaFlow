@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.ui.glass.rememberPersonaCue
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
@@ -202,6 +203,7 @@ internal fun MotionTabs(
     selectionBackdrop: HazeState? = null,
     scrubPosition: State<Float?>? = null,
     enabled: Boolean = true,
+    leadingIcon: (@Composable (index: Int, interaction: MutableInteractionSource, color: Color) -> Unit)? = null,
     itemContent: (@Composable (index: Int, selected: Boolean, color: Color) -> Unit)? = null,
 ) {
     if (labels.isEmpty()) return
@@ -212,12 +214,13 @@ internal fun MotionTabs(
         if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-selection-presence")
     val feedback = rememberFeelFeedback()
     // One travel per committed tab change. Keep preview, press and data updates independent.
+    val cue = rememberPersonaCue()
     val arrival = remember(labels.size) { Animatable(1f) }
     val lastIndex = remember(labels.size) { intArrayOf(index) }
     LaunchedEffect(index, selectionVisible, enabled, motion) {
         val moved = index != lastIndex[0]
         lastIndex[0] = index
-        if (moved && selectionVisible && motion && enabled) {
+        if (moved && selectionVisible && motion && enabled && platformKind != PlatformKind.DESKTOP) {
             arrival.snapTo(0f)
             arrival.animateTo(1f, tween(MangaMotion.SelectionSettle,
                 easing = androidx.compose.animation.core.LinearEasing))
@@ -371,14 +374,18 @@ internal fun MotionTabs(
                 val isSelected = selectionVisible && i == index
                 val emphasized = selectionVisible && i == (preview ?: index)
                 val interaction = selectionInteractions[i]
-                val pressed = if (movingGroupFill) groupPresses[i].value else interaction.collectIsPressedAsState().value
+                val pressed = when {
+                    movingGroupFill -> groupPresses[i].value
+                    desktop && !inGlassGroup -> false
+                    else -> interaction.collectIsPressedAsState().value
+                }
                 // Ordinary desktop tabs draw hover and keyboard focus above their contents in motionPress.
                 val localFeedback = movingGroupFill || !desktop && (inGlassGroup || pageTabs)
                 val focused = enabled && localFeedback && motionFocusVisible(interaction.collectIsFocusedAsState().value)
                 val hovered = enabled && (localFeedback || inGlassGroup) && interaction.collectIsHoveredAsState().value
                 val pressAlpha = animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
                     if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
-                val labelColor by animateColorAsState(if (emphasized) foreground else inactiveInk,
+                val labelColor = animateColorAsState(if (emphasized) foreground else inactiveInk,
                     if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-label")
                 // Reserve both weights so selecting a compact tab cannot shift its neighbours.
                 val labelWidth = if (compact && itemContent == null) with(density) {
@@ -405,7 +412,13 @@ internal fun MotionTabs(
                     }
                 Box(tab.height(height).then(focus).selectable(
                     selected = isSelected, enabled = enabled, role = role, interactionSource = interaction, indication = null,
-                    onClick = { if (!isSelected) feedback.perform(FeelEvent.Selection); onSelect(i) },
+                    onClick = {
+                        if (!isSelected) {
+                            feedback.perform(FeelEvent.Selection)
+                            cue()
+                        }
+                        onSelect(i)
+                    },
                 ).then(if (movingGroupFill) Modifier else Modifier.motionPress(interaction, enabled,
                     showKeyboardFocus = desktop || !pageTabs, feedbackInk = contactInk)).drawBehind {
                     if (contrastMark && isSelected) {
@@ -434,7 +447,7 @@ internal fun MotionTabs(
                     }
                 }.then(if (compact) Modifier.widthIn(min = labelWidth + 6.dp).padding(horizontal = 3.dp) else Modifier),
                     contentAlignment = Alignment.Center) {
-                    val response = if (!motion || !isSelected) Modifier else Modifier.graphicsLayer {
+                    val response = if (desktop || !motion || !isSelected) Modifier else Modifier.graphicsLayer {
                         val t = arrival.value
                         val rise = if (t < .32f) t / .32f else (1f - t) / .68f
                         val lift = rise * rise * (3f - 2f * rise)
@@ -442,9 +455,15 @@ internal fun MotionTabs(
                         scaleX = 1f + .055f * lift
                         scaleY = scaleX
                     }
-                    Box(response, contentAlignment = Alignment.Center) {
-                        if (itemContent != null) itemContent(i, isSelected, labelColor)
-                        else Text(label, color = labelColor, fontSize = fontSize,
+                    if (leadingIcon != null && itemContent != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(response) { leadingIcon(i, interaction, labelColor.value) }
+                            itemContent(i, isSelected, labelColor.value)
+                        }
+                    } else Box(response, contentAlignment = Alignment.Center) {
+                        if (itemContent != null) itemContent(i, isSelected, labelColor.value)
+                        else Text(label, color = labelColor.value, fontSize = fontSize,
                                 modifier = if (controlHeight != null) Modifier.padding(
                                     horizontal = if (treatment == MotionTabTreatment.Capsule) 8.dp else 2.dp) else Modifier,
                                 textAlign = TextAlign.Center,

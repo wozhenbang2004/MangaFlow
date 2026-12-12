@@ -1,11 +1,13 @@
 package dev.mangaflow.ui.motion
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +40,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.ui.DownloadCheckMark
 
 /** Scoped to floating desktop tools. Explicit sizes and shapes still belong to each caller. */
 internal val LocalCompactCommands = staticCompositionLocalOf { false }
@@ -121,9 +123,12 @@ internal fun MotionCheckOption(label: String, checked: Boolean, enabled: Boolean
             role = Role.Checkbox, onValueChange = onChange)
         .motionPress(interaction, enabled, pressedScale = .98f).padding(horizontal = 8.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        MotionSwap(checked) { selected ->
-            Icon(if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank, null,
-                Modifier.size(16.dp), tint = if (selected && enabled) colors.primary else tint)
+        val reveal = animateFloatAsState(if (checked) 1f else 0f,
+            if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+            label = "check-stroke")
+        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+            if (!checked) Icon(Icons.Outlined.CheckBoxOutlineBlank, null, Modifier.size(16.dp), tint = tint)
+            DownloadCheckMark({ reveal.value }, if (enabled) colors.primary else tint, Modifier.size(16.dp))
         }
         Text(label, style = MaterialTheme.typography.labelLarge, color = tint)
     }

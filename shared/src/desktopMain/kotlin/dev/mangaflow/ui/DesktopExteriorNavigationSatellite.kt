@@ -23,6 +23,13 @@ import androidx.compose.ui.awt.ComposeDialog
 import androidx.compose.ui.awt.SwingDialog
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.ui.motion.motionInputGate
 import java.awt.Component
@@ -83,13 +90,13 @@ private fun DesktopExteriorNavigationSatellite(
     LaunchedEffect(hovered, controller.canHover, controller.open, controller.hoverSuppressed) {
         if (!hovered) controller.releaseHoverSuppression()
         if (hovered && controller.canHover && !controller.open && !controller.hoverSuppressed) {
-            delay(105L)
+            delay(85L)
             controller.openOnHover()
         }
     }
     LaunchedEffect(controller.open, controller.expandedBounds) {
         if (!controller.open && controller.expandedBounds) {
-            delay(370L)
+            delay(if (placement.orbit) 210L else 370L)
             controller.finishClose()
         }
     }
@@ -137,14 +144,26 @@ private fun DesktopExteriorNavigationSatellite(
                 focus.requestFocus()
             }
         }
+        val manager = LocalFocusManager.current
         Box(
             Modifier.fillMaxSize().motionInputGate(controller.canActivate)
                 .hoverable(interaction, enabled = controller.canHover)
                 .desktopWindowDragAnywhere(controller.owner, controller.canActivate, maximized = false, onRestore = {})
+                .onPreviewKeyEvent { event ->
+                    if (!placement.orbit || !controller.open || !controller.pinned) return@onPreviewKeyEvent false
+                    val direction = when (event.key) {
+                        Key.DirectionLeft, Key.DirectionUp -> FocusDirection.Previous
+                        Key.DirectionRight, Key.DirectionDown -> FocusDirection.Next
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    if (event.type == KeyEventType.KeyDown) manager.moveFocus(direction)
+                    true
+                }
                 .focusRequester(focus).focusable(controller.pinned),
             contentAlignment = AbsoluteAlignment.CenterLeft,
         ) {
-            CompositionLocalProvider(LocalDesktopExteriorNavigationAbove provides placement.above) {
+            CompositionLocalProvider(LocalDesktopExteriorNavigationAbove provides placement.above,
+                LocalCoreOrbit provides placement.orbit) {
                 content(controller.open, controller::toggle, controller::dismiss)
             }
         }
@@ -220,7 +239,7 @@ private class ExteriorNavigationController(val owner: Window, private val fontSc
         val satelliteFocused = focus === satellite && focus != null
         val focusInFamily = focus.isOwnedBy(owner)
         val lostFocus = focusWithinOwner && !focusInFamily
-        val changedEdge = next?.above != placement?.above
+        val changedEdge = next?.above != placement?.above || next?.orbit != placement?.orbit
         placement = next
         visible = next != null
         focusWithinOwner = focusInFamily
@@ -373,6 +392,7 @@ private data class ExteriorNavigationPlacement(
     val collapsed: Rectangle,
     val expanded: Rectangle,
     val above: Boolean,
+    val orbit: Boolean,
 ) {
     fun bounds(open: Boolean): Rectangle = if (open) expanded else collapsed
 }
@@ -400,9 +420,16 @@ private fun findExteriorNavigationPlacement(owner: Window, fontScale: Float): Ex
         if (room < height || width < minimumExpandedWidth) return null
         val y = if (above) edge - height else edge
         val closed = Rectangle(x, y, collapsedWidth, height)
+        if (!work.contains(closed) || main.intersects(closed)) return null
+        // Keep the orb on its original screen pixel. Expand toward the client, not
+        // toward the nearest monitor edge. The compact strip handles large type.
+        val orbit = Rectangle(x, if (above) y else y + height - 202, 218, 202)
+        if (fontScale <= 1.3f && work.contains(orbit)) {
+            return ExteriorNavigationPlacement(closed, orbit, above, orbit = true)
+        }
         val open = Rectangle(x, y, width, height)
-        return ExteriorNavigationPlacement(closed, open, above).takeIf {
-            work.contains(open) && work.contains(closed) && !main.intersects(open) && !main.intersects(closed)
+        return ExteriorNavigationPlacement(closed, open, above, orbit = false).takeIf {
+            work.contains(open) && !main.intersects(open)
         }
     }
 

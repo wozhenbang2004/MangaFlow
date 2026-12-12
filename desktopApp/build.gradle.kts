@@ -25,6 +25,11 @@ val mangaVersion = providers.gradleProperty("mangaVersionName").orElse("0.1.0")
 compose.desktop {
     application {
         mainClass = "dev.mangaflow.desktop.MainKt"
+        // Skiko FrameWatcher requests collection for native graphics resources.
+        // Let G1 honor the request concurrently instead of forcing a full pause.
+        if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+            jvmArgs += "-XX:+ExplicitGCInvokesConcurrent"
+        }
         jvmArgs += listOf(
             "-Dmangaflow.version=${mangaVersion.get()}",
             "-Dcompose.interop.blending=true",

@@ -1,5 +1,13 @@
 # MangaFlow · current work
 
+## 主线交付 · 2026-12-12
+
+本批从 main 的 ed5d255 接续，将角色主题、交互动效和性能改动一并提交主线。按「直接弄到主线上」「更新替换构建」执行，Windows 本机从原路径启动，保留上一版用于回滚。
+
+- [UI-16D 至 UI-19](../design/core-journeys-20261119.md#角色主题与圆球) 覆盖静夜与静水主题、分区圆球、榜单、浮层搜索和阅读工具。夸克支持扫码与官网两条路径，独立应用内表单后续处理。
+- [Windows 性能专项](../performance/windows-performance-20261119.md#2026-12-12-实机续做--win-perf-0108) 覆盖点击切换、缩小显示、增强缓存与列表。桌面番剧在可移动窗口内使用 MediaMP 视图。Unity 嵌入启动尺寸见 [GAL-13](../design/galgame-stage-20261129.md)。
+- 本轮 Windows 应用镜像、Android Debug APK 已构建，校验了 343 个桌面程序文件、Android v2 签名和两端主题资源。主题、手势、原生播放和游戏画面仍待用户体验。
+
 ## 网盘分词检索、整页出场和液态玻璃 · 2026-12-12
 
 基于 main 的 a2fa821。参见 [SEARCH-13](../design/anime-redesign-20261119.md#网盘分词检索与共享目录--2026-12-12) 和 [UI-16](../design/core-journeys-20261119.md#整页出场与玻璃材质--2026-12-12)。

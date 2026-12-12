@@ -35,6 +35,7 @@ internal actual fun rememberWindowHistoryBack(): (() -> Unit)? {
 
 @Composable
 internal actual fun rememberDesktopKeyboardFocus(): State<Boolean>? {
+    LocalDesktopKeyboardFocus.current?.let { return it }
     val keyboardFocus = remember { mutableStateOf(true) }
     DisposableEffect(Unit) {
         val toolkit = Toolkit.getDefaultToolkit()
@@ -85,6 +86,7 @@ private fun preferenceCommand(vararg arguments: String): Boolean? {
 
 @Composable
 internal actual fun rememberPlatformAccessibilityPreferences(): PlatformAccessibilityPreferences {
+    if (LocalDesktopKeyboardFocus.current != null) return LocalPlatformAccessibilityPreferences.current
     val toolkit = remember { Toolkit.getDefaultToolkit() }
     var preferences by remember(toolkit) { mutableStateOf(readToolkitPreferences(toolkit)) }
     DisposableEffect(toolkit) {

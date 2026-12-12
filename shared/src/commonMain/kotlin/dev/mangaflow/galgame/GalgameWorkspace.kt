@@ -635,9 +635,18 @@ internal fun GalgameWorkspace(
         galLibraryResults(items, view, query, libraryFilter)
     }
     val sourceHighlights = remember { galSourceHighlights }
-    val libraryDisplay = remember(filtered, sourceHighlights) {
+    val highlightsByPage = remember(sourceHighlights) {
+        buildMap {
+            for (item in sourceHighlights) {
+                val key = item.source to item.pageUrl
+                if (key !in this) put(key, item)
+            }
+        }
+    }
+    val libraryDisplay = remember(filtered, highlightsByPage) {
         filtered.map { game ->
-            val known = sourceHighlights.firstOrNull { it.source == game.onlineSource && it.pageUrl == game.onlinePage }
+            val known = if (game.onlineSource != null && game.onlinePage != null)
+                highlightsByPage[game.onlineSource to game.onlinePage] else null
             if (known == null) game else game.copy(
                 cover = if (GalMetadataField.COVER in game.lockedMetadata) game.cover else game.cover ?: known.cover,
                 artwork = if (GalMetadataField.ARTWORK in game.lockedMetadata) game.artwork else game.artwork ?: known.artwork,
@@ -712,10 +721,16 @@ internal fun GalgameWorkspace(
         }
     } else libraryDisplay
     val discoverySelection = if (queryText.isEmpty()) selectedDiscoverId else selectedSearchId
-    val activeSelection = if (discover) groups.firstOrNull { group ->
-        group.origins.any { it.stageId == discoverySelection }
-    }?.id else selectedId
-    val selected = stageItems.firstOrNull { it.id == activeSelection } ?: stageItems.firstOrNull()
+    val selectionByOrigin = remember(groups) {
+        buildMap {
+            for (group in groups) for (origin in group.origins) {
+                if (origin.stageId !in this) put(origin.stageId, group.id)
+            }
+        }
+    }
+    val activeSelection = if (discover) discoverySelection?.let(selectionByOrigin::get) else selectedId
+    val stageById = remember(stageItems) { stageItems.associateBy(GalGame::id) }
+    val selected = activeSelection?.let(stageById::get) ?: stageItems.firstOrNull()
     val selectedGroup = if (discover) selected?.let { onlineById[it.id] } else null
     val installed = remember(lookup, selectedGroup) {
         selectedGroup?.origins.orEmpty().flatMap(lookup::exactEditions).distinctBy(GalGame::id).filter {

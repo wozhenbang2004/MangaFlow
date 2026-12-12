@@ -178,19 +178,24 @@ class ReaderCatalogStore(private val context: Context) {
 
     internal suspend fun trimToSize(maxBytes: Long, expire: Boolean = true, protect: (String) -> Boolean): Long = withContext(Dispatchers.IO) {
         state.files.withLock {
-            var total = root.listFiles().orEmpty().sumOf { it.length() }
+            val files = root.listFiles().orEmpty()
+            var total = files.sumOf { it.length() }
+            if (total <= maxBytes && !expire) return@withLock 0L
             val retention = contentCachePreferences(context).retentionMillis
             val now = wallTimeMillis()
+            val storage = StorageCacheStore.get(context)
+            // Resolve ownership and last access once per file, never from the sort comparator.
+            val candidates = files.mapNotNull { file ->
+                val owner = catalogOwner(file) ?: return@mapNotNull null
+                val last = storage.catalogAccess(owner).takeIf { it > 0L } ?: file.lastModified()
+                if (total <= maxBytes && now - last < retention) null else Triple(file, owner, last)
+            }.sortedBy { it.third }
             var freed = 0L
             try {
-                root.listFiles().orEmpty().sortedBy { file ->
-                    catalogOwner(file)?.let { StorageCacheStore.get(context).catalogAccess(it) }?.takeIf { it > 0L } ?: file.lastModified()
-                }.forEach { file ->
-                    val owner = catalogOwner(file) ?: return@forEach
-                    val last = StorageCacheStore.get(context).catalogAccess(owner).takeIf { it > 0L } ?: file.lastModified()
-                    if (total <= maxBytes && (!expire || now - last < retention)) return@forEach
+                candidates.forEach { (file, owner, last) ->
+                    if (total <= maxBytes && (!expire || now - maxOf(last, storage.catalogAccess(owner)) < retention)) return@forEach
                     // Re-evaluate dependencies immediately before removing this AtomicFile family.
-                    if (protect(owner)) return@forEach
+                    if (catalogOwner(file) != owner || protect(owner)) return@forEach
                     val bytes = file.length()
                     AtomicFile(file).delete()
                     state.cacheFiles.changed(file.name)

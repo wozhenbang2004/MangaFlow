@@ -252,6 +252,15 @@ private data class DownloadDirectoryEntry(
 
 private val downloadTermBreak = Regex("""\s+""")
 
+@Composable
+private fun matchingDownloadChapters(entries: List<DownloadEntry>, query: String): List<DownloadEntry> {
+    if (query.isBlank()) return entries
+    val chapters = remember(entries) { entries.map { it.chapter } }
+    val matches = rememberMatchingChapters(chapters, query)
+    val ids = remember(matches) { matches.mapTo(mutableSetOf()) { it.id } }
+    return remember(entries, ids) { entries.filter { it.chapter.id in ids } }
+}
+
 // Search by work, so the user can still expand every chapter of a matching author or alias.
 private fun Manga.downloadSearchText() = normalizeNfkc(
     (listOf(title) + alternativeTitles + authors + authorAliases).joinToString("\n")
@@ -262,25 +271,28 @@ private fun rememberDownloadBooks(
     retainedEntries: List<DownloadEntry>,
     matchingBooks: Set<String>,
     searching: Boolean,
-): Map<DownloadFilter, Map<String, List<String>>> {
+): Map<DownloadFilter, Lazy<Map<String, List<String>>>> {
     val directory = remember(retainedEntries) {
         retainedEntries.map { DownloadDirectoryEntry(it.id, it.manga.id, it.chapter.group,
             it.chapter.index, it.status) }
     }
     val booksByFilter = remember(directory) {
         DownloadFilter.entries.associateWith { page ->
-            directory.filter { entry -> page.includes(entry.status) }
-                .groupBy(DownloadDirectoryEntry::mangaId).mapValues { (_, chapters) ->
-                    chapters.groupBy(DownloadDirectoryEntry::group).values.flatMap { group ->
-                        group.sortedBy(DownloadDirectoryEntry::chapterIndex).map(DownloadDirectoryEntry::id)
+            // Opening the queue needs just one directory. Retain the others once visited.
+            lazy(LazyThreadSafetyMode.NONE) {
+                directory.asSequence().filter { entry -> page.includes(entry.status) }
+                    .groupBy(DownloadDirectoryEntry::mangaId).mapValues { (_, chapters) ->
+                        chapters.groupBy(DownloadDirectoryEntry::group).values.flatMap { group ->
+                            group.sortedBy(DownloadDirectoryEntry::chapterIndex).map(DownloadDirectoryEntry::id)
+                        }
                     }
-                }
+            }
         }
     }
     // Filter the already sorted book directory instead of sorting every chapter on every keystroke.
     return remember(booksByFilter, matchingBooks, searching) {
         if (!searching) booksByFilter else booksByFilter.mapValues { (_, books) ->
-            books.filterKeys { it in matchingBooks }
+            lazy(LazyThreadSafetyMode.NONE) { books.value.filterKeys { it in matchingBooks } }
         }
     }
 }
@@ -1026,7 +1038,7 @@ fun DownloadsScreen(
         val workspaceHeight = maxHeight - contentTopPadding - bottomInset -
             (if (workSearchOpen) 56.dp * desktopScale else 0.dp)
         val paneFilter = filter
-        val paneWorks = orderedBooks.getValue(paneFilter)
+        val paneWorks = orderedBooks.getValue(paneFilter).value
         val matchCount = remember(paneWorks, paneFilter, visiblePreparations, searching) {
             if (!searching) 0 else (paneWorks.keys + paneFilter.preparations(visiblePreparations).map { it.manga.id }).size
         }
@@ -1068,12 +1080,10 @@ fun DownloadsScreen(
             }
         }
         val inlineBook = inlineSearchWork?.takeIf { it in expandedBooks && !desktopSplit && !managing && it in paneWorks }
-        val inlineChapters = inlineBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
-        val inlineMatches = if (inlineQuery.isBlank()) inlineChapters else {
-            val matches = rememberMatchingChapters(inlineChapters.map { it.chapter }, inlineQuery)
-            val ids = remember(matches) { matches.map { it.id }.toSet() }
-            inlineChapters.filter { it.chapter.id in ids }
+        val inlineChapters = remember(inlineBook, paneWorks, entriesById) {
+            inlineBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
         }
+        val inlineMatches = matchingDownloadChapters(inlineChapters, inlineQuery)
         val closeInlineSearch: () -> Unit = {
             keyboard?.hide()
             inlineSearchWork = null
@@ -1109,7 +1119,7 @@ fun DownloadsScreen(
             val queueScene = rememberSceneArrival(Unit, active && !loading)
             MotionTabContent(filter.ordinal, Modifier.fillMaxSize()) { index ->
                 val pageFilter = DownloadFilter.entries[index]
-                val works = orderedBooks.getValue(pageFilter)
+                val works = orderedBooks.getValue(pageFilter).value
                 val pending = remember(pageFilter, visiblePreparations) { pageFilter.preparations(visiblePreparations) }
                 val scroll = scrollFor(pageFilter)
                 LaunchedEffect(active, index, filter) {
@@ -1760,11 +1770,7 @@ private fun DesktopDownloadChapterPane(
     val scroll = if (query.isBlank()) chapterList else searchResults
     LaunchedEffect(managing) { if (managing) query = "" }
     val canFind = entries.size >= 6 || query.isNotBlank()
-    val visible = if (query.isBlank()) entries else {
-        val matches = rememberMatchingChapters(entries.map { it.chapter }, query)
-        val ids = remember(matches) { matches.map { it.id }.toSet() }
-        entries.filter { it.chapter.id in ids }
-    }
+    val visible = matchingDownloadChapters(entries, query)
     val colors = MaterialTheme.colorScheme
     val keys = rememberKeyboardNavigation()
     val statusFocus = remember { FocusRequester() }

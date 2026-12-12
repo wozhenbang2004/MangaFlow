@@ -779,7 +779,7 @@ fun SettingsScreen(
             add(DesktopSettingsLink(0, "阅读时保持亮屏", "屏幕 常亮 熄屏") { openSetting("awake") })
             add(DesktopSettingsLink(0, "图片之间留白", "页面 间距 空隙") { openSetting("page-gap") })
             add(DesktopSettingsLink(1, "封面氛围", "详情 模糊 亮度 背景") { openSetting("cover-tone") })
-            add(DesktopSettingsLink(1, "渐变配色", "主题 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
+            add(DesktopSettingsLink(1, "主题与配色", "皮肤 佳代子 绫波丽 渐变配色 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
                 openSetting("gradient")
             })
             if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })

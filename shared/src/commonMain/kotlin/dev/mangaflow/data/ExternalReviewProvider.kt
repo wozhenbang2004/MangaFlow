@@ -34,6 +34,8 @@ internal data class ProviderCandidate(
     val match: ReviewMatch,
     val titles: List<String>,
     val authors: List<String> = emptyList(),
+    // A provider that already verified the full subject during this lookup can pass it on.
+    val resolvedSubject: ReviewSource? = null,
 )
 
 /** Public requests have no account client, cookies or credential store. */

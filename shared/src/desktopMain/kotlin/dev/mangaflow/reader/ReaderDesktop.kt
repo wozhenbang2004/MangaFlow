@@ -9,12 +9,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import dev.mangaflow.data.Page
 import dev.mangaflow.experience.ExperienceRuntimePreferences
+import dev.mangaflow.platform.readArgbRows
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -23,6 +25,12 @@ import java.io.InterruptedIOException
 import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.channels.ClosedByInterruptException
+import java.nio.ByteOrder
+import com.sun.jna.Pointer
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.ImageInfo
 import javax.imageio.ImageIO
 import javax.imageio.ImageReader
 import javax.imageio.event.IIOReadProgressListener
@@ -253,7 +261,7 @@ private class DesktopReaderInput(
             checkNotNull(decoded) { "原图区域暂时无法读取" }
             val oriented = orient(decoded, orientation)
             context.ensureActive()
-            return ReaderRegion(oriented.composeBitmap(runtime.maxImageBytes))
+            return ReaderRegion(oriented.composeBitmap(runtime.maxImageBytes, context))
         } finally { reader.removeIIOReadProgressListener(cancellation) }
     }
 
@@ -324,15 +332,46 @@ private fun decodeSkiaRegion(file: File, bounds: IntRect, sampleSize: Int,
     }
 }
 
-private fun BufferedImage.composeBitmap(maxEncodedBytes: Long): ImageBitmap {
-    // The official Compose converter copies ordinary sRGB pixels without a PNG encode/decode.
-    // Keep the existing codec path for higher bit depth and other color spaces.
+private fun BufferedImage.composeBitmap(maxEncodedBytes: Long, context: CoroutineContext): ImageBitmap {
     if (colorModel.colorSpace.isCS_sRGB && colorModel.componentSize.all { it <= 8 }) {
+        val info = ImageInfo.makeS32(width, height, ColorAlphaType.UNPREMUL)
+        if (info.colorType == ColorType.BGRA_8888 && ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN &&
+            width.toLong() * height <= Int.MAX_VALUE / Int.SIZE_BYTES) {
+            return copyReaderPixels(info, context)
+        }
         return toComposeImageBitmap()
     }
     val output = ReaderEncodedOutput(maxEncodedBytes)
     check(ImageIO.write(this, "png", output)) { "原图区域无法转换" }
     return org.jetbrains.skia.Image.makeFromEncoded(output.toByteArray()).toComposeImageBitmap()
+}
+
+/** BufferedImage bulk reads return straight ARGB ints, identical to BGRA bytes on little endian.
+ * Fill one owned Skia allocation in strips instead of allocating another tile-sized JVM array. */
+private fun BufferedImage.copyReaderPixels(info: ImageInfo, context: CoroutineContext): ImageBitmap {
+    val target = Bitmap()
+    try {
+        val stride = width * Int.SIZE_BYTES
+        check(target.allocPixels(info, stride)) { "原图区域内存不足" }
+        checkNotNull(target.peekPixels()).use { pixels ->
+            check(pixels.rowBytes == stride && pixels.computeByteSize() == stride * height && pixels.addr != 0L)
+            val destination = Pointer(pixels.addr)
+            val rows = (65_536 / width).coerceIn(1, height)
+            val strip = IntArray(width * rows)
+            for (top in 0 until height step rows) {
+                context.ensureActive()
+                val count = minOf(rows, height - top)
+                readArgbRows(top, count, strip)
+                destination.write(top.toLong() * stride, strip, 0, width * count)
+            }
+        }
+        context.ensureActive()
+        target.notifyPixelsChanged()
+        return target.setImmutable().asComposeImageBitmap()
+    } catch (failure: Throwable) {
+        target.close()
+        throw failure
+    }
 }
 
 private fun checkedReaderFile(path: String, runtime: ExperienceRuntimePreferences): File = File(path).also { file ->

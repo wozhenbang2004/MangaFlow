@@ -15,6 +15,7 @@ import dev.mangaflow.storage.AuxiliaryCacheEntry
 import dev.mangaflow.storage.AuxiliaryCacheRemovalException
 import dev.mangaflow.storage.AuxiliaryDiskCacheOwner
 import dev.mangaflow.storage.StorageCacheStore
+import okio.FileSystem
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,9 +64,7 @@ data class EnhancedAssetIdentity(
     companion object {
         internal val NAMESPACES = setOf("manga", "adult_manga", "anime")
         internal val DIGEST = Regex("[a-f0-9]{64}")
-        internal fun digest(value: String): String = sha256(value.encodeToByteArray()).joinToString("") {
-            it.toUByte().toString(16).padStart(2, '0')
-        }
+        internal fun digest(value: String): String = sha256(value.encodeToByteArray()).toHexString()
     }
 }
 
@@ -127,6 +126,11 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
     private val lastAccess = mutableMapOf<String, Long>()
     private val activeWork = mutableMapOf<String, EnhancedAssetIdentity>()
     private val verified = mutableMapOf<String, String>()
+    // A quota scan only needs the immutable manifest projection. Acquisition and deletion
+    // still open the actual manifest, and active work never enters this index.
+    private data class Review(val manifestBytes: Long, val manifestTime: Long, val format: String,
+        val assetTime: Long, val entry: AuxiliaryCacheEntry)
+    private val reviews = mutableMapOf<String, Review>()
     // Only this owner publishes files. Removals may lower a known upper bound.
     private val measuredUpperBytes = mutableMapOf<String, Long>()
     private val mutableRevision = MutableStateFlow<Map<String, Long>>(emptyMap())
@@ -262,6 +266,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
         currentCoroutineContext().ensureActive()
         check(isCurrent()) { "阅读位置或处理配置已改变" }
         val destination = assetDirectory(work.identity.namespace, work.identity.key)
+        reviews.remove(cacheToken(work.identity.namespace, work.identity.key))
         if (destination.exists()) {
             check(!isLeased(work.identity.namespace, work.identity.key)) { "旧增强结果仍在使用" }
             check(destination.deleteRecursively()) { "旧增强结果无法替换" }
@@ -316,6 +321,7 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
                         directory.deleteRecursively()
                         freed += (before - directoryBytes(directory)).coerceAtLeast(0L)
                         verified.remove(cacheToken(name, key)); lastAccess.remove(cacheToken(name, key))
+                        reviews.remove(cacheToken(name, key))
                         if (before > directoryBytes(directory)) changed(name)
                     }
                 }
@@ -427,31 +433,52 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
     private fun readEntriesLocked(onlyNamespace: String? = null): List<AuxiliaryCacheEntry> = buildList {
         namespaces(onlyNamespace).forEach { namespace ->
             StorageFile(root, namespace).listFiles().orEmpty().forEach { directory ->
-                if (directory.isDirectory && directory.name.matches(EnhancedAssetIdentity.DIGEST)) {
-                    entry(namespace, directory.name)?.let(::add)
-                } else if (directory.isDirectory && directory.name.matches(WORK_DIRECTORY)) {
-                    workEntry(namespace, directory.name)?.let(::add)
+                if (!directory.isDirectory) return@forEach
+                val key = directory.name
+                if (key.matches(EnhancedAssetIdentity.DIGEST)) {
+                    entry(namespace, key, reuse = true)?.let(::add)
+                } else if (key.matches(WORK_DIRECTORY)) {
+                    workEntry(namespace, key)?.let(::add)
                 }
             }
         }
     }
 
-    private fun entry(namespace: String, key: String): AuxiliaryCacheEntry? {
+    private fun entry(namespace: String, key: String, reuse: Boolean = false): AuxiliaryCacheEntry? {
         val directory = assetDirectory(namespace, key)
+        val token = cacheToken(namespace, key)
+        val manifest = FileSystem.SYSTEM.metadataOrNull(directory.nativePath / "manifest.json") ?: return null
+        val manifestBytes = manifest.size ?: return null
+        if (!manifest.isRegularFile || manifestBytes !in 1L..65_536L) return null
+        val manifestTime = manifest.lastModifiedAtMillis ?: 0L
+        val bytes = directoryBytes(directory)
+        val prior = reviews[token]
+        if (reuse && prior != null && manifestTime > 0L && prior.manifestTime == manifestTime &&
+            prior.manifestBytes == manifestBytes && prior.entry.bytes == bytes) {
+            val asset = FileSystem.SYSTEM.metadataOrNull(directory.nativePath / "asset.${prior.format}")
+            if (asset?.isRegularFile == true && asset.lastModifiedAtMillis == prior.assetTime) {
+                val leased = isLeased(namespace, key)
+                return if (prior.entry.protected == leased) prior.entry else prior.entry.copy(protected = leased)
+            }
+        }
+        reviews.remove(token)
         val meta = metadata(directory) ?: return null
         if (meta.optString("key") != key) return null
         val format = meta.optString("format")
         if (format !in setOf("png", "webp", "jpg", "mkv", "mp4")) return null
         val asset = StorageFile(directory, "asset.$format")
         if (!asset.isFile) return null
-        val manifest = StorageFile(directory, "manifest.json")
-        val bytes = directoryBytes(directory)
-        val modified = maxOf(asset.lastModified(), manifest.lastModified())
+        val assetTime = asset.lastModified()
+        val modified = maxOf(assetTime, manifestTime)
         val stamp = EnhancedAssetIdentity.digest("${meta}\u0000$bytes\u0000$modified")
         val fields = identityFields(meta.optString("identity"))?.takeIf { it[1] == namespace }
-        return AuxiliaryCacheEntry(cacheToken(namespace, key), bytes, modified, stamp,
+        val result = AuxiliaryCacheEntry(token, bytes, modified, stamp,
             protected = isLeased(namespace, key), content = namespace,
             sourceId = fields?.get(2).orEmpty(), workId = fields?.get(4).orEmpty(), partId = fields?.get(5).orEmpty())
+        if (reuse && reviews.size < MAX_REVIEWS) {
+            reviews[token] = Review(manifestBytes, manifestTime, format, assetTime, result)
+        }
+        return result
     }
 
     private fun workEntry(namespace: String, key: String): AuxiliaryCacheEntry? {
@@ -541,11 +568,18 @@ class EnhancedAssetCache private constructor(context: PlatformContext) : Auxilia
         storage.cacheWorkFinished()
     }
     private fun namespaces(namespace: String?) = namespace?.let(::setOf) ?: EnhancedAssetIdentity.NAMESPACES
-    private fun directoryBytes(directory: StorageFile): Long = directory.listFiles().orEmpty().sumOf {
-        if (it.isFile) it.length() else if (it.isDirectory) directoryBytes(it) else 0L
+    private fun directoryBytes(directory: StorageFile): Long = directory.listFiles().orEmpty().sumOf { file ->
+        val info = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
+        when {
+            info == null -> 0L
+            info.isRegularFile -> info.size ?: 0L
+            info.isDirectory -> directoryBytes(file)
+            else -> 0L
+        }
     }
 
     companion object {
+        private const val MAX_REVIEWS = 4_096
         private const val DISPLAY_PREFIX = ".work-view-"
         private val WORK_DIRECTORY = Regex("\\.work-[A-Za-z0-9-]{1,64}")
         private val lock = StorageLock()

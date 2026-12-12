@@ -74,8 +74,11 @@ fun DesktopGlassWorkspace(
     val solid = !desktopGlassTransparencyEnabled()
     val shape = remember { ContinuousGlassCorners(22.dp) }
     val frame = if (floating) Modifier.clip(shape) else Modifier
-    val flat = LocalInterfaceGradient.current?.depth == WashDepth.FLAT
+    val appearance = LocalInterfaceGradient.current
+    val skin = appearance?.tone?.takeIf { it.illustration != null && !LocalGlassAccessibilitySettings.current.increaseContrast }
+    val flat = appearance?.depth == WashDepth.FLAT
     val body = when {
+        skin != null -> Modifier.background(skin.ground).interfaceWash(glass = true)
         solid -> Modifier.background(panelSurface)
         flat -> Modifier.background(panelSurface.copy(alpha = .90f))
         else -> Modifier.desktopGlassBody().interfaceWash(glass = true)
@@ -124,7 +127,9 @@ internal fun DesktopGradientPanel(
         Modifier.border(Dp.Hairline, Color.White.copy(alpha = .58f), shape) else Modifier
     val tone = LocalInterfaceGradient.current?.tone ?: InterfaceTone.MIST
     val palette = remember(tone, solid) {
-        if (solid) DesktopGlassColors else tone.accent(DesktopGlassColors, dark = true)
+        if (solid) DesktopGlassColors else if (tone == InterfaceTone.REI)
+            DesktopGlassColors.copy(primary = tone.darkInk, surfaceTint = tone.darkInk)
+        else tone.accent(DesktopGlassColors, dark = true)
     }
     MaterialTheme(colorScheme = palette) {
         CompositionLocalProvider(LocalContentColor provides palette.onSurface) {

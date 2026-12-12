@@ -13,11 +13,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 
-private const val StepMs = 34
 private const val LastStep = 6
-private const val TravelMs = 340
-private const val SceneMs = TravelMs + StepMs * LastStep
+private val desktop = platformKind == PlatformKind.DESKTOP
+private val stepMs = if (desktop) 12 else 34
+private val travelMs = if (desktop) 150 else 340
+private val sceneMs = travelMs + stepMs * LastStep
 private val ArrivalCurve = CubicBezierEasing(.18f, .78f, .24f, 1f)
 
 /**
@@ -33,7 +36,7 @@ internal fun rememberSceneArrival(identity: Any?, active: Boolean = true): State
     LaunchedEffect(clock, active, enabled) {
         if (!active) return@LaunchedEffect
         try {
-            if (enabled) clock.animateTo(1f, tween(SceneMs, easing = LinearEasing))
+            if (enabled) clock.animateTo(1f, tween(sceneMs, easing = LinearEasing))
         } finally {
             finished.value = true
         }
@@ -44,11 +47,12 @@ internal fun rememberSceneArrival(identity: Any?, active: Boolean = true): State
 /** Read time only in the layer. Position, focus and layout are final from frame one. */
 internal fun Modifier.sceneArrival(clock: State<Float>?, order: Int = 0, distance: Dp = 12.dp): Modifier {
     if (clock == null) return this
-    val offset = order.coerceIn(0, LastStep) * StepMs
+    val offset = order.coerceIn(0, LastStep) * stepMs
+    val travel = if (desktop) distance.coerceIn((-4).dp, 4.dp) else distance
     return graphicsLayer {
-        val t = ((clock.value * SceneMs - offset) / TravelMs).coerceIn(0f, 1f)
+        val t = ((clock.value * sceneMs - offset) / travelMs).coerceIn(0f, 1f)
         val progress = ArrivalCurve.transform(t)
-        alpha = .08f + .92f * progress
-        translationY = distance.toPx() * (1f - progress)
+        alpha = if (desktop) .72f + .28f * progress else .08f + .92f * progress
+        translationY = travel.toPx() * (1f - progress)
     }
 }

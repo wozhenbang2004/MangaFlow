@@ -16,6 +16,8 @@ import dev.mangaflow.ui.desktopWindowDragAnywhere
 import dev.mangaflow.ui.glass.DesktopGlassAppearance
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.DesktopGlassWorkspace
+import dev.mangaflow.ui.glass.LocalSkinPainter
+import dev.mangaflow.ui.glass.LocalPersonaCue
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.glass.desktopGlassTransparencyEnabled
@@ -56,6 +58,8 @@ import dev.mangaflow.reader.ReaderWindowKeys
 import dev.mangaflow.galgame.DesktopGameHost
 import dev.mangaflow.galgame.LocalDesktopGameHost
 import dev.mangaflow.ui.MangaFlowTheme
+import dev.mangaflow.ui.motion.MangaMotionProvider
+import dev.mangaflow.ui.glass.HazeProviders
 import androidx.compose.material3.MaterialTheme
 import com.sun.jna.Native
 import com.sun.jna.platform.win32.Kernel32
@@ -216,12 +220,13 @@ fun main(args: Array<String>) {
                 icon = appIcon) {
                 LaunchedEffect(window, appIcon) { installSmallWindowIcon(window) }
                 var supportsLiveVideo by remember(window) { mutableStateOf(false) }
+                // A movable window needs its video in the very same Compose scene.
+                SideEffect { context.fullscreenVideoOutput = liveGlass && fullscreen.active }
                 DisposableEffect(window) {
                     fullscreen.window = window
                     gameHost.owner = window
                     context.desktopGameHost = gameHost
                     window.minimumSize = java.awt.Dimension(320, 320)
-                    context.playbackUsesTransparentWindow = liveGlass
                     context.playbackDisplayRefreshHz = {
                         window.graphicsConfiguration?.device?.displayMode?.refreshRate
                             ?.takeIf { window.isShowing && it in 20..480 }?.toDouble()
@@ -235,7 +240,7 @@ fun main(args: Array<String>) {
                         fullscreen.window = null
                         detachPerformance()
                         context.playbackDisplayRefreshHz = null
-                        context.playbackUsesTransparentWindow = false
+                        context.fullscreenVideoOutput = false
                     }
                 }
                 val glassAppearance = remember(context) {
@@ -248,11 +253,13 @@ fun main(args: Array<String>) {
                     LocalDesktopStorageLocation provides storageLocation,
                     LocalDesktopGlassAppearance provides glassAppearance.takeIf { liveGlass },
                     LocalDesktopLiveGlass provides liveGlass,
+                    LocalSkinPainter provides { name -> painterResource("skins/$name.png") },
+                    LocalPersonaCue provides rememberDesktopPersonaCue(),
                     workspaceControllerKeys(window),
                     LocalWindowFullscreen provides WindowFullscreen(fullscreen.active, requestFullscreen,
                         reportPlaybackVisibility, reportPlaybackTitle),
                 ) {
-                    MangaFlowTheme {
+                    DesktopShellTheme {
                         if (!liveGlass) DesktopWindowChrome(window, MaterialTheme.colorScheme.background,
                             MaterialTheme.colorScheme.onBackground, fullscreen.active, fullscreen.animePlaybackVisible)
                         val workspace: @Composable () -> Unit = {
@@ -343,6 +350,15 @@ private suspend fun installSmallWindowIcon(window: AwtWindow) {
         }
     }
     window.iconImages = listOf(icon)
+}
+
+/** Window glass and the nested content must see the same accessibility preferences
+ * before choosing a dark or light character palette. */
+@Composable
+private fun DesktopShellTheme(content: @Composable () -> Unit) {
+    MangaMotionProvider {
+        MangaFlowTheme { HazeProviders(content) }
+    }
 }
 
 private enum class DesktopStartTarget { Launcher, Downloads, Updates, Resume }

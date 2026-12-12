@@ -37,6 +37,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.GlyphMotion
+import dev.mangaflow.ui.motion.DesktopNavigationIcon
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
@@ -65,7 +68,7 @@ internal fun DesktopLocalNavigation(
     val density = LocalDensity.current
     val scale = density.fontScale.coerceAtLeast(1f)
     val line = with(density) { 20.sp.toDp() }
-    val rowHeight = maxOf(46.dp, line + 20.dp)
+    val rowHeight = maxOf(52.dp, line + 24.dp)
     val tools = destinations.indices.filter { destinations[it].utility }
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { paneTitle = "专区导航" }) {
         val inset = if (maxWidth < 480.dp) 8.dp else MangaLayout.sidePadding(maxWidth)
@@ -104,11 +107,11 @@ internal fun DesktopLocalNavigation(
             .motionInputGate(enabled), verticalAlignment = Alignment.CenterVertically) {
             if (history) {
                 MotionIconButton({ onBack?.invoke() }, Modifier.size(36.dp), enabled && onBack != null,
-                    tooltip = "后退 · Alt+←") {
+                    tooltip = "后退 · Alt+←", glyphMotion = GlyphMotion.Back) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "后退", Modifier.size(18.dp), tint = colors.onSurface)
                 }
                 MotionIconButton({ onForward?.invoke() }, Modifier.size(36.dp), enabled && onForward != null,
-                    tooltip = "前进 · Alt+→") {
+                    tooltip = "前进 · Alt+→", glyphMotion = GlyphMotion.Forward) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, "前进", Modifier.size(18.dp), tint = colors.onSurface)
                 }
                 Spacer(Modifier.width(12.dp))
@@ -118,38 +121,37 @@ internal fun DesktopLocalNavigation(
                 MotionTabs(current.coerceAtLeast(0), titles, { onNavigate(pages[it]) }, Modifier.width(width),
                     foreground = if (contrast) colors.onSurface else colors.primary,
                     muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
-                    indicator = if (contrast) colors.primaryContainer else colors.primary.copy(alpha = .115f),
-                    selectionVisible = current >= 0, controlHeight = rowHeight - 6.dp, fontSize = 14.sp,
+                    indicator = if (contrast) colors.primaryContainer else colors.primary.copy(alpha = .16f),
+                    selectionVisible = current >= 0, controlHeight = rowHeight - 10.dp, fontSize = 14.sp,
                     fullWidthIndicator = true, treatment = MotionTabTreatment.Soft, enabled = enabled,
+                    leadingIcon = if (!showIcons) null else { position, interaction, tint ->
+                        DesktopNavigationIcon(destinations[pages[position]].icon, interaction, enabled, tint)
+                    },
                     itemContent = { position, selected, tint ->
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (showIcons) Icon(destinations[pages[position]].icon, null,
-                                Modifier.size(17.dp), tint = tint)
-                            Text(titles[position], style = MaterialTheme.typography.labelLarge,
-                                color = tint, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        Text(titles[position], style = MaterialTheme.typography.labelLarge,
+                            color = tint, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                     })
             }
             DesktopWindowDragArea(Modifier.weight(1f).height(rowHeight))
             if (labelledSearch) {
                 val interaction = remember { MutableInteractionSource() }
-                Row(Modifier.width(searchWidth).height(rowHeight - 12.dp)
+                Row(Modifier.width(searchWidth).height(rowHeight - 18.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (contrast) colors.surfaceContainerHighest else colors.onSurface.copy(alpha = .06f))
                     .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button,
                         onClick = onSearch)
                     .motionPress(interaction, enabled).padding(start = 10.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Icon(Icons.Outlined.Search, null, Modifier.size(16.dp)
+                        .desktopGlyphMotion(interaction, enabled, GlyphMotion.Search), tint = colors.onSurfaceVariant)
                     Text(searchLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
                         color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     DesktopShortcutHint("Ctrl+K")
                 }
             } else if (hasSearch) {
                 MotionIconButton(onSearch, enabled = enabled, modifier = Modifier.size(36.dp),
-                    tooltip = "$searchLabel · Ctrl+K") {
+                    tooltip = "$searchLabel · Ctrl+K", glyphMotion = GlyphMotion.Search) {
                     Icon(Icons.Outlined.Search, searchLabel, Modifier.size(19.dp), tint = colors.onSurface)
                 }
             }

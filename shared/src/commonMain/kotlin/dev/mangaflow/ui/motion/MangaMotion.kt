@@ -13,6 +13,8 @@ import dev.mangaflow.ui.DesktopTooltipSession
 import dev.mangaflow.ui.DesktopFloatingSurface
 import dev.mangaflow.ui.LocalDesktopFloatingBackdrop
 import dev.mangaflow.ui.LocalDesktopSceneBackdrop
+import dev.mangaflow.ui.glass.LocalInterfaceGradient
+import dev.mangaflow.ui.glass.InterfaceTone
 import dev.mangaflow.ui.LocalDesktopTooltipSession
 import dev.mangaflow.ui.mangaOverlayScrim
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -255,7 +257,7 @@ private fun Modifier.motionPressFeedback(
     val feedbackEnabled = enabled && windowActive
     val motion = LocalMotionEnabled.current
     val light = remember(interaction, feedbackEnabled, motion) { mutableFloatStateOf(1f) }
-    val interactionPressed by heldPressState(interaction, feedbackEnabled, motion, light)
+    val interactionPressed by heldPressState(interaction, feedbackEnabled, motion && !desktop, light)
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
     val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
@@ -278,12 +280,15 @@ private fun Modifier.motionPressFeedback(
             down = false
         }
     }
+    val persona = LocalInterfaceGradient.current?.tone
     val pressure = animateFloatAsState(
         if (pressed) 1f else 0f,
         when {
             !motion || !feedbackEnabled -> snap()
             pressed -> spring(1f, MangaMotion.PressAttackStiffness)
             cancelledContact -> spring(MangaMotion.CancelDamping, MangaMotion.CancelStiffness)
+            persona == InterfaceTone.KAYOKO -> spring(.86f, MangaMotion.PressStiffness)
+            persona == InterfaceTone.REI -> spring(1f, MangaMotion.PressStiffness)
             icon -> spring(.53f, 540f)
             else -> spring(MangaMotion.PressDamping, MangaMotion.PressStiffness)
         },
@@ -369,18 +374,19 @@ private fun Modifier.motionPressFeedback(
         val contrast = accessibility.increaseContrast
         val glyph = icon
         val corner = CornerRadius(minOf(12.dp.toPx(), size.minDimension / 2f))
-        if (glyph && hover > 0f) {
-            drawCircle(feedbackColor.copy(alpha = hover * if (contrast) .14f else .055f),
+        if (glyph && (hover > 0f || focused)) {
+            val ink = if (focused) .18f else hover * if (contrast) .14f else .075f
+            drawCircle(feedbackColor.copy(alpha = ink),
                 radius = minOf(14.dp.toPx(), size.minDimension / 2f))
         } else if (!glyph && (hover > 0f || focused)) {
-            val ink = if (focused) if (contrast) .13f else .075f else hover * if (contrast) .09f else .045f
+            val ink = if (focused) .15f else hover * if (contrast) .09f else .055f
             drawRoundRect(feedbackColor.copy(alpha = ink), cornerRadius = corner)
         }
         drawContent()
         val amount = if (motion) maxOf(if (pressed) .45f else 0f, pressure.value.coerceIn(0f, 1f))
             else if (pressed) 1f else 0f
         drawContactLight(contactBrush, contact, if (glyph) 16.dp else 38.dp, amount, motion)
-        if (focused) {
+        if (focused && (contrast || accessibility.touchExploration)) {
             val stroke = (if (contrast) 2.dp else if (glyph) 1.dp else 1.25.dp).toPx()
             val width = if (glyph && !contrast) minOf(34.dp.toPx(), size.minDimension - stroke) else size.width - stroke
             val height = if (glyph && !contrast) width else size.height - stroke
@@ -433,7 +439,7 @@ private fun Modifier.motionPressFeedback(
         }
     } else Modifier
     val cursor = if (desktop && enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier
-    val releaseLight = if (!motion || !feedbackEnabled) Modifier else Modifier.drawWithContent {
+    val releaseLight = if (desktop || !motion || !feedbackEnabled) Modifier else Modifier.drawWithContent {
         drawContent()
         val phase = light.floatValue
         if (phase >= 1f || cancelledContact || size.minDimension < 4f) return@drawWithContent
@@ -448,10 +454,19 @@ private fun Modifier.motionPressFeedback(
         drawCircle(ink.copy(alpha = opacity * .23f), radius, pivot)
         drawCircle(ink.copy(alpha = opacity), radius, pivot, style = Stroke((1.6f - phase * .9f).dp.toPx()))
     }
-    return then(input).then(cursor).then(desktopFeedback).then(releaseLight).graphicsLayer {
+    val feedback = then(input).then(cursor).then(desktopFeedback).then(releaseLight)
+    // A desktop row can contain several independent commands. Scaling their common
+    // ancestor shifts and resamples text well outside the pointer's target.
+    if (desktop && !icon) return feedback
+    return feedback.graphicsLayer {
         val extent = maxOf(size.width, size.height).coerceAtLeast(1f)
         // Pin the image or row to the finger. A wide desktop row travels only a few pixels.
-        val compression = minOf((1f - pressedScale).coerceAtLeast(0f), (if (icon) 7.dp else 5.dp).toPx() / extent)
+        val contactScale = when (persona) {
+            InterfaceTone.KAYOKO -> maxOf(pressedScale, .96f)
+            InterfaceTone.REI -> maxOf(pressedScale, .975f)
+            else -> pressedScale
+        }
+        val compression = minOf((1f - contactScale).coerceAtLeast(0f), (if (icon) 7.dp else 5.dp).toPx() / extent)
         val scale = if (motion) 1f - pressure.value * compression * (if (mouseContact && !icon) .85f else 1f) else 1f
         transformOrigin = contact
         scaleX = scale
@@ -481,6 +496,7 @@ internal fun MotionIconButton(
     enabled: Boolean = true,
     tooltip: String? = null,
     interactionSource: MutableInteractionSource? = null,
+    glyphMotion: GlyphMotion = GlyphMotion.Lift,
     content: @Composable () -> Unit,
 ) {
     val interaction = interactionSource ?: remember { MutableInteractionSource() }
@@ -489,7 +505,8 @@ internal fun MotionIconButton(
             role = Role.Button, onClick = onClick)
         .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true),
         contentAlignment = Alignment.Center) {
-        Box(Modifier.graphicsLayer { alpha = if (enabled) 1f else .38f },
+        Box(Modifier.desktopGlyphMotion(interaction, enabled, glyphMotion)
+            .graphicsLayer { alpha = if (enabled) 1f else .38f },
             contentAlignment = Alignment.Center) { content() }
         DesktopIconTooltip(tooltip, interaction, enabled)
     }
@@ -542,13 +559,19 @@ internal fun <T> MotionTabContent(
     content: @Composable (T) -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
+    val desktopPane = platformKind == PlatformKind.DESKTOP && fillContent
     val distance = with(LocalDensity.current) { (if (soft) 10.dp else 18.dp).roundToPx() }
     val layoutDirection = LocalLayoutDirection.current
     AnimatedContent(targetState = selected, contentKey = contentKey, modifier = modifier.clipToBounds(),
         contentAlignment = Alignment.TopStart,
         transitionSpec = {
             val transform = if (!motion) fadeIn(snap()) togetherWith fadeOut(snap())
-            else {
+            else if (desktopPane) {
+                // The selected item and its new content own the motion. Retiring an entire
+                // grid immediately avoids compositing two active lists behind moving text.
+                fadeIn(tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing), initialAlpha = .86f) togetherWith
+                    fadeOut(snap())
+            } else {
                 val step = order(targetState).compareTo(order(initialState))
                 val direction = if (layoutDirection == LayoutDirection.Rtl) -step else step
                 // Full panes cover the backdrop; clear transparent list rows sooner to keep text legible.
@@ -582,6 +605,7 @@ internal fun MotionDialog(
     maximumWidth: Dp = MangaLayout.PanelWidth,
     onClosed: (() -> Unit)? = null,
     workspaceSheet: Boolean = false,
+    workspaceAlignment: Alignment? = null,
     content: @Composable () -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -604,7 +628,7 @@ internal fun MotionDialog(
             BoxWithConstraints(host.safeDrawingPadding().imePadding()) {
                 val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val minimumWidth = minOf(344.dp * scale, maximumWidth)
-                val endPanel = workspaceSheet && maxWidth > maxHeight * 1.1f &&
+                val endPanel = workspaceSheet && workspaceAlignment == null && maxWidth > maxHeight * 1.1f &&
                     maxWidth >= minimumWidth + 144.dp
                 val panelWidth = if (endPanel) {
                     val fraction = when {
@@ -635,7 +659,7 @@ internal fun MotionDialog(
                         if (visible) detectTapGestures { close() }
                     })
                 }
-                val bounds = if (workspaceSheet) Modifier.align(if (endPanel) Alignment.CenterEnd else Alignment.Center)
+                val bounds = if (workspaceSheet) Modifier.align(workspaceAlignment ?: if (endPanel) Alignment.CenterEnd else Alignment.Center)
                     .width(panelWidth).pointerInput(Unit) { /* Shield the panel surface from the outside tap target. */ }
                     .semantics { if (visible) dismiss { close(); true } }
                 else Modifier.widthIn(max = maximumWidth)

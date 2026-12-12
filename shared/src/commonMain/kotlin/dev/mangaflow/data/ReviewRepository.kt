@@ -52,6 +52,7 @@ class ReviewRepository(context: Context) {
     private val associations = context.applicationContext.getSharedPreferences("review_associations", 0)
     private val cache = LinkedHashMap<String, CachedSource>()
     private val confirmedNames = LinkedHashMap<String, CachedNames>()
+    private val normalizedNames = LinkedHashMap<String, String>()
     @kotlin.concurrent.Volatile private var cacheGeneration = 0L
 
     /** Source callbacks run on IO workers and can arrive concurrently. */
@@ -274,7 +275,11 @@ class ReviewRepository(context: Context) {
     }
 
     fun clearCache() {
-        synchronized(reviewRepositoryStateLock) { cacheGeneration++; cache.clear() }
+        synchronized(reviewRepositoryStateLock) {
+            cacheGeneration++
+            cache.clear()
+            normalizedNames.clear()
+        }
         synchronized(reviewRepositoryStateLock) { confirmedNames.clear() }
         synchronized(reviewRepositoryStateLock) { chapterIdentityCache.clear() }
         externalProviders.forEach(ExternalReviewProvider::clearCache)
@@ -495,12 +500,16 @@ class ReviewRepository(context: Context) {
         (listOf(manga.title) + sources.filter { it.status == ReviewStatus.READY }
             .flatMap { it.aliases + it.matchedTitle }).filter(String::isNotBlank).distinct()
 
-    private fun preferredAniListAliases(manga: Manga, names: List<String>): List<String> =
-        names.filter { normalize(it) != normalize(manga.title) } + names.filter { normalize(it) == normalize(manga.title) }
+    private fun preferredAniListAliases(manga: Manga, names: List<String>): List<String> {
+        val title = normalize(manga.title)
+        val (aliases, direct) = names.partition { normalize(it) != title }
+        return aliases + direct
+    }
 
     private fun preferredMetricAliases(manga: Manga, names: List<String>): List<String> {
         val candidates = preferredAniListAliases(manga, names).filter(String::isNotBlank).distinctBy(::normalize)
-        val alternatives = candidates.filter { normalize(it) != normalize(manga.title) }.ifEmpty { candidates }
+        val title = normalize(manga.title)
+        val alternatives = candidates.filter { normalize(it) != title }.ifEmpty { candidates }
         // Keep bounded searches from spending every query on translated-name variants.
         val representative = listOfNotNull(
             alternatives.firstOrNull { name -> name.any {
@@ -538,24 +547,27 @@ class ReviewRepository(context: Context) {
             }
             val names = aliases.filter(String::isNotBlank).distinctBy(::normalize)
             val known = names.map(::normalize).filter(String::isNotBlank).toSet()
+            val knownAuthors = manga.authors.flatMap(::authorNames).toSet()
             val candidates = LinkedHashMap<String, ProviderCandidate>()
+            var exact = emptyList<ProviderCandidate>()
             for (query in names.take(3)) {
                 provider.search(query).forEach { candidate ->
                     if (candidate.match.id.isNotBlank() && candidate.match.title.isNotBlank())
                         candidates[candidate.match.id] = candidate
                 }
-                val exact = candidates.values.filter { item -> item.titles.any { normalize(it) in known } }
-                val knownAuthors = manga.authors.flatMap(::authorNames).toSet()
+                exact = candidates.values.filter { item -> item.titles.any { normalize(it) in known } }
                 val byAuthor = exact.filter { it.authors.flatMap(::authorNames).any { name -> name in knownAuthors } }
                 val compatible = exact.filter { knownAuthors.isEmpty() || it.authors.isEmpty() || it in byAuthor }
                 val selected = byAuthor.singleOrNull() ?: compatible.singleOrNull()
                 if (selected != null) {
-                    val source = provider.subject(selected.match.id, includeComments)
+                    val source = selected.resolvedSubject?.takeIf {
+                        it.id == provider.id && it.subjectId == selected.match.id && it.status == ReviewStatus.READY &&
+                            (!includeComments || !provider.hasWorkReviews)
+                    } ?: provider.subject(selected.match.id, includeComments)
                     if (!hasConflictingLinks(source, externalIds)) return source
                     return conflictingLinkChoice(source)
                 }
             }
-            val exact = candidates.values.filter { item -> item.titles.any { normalize(it) in known } }
             val choices = (exact.ifEmpty { candidates.values.toList() }).take(12).map(ProviderCandidate::match)
             return ReviewSource(provider.id, provider.name, ReviewStatus.NO_MATCH, provider.homeUrl,
                 message = if (choices.isEmpty()) "尚未找到对应漫画" else "请确认对应的漫画条目，选择后会记住关联",
@@ -808,9 +820,19 @@ class ReviewRepository(context: Context) {
     }
 
     private fun normalize(text: String): String {
-        var normalized = normalizeNfkc(text).lowercase()
-        normalized = transliterate(normalized, "Traditional-Simplified")
-        return normalized.filter(Char::isLetterOrDigit)
+        if (text.length > 256) return normalizeReviewTitle(text)
+        val epoch = cacheGeneration
+        synchronized(reviewRepositoryStateLock) { normalizedNames[text] }?.let { return it }
+        // ICU conversion is independent of provider, author/subject role and lookup order.
+        // Keep it outside the lock so parallel provider requests never block on text processing.
+        val name = normalizeReviewTitle(text)
+        synchronized(reviewRepositoryStateLock) {
+            if (epoch == cacheGeneration) {
+                normalizedNames[text] = name
+                if (normalizedNames.size > 512) normalizedNames.remove(normalizedNames.keys.first())
+            }
+        }
+        return name
     }
 
     private fun Exception.userMessage(fallback: String) = if (this is SourceException) message.orEmpty().ifBlank { fallback } else fallback

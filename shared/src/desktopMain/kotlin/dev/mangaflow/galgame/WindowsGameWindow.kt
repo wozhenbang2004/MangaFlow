@@ -119,6 +119,8 @@ internal fun restoreDelayedGame(process: Process): Boolean {
         NO_FOCUS or NO_ZORDER or 0x0040 or 0x0001 or 0x0002 or ASYNC)
 }
 
+internal class GameWindowException(val reason: String) : IllegalStateException(reason)
+
 /** The outer child clips the game and owns visibility. The engine owns input and rendering.
  * Capture exactly one unowned window from the launch receipt and restore that same window. */
 internal class WindowsGameWindow(
@@ -132,7 +134,9 @@ internal class WindowsGameWindow(
     }
     private val extended = api.GetWindowLongW(game, EXTENDED_STYLE)
     private val original = RECT().also { check(api.GetWindowRect(game, it)) }
-    private val client = checkNotNull(game.client())
+    private val client = game.client()?.takeIf { it.right > 1 && it.bottom > 1 }
+        ?: (if (adopted) host.client() else null)
+        ?: throw GameWindowException("游戏还没有可用的画面尺寸，请等待加载完成后重新连接。")
     private val destination = checkNotNull(api.GetWindowDpiAwarenessContext(host))
     private val source = checkNotNull(api.GetWindowDpiAwarenessContext(game))
     private var changed = adopted
@@ -151,8 +155,10 @@ internal class WindowsGameWindow(
         check(api.GetParent(game) == null)
         check(style and CHILD == 0 && (delayed || api.IsWindowVisible(game)) && !api.IsIconic(game) && !api.IsZoomed(game))
         val sameDpi = api.AreDpiAwarenessContextsEqual(source, destination)
-        check(sameDpi || (port.mixedDpi && api.GetAwarenessFromDpiAwarenessContext(destination) == 2 &&
-            api.GetAwarenessFromDpiAwarenessContext(source) in 0..2))
+        if (!sameDpi && !(port.mixedDpi && api.GetAwarenessFromDpiAwarenessContext(destination) == 2 &&
+            api.GetAwarenessFromDpiAwarenessContext(source) in 0..2)) {
+            throw GameWindowException("游戏与当前窗口的缩放模式不兼容，请在同一显示器上重新连接。")
+        }
         val screen = owner.graphicsConfiguration.bounds
         val scale = owner.graphicsConfiguration.defaultTransform
         check(delayed || style and CAPTION != 0 || client.right < screen.width * scale.scaleX ||
@@ -205,7 +211,9 @@ internal class WindowsGameWindow(
                     return true
                 }
             } else unsettled = 0
-            check(++unsettled <= 12)
+            if (++unsettled > 60) {
+                throw GameWindowException("游戏未接受嵌入尺寸，请在游戏设置里切到窗口模式后重新连接。")
+            }
             val placement = if (last == null) FRAME_CHANGED else NO_ZORDER
             check(api.SetWindowPos(game, null, x, y, width, height,
                 NO_FOCUS or NO_OWNER_ZORDER or ASYNC or placement or 0x0040))

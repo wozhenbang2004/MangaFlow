@@ -46,8 +46,12 @@ import dev.mangaflow.galgame.GalWebsiteContent
 import dev.mangaflow.galgame.WebsiteMedia
 import dev.mangaflow.galgame.quarkWebLoginSupported
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 import io.github.alexzhirkevich.qrose.rememberQrCodePainter
 import kotlinx.coroutines.CancellationException
@@ -168,6 +172,20 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     }
 
     if (signIn != null) {
+        if (platformKind == PlatformKind.DESKTOP) {
+            MotionTabs(if (signIn == QuarkSignIn.QR) 0 else 1, listOf("扫码登录", "官网登录"),
+                onSelect = { index -> visit.login = if (index == 0) QuarkSignIn.QR else QuarkSignIn.WEB },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                treatment = MotionTabTreatment.Soft, enabled = visible)
+            if (signIn == QuarkSignIn.WEB) {
+                AnimeQuietLabel("登录后回到官网分享页选择文件。扫码登录可接着上次的操作。", Modifier.padding(bottom = 6.dp))
+                // Keep this visit on the provider's official page, including the return to
+                // the shared resource. Only the QR flow can resume a pending native action.
+                CloudSharePane(controller, detail, pending?.episode ?: focus, website,
+                    back = { visit.back() }, dismiss = dismiss, startAtLogin = true)
+                return
+            }
+        }
         QuarkSignInPane(shares, website, visit, signIn, visible) {
             folder.loginRequired = false
             visit.login = null

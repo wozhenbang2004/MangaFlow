@@ -17,6 +17,10 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import dev.mangaflow.MangaFlowHost
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalView
+import coil3.compose.rememberAsyncImagePainter
+import dev.mangaflow.ui.glass.LocalSkinPainter
+import dev.mangaflow.ui.glass.LocalPersonaCue
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.ui.MangaFlowTheme
 import dev.mangaflow.experience.ExperiencePolicyStore
@@ -84,8 +88,14 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
-                ::requestNotificationPermission, animateLaunch = false)
+            val view = LocalView.current
+            CompositionLocalProvider(
+                LocalSkinPainter provides { name -> rememberAsyncImagePainter("file:///android_asset/$name.png") },
+                LocalPersonaCue provides { view.playSoundEffect(android.view.SoundEffectConstants.CLICK) },
+            ) {
+                MangaFlowHost(this@MainActivity, openUpdatesRequest, openDownloadsRequest,
+                    ::requestNotificationPermission, animateLaunch = false)
+            }
         }
     }
 

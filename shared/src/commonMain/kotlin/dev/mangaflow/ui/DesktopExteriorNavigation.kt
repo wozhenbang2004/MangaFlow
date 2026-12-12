@@ -45,6 +45,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.glass.DesktopSkinOrb
+import dev.mangaflow.ui.glass.LocalInterfaceGradient
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -63,7 +65,12 @@ internal fun DesktopExteriorNavigation(
     open: Boolean,
     toggle: () -> Unit,
     dismiss: () -> Unit,
+    status: @Composable () -> Unit,
 ) {
+    if (LocalCoreOrbit.current) {
+        KayoCore(zones, onOpenSettings, open, toggle, dismiss, status)
+        return
+    }
     val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 4.dp else (-4).dp
     val motion = LocalMotionEnabled.current
     val accessibility = LocalPlatformAccessibilityPreferences.current
@@ -72,10 +79,12 @@ internal fun DesktopExteriorNavigation(
     val base = when {
         solid -> colors.surface
         colors.background.luminance() > .5f -> colors.background
-        else -> Color(0xF0101115) // Same charcoal used for the Windows caption controls.
+        colors.surface.luminance() > .5f -> colors.surface
+        else -> Color(0xF0101115)
     }
-    val surface = if (solid) base else lerp(base, colors.onSurface, .035f)
-    val selection = colors.onSurface.copy(alpha = if (accessibility.increaseContrast) .26f else .13f)
+    val skin = LocalInterfaceGradient.current?.tone?.takeIf { it.illustration != null && !solid }
+    val surface = if (solid) base else lerp(base, skin?.start ?: colors.onSurface, if (skin != null) .16f else .035f)
+    val selection = (skin?.darkInk ?: colors.onSurface).copy(alpha = if (accessibility.increaseContrast) .26f else .13f)
     val growth = animateFloatAsState(if (open) 1f else 0f,
         if (motion) spring(.90f, MangaMotion.NavigationStiffness * .56f) else snap(),
         label = "exterior-navigation-length")
@@ -109,7 +118,8 @@ internal fun DesktopExteriorNavigation(
                 contentDescription = "Kayo 工作区导航"
                 stateDescription = if (open) "已展开" else "已收起"
             }) {
-            Text("K", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
+            if (skin != null) DesktopSkinOrb(skin, growth)
+            else Text("K", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
 
@@ -134,7 +144,8 @@ internal fun DesktopExteriorNavigation(
                 MotionIconButton(onClick = {
                     dismiss()
                     onOpenSettings()
-                }, enabled = interactive, modifier = Modifier.size(36.dp), tooltip = "设置") {
+                }, enabled = interactive, modifier = Modifier.size(36.dp), tooltip = "设置",
+                    glyphMotion = dev.mangaflow.ui.motion.GlyphMotion.Rotate) {
                     Icon(Icons.Outlined.Settings, "设置", Modifier.size(17.dp), tint = colors.onSurface)
                 }
             }

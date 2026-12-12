@@ -4,6 +4,7 @@ import dev.mangaflow.APP_DISPLAY_NAME
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -15,6 +16,7 @@ import dev.mangaflow.enhancement.engine.DesktopAnimeJaNai
 import dev.mangaflow.enhancement.engine.DesktopRealtimeRifeModels
 import dev.mangaflow.enhancement.engine.EnhancementEngineIds
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.monotonicTimeMillis
 import java.io.File
 import jdk.jfr.Enabled
@@ -224,7 +226,8 @@ private class DesktopAnimePlayer(
         configuration.realtimeFrames?.model?.id == DesktopRealtimeRifeModels.LITE_ID && !usesDirectMlPicture(configuration)
 
     private fun wantsVulkanOutput(configuration: AnimePlayerOptions): Boolean =
-        windows && context.playbackUsesTransparentWindow && rejectedVulkanSession != state.value.sessionGeneration &&
+        windows && context.fullscreenVideoOutput && !state.value.inPictureInPicture &&
+            rejectedVulkanSession != state.value.sessionGeneration &&
             configuration.enhancementModel?.id == "animejanai-live:performance" && configuration.realtimeFrames != null
 
     private suspend fun createMpv(startupByteLimit: Long? = null): MediampPlayer {
@@ -353,7 +356,7 @@ private class DesktopAnimePlayer(
         publish(nativeGeneration) { it.copy(playbackViewportSize = viewportSize) }
     }
 
-    private fun rejectVulkanSurface(surface: WindowsVulkanVideoSurface) = command(fatal = false) {
+    fun rejectVulkanSurface(surface: WindowsVulkanVideoSurface) = command(fatal = false) {
         val direct = engine.value as? WindowsVulkanMpvPlayer ?: return@command
         val session = state.value.sessionGeneration
         if (direct.surface !== surface || rejectedVulkanSession == session) return@command
@@ -760,5 +763,14 @@ actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val backend by desktop.engine.collectAsState()
     val bounded = modifier.onSizeChanged { desktop.updateViewport(owner, it) }
     val direct = backend as? WindowsVulkanMpvPlayer
-    if (direct != null) direct.surface.Display(bounded) else NativeAnimeSurface(desktop, bounded)
+    when {
+        direct == null -> NativeAnimeSurface(desktop, bounded)
+        LocalWindowFullscreen.current?.active == true -> direct.surface.Display(bounded)
+        else -> {
+            // Detach the underlay immediately. The existing renderer handoff restores
+            // the episode, clock, audio and subtitle selections on the embedded engine.
+            LaunchedEffect(direct) { desktop.rejectVulkanSurface(direct.surface) }
+            androidx.compose.foundation.layout.Box(bounded)
+        }
+    }
 }

@@ -68,6 +68,8 @@ class DesktopGameHost {
         val port = if (embed) runCatching { WindowsGamePort.create(parent) }.getOrNull() else null
         val delayed = unity && port != null
         if (port != null && delayed) builder.command().addAll(listOf("-screen-fullscreen", "0",
+            "-screen-width", WindowsGamePort.INITIAL_WIDTH.toString(),
+            "-screen-height", WindowsGamePort.INITIAL_HEIGHT.toString(),
             "-parentHWND", Pointer.nativeValue(port.handle.pointer).toString(), "delayed"))
         val process = try { builder.start() } catch (failure: Throwable) {
             port?.retire()
@@ -143,7 +145,8 @@ internal class GameViewport(
     }
 
     @Synchronized fun layout(view: GameMount, rect: IntRect) {
-        val next = rect.takeIf { it.width > 0 && it.height > 0 }
+        // During minimization and pane transitions park the view without resizing the engine.
+        val next = rect.takeIf { it.width >= 64 && it.height >= 64 }
         if (view.bounds == next) return
         view.bounds = next
         if (mount !== view) return
@@ -212,8 +215,10 @@ internal class GameViewport(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (failure: GameWindowException) {
+                failed(failure.reason)
             } catch (_: Exception) {
-                failed("当前游戏无法嵌入。可以换成窗口模式后重试，或使用独立窗口。")
+                failed("游戏画面连接中断，请在游戏窗口就绪后重新连接。")
             } catch (_: LinkageError) {
                 failed("此系统不支持当前的窗口模式，可以使用独立窗口。")
             }

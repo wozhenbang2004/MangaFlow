@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -86,7 +87,7 @@ internal data class ReaderEnhancementPresentation(
     /** Momentary reveal is independent of the saved split position and all decoding work. */
     val originalPeek: State<Boolean>? = null,
 )
-internal val LocalReaderEnhancementPresentation = staticCompositionLocalOf<ReaderEnhancementPresentation?> { null }
+internal val LocalReaderEnhancementPresentation = compositionLocalOf<ReaderEnhancementPresentation?> { null }
 
 private data class EnhancedTileBitmap(val tile: ReaderTile, val bitmap: ImageBitmap)
 private data class EnhancedTileBatch(val tiles: List<EnhancedTileBitmap>, val coverage: IntRect) {
@@ -225,7 +226,9 @@ internal fun ReaderEnhancedLayer(
                 onCancel = { finishRead() }, onSuccess = { _, _ -> finishRead() }, onError = { _, _ -> finishRead() })
             .build()
     }
-    val preview = key(liveLease, displayAttempt) { rememberAsyncImagePainter(request) }
+    val preview = key(liveLease, displayAttempt) {
+        rememberAsyncImagePainter(request, filterQuality = FilterQuality.Medium)
+    }
     val previewState by preview.state.collectAsState()
     val success = previewState as? AsyncImagePainter.State.Success
     var previousPreview by remember(liveLease) { mutableStateOf<AsyncImagePainter.State.Success?>(null) }
@@ -381,8 +384,9 @@ internal fun ReaderEnhancedLayer(
                 previewPixels?.let { pixels -> previewCovers(pixels, bounds, spreadScale()) } == true
             }
             val split = fraction?.floatValue?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
-            val visible = if (split > 0f || displayedPreview == null) visibleImageBounds(bounds) else Rect.Zero
-            if (displayedPreview == null && complete?.covers(sourceBounds(bounds, visible)) != true) {
+            val visible = if (split > 0f || complete != null || displayedPreview == null) visibleImageBounds(bounds) else Rect.Zero
+            val covered = complete?.covers(sourceBounds(bounds, visible)) == true
+            if (displayedPreview == null && !covered) {
                 receipt?.record(ReaderLayerCoverage.PENDING)
                 return@Canvas
             }
@@ -391,20 +395,27 @@ internal fun ReaderEnhancedLayer(
                 receipt?.record(ReaderLayerCoverage.ORIGINAL)
                 return@Canvas
             }
+            // At fit size, a reconstructed screen tone can alias into broad dark bands.
+            // Retain some original coverage until zoom exposes the actual model pixels.
+            val ink = if (asset.monochrome && asset.identity.scale > 1) {
+                val density = bounds.width * spreadScale() * asset.identity.scale / image.width
+                .68f + .32f * ((density - 1f) / (asset.identity.scale - 1)).coerceIn(0f, 1f)
+            } else 1f
             clipRect(left = divider, top = 0f, right = size.width, bottom = size.height) {
                 translate(bounds.left, bounds.top) {
-                    if (displayedPreview != null) with(displayedPreview.painter) {
-                        draw(Size(bounds.width, bounds.height))
+                    if (!covered && displayedPreview != null) with(displayedPreview.painter) {
+                        draw(Size(bounds.width, bounds.height), alpha = ink)
                     }
-                    complete?.tiles?.forEach { decoded ->
+                    if (covered || ink == 1f) complete?.tiles?.forEach { decoded ->
                         val rect = decoded.tile.source
-                        val left = rect.left.toFloat() / image.width * bounds.width
-                        val top = rect.top.toFloat() / image.height * bounds.height
-                        val right = rect.right.toFloat() / image.width * bounds.width
-                        val bottom = rect.bottom.toFloat() / image.height * bounds.height
-                        drawImage(decoded.bitmap, dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
-                            dstSize = IntSize((right - left).roundToInt().coerceAtLeast(1),
-                                (bottom - top).roundToInt().coerceAtLeast(1)))
+                        // Neighbours share the same rounded edge at every fractional zoom.
+                        val left = (rect.left.toFloat() / image.width * bounds.width).roundToInt()
+                        val top = (rect.top.toFloat() / image.height * bounds.height).roundToInt()
+                        val right = (rect.right.toFloat() / image.width * bounds.width).roundToInt()
+                        val bottom = (rect.bottom.toFloat() / image.height * bounds.height).roundToInt()
+                        if (right > left && bottom > top) drawImage(decoded.bitmap,
+                            dstOffset = IntOffset(left, top), dstSize = IntSize(right - left, bottom - top),
+                            alpha = ink, filterQuality = FilterQuality.Medium)
                     }
                 }
             }

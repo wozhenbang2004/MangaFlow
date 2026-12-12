@@ -122,7 +122,7 @@ internal fun MangaAwardsScreen(
         onBack()
     }
 
-    RankingPageFrame(Modifier.fillMaxSize().background(colors.background.copy(alpha = .97f))
+    RankingPageFrame(Modifier.fillMaxSize().rankingCanvas()
         .semantics { paneTitle = pageTitle }, header = {
         Column {
             RankingCatalogueHeader(pageTitle, backdrop,
@@ -161,11 +161,13 @@ internal fun MangaAwardsScreen(
                                 if (selectedYear != null && selectedYear !in available) year = available.firstOrNull()
                             }
                         }, modifier = Modifier.width(tabsWidth).motionInputGate(contentReady),
-                            treatment = MotionTabTreatment.Underline, controlHeight = 44.dp,
+                            treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
+                            enabled = contentReady, controlHeight = 44.dp,
                             fontSize = 12.sp, tooltips = choices.map { it?.title ?: "全部奖项" })
                     }
                 }
-                MotionTextButton(onClick = {
+                val calendar = remember { MutableInteractionSource() }
+                MotionTextButton(interactionSource = calendar, onClick = {
                     focus.clearFocus(force = true)
                     menuYear = year
                     yearPresent = true
@@ -174,7 +176,7 @@ internal fun MangaAwardsScreen(
                     modifier = Modifier.heightIn(min = 44.dp).semantics {
                         contentDescription = "选择获奖公布年份，${year?.toString() ?: "全部年份"}"
                     }, contentPadding = PaddingValues(horizontal = 9.dp)) {
-                    Icon(Icons.Outlined.CalendarMonth, null, Modifier.size(17.dp))
+                    Icon(Icons.Outlined.CalendarMonth, null, Modifier.size(17.dp).desktopGlyphMotion(calendar, contentReady))
                     Text(year?.toString() ?: "全部", Modifier.padding(start = 5.dp),
                         style = MaterialTheme.typography.labelMedium)
                 }
@@ -413,9 +415,7 @@ private fun MangaAwardRow(entry: MangaAwardEntry, enabled: Boolean, onClick: () 
     val colors = MaterialTheme.colorScheme
     val category = entry.category.takeUnless { it == "获奖作品" || entry.award == MangaAward.MANGA_TAISHO && it == "大赏" }
     val desktop = platformKind == PlatformKind.DESKTOP
-    val card = if (desktop) Modifier.clip(RoundedCornerShape(13.dp))
-        .background(colors.onSurface.copy(alpha = .04f)) else Modifier
-    Row(Modifier.fillMaxWidth().then(card).clickable(enabled = enabled, role = Role.Button, interactionSource = interaction,
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button, interactionSource = interaction,
         indication = null, onClickLabel = "查找${entry.title}", onClick = onClick).motionPress(interaction, enabled, pressedScale = .985f)
         .heightIn(min = if (desktop) 82.dp else 48.dp)
         .padding(horizontal = if (desktop) 14.dp else 0.dp, vertical = if (desktop) 12.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -428,7 +428,8 @@ private fun MangaAwardRow(entry: MangaAwardEntry, enabled: Boolean, onClick: () 
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        Icon(Icons.Outlined.ChevronRight, null, Modifier.padding(start = 8.dp).size(18.dp),
+        Icon(Icons.Outlined.ChevronRight, null, Modifier.padding(start = 8.dp).size(18.dp)
+            .desktopGlyphMotion(interaction, enabled, GlyphMotion.Forward),
             tint = colors.onSurfaceVariant.copy(alpha = .6f))
     }
 }

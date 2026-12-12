@@ -19,10 +19,13 @@ import coil3.network.ktor3.asNetworkClient
 import dev.mangaflow.net.platformHttpClient
 import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.shareIn
 import oshi.SystemInfo
 import oshi.util.platform.windows.WmiQueryHandler
 import oshi.util.platform.windows.WmiUtil
@@ -30,7 +33,16 @@ import oshi.util.platform.windows.WmiUtil
 /** OSHI's memoized hardware/native adapters are reused, without an independent monitor. */
 private val desktopSystemInfo by lazy { runCatching { SystemInfo() }.getOrNull() }
 
-internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow {
+internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = sharedDeviceReadings
+
+// All visible meters read the same process. Stop polling when the last one leaves,
+// and restart with a fresh pair of WDDM timestamps on the next subscription.
+private val sharedDeviceReadings by lazy {
+    deviceReadings().shareIn(CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+}
+
+private fun deviceReadings(): Flow<PlaybackDeviceReading> = flow {
     val os = ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean
     val pid = ProcessHandle.current().pid()
     val prefix = "pid_${pid}_"
@@ -57,7 +69,7 @@ internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = flow
         emit(PlaybackDeviceReading(cpu, gpu, workingSet))
         delay(1_500L)
     }
-}.flowOn(Dispatchers.IO)
+}
 
 internal interface WindowsProcessMemoryApi : StdCallLibrary {
     fun GetProcessMemoryInfo(process: HANDLE, counters: Pointer, length: Int): Boolean
@@ -170,7 +182,9 @@ internal actual fun readExperienceResources(context: PlatformContext): Experienc
         generateSequence(File(context.cacheRoot).absoluteFile) { it.parentFile }
             .firstOrNull { it.exists() }?.let { Files.getFileStore(it.toPath()) }
     }.getOrNull()
-    val resident = runCatching {
+    // The playback sampler already has a single-process Windows counter. OSHI's
+    // Windows process lookup builds a much larger process snapshot on each tick.
+    val resident = windowsCurrentWorkingSetBytes() ?: runCatching {
         desktopSystemInfo?.operatingSystem?.let { system ->
             system.getProcess(system.processId)?.residentMemory?.takeIf { it > 0L }
         }

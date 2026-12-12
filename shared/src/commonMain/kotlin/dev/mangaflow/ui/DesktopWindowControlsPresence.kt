@@ -1,5 +1,6 @@
 package dev.mangaflow.ui
 
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 
-internal val LocalDesktopWindowControlsPresent = staticCompositionLocalOf { false }
+// Only the few navigation rows sharing space with the caption buttons need to remeasure.
+internal val LocalDesktopWindowControlsPresent = compositionLocalOf { false }

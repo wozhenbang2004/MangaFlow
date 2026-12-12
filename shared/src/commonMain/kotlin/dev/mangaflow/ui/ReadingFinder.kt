@@ -73,9 +73,21 @@ internal fun <T> rememberReadingMatches(
     }
     if (terms.isEmpty()) return records
     val entries = index.value ?: return null
-    return remember(index, terms) {
+    if (records.size < 256) return remember(index, terms) {
         records.filterIndexed { i, _ -> terms.all { it in entries[i] } }
     }
+    // Keep the last complete results mounted while the next keystroke is processed.
+    // Replacing the shelf or search index always retires the old results.
+    var matches by remember(index) { mutableStateOf<List<T>?>(null) }
+    LaunchedEffect(index, terms) {
+        matches = withContext(Dispatchers.Default) {
+            records.filterIndexed { i, _ ->
+                if (i % 64 == 0) ensureActive()
+                terms.all { it in entries[i] }
+            }
+        }
+    }
+    return matches
 }
 
 /** Shared with the recent-reading sheet. Keep the same input mounted across width changes. */

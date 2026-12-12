@@ -78,6 +78,11 @@ internal class WindowsGamePort private constructor(
     }
 
     companion object {
+        // Unity may allocate its first render textures against the hidden parent
+        // before Compose has measured the stage. A 1px parent yields zero-sized mip levels.
+        const val INITIAL_WIDTH = 1280
+        const val INITIAL_HEIGHT = 720
+
         fun create(owner: Window): WindowsGamePort {
             val parent = HWND(Native.getWindowPointer(owner))
             val started = CompletableFuture<WindowsGamePort>()
@@ -88,7 +93,7 @@ internal class WindowsGamePort private constructor(
                     val previous = try { ports.SetThreadDpiHostingBehavior(1) } catch (_: UnsatisfiedLinkError) { -1 }
                     val handle = try {
                         checkNotNull(User32.INSTANCE.CreateWindowEx(0, "STATIC", null, CHILD_PORT,
-                            0, 0, 1, 1, parent, null, null, null))
+                            0, 0, INITIAL_WIDTH, INITIAL_HEIGHT, parent, null, null, null))
                     } finally {
                         if (previous >= 0) ports.SetThreadDpiHostingBehavior(previous)
                     }

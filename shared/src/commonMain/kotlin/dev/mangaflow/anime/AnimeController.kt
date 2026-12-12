@@ -263,6 +263,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private val mutablePlaybackPhase = MutableStateFlow(AnimePlayerPhase.IDLE)
     internal val playbackPhase = mutablePlaybackPhase.asStateFlow()
+    private val mutableMediaActive = MutableStateFlow(false)
+    internal val mediaActive = mutableMediaActive.asStateFlow()
     private val mutableResumeOffer = MutableStateFlow<AnimeResumeOffer?>(null)
     internal val resumeOffer = mutableResumeOffer.asStateFlow()
     val player: AnimePlayer
@@ -7016,6 +7018,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             engine.state.collect { snapshot ->
                 observeEnhancement(snapshot)
                 mutablePlaybackPhase.value = snapshot.phase
+                mutableMediaActive.value = snapshot.isPlaying && !snapshot.playbackSuppressed &&
+                    !snapshot.isBuffering && active?.let { belongsTo(it, snapshot) } == true
                 val owner = active ?: return@collect
                 if (!belongsTo(owner, snapshot)) return@collect
                 if (owner.recoveryTimeline?.let { it != snapshot.timelineGeneration } == true) {

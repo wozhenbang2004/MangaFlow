@@ -21,6 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,6 +44,10 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.SettingsDisclosure
+import dev.mangaflow.ui.SettingsChoices
+import dev.mangaflow.ui.SettingsToggle
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -53,8 +61,36 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
     val depth = preference.depth
     val changed = tone != InterfaceTone.MIST || depth != WashDepth.LOW
     val colors = MaterialTheme.colorScheme
-    SettingsDisclosure("渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
+    val showSkins = LocalSkinPainter.current != null
+    SettingsDisclosure(if (showSkins) "主题与配色" else "渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
         onToggle, headerModifier = header, modified = changed) {
+        if (showSkins) {
+            PersonaChoices(preference)
+            if (tone.illustration != null) {
+                val options = preference.persona
+                SettingsChoices(PersonaLevel.entries.map { it to it.label }, options.level) {
+                    preference.configure(options.copy(level = it))
+                }
+                val expressive = options.level != PersonaLevel.CLEAN
+                SettingsToggle("角色立绘", options.artwork, Icons.Outlined.Image, enabled = expressive) {
+                    preference.configure(options.copy(artwork = it))
+                }
+                SettingsToggle("环境光效", options.ambient, Icons.Outlined.AutoAwesome,
+                    enabled = expressive && LocalMotionEnabled.current) {
+                    preference.configure(options.copy(ambient = it))
+                }
+                if (platformKind == PlatformKind.DESKTOP) SettingsToggle("圆球跟随指针", options.pointer,
+                    Icons.Outlined.TouchApp, enabled = expressive && LocalMotionEnabled.current) {
+                    preference.configure(options.copy(pointer = it))
+                }
+                val cue = rememberPersonaCue()
+                if (LocalPersonaCue.current != null) SettingsToggle("切换音效", options.sound, Icons.Outlined.VolumeUp) {
+                    preference.configure(options.copy(sound = it))
+                    if (it) cue()
+                }
+                Text("基础配色", style = MaterialTheme.typography.titleSmall)
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val columns = when {
@@ -63,7 +99,7 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
                 else -> 2
             }
             Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                InterfaceTone.entries.chunked(columns).forEach { row ->
+                InterfaceTone.entries.filter { it.illustration == null }.chunked(columns).forEach { row ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.forEach { choice ->
                             ToneChoice(choice, choice == tone, Modifier.weight(1f)) { preference.select(choice) }

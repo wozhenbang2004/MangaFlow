@@ -3,13 +3,10 @@ package dev.mangaflow.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -49,7 +46,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,6 +111,9 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.MotionDialog
+import dev.mangaflow.ui.motion.GlyphMotion
+import androidx.compose.ui.window.DialogProperties
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionNavigationColumn
 import dev.mangaflow.ui.motion.MotionTabs
@@ -756,7 +755,6 @@ internal fun DesktopSearchField(
     active: Boolean,
     focusRequest: Int,
     takeFocusRequest: (Int) -> Boolean,
-    onOpen: () -> Unit,
     onQuery: (String) -> Unit,
     onSubmit: () -> Unit,
     onTarget: (SearchTarget) -> Unit,
@@ -794,14 +792,10 @@ internal fun DesktopSearchField(
     LaunchedEffect(active, showScopeSelector) { if (!active || !showScopeSelector) scopeOpen = false }
     val submit = {
         scopeOpen = false
-        onOpen()
         onSubmit()
         requester.requestFocus()
     }
-    val toggleScope = {
-        if (!scopeOpen) onOpen()
-        scopeOpen = !scopeOpen
-    }
+    val toggleScope = { scopeOpen = !scopeOpen }
     BoxWithConstraints(modifier.height(height)) {
         val showScopeName = showScopeSelector && maxWidth >= 332.dp * fontScale
         val hintRoom = maxWidth >= 416.dp * fontScale
@@ -815,16 +809,15 @@ internal fun DesktopSearchField(
             else if (focused) lerp(colors.surface, colors.primary, .085f) else colors.surfaceContainerLow,
             if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
             label = "desktop-search-paper")
-        Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper)
-            .desktopFieldFocusLine(focused && active && !glass, colors.primary))
+        Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper))
         Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
             MotionIconButton(onClick = { if (query.isBlank()) requester.requestFocus() else submit() },
-                modifier = Modifier.size(44.dp), enabled = active, tooltip = searchAction) {
+                modifier = Modifier.size(44.dp), enabled = active, tooltip = searchAction, glyphMotion = GlyphMotion.Search) {
                 Icon(Icons.Outlined.Search, searchAction, Modifier.size(19.dp), tint = if (focused) colors.primary else colors.onSurfaceVariant)
             }
-            BasicTextField(value = query, onValueChange = { onOpen(); onQuery(it) },
+            BasicTextField(value = query, onValueChange = onQuery,
                 enabled = active, singleLine = true, interactionSource = inputInteraction,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
@@ -832,7 +825,7 @@ internal fun DesktopSearchField(
                 keyboardActions = KeyboardActions(onSearch = { submit() }),
                 modifier = Modifier.weight(1f).height(height).padding(end = 8.dp)
                     .desktopSearchPaneKey(searchFocus?.results)
-                    .focusRequester(requester).onFocusChanged { if (it.isFocused) onOpen() }
+                    .focusRequester(requester)
                     .semantics { contentDescription = searchLabel },
                 decorationBox = { input ->
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
@@ -884,7 +877,6 @@ internal fun DesktopSearchField(
                     val scopes = SearchTarget.entries.filter { translationGroupAvailable || it != SearchTarget.TRANSLATION_GROUP }
                     DesktopActionPopup(scopeOpen, scopes.map { scope ->
                         DesktopMenuAction(scope.scopeTitle, icon = scope.scopeIcon, selected = scope == target) {
-                            onOpen()
                             onTarget(scope)
                         }
                     }, onDismiss = { scopeOpen = false })
@@ -900,7 +892,7 @@ internal fun DesktopPageHeading(title: String, modifier: Modifier = Modifier) {
     val compact = window.shortHeight || window.width < 560.dp
     Text(title, modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
         fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface,
-        fontSize = if (compact) 22.sp else 27.sp, lineHeight = if (compact) 29.sp else 35.sp, letterSpacing = (-.45f).sp,
+        fontSize = if (compact) 21.sp else 24.sp, lineHeight = if (compact) 27.sp else 31.sp, letterSpacing = (-.35f).sp,
         maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
@@ -922,15 +914,14 @@ internal fun DesktopSectionTabs(selected: Int, labels: List<String>, onSelect: (
     val colors = MaterialTheme.colorScheme
     val access = LocalPlatformAccessibilityPreferences.current
     val contrast = access.increaseContrast
-    val glass = LocalDesktopLiveGlass.current && !contrast && !access.reduceTransparency
     val minimum = minimumWidth ?: desktopTabContentWidth(labels)
     SectionTabViewport(selected, labels.size, minimum, modifier) { rail ->
         MotionTabs(selected, labels, onSelect, Modifier.width(rail), treatment = MotionTabTreatment.Soft,
-            fullWidthIndicator = true, controlHeight = 36.dp, fontSize = 14.sp,
+            fullWidthIndicator = false, controlHeight = 34.dp, fontSize = 13.sp,
             track = Color.Transparent,
             foreground = colors.onSurface,
-            indicator = if (contrast) colors.primaryContainer else if (glass) colors.onSurface.copy(alpha = .12f)
-                else colors.surfaceContainerHighest,
+            muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
+            indicator = if (contrast || access.reduceTransparency) colors.primaryContainer else colors.onSurface.copy(alpha = .075f),
             selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
     }
 }
@@ -982,153 +973,78 @@ internal fun SectionTabViewport(selected: Int, tabCount: Int, minimum: Dp, modif
 
 @Composable
 internal fun DesktopDiscoveryHeader(
-    title: String, searching: Boolean, editingSearch: Boolean, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
-    onEnterSearch: () -> Unit, onLeaveSearch: () -> Unit, navigation: @Composable () -> Unit, input: @Composable (Modifier) -> Unit,
+    title: String, tabLabels: List<String>, selectedTab: Int, onSelectTab: (Int) -> Unit,
+    onEnterSearch: () -> Unit, navigation: @Composable () -> Unit,
     recent: @Composable () -> Unit, ranking: @Composable () -> Unit, modifier: Modifier = Modifier,
     searchInTopBar: Boolean = false,
 ) {
-    val motion = LocalMotionEnabled.current
-    val inputContent = rememberUpdatedState(input)
-    // Move the existing text field (selection, composition and focus) across breakpoint rows.
-    val field = remember { movableContentOf<Modifier> { bounds -> inputContent.value(bounds) } }
-    val displayed = if (searching) "搜索结果" else title
-    val tabContentWidth = desktopTabContentWidth(tabLabels)
-    val access = LocalPlatformAccessibilityPreferences.current
-    val glass = LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast
-    val colors = MaterialTheme.colorScheme
-    val barSurface = when {
-        searchInTopBar && glass -> Color.Transparent
-        searchInTopBar -> colors.background
-        glass -> colors.surface.copy(alpha = .20f)
-        else -> colors.surface
-    }
-    BoxWithConstraints(modifier.fillMaxWidth().background(barSurface).pointerInput(Unit) {}) {
-        val window = LocalMangaWindow.current
-        val scale = window.fontScale.coerceAtLeast(1f)
-        val inset = MangaLayout.sidePadding(maxWidth)
-        val available = (maxWidth - inset * 2).coerceAtLeast(1.dp)
-        val tabWidth = (tabContentWidth + 8.dp).coerceAtMost(available)
-        if (searchInTopBar && !searching && !editingSearch) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 4.dp)
-                .semantics { paneTitle = displayed }) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    val tabWidth = desktopTabContentWidth(tabLabels)
+    BoxWithConstraints(modifier.fillMaxWidth().pointerInput(Unit) {}) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = MangaLayout.sidePadding(maxWidth), vertical = 4.dp)
+            .semantics { paneTitle = title }) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (!searchInTopBar) navigation()
+                Box(Modifier.weight(1f)) {
                     DesktopSectionTabs(selectedTab, tabLabels, onSelectTab,
-                        Modifier.width(tabWidth.coerceAtMost((available - 40.dp).coerceAtLeast(1.dp))),
-                        minimumWidth = tabContentWidth)
-                    Spacer(Modifier.weight(1f))
-                    recent()
+                        Modifier.width(tabWidth + 8.dp), minimumWidth = tabWidth)
                 }
-                ranking()
+                if (!searchInTopBar) MotionIconButton(onClick = onEnterSearch, modifier = Modifier.size(36.dp),
+                    tooltip = "搜索 · Ctrl+K", glyphMotion = GlyphMotion.Search) {
+                    Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp))
+                }
+                recent()
             }
-            return@BoxWithConstraints
-        }
-        val titleBudget = 132.dp * scale + 78.dp
-        val compact = available < titleBudget + 240.dp * scale
-        val compactEditor = compact && editingSearch
-        val hideBrowseTools = searching || compactEditor
-        val inlineTabs = available >= titleBudget + tabWidth + if (compact) 44.dp else 290.dp * scale
-        var returnToSearchButton by remember(compact) { mutableStateOf(false) }
-        val leaveSearch = {
-            returnToSearchButton = compact && !searchInTopBar
-            onLeaveSearch()
-        }
-        var escapePressed by remember(editingSearch) { mutableStateOf(false) }
-        val tabs: @Composable () -> Unit = {
-            DesktopSectionTabs(selectedTab, tabLabels, { index ->
-                if (index != selectedTab || editingSearch) onSelectTab(index)
-            }, Modifier.width(tabWidth).motionInputGate(!hideBrowseTools), minimumWidth = tabContentWidth)
-        }
-        Column(Modifier.fillMaxWidth().semantics { paneTitle = if (compactEditor && !searching) "搜索漫画" else displayed }
-            .onKeyEvent { event ->
-                // An IME or scope popup gets the first chance to handle Escape.
-                if (!editingSearch || event.key != Key.Escape || event.isAltPressed || event.isCtrlPressed ||
-                    event.isShiftPressed || event.isMetaPressed) return@onKeyEvent false
-                if (event.type == KeyEventType.KeyDown) escapePressed = true
-                else if (event.type == KeyEventType.KeyUp && escapePressed) {
-                    escapePressed = false
-                    leaveSearch()
-                } else return@onKeyEvent false
-                true
-            }.padding(horizontal = inset, vertical = if (window.shortHeight) 5.dp else 11.dp)) {
-            Row(Modifier.fillMaxWidth().heightIn(min = if (window.shortHeight) 40.dp else 46.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                if (hideBrowseTools) MotionIconButton(onClick = leaveSearch, modifier = Modifier.size(36.dp),
-                    tooltip = "返回发现，保留搜索") {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回发现", Modifier.size(19.dp))
-                } else navigation()
-                if (compactEditor) field(Modifier.weight(1f)) else {
-                    if (inlineTabs && !hideBrowseTools) {
-                        DesktopWindowDragArea(Modifier.heightIn(min = 36.dp).widthIn(max = 180.dp * scale)) {
-                            Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
-                                DesktopPageHeading(displayed)
-                            }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        tabs()
-                        DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp))
-                    } else DesktopWindowDragArea(Modifier.weight(1f).heightIn(min = 36.dp)) {
-                        Box(Modifier.heightIn(min = 36.dp), contentAlignment = Alignment.CenterStart) {
-                            DesktopPageHeading(displayed)
-                        }
-                    }
-                    if (compact) {
-                        val trigger = remember { FocusRequester() }
-                        MotionIconButton(onClick = onEnterSearch, modifier = Modifier.size(36.dp).focusRequester(trigger),
-                            tooltip = "搜索 · Ctrl+K") { Icon(Icons.Outlined.Search, "搜索漫画", Modifier.size(19.dp)) }
-                        LaunchedEffect(returnToSearchButton) {
-                            if (returnToSearchButton) { trigger.requestFocus(); returnToSearchButton = false }
-                        }
-                    } else {
-                        val fieldBudget = (available - titleBudget - if (inlineTabs && !searching) tabWidth else 0.dp).coerceAtLeast(1.dp)
-                        val fieldWidth = animateDpAsState((if (searching) (available * .60f).coerceAtMost(620.dp)
-                            else (available * .43f).coerceIn(220.dp, 470.dp)).coerceAtMost(fieldBudget),
-                            animationSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
-                            label = "workspace-search-width")
-                        field(Modifier.layout { measurable, bounds ->
-                            val width = fieldWidth.value.coerceAtMost(fieldBudget).roundToPx().coerceIn(bounds.minWidth, bounds.maxWidth)
-                            val body = measurable.measure(bounds.copy(minWidth = width, maxWidth = width))
-                            layout(body.width, body.height) { body.placeRelative(0, 0) }
-                        })
-                    }
-                    recent()
-                }
-            }
-            if (!inlineTabs) AnimatedVisibility(!hideBrowseTools,
-                enter = expandVertically(if (motion) tween(MangaMotion.Content) else snap()) + fadeIn(if (motion) tween(MangaMotion.Quick) else snap()),
-                exit = shrinkVertically(if (motion) tween(MangaMotion.Quick) else snap()) + fadeOut(if (motion) tween(MangaMotion.Quick) else snap())) {
-                Column(Modifier.fillMaxWidth().padding(top = if (window.shortHeight) 3.dp else 7.dp)) {
-                    if (available >= tabWidth + 470.dp * scale) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            tabs()
-                            Box(Modifier.weight(1f).motionInputGate(!hideBrowseTools)) { ranking() }
-                        }
-                    } else {
-                        tabs()
-                        if (!hideBrowseTools) ranking()
-                    }
-                }
-            } else if (!hideBrowseTools) ranking()
+            ranking()
         }
     }
 }
 
+/** The field and results share one focus scope above the current page. The field stays at the
+ * same height when a query starts or is cleared, including when only source filters are visible. */
 @Composable
-internal fun DesktopDiscoveryWorkspace(
-    searching: Boolean,
-    browse: @Composable () -> Unit,
-    results: @Composable () -> Unit,
+internal fun DesktopSearchOverlay(
+    visible: Boolean,
+    showResults: Boolean,
+    onClose: () -> Unit,
+    input: @Composable (Modifier) -> Unit,
+    results: @Composable (Dp) -> Unit,
 ) {
-    val panes = rememberSaveableStateHolder()
-    val progress = animateFloatAsState(if (searching) 1f else 0f,
-        if (LocalMotionEnabled.current) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
-        label = "desktop-search-workspace")
-    panes.SaveableStateProvider(if (searching) "desktop-search-results" else "desktop-discovery") {
-        Box(Modifier.fillMaxSize().graphicsLayer {
-            val remaining = if (searching) 1f - progress.value else progress.value
-            alpha = 1f - .13f * remaining
-            translationY = (if (searching) 5.dp else (-3).dp).toPx() * remaining
-        }) { if (searching) results() else browse() }
+    MotionDialog(visible, onDismissRequest = onClose, maximumWidth = 840.dp, workspaceSheet = true,
+        workspaceAlignment = Alignment.TopCenter, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val focus = remember { DesktopSearchFocus() }
+        var closingKey by remember(visible) { mutableStateOf<Key?>(null) }
+        CompositionLocalProvider(LocalDesktopSearchFocus provides focus) {
+            DesktopFloatingSurface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
+                .fillMaxWidth().heightIn(max = 620.dp).semantics { paneTitle = "搜索漫画" }
+                .onKeyEvent { event ->
+                    // Let the IME and the source menu dismiss first.
+                    if (event.type == KeyEventType.KeyUp && closingKey == event.key) {
+                        closingKey = null
+                        onClose()
+                        true
+                    } else if (event.type == KeyEventType.KeyDown && !event.isAltPressed &&
+                        !event.isShiftPressed && !event.isMetaPressed &&
+                        (event.key == Key.Escape || event.key == Key.K && event.isCtrlPressed)) {
+                        closingKey = event.key
+                        true
+                    } else if (event.isAltPressed && event.key == Key.DirectionLeft) {
+                        if (event.type == KeyEventType.KeyUp) onClose()
+                        true
+                    } else false
+                }) {
+                Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        input(Modifier.weight(1f))
+                        MotionIconButton(onClick = onClose, enabled = visible, modifier = Modifier.size(38.dp),
+                            tooltip = "收起搜索 · Esc") {
+                            Icon(Icons.Outlined.Close, "收起搜索", Modifier.size(19.dp))
+                        }
+                    }
+                    if (showResults) BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)
+                        .padding(top = 8.dp)) { results(maxHeight) }
+                }
+            }
+        }
     }
 }

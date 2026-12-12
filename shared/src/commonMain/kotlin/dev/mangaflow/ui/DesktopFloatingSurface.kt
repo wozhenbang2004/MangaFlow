@@ -28,6 +28,8 @@ import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.glass.desktopGlassFinish
 import dev.mangaflow.ui.glass.interfaceWash
+import dev.mangaflow.ui.glass.InterfaceTone
+import dev.mangaflow.ui.glass.LocalInterfaceGradient
 import dev.mangaflow.ui.glass.menuEdgeLight
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.motion.LocalCompactCommands
@@ -56,11 +58,18 @@ internal fun DesktopFloatingSurface(
     val solid = finish == GlassFinish.SOLID || access.increaseContrast || access.reduceTransparency
     val tooltip = kind == DesktopFloatKind.Tooltip
     val menu = kind == DesktopFloatKind.Menu
-    val shape = remember(kind) { ContinuousGlassCorners(kind.radius) }
+    val persona = LocalInterfaceGradient.current?.tone
+    val radius = when (persona) {
+        InterfaceTone.KAYOKO -> kind.radius * .82f
+        InterfaceTone.REI -> kind.radius * 1.12f
+        else -> kind.radius
+    }
+    val shape = remember(radius) { ContinuousGlassCorners(radius) }
     // On a transparent desktop the app's background can itself be transparent.
     val base = if (surfaceColor.alpha < 1f) colors.surface.copy(alpha = 1f) else surfaceColor
     val light = base.luminance() > .5f
-    val source = if (solid || tooltip) null else backdrop ?: LocalDesktopFloatingBackdrop.current
+    val source = if (solid || tooltip || persona == InterfaceTone.KAYOKO) null
+        else backdrop ?: LocalDesktopFloatingBackdrop.current
     val lift = if (solid) Modifier else Modifier.softSurfaceShadow(shape, light,
         strength = if (tooltip) .66f else 1f, radius = kind.shadow)
     val border = if (access.showBorders || access.increaseContrast)

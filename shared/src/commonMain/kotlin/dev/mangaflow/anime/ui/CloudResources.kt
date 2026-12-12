@@ -174,14 +174,15 @@ internal fun ColumnScope.CloudFileActions(detail: AnimeDetail, focus: AnimeEpiso
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    website: CloudShareWebsite, back: () -> Unit, dismiss: () -> Unit, onTransfer: (() -> Unit)? = null) {
+    website: CloudShareWebsite, back: () -> Unit, dismiss: () -> Unit, onTransfer: (() -> Unit)? = null,
+    startAtLogin: Boolean = false) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
     var loading by remember(website) { mutableStateOf(true) }
     var reload by remember(website) { mutableIntStateOf(0) }
     var webError by remember(website) { mutableStateOf<String?>(null) }
     var jump by remember(website) { mutableStateOf<WebsiteNavigation?>(null) }
-    var signingIn by remember(website) { mutableStateOf(false) }
+    var signingIn by remember(website) { mutableStateOf(startAtLogin) }
     var loginReturned by remember(website) { mutableStateOf(false) }
     var copied by remember(website) { mutableStateOf(false) }
     var video by remember(website) { mutableStateOf<SharedVideo?>(null) }
@@ -274,7 +275,8 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
         webError?.let { AnimeQuietLabel(it, Modifier.padding(vertical = 4.dp)) }
     }
     // Keep the authorized page alive while the user picks an episode for its file.
-    GalWebsiteContent(website.url, Modifier.fillMaxWidth().then(if (file == null) Modifier.weight(1f) else Modifier.height(1.dp)),
+    val firstPage = if (startAtLogin) website.signInUrl else website.url
+    GalWebsiteContent(firstPage, Modifier.fillMaxWidth().then(if (file == null) Modifier.weight(1f) else Modifier.height(1.dp)),
         backRequest = 0, reloadRequest = reload, onState = { active, _ -> loading = active },
         onDownload = { url, name, session ->
             if (!signingIn && video == null) {

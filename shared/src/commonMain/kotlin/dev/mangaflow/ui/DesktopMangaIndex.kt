@@ -6,11 +6,9 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -61,26 +59,24 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 
-/** A pointer may move between books without changing the last selection. Keep
- * that mark visible after a return, and use a separate ring for keyboard focus. */
+/** The return position uses a tinted wash. Desktop hover and keyboard focus belong to motionPress. */
 @Composable
 internal fun Modifier.catalogueRowFeedback(
     interaction: MutableInteractionSource, chosen: Boolean = false, rule: Boolean = false,
 ): Modifier {
     val colors = MaterialTheme.colorScheme
     val contrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-    val keyboard by interaction.collectIsFocusedAsState()
-    val hovered = platformKind == PlatformKind.DESKTOP && interaction.collectIsHoveredAsState().value
+    val desktop = platformKind == PlatformKind.DESKTOP
+    val keyboard = !desktop && interaction.collectIsFocusedAsState().value
     val amount = animateFloatAsState(when {
         keyboard || chosen -> if (contrast) .16f else .085f
-        hovered -> if (contrast) .10f else .047f
         else -> 0f
     }, if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(), label = "catalogue-row-ink")
     val ink = if (contrast) colors.onSurface else colors.primary
     return drawBehind {
         val corner = CornerRadius(9.dp.toPx())
-        if (amount.value > 0f) drawRoundRect((if (keyboard || chosen) ink else colors.onSurface)
-            .copy(alpha = amount.value), cornerRadius = corner)
+        if (amount.value > 0f) drawRoundRect(ink.copy(alpha = amount.value), cornerRadius = corner)
+        if (desktop) return@drawBehind
         if (chosen) {
             val stroke = 3.dp.toPx()
             val top = size.height * .23f
@@ -89,7 +85,7 @@ internal fun Modifier.catalogueRowFeedback(
         }
         if (keyboard) drawRoundRect(ink, cornerRadius = corner,
             style = androidx.compose.ui.graphics.drawscope.Stroke(if (contrast) 2.dp.toPx() else 1.dp.toPx()))
-        else if (rule && !chosen && !hovered) drawLine(colors.onSurface.copy(alpha = if (contrast) .24f else .08f),
+        else if (rule && !chosen) drawLine(colors.onSurface.copy(alpha = if (contrast) .24f else .08f),
             Offset(8.dp.toPx(), size.height), Offset(size.width - 8.dp.toPx(), size.height), 1f)
     }
 }
@@ -121,12 +117,12 @@ internal fun DesktopIndexColumns(
 @Composable
 internal fun DesktopIndexLabels(detail: String, figure: String?, ordinalWidth: Dp = 0.dp,
     modifier: Modifier = Modifier) {
-    val ink = MaterialTheme.colorScheme.onSurface.copy(alpha =
-        if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .35f else .13f)
-    DesktopIndexColumns(modifier.heightIn(min = 34.dp).drawBehind {
-        drawLine(ink, Offset(0f, size.height), Offset(size.width, size.height), 1f)
-    }.padding(bottom = 5.dp), ordinalWidth,
-        ordinal = { DesktopIndexNote("位次") }, work = { DesktopIndexNote("作品") },
+    DesktopIndexColumns(modifier.heightIn(min = 34.dp).padding(bottom = 5.dp), ordinalWidth,
+        ordinal = {
+            Box(Modifier.fillMaxWidth().padding(end = 9.dp), contentAlignment = Alignment.CenterEnd) {
+                DesktopIndexNote("位次")
+            }
+        }, work = { DesktopIndexNote("作品") },
         detail = { DesktopIndexNote(detail) }, figure = if (figure != null) ({ DesktopIndexNote(figure) }) else null)
 }
 
@@ -182,12 +178,7 @@ internal fun DesktopBrowseIndexRow(
 @Composable
 internal fun DesktopCatalogueSidebar(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val scroll = rememberScrollState()
-    val colors = MaterialTheme.colorScheme
-    val edge = colors.onSurface.copy(alpha = if (LocalPlatformAccessibilityPreferences.current.increaseContrast) .30f else .1f)
-    Box(modifier.fillMaxHeight().background(colors.surfaceContainerLow).drawBehind {
-        val x = if (layoutDirection == LayoutDirection.Rtl) 0f else size.width
-        drawLine(edge, Offset(x, 0f), Offset(x, size.height), 1f)
-    }) {
+    Box(modifier.fillMaxHeight()) {
         Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 17.dp, end = 18.dp, top = 17.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp), content = content)
         DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(6.dp))

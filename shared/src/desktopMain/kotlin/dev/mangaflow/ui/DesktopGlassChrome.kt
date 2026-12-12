@@ -33,7 +33,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -107,7 +106,8 @@ fun WindowScope.DesktopGlassChrome(
         ) {
             val color = MaterialTheme.colorScheme.onSurface
             Row(
-                Modifier.background(Color(0xF0101115), RoundedCornerShape(10.dp)).padding(horizontal = 2.dp),
+                Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = .96f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 MotionIconButton(onMinimize, modifier = Modifier.size(34.dp), tooltip = "最小化") {

@@ -252,13 +252,14 @@ internal fun LiquidGlassSurface(
                         contentNormalBlend(.045f)
                     }
                     GlassSurfaceRole.READING_DOCK -> {
-                        optics { copy(refractionStrength = if (desktopReadingDock) .43f else .32f,
+                        optics { copy(refractionStrength = if (desktopReadingDock) .18f else .32f,
                             refractionHeightFraction = .20f,
                             refractionDisplacement = 6.dp + 2.dp * progress,
                             refractionProfile = RefractionProfile.Edge(4.dp + 1.dp * progress),
                             blurRadius = if (soft) softToolbarBlur else if (desktopReadingDock) desktopReadingDockBlur else readingDockBlur,
                             depth = toolbarDepth) }
                         val bodyTint = when {
+                            desktopReadingDock -> if (light) .89f else .86f
                             adaptiveDock -> if (light) .36f else .46f
                             light -> .60f
                             else -> .71f

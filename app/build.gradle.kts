@@ -11,6 +11,7 @@ tasks.register<Sync>("stageInferenceAars") {
 }
 
 android {
+    sourceSets.getByName("main").assets.srcDir(rootProject.file("desktopApp/src/main/resources/skins"))
     namespace = "dev.mangaflow"
     compileSdk = 37
     compileSdkMinor = 2

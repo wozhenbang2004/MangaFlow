@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
@@ -186,7 +187,9 @@ internal fun PortableReaderZoomableImage(
     // The reader's explicit disk key includes the source, route headers and original page.
     // Request size may change while exactly the same file is still displayed and leased.
     val sourceOwner = if (desktop && request?.diskCacheKey != null) request.diskCacheKey to request.data else model
-    val preview = key(sourceOwner) { rememberAsyncImagePainter(model, imageLoader = loader) }
+    val preview = key(sourceOwner) {
+        rememberAsyncImagePainter(model, imageLoader = loader, filterQuality = FilterQuality.Medium)
+    }
     val result by preview.state.collectAsState()
     val success = result as? AsyncImagePainter.State.Success
     var previous by remember(sourceOwner) { mutableStateOf<AsyncImagePainter.State.Success?>(null) }
@@ -367,7 +370,7 @@ private class OriginalTilePainter(
             val right = (rect.right.toFloat() / full.width * size.width).roundToInt()
             val bottom = (rect.bottom.toFloat() / full.height * size.height).roundToInt()
             drawImage(tile.bitmap, dstOffset = IntOffset(left, top), dstSize = IntSize((right - left).coerceAtLeast(1),
-                (bottom - top).coerceAtLeast(1)))
+                (bottom - top).coerceAtLeast(1)), filterQuality = FilterQuality.Medium)
         }
     }
 }
@@ -464,7 +467,7 @@ internal fun PortableVerticalReaderTiles(
             val top = (tile.spec.source.top.toDouble() / imageSize.height * displayHeight).roundToInt()
             val bottom = (tile.spec.source.bottom.toDouble() / imageSize.height * displayHeight).roundToInt()
             drawImage(tile.bitmap, dstOffset = IntOffset(left, top), dstSize = IntSize(width.roundToInt().coerceAtLeast(1),
-                (bottom - top).coerceAtLeast(1)))
+                (bottom - top).coerceAtLeast(1)), filterQuality = FilterQuality.Medium)
         }
     }
 }

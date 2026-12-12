@@ -35,6 +35,7 @@ data class ReaderEnhancedPage(
     val elapsedMillis: Long,
     val cacheHit: Boolean,
     val originalUnchanged: Boolean = false,
+    val monochrome: Boolean = false,
 )
 
 /** Callers must pair this output identity with a draw receipt before claiming it is on screen. */
@@ -612,7 +613,8 @@ internal class ReaderEnhancementController(
                 held.remove(index)?.close(); held[index] = lease; heldBytes[index] = bytes
                 completedLease = null
                 assets[index] = ReaderEnhancedPage(lease.identity, lease.file.toURI(), lease.width, lease.height,
-                    original.diskKey, result.elapsedMillis, cacheHit, lease.originalUnchanged)
+                    original.diskKey, result.elapsedMillis, cacheHit, lease.originalUnchanged,
+                    monochrome = choices[index]?.info?.let { selected.style.pageContent(it.content) } == EngineContent.BLACK_WHITE)
                 if (!cacheHit) {
                     durations.addLast(result.elapsedMillis)
                     if (durations.size > 128) durations.removeFirst()

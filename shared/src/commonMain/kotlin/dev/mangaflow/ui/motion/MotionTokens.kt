@@ -27,6 +27,10 @@ object MangaMotion {
     const val CancelDamping = 1f
     const val CancelStiffness = 1_250f
     const val IconPressScale = .86f
+    // Design Atlas · Josh neutral contact and the small overshoot of Open Props spring-2.
+    const val GlyphDown = 70
+    const val GlyphDamping = .65f
+    const val GlyphStiffness = 1_100f
     const val SurfacePressScale = .985f
     const val HapticInterval = 70L
     const val BusyDelay = 160L

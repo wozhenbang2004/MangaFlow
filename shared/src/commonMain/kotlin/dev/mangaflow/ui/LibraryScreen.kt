@@ -399,21 +399,26 @@ fun LibraryScreen(
     val cloudKeys = remember(copyBooks) { copyBooks.mapTo(mutableSetOf()) { it.sourceId to it.id } }
     // Kotlin's stable sort preserves the source order for ties. A cloud refresh must not
     // reconstruct and re-sort the local shelf, and reading progress cannot reorder Copy.
-    val books = when (shelfScope) {
-        UnifiedShelfScope.LOCAL -> {
-            val addedAt = libraryStore.favoriteAddedTimes.collectAsStateWithLifecycle().value
-            remember(localBooks, progressById, addedAt) {
-                localBooks.sortedWith(compareByDescending<Manga> { progressById[it.id]?.updatedAt ?: 0L }
-                    .thenByDescending { addedAt[it.id] ?: 0L })
-            }
+    val addedAt = libraryStore.favoriteAddedTimes.collectAsStateWithLifecycle()
+    val localShelf by remember(localBooks, progressById, addedAt) {
+        derivedStateOf {
+            val times = addedAt.value
+            localBooks.sortedWith(compareByDescending<Manga> { progressById[it.id]?.updatedAt ?: 0L }
+                .thenByDescending { times[it.id] ?: 0L })
         }
-        UnifiedShelfScope.COPY -> remember(localBooks, copyBooks, cloudMetadata) {
+    }
+    val copyShelf = remember(localBooks, copyBooks, cloudMetadata) {
+        lazy(LazyThreadSafetyMode.NONE) {
             val shared = localBooks.filter { (it.sourceId to it.id) in cloudKeys }
             val remote = copyBooks.filterNot { (it.sourceId to it.id) in localKeys }
             (shared + remote).sortedWith(compareByDescending<Manga> { cloudMetadata[it.id]?.readAt ?: 0L }
                 .thenBy { cloudMetadata[it.id]?.readOrder ?: Int.MAX_VALUE }
                 .thenByDescending { cloudMetadata[it.id]?.joinedAt ?: 0L })
         }
+    }
+    val books = when (shelfScope) {
+        UnifiedShelfScope.LOCAL -> localShelf
+        UnifiedShelfScope.COPY -> copyShelf.value
         UnifiedShelfScope.SITE -> siteShelf?.books.orEmpty()
     }
     val records = remember(scopedHistory, historyRemoval.pending) {

@@ -2,6 +2,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ScrollState
@@ -17,7 +18,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -53,6 +53,8 @@ import dev.mangaflow.data.SiteRankingStatus
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.motion.MotionDialog
+import dev.mangaflow.ui.motion.GlyphMotion
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 
@@ -312,32 +314,36 @@ internal fun SiteRankingFiltersDialog(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
-                    HorizontalDivider(color = colors.onSurface.copy(alpha = .08f))
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 4.dp),
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
-                        MotionTextButton(onClick = {
+                        val reset = remember { MutableInteractionSource() }
+                        val canReset = open && (draft.filters != SiteRankingFilters() || yearText.isNotEmpty())
+                        MotionTextButton(interactionSource = reset, onClick = {
                             draft = draft.copy(filters = SiteRankingFilters()).normalized()
                             yearText = ""
                             focus.clearFocus(force = true)
-                        }, enabled = open && (draft.filters != SiteRankingFilters() || yearText.isNotEmpty()),
+                        }, enabled = canReset,
                             modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp),
                             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant)) {
-                            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(17.dp))
+                            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(17.dp)
+                                .desktopGlyphMotion(reset, canReset, GlyphMotion.Rotate))
                             Text("清除条件", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodySmall)
                         }
                         Spacer(Modifier.width(8.dp))
-                        MotionTextButton(onClick = {
+                        val apply = remember { MutableInteractionSource() }
+                        val canApply = open && yearValid && preview.valid()
+                        MotionTextButton(interactionSource = apply, onClick = {
                             focus.clearFocus(force = true)
                             onApply(preview)
                             onDismiss()
-                        }, enabled = open && yearValid && preview.valid(),
+                        }, enabled = canApply,
                             modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
                             colors = ButtonDefaults.textButtonColors(
                                 containerColor = colors.onSurface, contentColor = colors.surface),
                             contentPadding = PaddingValues(horizontal = 16.dp)) {
-                            Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+                            Icon(Icons.Outlined.Check, null, Modifier.size(18.dp).desktopGlyphMotion(apply, canApply))
                             Text("应用筛选", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium)
                         }
@@ -369,7 +375,7 @@ private fun RankingFilterColumns(split: Boolean, left: ScrollState, right: Scrol
                 verticalArrangement = Arrangement.spacedBy(18.dp), content = basic)
             DesktopVerticalScrollbar(left, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))
         }
-        androidx.compose.material3.VerticalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .08f))
+        Spacer(Modifier.width(8.dp))
         Box(Modifier.weight(.56f).fillMaxHeight()) {
             Column(Modifier.fillMaxSize().verticalScroll(right).padding(start = 16.dp, end = 10.dp, top = 12.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp), content = advanced)

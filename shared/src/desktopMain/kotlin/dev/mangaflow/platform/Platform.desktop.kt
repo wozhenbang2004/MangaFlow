@@ -17,7 +17,7 @@ import javax.crypto.spec.SecretKeySpec
 actual abstract class PlatformContext(val dataRoot: String, val cacheRoot: String) {
     @Volatile var desktopGameHost: dev.mangaflow.galgame.DesktopGameHost? = null
     var playbackDisplayRefreshHz: (() -> Double?)? = null
-    var playbackUsesTransparentWindow: Boolean = false
+    @Volatile var fullscreenVideoOutput: Boolean = false
 }
 actual fun applicationContext(context: PlatformContext): PlatformContext = context
 actual fun imagePlatformContext(context: PlatformContext): ImagePlatformContext = ImagePlatformContext.INSTANCE
