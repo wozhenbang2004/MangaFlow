@@ -181,7 +181,6 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
         if (platformKind != PlatformKind.IOS) scope.launch(Dispatchers.IO) { novels }
         scope.launch {
             ExperiencePolicyStore.get(application).state.map { it.foreground }.distinctUntilChanged().collect { active ->
-                if (platformKind != PlatformKind.DESKTOP) lanReadingSync.setForeground(active)
                 mangaTracking.setActive(active)
             }
         }

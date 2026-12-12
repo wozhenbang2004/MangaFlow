@@ -882,14 +882,14 @@ private fun MangaFlowContent(
         initialValue = experience.state.value.let { it.preferHighRefresh && it.refreshHz == null },
     )
     val experienceLifecycle = LocalLifecycleOwner.current.lifecycle
-    val desktopReadingSync = model.services.lanReadingSync.takeIf { platformKind == PlatformKind.DESKTOP }
-    LaunchedEffect(experience, experienceLifecycle, desktopReadingSync) {
+    val visibleReadingSync = model.services.lanReadingSync.takeIf { platformKind != PlatformKind.IOS }
+    LaunchedEffect(experience, experienceLifecycle, visibleReadingSync) {
         experienceLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val release = experience.startObserving()
-            // Desktop dialogs take focus from the main window while both windows remain visible.
-            desktopReadingSync?.setForeground(true)
+            // A permission dialog, split screen or a desktop modal can take focus while the app is still visible.
+            visibleReadingSync?.setForeground(true)
             try { awaitCancellation() } finally {
-                desktopReadingSync?.setForeground(false)
+                visibleReadingSync?.setForeground(false)
                 release()
             }
         }

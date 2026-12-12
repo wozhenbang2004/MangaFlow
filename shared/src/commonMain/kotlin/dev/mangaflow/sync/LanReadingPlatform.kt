@@ -9,6 +9,9 @@ internal data class LanReadingDevice(
 )
 internal enum class LanReadingDirection { TO_RECEIVER, TO_INVITER, MERGE }
 
+/** Only the connection stage can be retried without a decision about a previous transfer. */
+internal data class LanInviteAttempt(val deviceId: String, val message: String, val failed: Boolean = false)
+
 internal data class LanReadingInvitation(
     val session: String,
     val deviceName: String,
@@ -34,7 +37,7 @@ internal interface LanReadingTransport {
     fun confirm(session: String)
     fun reject(session: String)
     fun receiveInvitations(value: Boolean) = Unit
-    fun invite(deviceId: String) = Unit
+    fun invite(deviceId: String, refresh: Boolean = false) = Unit
     fun answerInvitation(session: String, direction: LanReadingDirection?) = Unit
     fun synchronize(force: Boolean = false)
     suspend fun forget(deviceId: String)
@@ -47,6 +50,7 @@ internal interface LanReadingTransportListener {
     fun pairingOpen(value: Boolean)
     fun activity(deviceId: String?, busy: Boolean, error: String? = null)
     fun synchronized(deviceId: String)
+    fun inviteAttempt(value: LanInviteAttempt?)
     fun invitation(value: LanReadingInvitation?)
     fun pushed()
     suspend fun document(deviceId: String): LanReadingDocument

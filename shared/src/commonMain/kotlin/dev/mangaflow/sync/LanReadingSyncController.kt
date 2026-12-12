@@ -40,6 +40,7 @@ internal data class LanReadingSyncState(
     val devices: List<LanReadingDevice> = emptyList(),
     val pairingOpen: Boolean = false,
     val pairing: LanReadingPairing? = null,
+    val inviteAttempt: LanInviteAttempt? = null,
     val invitation: LanReadingInvitation? = null,
     val conflicts: List<LanReadingConflict> = emptyList(),
     val busy: Boolean = false,
@@ -100,7 +101,15 @@ internal class LanReadingSyncController(
         override fun synchronized(deviceId: String) {
             _state.update { it.copy(lastSyncAt = wallTimeMillis(), error = null) }
         }
-        override fun invitation(value: LanReadingInvitation?) { _state.update { it.copy(invitation = value) } }
+        override fun inviteAttempt(value: LanInviteAttempt?) {
+            _state.update { it.copy(inviteAttempt = value) }
+        }
+        override fun invitation(value: LanReadingInvitation?) {
+            _state.update {
+                if (value == null) it.copy(invitation = null)
+                else it.copy(invitation = value, inviteAttempt = null, error = null)
+            }
+        }
         override fun pushed() { _state.update { it.copy(lastPushAt = wallTimeMillis(), error = null) } }
         override suspend fun document(deviceId: String) = transact(deviceId, null)
         override suspend fun merge(deviceId: String, payload: String) = transact(deviceId, payload)
@@ -216,7 +225,8 @@ internal class LanReadingSyncController(
     fun setEnabled(value: Boolean) {
         if (_state.value.enabled == value) return
         generation.incrementAndGet()
-        _state.update { it.copy(enabled = value, error = null, animeSyncedDevices = emptySet(), novelSyncedDevices = emptySet()) }
+        _state.update { it.copy(enabled = value, error = null, inviteAttempt = null,
+            animeSyncedDevices = emptySet(), novelSyncedDevices = emptySet()) }
         transport.receiveInvitations(canConnect())
         if (!value) transport.closePairing()
         scope.launch(Dispatchers.IO) {
@@ -234,19 +244,24 @@ internal class LanReadingSyncController(
     }
 
     fun beginPairing() {
-        if (canPair()) { _state.update { it.copy(error = null) }; transport.openPairing() }
+        if (canPair()) { _state.update { it.copy(error = null, inviteAttempt = null) }; transport.openPairing() }
     }
     fun closePairing() = transport.closePairing()
     fun pair(deviceId: String) {
         if (!canPair()) return
         pairingRetryDeviceId.value = deviceId
-        _state.update { it.copy(error = null) }
+        _state.update { it.copy(error = null, inviteAttempt = null) }
         transport.pair(deviceId)
     }
 
     val canRetryPairing: Boolean get() = _state.value.pairingOpen && pairingRetryDeviceId.value != null
 
     fun retryConnection() {
+        val attempt = _state.value.inviteAttempt
+        if (attempt != null) {
+            if (attempt.failed) invite(attempt.deviceId, refresh = true)
+            return
+        }
         val deviceId = pairingRetryDeviceId.value
         if (_state.value.pairingOpen && deviceId != null) pair(deviceId) else syncNow()
     }
@@ -255,10 +270,11 @@ internal class LanReadingSyncController(
     private fun canPair() = _state.value.let { it.active && it.enabled && it.foreground }
     private fun canConnect() = _state.value.let { it.enabled && (it.foreground || it.backgroundReceiving) }
 
-    fun invite(deviceId: String) {
-        if (!canPair()) return
+    fun invite(deviceId: String, refresh: Boolean = false) {
+        if (!canPair() || _state.value.busy || _state.value.invitation != null) return
+        pairingRetryDeviceId.value = null
         _state.update { it.copy(error = null) }
-        transport.invite(deviceId)
+        transport.invite(deviceId, refresh)
     }
 
     fun answerInvitation(session: String, direction: LanReadingDirection?) {
@@ -266,7 +282,7 @@ internal class LanReadingSyncController(
     }
 
     fun syncNow() {
-        _state.update { it.copy(error = null) }
+        _state.update { it.copy(error = null, inviteAttempt = null) }
         scope.launch(Dispatchers.IO) {
             try {
                 if (!ready.value && transport.supported) { ownId = transport.identity(); ready.value = true }

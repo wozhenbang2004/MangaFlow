@@ -12,6 +12,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.BindException
+import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -42,6 +43,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -77,13 +81,22 @@ internal data class LanLocalAddress(
 
 internal data class LanReadingEndpoint(
     val id: String, val name: String, val address: Inet4Address, val port: Int, val supportsInvitations: Boolean = false,
+    val supportsReturn: Boolean = false,
 ) {
     val key: String get() = "$id@${address.hostAddress}:$port"
 }
 
+/** A short-lived DNS-SD request, never a second entry in the device list. */
+internal data class LanReturnSignal(val sender: String, val token: String, val target: String) {
+    val serviceName get() = "MangaFlow-return-${token.take(16)}"
+    val fields get() = mapOf("v" to "return1", "id" to sender, "token" to token, "target" to target)
+}
+
 internal interface LanServiceDiscovery : AutoCloseable {
     fun start(port: Int, id: String, name: String, found: (LanReadingEndpoint) -> Unit, lost: (String) -> Unit,
-        failed: (String) -> Unit)
+        failed: (String) -> Unit, requested: (LanReturnSignal) -> Unit)
+    fun advertiseReturn(port: Int, signal: LanReturnSignal): Closeable?
+    fun refresh(deviceId: String)
 }
 
 /** TLS is provided by JSSE/Android; OkHttp TLS supplies the persisted self-signed device identity. */
@@ -111,14 +124,19 @@ internal class JvmLanReadingTransport(
     @Volatile private var discoveryFailed = false
     @Volatile private var acceptingInvitations = false
     private var lastListeningPort = 0
-    private var discovery: LanServiceDiscovery? = null
+    @Volatile private var discovery: LanServiceDiscovery? = null
     private val sockets = mutableMapOf<Closeable, String?>()
     private val endpoints = linkedMapOf<String, LanReadingEndpoint>()
+    private val discoveryChanges = MutableStateFlow(0L)
     private val outgoing = mutableSetOf<String>()
     private val retries = mutableMapOf<String, Pair<Int, Long>>()
+    private val lastInboundSync = mutableMapOf<String, Long>()
     private var pending: PendingPairing? = null
     private var pendingInvitation: PendingInvitation? = null
     private var lastIncomingInvitationAt: Long? = null
+    private var waitingReturn: WaitingReturn? = null
+    private var lastReturnAt: Long? = null
+    private var lastReturnToken: String? = null
 
     override suspend fun identity(): String = initialization.withLock {
         if (certificate == null) {
@@ -220,16 +238,19 @@ internal class JvmLanReadingTransport(
             pendingInvitation?.choice?.complete(null)
             pendingInvitation?.confirmation?.complete(false)
             pendingInvitation = null
+            waitingReturn = null
             pairingUntil = 0L
             endpoints.clear()
             outgoing.clear()
             retries.clear()
+            lastInboundSync.clear()
             sockets.keys.toList().also { sockets.clear() }
         }
         discovery?.let { runCatching { it.close() } }
         discovery = null
         closing.forEach { runCatching { it.close() } }
         listener.pairing(null)
+        listener.inviteAttempt(null)
         listener.invitation(null)
         listener.pairingOpen(false)
         publishDevices()
@@ -252,7 +273,7 @@ internal class JvmLanReadingTransport(
         val endpoint = endpoint(deviceId) ?: return listener.activity(deviceId, false, "设备已离开当前局域网。")
         if (isTrusted(deviceId)) { queueSync(endpoint, force = true); return }
         openPairing()
-        launchConnection(endpoint, pairing = true, force = true)
+        launchConnection(deviceId, pairing = true, force = true)
     }
 
     override fun receiveInvitations(value: Boolean) {
@@ -267,10 +288,8 @@ internal class JvmLanReadingTransport(
         request?.let { runCatching { it.socket.close() } }
     }
 
-    override fun invite(deviceId: String) {
-        val endpoint = endpoint(deviceId, inviting = true)
-            ?: return listener.activity(deviceId, false, "这台设备暂时无法接收同步邀请。")
-        launchConnection(endpoint, pairing = false, force = true, invitation = true)
+    override fun invite(deviceId: String, refresh: Boolean) {
+        launchConnection(deviceId, pairing = false, force = true, invitation = true, refresh = refresh)
     }
 
     override fun answerInvitation(session: String, direction: LanReadingDirection?) {
@@ -320,7 +339,10 @@ internal class JvmLanReadingTransport(
         val next = trusted - deviceId
         persistPeers(next)
         trusted = next
-        val closing = synchronized(guard) { sockets.filterValues { it == deviceId }.keys.toList() }
+        val closing = synchronized(guard) {
+            lastInboundSync.remove(deviceId)
+            sockets.filterValues { it == deviceId }.keys.toList()
+        }
         closing.forEach { runCatching { it.close() } }
         publishDevices()
     }
@@ -329,53 +351,136 @@ internal class JvmLanReadingTransport(
 
     private fun queueSync(endpoint: LanReadingEndpoint, force: Boolean) {
         if (isTrusted(endpoint.id) && synchronized(guard) { pendingInvitation?.deviceId != endpoint.id })
-            launchConnection(endpoint, pairing = false, force = force)
+            launchConnection(endpoint.id, pairing = false, force = force)
     }
 
-    private fun launchConnection(endpoint: LanReadingEndpoint, pairing: Boolean, force: Boolean, invitation: Boolean = false) {
+    private fun launchConnection(deviceId: String, pairing: Boolean, force: Boolean, invitation: Boolean = false,
+        refresh: Boolean = false) {
         val scope = runtime ?: return
         val ticket = generation
         val admitted = synchronized(guard) {
-            if (!active(ticket) || endpoint.id in outgoing || !force && (retries[endpoint.id]?.second ?: 0L) > System.currentTimeMillis()) false
-            else { outgoing += endpoint.id; true }
+            if (!active(ticket) || deviceId in outgoing ||
+                !force && (retries[deviceId]?.second ?: 0L) > System.currentTimeMillis()) false
+            else { outgoing += deviceId; true }
         }
         if (!admitted) return
-        listener.activity(endpoint.id, true)
+        listener.activity(deviceId, true)
+        if (invitation) listener.inviteAttempt(LanInviteAttempt(deviceId, "正在确认对方是否在线…"))
         scope.launch {
             try {
-                connect(endpoint, pairing, invitation, ticket)
-                synchronized(guard) { if (active(ticket)) retries.remove(endpoint.id) }
+                val peer = if (invitation) {
+                    // A retry can outlive the DNS-SD record. Wait for this identity, never a matching display name.
+                    if (refresh) {
+                        val previous = endpoint(deviceId, inviting = true)
+                        discovery?.refresh(deviceId)
+                        if (previous != null) withTimeoutOrNull(900L) {
+                            discoveryChanges.first { endpoint(deviceId, inviting = true)?.key != previous.key }
+                        }
+                    }
+                    withTimeoutOrNull(6_000L) {
+                        discoveryChanges.mapNotNull { endpoint(deviceId, inviting = true) }.first()
+                    } ?: throw LanConnectionFailure("暂时找不到这台设备。请在对方设备打开 $APP_DISPLAY_NAME 并启用局域网同步。")
+                } else endpoint(deviceId) ?: error("设备已离开当前局域网。")
+                if (invitation && active(ticket)) listener.inviteAttempt(LanInviteAttempt(deviceId, "正在连接「${peer.name}」…"))
+                val connection = try {
+                    dial(peer, invitation, ticket)
+                } catch (failure: LanConnectionFailure) {
+                    // A paired, explicitly requested exchange (including the missing novel/anime
+                    // leg) can use the same return path. Never broadcast for the periodic timer.
+                    if (!peer.supportsReturn || !invitation && (!force || pairing || !isTrusted(deviceId))) throw failure
+                    connectViaReturn(peer, invitation, ticket, failure)
+                    null
+                }
+                if (connection != null) connect(connection, pairing, invitation, ticket)
+                synchronized(guard) { if (active(ticket)) retries.remove(deviceId) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
                 if (active(ticket)) {
-                    synchronized(guard) {
-                        val count = ((retries[endpoint.id]?.first ?: 0) + 1).coerceAtMost(6)
-                        retries[endpoint.id] = count to (System.currentTimeMillis() + minOf(60_000L, 1000L shl count))
+                    if (invitation && failure is LanConnectionFailure) {
+                        listener.inviteAttempt(LanInviteAttempt(deviceId, readableFailure(failure), failed = true))
+                    } else {
+                        if (invitation) listener.inviteAttempt(null)
+                        if (!pairing && !invitation) synchronized(guard) {
+                            val count = ((retries[deviceId]?.first ?: 0) + 1).coerceAtMost(6)
+                            retries[deviceId] = count to (System.currentTimeMillis() + minOf(60_000L, 1000L shl count))
+                        }
+                        val error = when {
+                            invitation && (failure is SocketTimeoutException || failure is java.net.SocketException ||
+                                failure is java.io.EOFException) -> "邀请连接已中断，请先在对方设备查看同步状态。"
+                            pairing && failure is SocketTimeoutException -> "等待配对响应超时，请重新发起配对。"
+                            else -> readableFailure(failure)
+                        }
+                        // On a one-way network the same peer can have just completed the periodic
+                        // exchange from its end. Do not overwrite that receipt with an idle dial failure.
+                        synchronized(guard) {
+                            val received = lastInboundSync[deviceId]?.let { System.nanoTime() - it < 20_000_000_000L } == true
+                            if (active(ticket) && (force || !received || failure !is LanConnectionFailure))
+                                listener.activity(deviceId, outgoing.any { it != deviceId }, error)
+                        }
                     }
-                    val error = if ((pairing || invitation) && failure is SocketTimeoutException)
-                        "等待配对响应超时，请重新发起配对。"
-                    else readableFailure(failure)
-                    listener.activity(endpoint.id, false, error)
                 }
             } finally {
-                synchronized(guard) { if (active(ticket)) outgoing.remove(endpoint.id) }
-                if (active(ticket)) listener.activity(endpoint.id, synchronized(guard) { outgoing.isNotEmpty() })
+                synchronized(guard) {
+                    if (active(ticket)) {
+                        outgoing.remove(deviceId)
+                        listener.activity(deviceId, outgoing.isNotEmpty())
+                    }
+                }
             }
         }
     }
 
-    private suspend fun connect(endpoint: LanReadingEndpoint, pairing: Boolean, invitation: Boolean, ticket: Long) {
-        check(active(ticket)) { "局域网同步已暂停。" }
-        val physical = route(endpoint.address) ?: error("该设备已不在当前可达的物理局域网。")
-        val raw = own(Socket(Proxy.NO_PROXY), endpoint.id, ticket)
-        var secure: SSLSocket? = null
-        try {
+    private data class Connection(val peer: LanReadingEndpoint, val socket: Socket)
+
+    // Only try addresses actually advertised by this device on a physical LAN. Once connected, no
+    // automatic replay is allowed, even if TLS, approval or a document acknowledgement times out.
+    private fun dial(peer: LanReadingEndpoint, inviting: Boolean, ticket: Long): Connection {
+        val tried = mutableSetOf<Pair<String, Inet4Address>>()
+        val started = System.nanoTime()
+        var failure: IOException? = null
+        while (active(ticket) && tried.size < 6) {
+            val remaining = 8_000 - ((System.nanoTime() - started) / 1_000_000L).toInt()
+            if (remaining <= 0) break
+            val candidates = synchronized(guard) {
+                endpoints.values.filter { it.id == peer.id && (!inviting || it.supportsInvitations) }.asReversed()
+            }
+            val locals = localAddresses()
+            val (target, physical) = candidates.asSequence().mapNotNull { target ->
+                locals.firstOrNull { it.contains(target.address) && (target.key to it.address) !in tried }
+                    ?.let { target to it }
+            }.firstOrNull() ?: break
+            tried += target.key to physical.address
+            val raw = own(Socket(Proxy.NO_PROXY), peer.id, ticket)
             try {
                 physical.bind(raw)
-                raw.connect(InetSocketAddress(endpoint.address, endpoint.port), 8_000)
-            } catch (failure: IOException) {
-                throw LanConnectionFailure("已发现「${cleanName(endpoint.name)}」，但无法连接其局域网端口。请确认两台设备所在的网络允许互访。", failure)
+                raw.connect(InetSocketAddress(target.address, target.port), minOf(remaining, 3_500))
+                return Connection(target, raw)
+            } catch (cause: IOException) {
+                release(raw)
+                failure = cause
+            } catch (cause: Exception) {
+                release(raw)
+                throw cause
             }
+        }
+        val reason = when (failure) {
+            null -> "已不在线"
+            is SocketTimeoutException -> "连接超时"
+            is BindException -> "本机网络地址已变化"
+            is ConnectException -> "暂未接通"
+            else -> "连接未建立"
+        }
+        val action = if (inviting) "也可从对方发起邀请。" else "请确认两端仍在同一局域网。"
+        throw LanConnectionFailure("「${peer.name}」$reason。请在对方设备打开 $APP_DISPLAY_NAME。$action", failure)
+    }
+
+    private suspend fun connect(connection: Connection, pairing: Boolean, invitation: Boolean, ticket: Long,
+        returnToken: String? = null) {
+        val (endpoint, raw) = connection
+        var secure: SSLSocket? = null
+        var verified = false
+        try {
+            check(active(ticket))
             raw.soTimeout = 15_000
             secure = sslContext { id -> id == endpoint.id && (invitation || pairing && pairingAllowed() || isTrusted(id)) }
                 .socketFactory.createSocket(raw, endpoint.address.hostAddress, endpoint.port, true) as SSLSocket
@@ -385,13 +490,22 @@ internal class JvmLanReadingTransport(
             secure.soTimeout = 15_000
             secure.startHandshake()
             check(peerId(secure) == endpoint.id && active(ticket) && onPhysicalLan(secure)) { "对端设备身份或局域网已改变。" }
-            if (invitation) {
-                val clientNonce = nonce()
-                send(secure, JSONObject().put("op", "invite").put("version", 1).put("name", name).put("nonce", clientNonce).toString())
-                val answer = JSONObject(receive(secure, HELLO_BYTES))
-                check(answer.getString("op") == "invite-hello" && answer.getInt("version") == 1)
-                exchangeInvitation(secure, endpoint.id, cleanName(answer.getString("name")), clientNonce,
-                    checkedNonce(answer.getString("nonce")), incoming = false, ticket = ticket)
+            verified = true
+            if (returnToken != null) {
+                check(acceptingInvitations)
+                send(secure, JSONObject().put("op", "invite-return").put("version", 1).put("token", returnToken).toString())
+                val hello = JSONObject(receive(secure, HELLO_BYTES))
+                require(hello.getInt("version") == 1)
+                when (hello.getString("op")) {
+                    "invite" -> acceptInvitation(secure, endpoint.id, hello, ticket)
+                    "sync" -> {
+                        check(isTrusted(endpoint.id))
+                        exchangeReading(secure, endpoint.id, ticket, incoming = true)
+                    }
+                    else -> error("不支持的局域网请求。")
+                }
+            } else if (invitation) {
+                sendInvitation(secure, endpoint.id, ticket)
             } else if (pairing) {
                 val nonce = nonce()
                 send(secure, JSONObject().put("op", "pair").put("version", 1).put("name", name).put("nonce", nonce).toString())
@@ -400,11 +514,97 @@ internal class JvmLanReadingTransport(
                 finishPairing(secure, endpoint.id, cleanName(answer.getString("name")), nonce,
                     checkedNonce(answer.getString("nonce")), client = true, ticket = ticket)
             } else {
-                check(isTrusted(endpoint.id)) { "此设备的配对已移除。" }
-                send(secure, JSONObject().put("op", "sync").put("version", 1).toString())
-                exchangeReading(secure, endpoint.id, ticket, incoming = false)
+                sendSync(secure, endpoint.id, ticket)
             }
+        } catch (failure: IOException) {
+            if (!verified && invitation && returnToken == null) throw LanConnectionFailure(
+                "未能核验「${endpoint.name}」的连接，邀请未发出。请确认对方仍在运行 $APP_DISPLAY_NAME。", failure)
+            throw failure
         } finally { secure?.let(::release); release(raw) }
+    }
+
+    private suspend fun sendSync(socket: SSLSocket, id: String, ticket: Long) {
+        check(isTrusted(id)) { "此设备的配对已移除。" }
+        send(socket, JSONObject().put("op", "sync").put("version", 1).toString())
+        exchangeReading(socket, id, ticket, incoming = false)
+    }
+
+    private suspend fun sendInvitation(socket: SSLSocket, id: String, ticket: Long) {
+        val clientNonce = nonce()
+        send(socket, JSONObject().put("op", "invite").put("version", 1).put("name", name).put("nonce", clientNonce).toString())
+        val answer = JSONObject(receive(socket, HELLO_BYTES))
+        check(answer.getString("op") == "invite-hello" && answer.getInt("version") == 1)
+        exchangeInvitation(socket, id, cleanName(answer.getString("name")), clientNonce,
+            checkedNonce(answer.getString("nonce")), incoming = false, ticket = ticket)
+    }
+
+    private suspend fun acceptInvitation(socket: SSLSocket, id: String, hello: JSONObject, ticket: Long) {
+        check(acceptingInvitations) { "对端暂时未开启邀请接收。" }
+        exchangeInvitation(socket, id, cleanName(hello.getString("name")), checkedNonce(hello.getString("nonce")),
+            nonce(), incoming = true, ticket = ticket)
+    }
+
+    // Keep the invitation roles independent of which end can open a TCP connection.
+    // The accept loop owns the returned socket until the original invitation has finished using it.
+    private class WaitingReturn(val id: String, val token: String) {
+        val connection = CompletableDeferred<SSLSocket>()
+        val finished = CompletableDeferred<Unit>()
+    }
+
+    private suspend fun connectViaReturn(peer: LanReadingEndpoint, invitation: Boolean, ticket: Long, failure: LanConnectionFailure) {
+        val request = WaitingReturn(peer.id, UUID.randomUUID().toString().replace("-", ""))
+        val service = synchronized(guard) {
+            val current = discovery ?: throw failure
+            if (!active(ticket) || !acceptingInvitations || waitingReturn != null ||
+                pendingInvitation != null || pending != null) throw failure
+            waitingReturn = request
+            current
+        }
+        try {
+            if (invitation) listener.inviteAttempt(LanInviteAttempt(peer.id, "直连未接通，正请「${peer.name}」连接本机…"))
+            val signal = LanReturnSignal(ownId, request.token, returnTarget(request.token, peer.id))
+            val announcement = service.advertiseReturn(lastListeningPort, signal) ?: throw failure
+            val socket = try {
+                withTimeoutOrNull(10_000L) { request.connection.await() }
+                    ?: throw LanConnectionFailure("「${peer.name}」尚未接通。请在两端打开 $APP_DISPLAY_NAME，确认两台设备在同一局域网并允许互访。")
+            } finally {
+                runCatching { announcement.close() }
+            }
+            check(active(ticket) && acceptingInvitations && onPhysicalLan(socket))
+            if (invitation) sendInvitation(socket, peer.id, ticket) else sendSync(socket, peer.id, ticket)
+        } finally {
+            synchronized(guard) { if (waitingReturn === request) waitingReturn = null }
+            request.finished.complete(Unit)
+        }
+    }
+
+    private fun returnConnection(signal: LanReturnSignal, ticket: Long, service: LanServiceDiscovery) {
+        if (!acceptingInvitations || !ID.matches(signal.sender) || signal.sender == ownId ||
+            !RETURN_TOKEN.matches(signal.token) || signal.target != returnTarget(signal.token, ownId)) return
+        val scope = runtime ?: return
+        // The signal has no authority to select an address. Only use an independently discovered Kayo service.
+        scope.launch {
+            val peer = withTimeoutOrNull(3_000L) {
+                discoveryChanges.mapNotNull { endpoint(signal.sender, inviting = true)?.takeIf { it.supportsReturn } }.first()
+            } ?: return@launch
+            synchronized(guard) {
+                val now = System.nanoTime()
+                if (!active(ticket) || discovery !== service || !acceptingInvitations || pending != null ||
+                    pendingInvitation != null || waitingReturn != null || peer.id in outgoing ||
+                    signal.token == lastReturnToken || lastReturnAt?.let { now - it < 5_000_000_000L } == true) return@launch
+                lastReturnAt = now
+                lastReturnToken = signal.token
+            }
+            try {
+                val connection = dial(peer, inviting = true, ticket = ticket)
+                connect(connection, pairing = false, invitation = true, ticket = ticket, returnToken = signal.token)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Expired announcements must not create an error on the receiving device. Once an
+                // invitation is shown, exchangeInvitation reports errors to that session itself.
+            }
+        }
     }
 
     private suspend fun serve(socket: SSLSocket, ticket: Long) {
@@ -418,11 +618,14 @@ internal class JvmLanReadingTransport(
         val hello = JSONObject(receive(socket, HELLO_BYTES))
         require(hello.getInt("version") == 1) { "两台设备上的 $APP_DISPLAY_NAME 使用了不同的局域网协议版本。" }
         when (hello.getString("op")) {
-            "invite" -> {
-                check(acceptingInvitations) { "对端暂时未开启邀请接收。" }
-                val serverNonce = nonce()
-                exchangeInvitation(socket, id, cleanName(hello.getString("name")), checkedNonce(hello.getString("nonce")),
-                    serverNonce, incoming = true, ticket = ticket)
+            "invite" -> acceptInvitation(socket, id, hello, ticket)
+            "invite-return" -> {
+                val token = hello.getString("token")
+                val request = synchronized(guard) {
+                    waitingReturn?.takeIf { active(ticket) && acceptingInvitations && it.id == id &&
+                        it.token == token && it.connection.complete(socket) }
+                } ?: return
+                request.finished.await()
             }
             "pair" -> {
                 check(pairingAllowed()) { "请先在另一台设备打开添加设备。" }
@@ -460,7 +663,12 @@ internal class JvmLanReadingTransport(
             check(allowed())
             send(socket, JSONObject().put("op", "ack").toString())
         }
-        listener.synchronized(id)
+        synchronized(guard) {
+            if (active(ticket) && isTrusted(id)) {
+                if (incoming) lastInboundSync[id] = System.nanoTime()
+                listener.synchronized(id)
+            }
+        }
     }
 
     private suspend fun exchangeInvitation(socket: SSLSocket, id: String, remoteName: String, clientNonce: String,
@@ -666,8 +874,9 @@ internal class JvmLanReadingTransport(
         return localAddresses().any { it.address == socket.localAddress && it.contains(remote) }
     }
     private fun networkKey() = localAddresses().map { "${it.interfaceName}:${it.address.hostAddress}/${it.prefix}" }.sorted().joinToString("|")
-    private fun endpoint(id: String, inviting: Boolean = false) = synchronized(guard) {
-        endpoints.values.firstOrNull { it.id == id && (!inviting || it.supportsInvitations) && route(it.address) != null }
+    private fun endpoint(id: String, inviting: Boolean = false): LanReadingEndpoint? {
+        val peers = synchronized(guard) { endpoints.values.filter { it.id == id && (!inviting || it.supportsInvitations) } }
+        return peers.lastOrNull { route(it.address) != null }
     }
 
     private fun startDiscovery(port: Int, ticket: Long) {
@@ -679,25 +888,38 @@ internal class JvmLanReadingTransport(
         }
         next.start(port, ownId, name, found = { endpoint ->
             if (active(ticket) && endpoint.id != ownId && ID.matches(endpoint.id) && endpoint.port in 1..65535 && route(endpoint.address) != null) {
-                synchronized(guard) {
-                    if (active(ticket) && (endpoint.key in endpoints || endpoints.size < 128))
-                        endpoints[endpoint.key] = endpoint.copy(name = cleanName(endpoint.name))
+                val accepted = synchronized(guard) {
+                    if (!active(ticket) || discovery !== next || (endpoint.key !in endpoints && endpoints.size >= 128))
+                        return@synchronized false
+                    endpoints.remove(endpoint.key)
+                    endpoints[endpoint.key] = endpoint.copy(name = cleanName(endpoint.name))
+                    discoveryChanges.value++
+                    true
                 }
-                publishDevices()
-                if (isTrusted(endpoint.id)) queueSync(endpoint, force = false)
+                if (accepted && active(ticket) && discovery === next) {
+                    publishDevices()
+                    if (isTrusted(endpoint.id)) queueSync(endpoint, force = false)
+                }
             }
         }, lost = { key ->
-            if (active(ticket)) { synchronized(guard) { endpoints.remove(key) }; publishDevices() }
-        }, failed = { error -> if (active(ticket)) {
+            val removed = synchronized(guard) { active(ticket) && discovery === next && endpoints.remove(key) != null }
+            if (removed) publishDevices()
+        }, failed = { error -> if (active(ticket) && discovery === next) {
             discoveryFailed = true
             listener.activity(null, false, error)
-        } })
+        } }, requested = { signal -> if (active(ticket) && discovery === next) returnConnection(signal, ticket, next) })
         if (!active(ticket)) next.close()
     }
 
     private fun restartDiscovery(port: Int, ticket: Long) {
         discovery?.let { runCatching { it.close() } }
-        synchronized(guard) { endpoints.clear(); retries.clear(); pending?.approval?.complete(false) }
+        synchronized(guard) {
+            if (!active(ticket)) return
+            endpoints.clear()
+            retries.clear()
+            lastInboundSync.clear()
+            pending?.approval?.complete(false)
+        }
         publishDevices()
         if (active(ticket)) runCatching { startDiscovery(port, ticket) }
             .onFailure {
@@ -761,10 +983,12 @@ internal class JvmLanReadingTransport(
         val confirmation = CompletableDeferred<Boolean>()
     }
 
-    private class LanConnectionFailure(message: String, cause: IOException) : IOException(message, cause)
+    private class LanConnectionFailure(message: String, cause: IOException? = null) : IOException(message, cause)
 
     private companion object {
         val ID = Regex("[a-f0-9]{64}")
+        val RETURN_TOKEN = Regex("[a-f0-9]{32}")
+        fun returnTarget(token: String, id: String) = digest("mangaflow-return-v1\n$token\n$id".toByteArray())
         const val HELLO_BYTES = 16 * 1024
         const val PAIRING_MILLIS = 120_000L
         fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
