@@ -210,6 +210,7 @@ internal fun MotionTabs(
     selectionBackdrop: HazeState? = null,
     scrubPosition: State<Float?>? = null,
     enabled: Boolean = true,
+    hoverLens: Boolean = false,
     leadingIcon: (@Composable (index: Int, interaction: MutableInteractionSource, color: Color) -> Unit)? = null,
     itemContent: (@Composable (index: Int, selected: Boolean, color: Color) -> Unit)? = null,
 ) {
@@ -373,7 +374,9 @@ internal fun MotionTabs(
         underlineHeight = indicatorHeight ?: 2.dp, pressedIndex = if (selectionVisible) groupPresses.indexOfFirst { it.value }
             .takeIf { it >= 0 } else null,
         onDetent = { feedback.perform(FeelEvent.Selection) }, onSelect = onSelect) { rowFrame, preview ->
-        Row(rowFrame.then(selectionInk).padding(horizontal = if (compact) 10.dp else 0.dp).selectableGroup(),
+        val row = rowFrame.then(selectionInk)
+        val dock = if (desktop && enabled && hoverLens && !compact) row.dockLens(labels.size, foreground) else row
+        Row(dock.padding(horizontal = if (compact) 10.dp else 0.dp).selectableGroup(),
             horizontalArrangement = if (compact) Arrangement.spacedBy(22.dp) else Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -415,7 +418,7 @@ internal fun MotionTabs(
                         if (event.type == KeyEventType.KeyDown && next != i) focusTargets[next].requestFocus()
                         true
                     }
-                Box(tab.height(height).then(focus).selectable(
+                Box(tab.height(height).then(focus).personaContact(desktop && enabled && !isSelected).selectable(
                     selected = isSelected, enabled = enabled, role = role, interactionSource = interaction, indication = null,
                     onClick = {
                         if (!isSelected) {

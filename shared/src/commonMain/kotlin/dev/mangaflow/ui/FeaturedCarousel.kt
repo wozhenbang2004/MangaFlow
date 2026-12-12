@@ -163,6 +163,8 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.MotionButton
+import dev.mangaflow.ui.motion.GlyphMotion
+import dev.mangaflow.ui.motion.desktopGlyphMotion
 import dev.mangaflow.ui.motion.motionPress
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -1186,12 +1188,15 @@ private fun DesktopEditorialSpread(
                     color = muted, maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
             Row(Modifier.sceneArrival(scene, 2), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val primaryContact = remember { MutableInteractionSource() }
                 MotionButton(onClick = primaryAction, enabled = active,
+                    interactionSource = primaryContact,
                     modifier = Modifier.weight(1f, fill = false).heightIn(min = 44.dp),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = accent, contentColor = actionInk),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
                     Text(if (reading != null) "继续阅读" else "查看作品", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!compact) Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 8.dp).size(15.dp))
+                    if (!compact) Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 8.dp)
+                        .size(15.dp).desktopGlyphMotion(primaryContact, active, GlyphMotion.Forward))
                 }
                 if (reading != null) dev.mangaflow.ui.motion.MotionTextButton(
                     onClick = { onOpen(selected) }, enabled = active) { Text("详情") }
@@ -1248,6 +1253,10 @@ private fun EditorialWorkIndex(
             key(work.id) {
                 val chosen = work.id == selectedId
                 val interaction = remember { MutableInteractionSource() }
+                val hover = interaction.collectIsHoveredAsState()
+                val lift = animateFloatAsState(if (active && hover.value && LocalMotionEnabled.current) 1f else 0f,
+                    if (LocalMotionEnabled.current) tween(155, easing = MangaMotion.EnterEasing) else snap(),
+                    label = "index-jacket")
                 var armed by remember(active, chosen) { mutableStateOf<Key?>(null) }
                 val choose = {
                     if (active && !chosen) {
@@ -1281,7 +1290,12 @@ private fun EditorialWorkIndex(
                     .motionPress(interaction, enabled = active, pressedScale = .99f)
                     .padding(horizontal = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    MangaCover(work, repository, Modifier.size(28.dp, 40.dp).clip(RoundedCornerShape(4.dp)),
+                    MangaCover(work, repository, Modifier.size(28.dp, 40.dp).graphicsLayer {
+                        translationY = -2.dp.toPx() * lift.value
+                        rotationZ = -3f * lift.value
+                        scaleX = 1f + .055f * lift.value
+                        scaleY = scaleX
+                    }.clip(RoundedCornerShape(4.dp)),
                         scale = ContentScale.Fit)
                     Text(work.title, Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium,

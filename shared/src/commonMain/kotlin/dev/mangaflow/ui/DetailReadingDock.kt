@@ -238,7 +238,10 @@ internal fun DetailActionDock(
             .combinedClickable(interactionSource = interaction, indication = null, role = Role.Button,
                 enabled = enabled, onClickLabel = content.clickLabel, onLongClickLabel = optionsLabel,
                 onLongClick = if (hasTouchOptions) ({ actions = true }) else null,
-                onClick = onActivate)
+                onClick = {
+                    feedback.perform(FeelEvent.Selection)
+                    onActivate()
+                })
             .then(if (!hasTouchOptions || !enabled) Modifier else Modifier.pointerInput(ownerKey, motion) {
                 var travel = 0f
                 var armed = false

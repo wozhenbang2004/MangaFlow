@@ -31,7 +31,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.*
@@ -55,6 +54,8 @@ import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.FeelEvent
+import dev.mangaflow.ui.motion.rememberFeelFeedback
 
 /** A requested episode must not inherit the previous episode's play glyph. */
 internal enum class AnimeEpisodeDelivery(val label: String, val waiting: Boolean = false) {
@@ -98,6 +99,7 @@ internal fun AnimeEpisodeTile(
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
+    val feedback = rememberFeelFeedback()
     val selectedEpisode = selectionLabel != null
     val motion = LocalMotionEnabled.current
     val selection = key(episode.subjectId, episode.id) {
@@ -189,16 +191,16 @@ internal fun AnimeEpisodeTile(
                         drawRoundRect(selectedSurface,
                             topLeft = Offset(if (layoutDirection == LayoutDirection.Ltr) size.width - width else 0f, 0f),
                             size = Size(width, size.height), cornerRadius = CornerRadius(12.dp.toPx()), alpha = amount)
-                        if (delivery != null) {
-                            val border = if (delivery.waiting || delivery == AnimeEpisodeDelivery.FAILED) 2.dp else 1.dp
-                            drawRoundRect(markInk, cornerRadius = CornerRadius(12.dp.toPx()),
-                                alpha = amount * if (delivery.waiting) .64f else .33f, style = Stroke(border.toPx() * 2f))
-                        }
+                        if (delivery == AnimeEpisodeDelivery.FAILED) drawRect(colors.error, alpha = .09f * amount)
+                        else if (delivery?.waiting == true) drawRect(markInk, alpha = .055f * amount)
                     }
                 }
                 .combinedClickable(interactionSource = interaction, indication = null, enabled = enabled,
                     role = Role.Button, onClickLabel = actionLabel,
-                    onClick = if (availability == AnimeEpisodeAvailability.UPCOMING) onSources else onPlay,
+                    onClick = {
+                        feedback.perform(FeelEvent.Selection)
+                        if (availability == AnimeEpisodeAvailability.UPCOMING) onSources() else onPlay()
+                    },
                     onLongClickLabel = menuLabel, onLongClick = menu)
                 .semantics(mergeDescendants = true) {
                     selected = selectedEpisode

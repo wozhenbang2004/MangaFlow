@@ -137,16 +137,23 @@ internal class InterfaceGradient(private val prefs: Preferences) {
 }
 
 internal val LocalInterfaceGradient = staticCompositionLocalOf<InterfaceGradient?> { null }
-val LocalPersonaCue = staticCompositionLocalOf<((Boolean) -> Unit)?> { null }
+enum class PersonaSound { NightPress, NightCommit, WaterPress, WaterCommit }
+val LocalPersonaCue = staticCompositionLocalOf<((PersonaSound) -> Unit)?> { null }
 
 @Composable
-internal fun rememberPersonaCue(): () -> Unit {
+internal fun rememberPersonaCue(press: Boolean = false): () -> Unit {
     val appearance = LocalInterfaceGradient.current
     val play = LocalPersonaCue.current
-    return androidx.compose.runtime.remember(appearance, play) {
+    return androidx.compose.runtime.remember(appearance, play, press) {
         {
             if (appearance != null && appearance.tone.illustration != null && appearance.persona.sound) {
-                play?.invoke(appearance.tone == InterfaceTone.KAYOKO)
+                val night = appearance.tone == InterfaceTone.KAYOKO
+                play?.invoke(when {
+                    press && night -> PersonaSound.NightPress
+                    press -> PersonaSound.WaterPress
+                    night -> PersonaSound.NightCommit
+                    else -> PersonaSound.WaterCommit
+                })
             }
             Unit
         }

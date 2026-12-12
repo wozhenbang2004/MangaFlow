@@ -4,7 +4,16 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.translate
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -137,31 +146,76 @@ internal fun PersonaChoices(preference: InterfaceGradient) {
     }
 }
 
-/** The open gesture drives two distinct emblems. No background animation runs at rest. */
+/** V54 vinyl / pet. The highlight leads, the surface follows, the flecks settle last.
+ * Pointer samples never recompose the navigation host. Nothing ticks at rest. */
 @Composable
-internal fun DesktopSkinOrb(tone: InterfaceTone, reveal: State<Float>) {
-    Canvas(Modifier.size(32.dp)) {
-        val t = reveal.value.coerceIn(0f, 1f)
-        val radius = size.minDimension / 2f
-        if (tone == InterfaceTone.KAYOKO) {
-            drawCircle(Brush.radialGradient(listOf(Color(0xFF493644), Color(0xFF131217))))
-            rotate(-32f + 82f * t) {
-                val rim = Stroke(1.65.dp.toPx(), cap = StrokeCap.Round)
-                drawArc(tone.start, 12f, 202f, false, style = rim)
-                drawArc(tone.darkInk, 234f, 80f, false, style = rim)
-                drawCircle(Color(0xFFE8E5EC), radius * .15f, center + Offset(radius * .78f, -radius * .36f))
-            }
-            val silver = Color(0xFFE8E5EC)
-            drawCircle(silver, radius * .36f, style = Stroke(1.4.dp.toPx()))
-            drawCircle(tone.end, 1.6.dp.toPx())
-        } else {
-            drawCircle(Brush.radialGradient(listOf(Color.White, Color(0xFFD1DEF0))))
-            drawCircle(Color(0xFFBACEEA), radius * (.75f - .12f * t))
-            drawCircle(Brush.radialGradient(listOf(Color(0xFF92B6E0), tone.start),
-                radius = radius * .5f), radius * (.4f + .1f * t))
-            rotate(-35f + 68f * t) {
-                drawCircle(Color(0xFFB85263), 2.dp.toPx(), center + Offset(radius * .8f, 0f))
+internal fun DesktopSkinOrb(tone: InterfaceTone, reveal: State<Float>, pointer: State<Offset>? = null) {
+    val gaze = remember(pointer) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val liquid = remember(pointer) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val flecks = remember(pointer) { Animatable(Offset.Zero, Offset.VectorConverter) }
+    if (pointer != null) LaunchedEffect(pointer) {
+        snapshotFlow { pointer.value }.collectLatest { target ->
+            coroutineScope {
+                val threshold = Offset(.004f, .004f)
+                launch { gaze.animateTo(target, spring(.91f, 950f, threshold)) }
+                launch { liquid.animateTo(target, spring(.67f, 185f, threshold)) }
+                flecks.animateTo(target, spring(.76f, 91f, threshold))
             }
         }
     }
+    val night = tone == InterfaceTone.KAYOKO
+    Box(Modifier.size(36.dp).clip(CircleShape).drawWithCache {
+        val radius = size.minDimension / 2f
+        val base = Brush.radialGradient(if (night) listOf(Color(0xFF573847), Color(0xFF17131F))
+            else listOf(Color.White, Color(0xFFC9DDF7)), radius = radius)
+        val depth = Brush.verticalGradient(if (night) listOf(Color(0xFFAD4A66), Color(0xFF392039))
+            else listOf(Color(0xFF8AB8ED), Color(0xFF365A9B)))
+        val glint = Brush.radialGradient(listOf(Color.White, Color.Transparent),
+            center = Offset.Zero, radius = radius * .52f)
+        val rim = Stroke(1.45.dp.toPx(), cap = StrokeCap.Round)
+        val wave = Path()
+        onDrawBehind {
+            val t = reveal.value.coerceIn(0f, 1f)
+            val slope = liquid.value.x * radius * .72f
+            val y = radius * (1.16f - .32f * t) + liquid.value.y * radius * .36f
+            drawCircle(base)
+            wave.reset()
+            wave.moveTo(0f, y - slope)
+            wave.cubicTo(radius * .68f, y - radius * .46f, radius * 1.4f, y + radius * .38f,
+                size.width, y + slope)
+            wave.lineTo(size.width, size.height)
+            wave.lineTo(0f, size.height)
+            wave.close()
+            drawPath(wave, depth)
+            for (i in 0..6) {
+                val x = radius * (.34f + i * .21f)
+                val height = radius * (1.30f + (i * 7 % 5) * .082f) - t * radius * .16f
+                val point = Offset(x, height) + flecks.value * (radius * (.30f + i * .04f))
+                drawCircle(Color.White, radius * if (i % 3 == 0) .052f else .029f, point, alpha = .78f)
+            }
+            val focus = center + gaze.value * (radius * .56f)
+            if (night) {
+                rotate(-36f + 82f * t) {
+                    val pad = radius * .105f
+                    val bounds = Size(size.width - 2 * pad, size.height - 2 * pad)
+                    drawArc(tone.darkInk, 4f, 164f, false, Offset(pad, pad), bounds, style = rim)
+                    drawArc(tone.end, 205f, 91f, false, Offset(pad, pad), bounds, style = rim)
+                    drawCircle(Color.White, radius * .094f, center + Offset(radius * .76f, -radius * .46f))
+                }
+                drawCircle(Color(0xFF1D1627), radius * .34f, focus)
+                drawCircle(tone.darkInk, radius * .31f, focus, style = rim)
+                drawCircle(Color.White, radius * .085f, focus)
+            } else {
+                drawCircle(Color(0xFF30578D), radius * (.40f + t * .06f), focus)
+                drawCircle(Color(0xFF80B6EE), radius * .25f, focus)
+                rotate(-36f + 80f * t) {
+                    drawCircle(Color(0xFFB2445D), radius * .13f, center + Offset(radius * .77f, 0f))
+                }
+            }
+            translate(focus.x - radius * .31f, focus.y - radius * .39f) {
+                drawCircle(glint, radius * .52f, Offset.Zero, alpha = if (night) .35f else .64f)
+                drawCircle(Color.White, radius * .083f, Offset.Zero)
+            }
+        }
+    })
 }

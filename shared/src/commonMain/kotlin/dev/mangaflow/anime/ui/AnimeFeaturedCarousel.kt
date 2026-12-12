@@ -6,7 +6,6 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -489,7 +488,8 @@ private fun AnimeFeaturedPosterStrip(
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalMangaContext.current
-    val outline = RoundedCornerShape(9.dp)
+    val motion = LocalMotionEnabled.current
+    val contrast = LocalGlassAccessibilitySettings.current.increaseContrast
     val tileShape = RoundedCornerShape(7.dp)
     Row(modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -498,6 +498,11 @@ private fun AnimeFeaturedPosterStrip(
                 val interaction = remember { MutableInteractionSource() }
                 var focused by remember { mutableStateOf(false) }
                 val highlighted = index == selected
+                val hovered = interaction.collectIsHoveredAsState()
+                // Atlas shelf: the hit box and neighbouring covers never move.
+                val raised = active && (hovered.value || focused)
+                val lift = animateFloatAsState(if (raised) 1f else 0f,
+                    if (motion) tween(165, easing = MangaMotion.EnterEasing) else snap(), label = "poster-pick")
                 Box(Modifier.size(58.dp, 87.dp).onFocusChanged {
                     focused = it.isFocused
                     if (focused) onPreviewFocus(index)
@@ -506,9 +511,16 @@ private fun AnimeFeaturedPosterStrip(
                         enabled = active, role = Role.Tab, onClick = { onSelect(index) })
                     .semantics { contentDescription = entry.title }
                     .motionPress(interaction, enabled = active, pressedScale = .97f)
-                    .then(if (highlighted || focused) Modifier.border(if (focused) 2.dp else 1.5.dp,
-                        if (focused) colors.primary else colors.onSurface, outline) else Modifier)
-                    .padding(3.dp).clip(tileShape).background(colors.surfaceVariant),
+                    .drawBehind {
+                        if (highlighted) drawCircle(colors.primary, 2.dp.toPx(),
+                            Offset(size.width / 2f, size.height - 2.dp.toPx()))
+                        if (focused && !highlighted) drawCircle(colors.onSurface, 1.6.dp.toPx(),
+                            Offset(size.width / 2f, size.height - 2.dp.toPx()))
+                    }.padding(start = 3.dp, end = 3.dp, top = 4.dp, bottom = 7.dp)
+                    .graphicsLayer {
+                        if (motion) translationY = -4.dp.toPx() * lift.value
+                        alpha = if (highlighted || contrast) 1f else .73f + .27f * lift.value
+                    }.clip(tileShape).background(colors.surfaceVariant),
                     contentAlignment = Alignment.Center) {
                     var photoReady by remember(entry.sourceId, entry.coverUrl) { mutableStateOf(false) }
                     if (!photoReady) Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp), tint = colors.onSurfaceVariant)

@@ -84,7 +84,7 @@ internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, 
                     preference.configure(options.copy(pointer = it))
                 }
                 val cue = rememberPersonaCue()
-                if (LocalPersonaCue.current != null) SettingsToggle("切换音效", options.sound, Icons.Outlined.VolumeUp) {
+                if (LocalPersonaCue.current != null) SettingsToggle("导航按压与切换音效", options.sound, Icons.Outlined.VolumeUp) {
                     preference.configure(options.copy(sound = it))
                     if (it) cue()
                 }

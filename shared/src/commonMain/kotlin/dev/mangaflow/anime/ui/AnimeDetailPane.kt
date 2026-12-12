@@ -165,7 +165,7 @@ internal fun AnimeDetailPane(
 ) {
     val subject = detail.subject
     // One clock for this work. Episodes, ratings, tab data and the collapsing header change independently.
-    val arrival = rememberSceneArrival(subject.id, active)
+    val arrival = rememberDetailEntrance(subject.id, active)
     val nativeSource = subject.externalIds["native-source"]
     val native = nativeSource != null
     val retiredNativeSource = nativeSource?.let(::isRetiredAnimeSource) == true
@@ -507,7 +507,7 @@ internal fun AnimeDetailPane(
                 val opensSources = control.mode == AnimeDetailPlayMode.SOURCES || control.mode == AnimeDetailPlayMode.UPCOMING
                 AnimeDetailPlayAction(subject.id, control, backdrop = backdrop, active = dockActive,
                     persistent = wide, collapseProgress = { dockCollapse },
-                    modifier = if (landscapeStage) dockModifier else dockModifier.sceneArrival(arrival, 6, 16.dp),
+                    modifier = if (landscapeStage) dockModifier else dockModifier.detailEntrance(arrival, DetailBeat.Play),
                     onHeightChanged = { measuredDock = maxOf(measuredDock, it) },
                     onEpisodes = {
                         if (dockActive && controller.state.value.detail?.subject?.id == subject.id) locateSavedEpisode()
@@ -600,7 +600,7 @@ internal fun AnimeDetailPane(
         } }
         val follow: @Composable () -> Unit = {
             AnimeDetailFollow(entry, backdrop, !state.libraryReadUnavailable, active && !stageCollapsed, native,
-                modifier = Modifier.sceneArrival(arrival, 3, 9.dp),
+                modifier = Modifier.detailEntrance(arrival, DetailBeat.Play),
                 iconsOnly = landscapeStage || phone && width < 280.dp * fontScale,
                 onFollow = { controller.setFollowed(subject, entry?.followed != true) },
                 onStatus = { controller.setWatchStatus(subject.id, it) }, onTracking = onTracking,
@@ -610,7 +610,7 @@ internal fun AnimeDetailPane(
             if (landscapeStage) {
                 val primary: (@Composable (Modifier) -> Unit)? = if (showDock) ({ slot ->
                     playDock(slot.onGloballyPositioned(dockTransfer::recordHome)
-                        .sceneArrival(arrival, 3, 9.dp)
+                        .detailEntrance(arrival, DetailBeat.Play)
                         .animeDetailDockPresence(false, !toolbarOwnsPlay, movePlay, dockTransferFraction), !toolbarOwnsPlay)
                 }) else null
                 AnimeDetailStage(subject, canonicalInfo, synopsisInfo.excerpt, liveScores, backdrop, contentTopPadding,
@@ -659,7 +659,7 @@ internal fun AnimeDetailPane(
                 Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp).heightIn(min = 48.dp)
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f).sceneArrival(arrival, 3, 12.dp)) {
+                    Box(Modifier.weight(1f).detailEntrance(arrival, DetailBeat.Episodes)) {
                         val minimum = if (desktop && wide) desktopTabContentWidth(detailTabs) else 0.dp
                         val arrivals = Modifier.detailTabArrivals(synopsisArrival, commentArrival, relatedArrival,
                             minimum, MaterialTheme.colorScheme.primary)
@@ -915,7 +915,7 @@ internal fun AnimeDetailPane(
                             else -> Column(Modifier.fillMaxSize()) {
                                 if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
                                     sourceSearchInProgress, hasSourceIssues, paneActive,
-                                    Modifier.padding(horizontal = horizontal).sceneArrival(arrival, 4, 10.dp),
+                                    Modifier.padding(horizontal = horizontal).detailEntrance(arrival, DetailBeat.Episodes),
                                     checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
                                     driveMatched = first != null && first.id in confirmedDriveEpisodes,
                                     compact = landscapeStage || compactHero, phone = phone, managementInDock = phone && showDock,
@@ -945,7 +945,7 @@ internal fun AnimeDetailPane(
                                             hitSize = 48.dp, onClick = ::closeEpisodeSearch)
                                     }
                                 } else Row(Modifier.fillMaxWidth().heightIn(min = if (phone) 48.dp else 44.dp).padding(horizontal = horizontal)
-                                    .sceneArrival(arrival, 4, 12.dp).motionInputGate(paneActive),
+                                    .detailEntrance(arrival, DetailBeat.Episodes).motionInputGate(paneActive),
                                     verticalAlignment = Alignment.CenterVertically) {
                                     if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedTab,
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
@@ -1065,7 +1065,7 @@ internal fun AnimeDetailPane(
                                                 }
                                             }
                                         }
-                                        Column(Modifier.fillMaxSize()) {
+                                        Column(Modifier.fillMaxSize().detailEntrance(arrival, DetailBeat.Episodes)) {
                                             if (!native && selectedTab == 0 && search.isEmpty() && rows.size > 9 &&
                                                 (!phone || !episodeSearch && (!listRows || episodes.size > 24))) {
                                                 AnimeEpisodeRanges(rows, position, prefix, paneActive, horizontal)
@@ -1103,10 +1103,8 @@ internal fun AnimeDetailPane(
                                                             detail = "当前目录尚未找到对应剧集，不会用其他集替代。",
                                                             actionLabel = "查看作品来源", actionIcon = Icons.Outlined.Link, onAction = { onSources(null) })
                                                     }
-                                                    itemsIndexed(rows, key = { _, row -> "episodes:" + row.first().id }) { index, row ->
-                                                        val enter = if (index < 3 && !episodeSearch) Modifier.sceneArrival(
-                                                            arrival, (5 + index).coerceAtMost(6), 13.dp) else Modifier
-                                                        Row(enter, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
                                                                 fun activateEpisode(sources: Boolean) {
                                                                     val latest = controller.state.value
@@ -1167,7 +1165,7 @@ internal fun AnimeDetailPane(
                         val summary = synopsisInfo.excerpt
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp).sceneArrival(arrival, 4)) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp).detailEntrance(arrival, DetailBeat.Episodes)) {
                                 Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = if (compactHero) 3 else 5, overflow = TextOverflow.Ellipsis,
                                     onTextLayout = { clipped = it.hasVisualOverflow })
@@ -1484,7 +1482,7 @@ private fun AnimeDetailHero(
             }
         })
         val poster: @Composable () -> Unit = {
-            Box(Modifier.width(posterWidth).aspectRatio(2f / 3f).sceneArrival(arrival, 0, 14.dp).mangaCoverCard(
+            Box(Modifier.width(posterWidth).aspectRatio(2f / 3f).detailEntrance(arrival, DetailBeat.Title).mangaCoverCard(
                 if (posterPanel) 7.dp else 12.dp, shadowRadius = if (posterPanel) 5.dp else 8.dp)
                 .background(hue?.takeUnless { opaque }?.let { lerp(surface, it, .18f) } ?: colors.surfaceContainerLow),
                 contentAlignment = Alignment.Center) {
@@ -1507,16 +1505,16 @@ private fun AnimeDetailHero(
                 horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (hasCover) poster()
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(headingText, Modifier.sceneArrival(arrival, 1).semantics { heading() },
+                    Text(headingText, Modifier.detailEntrance(arrival, DetailBeat.Title).semantics { heading() },
                         style = titleStyle, maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
-                    if (!shortTitle && alternateTitle != null) Text(alternateTitle, Modifier.sceneArrival(arrival, 2),
+                    if (!shortTitle && alternateTitle != null) Text(alternateTitle, Modifier.detailEntrance(arrival, DetailBeat.Title),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (facts.isNotBlank()) Text(facts, Modifier.sceneArrival(arrival, 2),
+                    if (facts.isNotBlank()) Text(facts, Modifier.detailEntrance(arrival, DetailBeat.Title),
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     AnimeDetailRatingLinks(subject, metadata, scores, active,
-                        (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).sceneArrival(arrival, 2))
+                        (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).detailEntrance(arrival, DetailBeat.Title))
                     followAction()
                 }
             }
@@ -1524,18 +1522,18 @@ private fun AnimeDetailHero(
         }
         val information: @Composable (Modifier) -> Unit = { infoModifier ->
             Column(infoModifier, verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
-                Text(subject.title.ifBlank { subject.originalTitle }, Modifier.sceneArrival(arrival, 1).semantics { heading() },
+                Text(subject.title.ifBlank { subject.originalTitle }, Modifier.detailEntrance(arrival, DetailBeat.Title).semantics { heading() },
                     style = animeWorkTitleStyle(large = true).copy(fontSize = if (posterPanel) 30.sp else if (compact) 20.sp else 25.sp,
                         lineHeight = if (posterPanel) 37.sp else if (compact) 25.sp else 31.sp),
                     maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
-                if (alternateTitle != null && !compact) Text(alternateTitle, Modifier.sceneArrival(arrival, 2),
+                if (alternateTitle != null && !compact) Text(alternateTitle, Modifier.detailEntrance(arrival, DetailBeat.Title),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (facts.isNotBlank()) Text(facts, Modifier.sceneArrival(arrival, 2),
+                if (facts.isNotBlank()) Text(facts, Modifier.detailEntrance(arrival, DetailBeat.Title),
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active,
-                    (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).sceneArrival(arrival, 2))
+                    (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).detailEntrance(arrival, DetailBeat.Title))
             }
         }
         Column(Modifier.fillMaxWidth().padding(start = gutter, end = gutter,

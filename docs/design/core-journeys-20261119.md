@@ -219,6 +219,20 @@ UI-19 采用 Silent Nocturne 与 Still Water。沿用 InterfaceGradient、Motion
 
 Windows 圆球直径 46 dp，展开半径 120 dp，展开 260 ms、收起 180 ms，邻近选项最大 1.08 倍。按住沿方向选择，收回中心取消。保留 Alt+N、Esc、导航窗跟随和大字号横排。底色和正文采用交接稿最后一版。按纯色计算，静夜和静水的正文与底色对比分别为 15.10、12.08。抬升面上的小字强调色分别调整为 #F29BB1 和 #405D96，对比分别为 6.27、5.18。壁纸和玻璃叠加后的实际画面待核对。纯净级停用立绘及氛围层，音效默认关闭。静态插画由两端共用，位移和动效留给控件与环境光。
 
+### UI-20 · 观察室在 Kayo 中的应用
+
+2026-12-12，用户要求「在我们 的  软件上进行实践，不用另开版本直接在新版上直接改」。从 6cc6fb1 接续。依据 [审美库 V54 交互观察室](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions/) b23f325，读取 [54 条案例](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/ai/interactions.json)、[实验 JS](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.js) 和 [样式](https://uiux-library-visual-catalog.k01075888660.chatgpt.site/source-text/interaction.css)。以下仅适配站内独立实验，原帖视频、外部原生实现及新效果的用户认可均未核验。
+
+| 任务 | 取用与适配 | 体验核对 |
+| --- | --- | --- |
+| 打开番剧详情 | episode / sheet 的同曲线错峰。标题与封面首先落定，播放与追番紧随，选集作为一组。保留既有布局、字号与滑动位置 | 首帧即可点播，切集、滚动和返回不重演。减少动态时直接就位 |
+| 浏览与选集 | shelf、cover 的局部封面抬升与取色。漫画精选只抬起当前封面。番剧推荐用选中点，详情从已有海报取色过渡，选集状态保留文字和图标 | 移过或聚焦封面不挤动列表，选择及失败不出现常驻描边。高对比下保持文字可读 |
+| 导航与切换 | family、outline / icons 的分层动词及 dock / lens 的局部高光。选中底色独立于预览，文字、点击区域和相邻控件固定 | 鼠标与键盘可打断，移走不切页，大字号保留文字入口，高对比回到实色 |
+| 左上角与主题 | vinyl 的两层回落、koma / pet 的快慢跟随与 aibo 的真实任务反馈。动作放在静夜和静水各自的徽记与材质上，静态插画不变 | 空闲无持续时钟。只报告本分区实际下载状态，不遮挡正文，失败仍能在下载页处理 |
+| 操作确认 | tactile / sound 的低音下压、轻声释放，沿用主题音效开关和 FeelFeedback | 默认静音，滑出取消不发确认音，长按无连响，不遮盖原有操作信息 |
+
+实现位置为 AnimeDetailEntrance、AnimeFeaturedCarousel、AnimeEpisodeTile、FeaturedCarousel、DockLens、ZoneGlyph、KayoCore、DesktopSkins、PersonaContact 和 PersonaCue。观察室函数定位见案例索引的 line 字段，sheet 第 397 行，icons 第 281 行，lens 第 329 行，vinyl 第 189 行，pet 第 301 行，sound 第 667 行。桌面三组以 44 ms 间隔、225 ms 行程共用时间轴，移动端为 66 ms 与 340 ms。光效用局部渐变模拟，避免整窗取样。图标沿用 24 单位网格，按业务另绘活动部件。桌面静夜和静水共用现有音效偏好。手机通过系统触觉接口反馈点播和选集，不强制覆盖硬件与系统设置。
+
 ### 桌面导航与榜单
 
 UI-16D 桌面主导航以 [Lucide Animated 固定源](https://github.com/pqoqubbw/icons/tree/0f9920917a5d45d1d263299d56f9015c69c21b70/icons) 替代第一轮 Material 图案的切片位移。Compass 圆环内转针，Download 固定托盘，ChartColumnIncreasing 保留轴与错峰柱长，Bookmark 复用双轴关键帧。Search 路径和 RefreshCW 弹簧适配现有图标。鼠标离开可打断，禁用动态时显示静态路径。沿用 [Emil 的连续性与响应建议](https://emilkowal.ski/ui/great-animations)，取消整行缩放、桌面标签弹起和重复的整屏退让。待用户实机确认。

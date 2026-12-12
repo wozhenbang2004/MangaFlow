@@ -15,6 +15,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.DownloadForOffline
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Leaderboard
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -47,6 +51,11 @@ private enum class NavigationGlyph(val path: String, val detail: String = "") {
     Chart("M3 3v16a2 2 0 0 0 2 2h16"),
     Bookmark("m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"),
     Download("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "M7 10l5 5 5-5M12 15V3"),
+    // Kayo extensions. Preserve the frame and move only the working parts.
+    History("M3 10A9 9 0 1 1 4 16M3 5V10H8", "M12 7V12L15 14"),
+    Calendar("M3 7Q3 5 5 5H19Q21 5 21 7V19Q21 21 19 21H5Q3 21 3 19ZM7 3V7M17 3V7M3 10H21",
+        "M8 15L11 18L16 13"),
+    Sliders("M3 6H21M3 12H21M3 18H21"),
 }
 
 private val bookmarkX = floatArrayOf(1f, .9f, 1.1f, .95f, 1f)
@@ -73,7 +82,10 @@ internal fun DesktopNavigationIcon(icon: ImageVector, source: MutableInteraction
         Icons.Outlined.Explore -> NavigationGlyph.Compass
         Icons.Outlined.Leaderboard -> NavigationGlyph.Chart
         Icons.Outlined.Bookmarks -> NavigationGlyph.Bookmark
-        Icons.Outlined.FileDownload -> NavigationGlyph.Download
+        Icons.Outlined.FileDownload, Icons.Outlined.DownloadForOffline -> NavigationGlyph.Download
+        Icons.Outlined.History -> NavigationGlyph.History
+        Icons.Outlined.CalendarMonth -> NavigationGlyph.Calendar
+        Icons.Outlined.Tune -> NavigationGlyph.Sliders
         else -> {
             Icon(icon, null, Modifier.size(18.dp).desktopGlyphMotion(source, enabled), tint = tint)
             return
@@ -97,6 +109,8 @@ internal fun DesktopNavigationIcon(icon: ImageVector, source: MutableInteraction
             }
             glyph == NavigationGlyph.Download -> travel.animateTo(1f, spring(10f / (2f * sqrt(200f)), 200f))
             glyph == NavigationGlyph.Compass -> travel.animateTo(1f, spring(15f / (2f * sqrt(120f)), 120f))
+            glyph == NavigationGlyph.History || glyph == NavigationGlyph.Calendar ||
+                glyph == NavigationGlyph.Sliders -> travel.animateTo(1f, tween(245, easing = MangaMotion.EnterEasing))
             else -> {
                 if (travel.value == 1f) travel.snapTo(0f)
                 travel.animateTo(1f, tween(if (glyph == NavigationGlyph.Chart) 480 else 420, easing = LinearEasing))
@@ -136,6 +150,23 @@ internal fun DesktopNavigationIcon(icon: ImageVector, source: MutableInteraction
                     NavigationGlyph.Download -> {
                         drawPath(path, tint, style = stroke)
                         translate(top = 2f * t) { drawPath(requireNotNull(detail), tint, style = stroke) }
+                    }
+                    NavigationGlyph.History -> {
+                        drawPath(path, tint, style = stroke)
+                        rotate(-95f * t, pivot) { drawPath(requireNotNull(detail), tint, style = stroke) }
+                    }
+                    NavigationGlyph.Calendar -> {
+                        drawPath(path, tint, style = stroke)
+                        scale(.8f + .2f * t, .8f + .2f * t, Offset(12f, 15f)) {
+                            drawPath(requireNotNull(detail), tint, .44f + .56f * t, stroke)
+                        }
+                    }
+                    NavigationGlyph.Sliders -> {
+                        drawPath(path, tint, style = stroke)
+                        for (i in 0..2) {
+                            val x = when (i) { 0 -> 8f + 7f * t; 1 -> 16f - 8f * t; else -> 10f + 3f * t }
+                            drawCircle(tint, 2.65f, Offset(x, 6f + 6f * i))
+                        }
                     }
                 }
             }

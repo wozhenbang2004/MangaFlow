@@ -1,24 +1,39 @@
 package dev.mangaflow.desktop
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import java.util.concurrent.atomic.AtomicBoolean
+import dev.mangaflow.ui.glass.PersonaSound
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 import kotlin.math.PI
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-/** Short original UI tones, synthesized once on demand. Rapid switches share one audio slot. */
-private fun note(frequency: Double): ByteArray {
-    val samples = 2_160
-    val pcm = ByteArray(samples * 2)
-    for (i in 0 until samples) {
-        val phase = i.toDouble() / samples
-        val amplitude = minOf(phase * 16, 1.0) * (1 - phase) * (1 - phase)
-        val sample = (sin(2 * PI * frequency * i / 24_000) * amplitude * 2_400).toInt()
+// V54 tactile: a muted downward pitch sweep, then a lighter higher note on commit.
+private const val Rate = 24_000
+
+private fun note(cue: PersonaSound): ByteArray {
+    val frequency = when (cue) {
+        PersonaSound.NightPress -> 262.0
+        PersonaSound.NightCommit -> 523.25
+        PersonaSound.WaterPress -> 310.0
+        PersonaSound.WaterCommit -> 660.0
+    }
+    val press = cue == PersonaSound.NightPress || cue == PersonaSound.WaterPress
+    val pcm = ByteArray(Rate * 80 / 1000 * 2)
+    var phase = 0.0
+    for (i in 0 until pcm.size / 2) {
+        val ms = i * 1000.0 / Rate
+        phase += 2 * PI * frequency * .63.pow(minOf(1.0, ms / 65)) / Rate
+        val envelope = if (ms < 4) ms / 4 else .00125.pow((ms - 4) / 75)
+        val sample = (sin(phase) * envelope * if (press) 1950 else 1450).toInt()
         pcm[2 * i] = sample.toByte()
         pcm[2 * i + 1] = (sample shr 8).toByte()
     }
@@ -26,32 +41,33 @@ private fun note(frequency: Double): ByteArray {
 }
 
 @Composable
-internal fun rememberDesktopPersonaCue(): (Boolean) -> Unit {
-    val scope = rememberCoroutineScope()
-    return remember(scope) {
-        val playing = AtomicBoolean()
-        val low = lazy { note(392.0) }
-        val high = lazy { note(783.99) }
-        val play: (Boolean) -> Unit = { nocturne ->
-            if (playing.compareAndSet(false, true)) {
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        val format = AudioFormat(24_000f, 16, 1, true, false)
-                        val pcm = if (nocturne) low.value else high.value
-                        AudioSystem.getSourceDataLine(format).use { line ->
-                            line.open(format)
-                            line.start()
+internal fun rememberDesktopPersonaCue(): (PersonaSound) -> Unit {
+    // Retain a fast press/release pair, never accumulate a queue of old clicks.
+    val cues = remember { Channel<PersonaSound>(2, BufferOverflow.DROP_OLDEST) }
+    LaunchedEffect(cues) {
+        withContext(Dispatchers.IO) {
+            val samples = mutableMapOf<PersonaSound, ByteArray>()
+            val format = AudioFormat(Rate.toFloat(), 16, 1, true, false)
+            for (first in cues) {
+                try {
+                    AudioSystem.getSourceDataLine(format).use { line ->
+                        line.open(format, Rate * 2 / 6)
+                        line.start()
+                        var cue = first
+                        while (true) {
+                            val pcm = samples.getOrPut(cue) { note(cue) }
                             line.write(pcm, 0, pcm.size)
-                            line.drain()
+                            cue = withTimeoutOrNull(250L) { cues.receive() } ?: break
                         }
-                    } catch (_: Exception) {
-                        // The optional cue is silent on devices without an available output.
-                    } finally {
-                        playing.set(false)
+                        line.drain()
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Feedback is optional when no output is available.
                 }
             }
         }
-        play
     }
+    return remember(cues) { { cue -> cues.trySend(cue); Unit } }
 }

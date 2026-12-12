@@ -123,7 +123,7 @@ internal fun DesktopLocalNavigation(
                     muted = if (contrast) colors.onSurface else colors.onSurfaceVariant,
                     indicator = if (contrast) colors.primaryContainer else colors.primary.copy(alpha = .16f),
                     selectionVisible = current >= 0, controlHeight = rowHeight - 10.dp, fontSize = 14.sp,
-                    fullWidthIndicator = true, treatment = MotionTabTreatment.Soft, enabled = enabled,
+                    fullWidthIndicator = true, treatment = MotionTabTreatment.Soft, enabled = enabled, hoverLens = true,
                     leadingIcon = if (!showIcons) null else { position, interaction, tint ->
                         DesktopNavigationIcon(destinations[pages[position]].icon, interaction, enabled, tint)
                     },

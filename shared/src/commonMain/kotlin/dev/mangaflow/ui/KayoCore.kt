@@ -1,6 +1,7 @@
 package dev.mangaflow.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -18,6 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.PriorityHigh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -27,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -48,8 +52,12 @@ import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore
 import dev.mangaflow.ui.glass.*
 import dev.mangaflow.ui.motion.*
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -57,35 +65,95 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private data class CoreTransfer(val pages: Int, val total: Int)
+private data class TransferUpdate(val active: CoreTransfer?, val completed: Boolean, val failed: Boolean)
 
 /** Observe one running task in this profile. A queued or paused chapter supplies no progress. */
 @Composable
 internal fun CoreActivity(store: DownloadStore, anime: AnimeController?, includes: Set<String>?, excludes: Set<String>) {
-    val transfer by remember(store, includes, excludes) {
+    var task by remember(store, includes, excludes) { mutableStateOf<CoreTransfer?>(null) }
+    var result by remember(store, includes, excludes) { mutableStateOf<DownloadStatus?>(null) }
+    LaunchedEffect(store, includes, excludes) {
+        // Only report transitions from observed running tasks. Restored history,
+        // profile changes, cancellations and disappearing items are not receipts.
+        val watching = mutableMapOf<String, Long>()
+        val next = mutableMapOf<String, Long>()
+        var clear: Job? = null
         store.entries.map { queue ->
-            queue.firstOrNull {
-                it.status == DownloadStatus.RUNNING && it.manga.sourceId !in excludes &&
-                    (includes == null || it.manga.sourceId in includes)
-            }?.let { CoreTransfer(it.completedPages, it.totalPages) }
-        }.distinctUntilChanged()
-    }.collectAsState(initial = null)
-    val task = transfer
+            var active: CoreTransfer? = null
+            var completed = false
+            var failed = false
+            next.clear()
+            for (entry in queue) {
+                val source = entry.manga.sourceId
+                if (source in excludes || includes != null && source !in includes) continue
+                if (entry.status == DownloadStatus.RUNNING) {
+                    next[entry.id] = entry.createdAt
+                    if (active == null) active = CoreTransfer(entry.completedPages, entry.totalPages)
+                } else if (watching[entry.id] == entry.createdAt) {
+                    if (entry.status == DownloadStatus.FAILED) failed = true
+                    if (entry.status == DownloadStatus.COMPLETED) completed = true
+                }
+            }
+            if (next != watching) {
+                watching.clear()
+                watching.putAll(next)
+            }
+            TransferUpdate(active, completed, failed)
+        }.flowOn(Dispatchers.Default).collect { (active, completed, failed) ->
+            task = active
+            if (failed || completed && active == null && result != DownloadStatus.FAILED) {
+                clear?.cancel()
+                result = if (failed) DownloadStatus.FAILED else DownloadStatus.COMPLETED
+                clear = launch {
+                    delay(if (failed) 3_200L else 1_450L)
+                    result = null
+                }
+            } else if (active != null && result == DownloadStatus.COMPLETED) {
+                clear?.cancel()
+                result = null
+            }
+        }
+    }
+    val transfer = task
     val playing = anime?.mediaActive?.collectAsState()?.value == true
-    if (task == null && !playing) return
+    val receipt = result
+    if (transfer == null && !playing && receipt == null) return
     val colors = MaterialTheme.colorScheme
-    val progress = task?.takeIf { it.total > 0 }?.let { (it.pages.toFloat() / it.total).coerceIn(0f, 1f) }
+    val progress = transfer?.takeIf { it.total > 0 }?.let { (it.pages.toFloat() / it.total).coerceIn(0f, 1f) }
     val description = when {
+        receipt == DownloadStatus.FAILED -> "下载失败，可在下载页重试"
+        receipt == DownloadStatus.COMPLETED -> "下载完成"
         progress != null -> "下载中 ${(progress * 100).roundToInt()}%"
-        task != null -> "下载中"
+        transfer != null -> "下载中"
         else -> "正在播放"
     }
-    Box(Modifier.size(46.dp).semantics { stateDescription = description }) {
+    // The parent owns expanded/collapsed state. Append the activity to its spoken label.
+    Box(Modifier.size(46.dp).semantics { contentDescription = description }) {
         if (progress != null) Canvas(Modifier.fillMaxSize()) {
+            val width = 2.5.dp.toPx()
             drawArc(colors.primary, -90f, progress * 360f, false,
-                style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round))
-        } else Icon(if (playing && task == null) Icons.Outlined.PlayArrow else Icons.Outlined.FileDownload,
-            null, Modifier.align(Alignment.BottomEnd).size(15.dp).background(colors.primary, CircleShape)
-                .padding(2.dp), tint = colors.onPrimary)
+                topLeft = Offset(width / 2f, width / 2f),
+                size = Size(size.width - width, size.height - width),
+                style = Stroke(width = width, cap = StrokeCap.Round))
+        }
+        if (receipt != null || progress == null) {
+            val failed = receipt == DownloadStatus.FAILED
+            val icon = when (receipt) {
+                DownloadStatus.FAILED -> Icons.Outlined.PriorityHigh
+                DownloadStatus.COMPLETED -> Icons.Outlined.Check
+                else -> if (playing && transfer == null) Icons.Outlined.PlayArrow else Icons.Outlined.FileDownload
+            }
+            val motion = LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
+            val lift = remember(receipt) { Animatable(0f) }
+            if (motion && receipt == DownloadStatus.COMPLETED) LaunchedEffect(lift) {
+                lift.animateTo(1f, tween(360))
+            }
+            Icon(icon, null, Modifier.align(Alignment.BottomEnd).size(16.dp).graphicsLayer {
+                val t = lift.value
+                if (motion && !failed) translationY = -3.dp.toPx() * 4f * t * (1f - t)
+            }.background(if (failed) colors.error else colors.primary, CircleShape).padding(2.dp),
+                tint = if (failed) colors.onError else colors.onPrimary)
+        }
     }
 }
 
@@ -104,8 +172,9 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
     val appearance = LocalInterfaceGradient.current
     val access = LocalPlatformAccessibilityPreferences.current
     val skin = appearance?.tone?.takeIf { it.illustration != null && !access.increaseContrast }
-    val motion = LocalMotionEnabled.current && !access.touchExploration
-    val follow = motion && appearance?.persona?.pointer == true && appearance.persona.level != PersonaLevel.CLEAN
+    val motion = LocalMotionEnabled.current && !access.touchExploration && !access.increaseContrast
+    val follow = skin != null && motion && !access.reduceTransparency &&
+        appearance?.persona?.pointer == true && appearance.persona.level != PersonaLevel.CLEAN
     val down = LocalDesktopExteriorNavigationAbove.current
     val sign = if (down) 1f else -1f
     val colors = MaterialTheme.colorScheme
@@ -121,7 +190,7 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
     var dragged by remember { mutableStateOf<Int?>(null) }
     var highlight by remember(open) { mutableStateOf<Int?>(null) }
     val hovered = dragged ?: highlight
-    val pointer = remember { mutableStateOf(Offset.Zero) }
+    val pointer = remember(follow, down, skin) { mutableStateOf(Offset.Zero) }
     val activate: (Int) -> Unit = { index ->
         actions.value.getOrNull(index)?.let { zone ->
             close.value()
@@ -131,7 +200,7 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
     }
     val select = rememberUpdatedState(activate)
     val core = remember { MutableInteractionSource() }
-    val pointerLight = if (!follow) Modifier else Modifier.pointerInput(down) {
+    val pointerLight = if (!follow) Modifier else Modifier.pointerInput(pointer) {
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Final)
@@ -179,16 +248,15 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
             .semantics {
                 contentDescription = "Kayo 工作区导航"
                 stateDescription = if (open) "已展开" else "已收起"
-            }.clickable(interactionSource = core, indication = null, role = Role.Button, onClick = toggle),
+            }.personaContact(true).clickable(interactionSource = core, indication = null, role = Role.Button) {
+                cue()
+                toggle()
+            },
             contentAlignment = Alignment.Center) {
             Box(Modifier.size(46.dp).shadow(3.dp, CircleShape).background(base, CircleShape)
                 .clip(CircleShape).motionPress(core), contentAlignment = Alignment.Center) {
                 if (skin != null) {
-                    Box(Modifier.graphicsLayer {
-                        val delta = if (follow) pointer.value else Offset.Zero
-                        translationX = delta.x * 4.dp.toPx()
-                        translationY = delta.y * 4.dp.toPx()
-                    }) { DesktopSkinOrb(skin, travel) }
+                    DesktopSkinOrb(skin, travel, pointer.takeIf { follow })
                 } else Text("K", color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 19.sp)
             }
             status()
@@ -215,8 +283,9 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
                 Box(Modifier.offset(x = (5f + x).dp, y = ((6f + y) * sign).dp).size(44.dp)
                     .motionInputGate(open)
                     .semantics { selected = chosen; contentDescription = name }
+                    .personaContact(open && !chosen)
                     .clickable(enabled = open, interactionSource = source, indication = null, role = Role.Button) {
-                        if (zone == null) { dismiss(); onSettings() } else activate(i)
+                        if (zone == null) { cue(); dismiss(); onSettings() } else activate(i)
                     }.graphicsLayer {
                         val delay = i * .048f
                         val t = ((travel.value - delay) / (1f - delay)).coerceIn(0f, 1f)
@@ -227,8 +296,7 @@ internal fun KayoCore(zones: List<DesktopZone>, onSettings: () -> Unit, open: Bo
                         scaleY = scaleX
                     }.shadow(3.dp, CircleShape).clip(CircleShape).background(color)
                     .motionPress(source, open, feedbackInk = ink), contentAlignment = Alignment.Center) {
-                    Icon(zone?.icon ?: Icons.Outlined.Settings, null, Modifier.size(20.dp)
-                        .desktopGlyphMotion(source, open, if (zone == null) GlyphMotion.Rotate else GlyphMotion.Lift), tint = ink)
+                    ZoneGlyph(zone?.icon ?: Icons.Outlined.Settings, open && emphasized, motion, ink)
                 }
             }
             val title = if (hovered == zones.size) "设置" else zones.getOrNull(hovered ?: -1)?.title

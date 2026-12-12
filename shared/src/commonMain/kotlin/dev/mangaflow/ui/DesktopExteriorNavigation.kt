@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.glass.DesktopSkinOrb
+import dev.mangaflow.ui.glass.rememberPersonaCue
+import dev.mangaflow.ui.motion.personaContact
 import dev.mangaflow.ui.glass.LocalInterfaceGradient
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
@@ -73,6 +75,7 @@ internal fun DesktopExteriorNavigation(
     }
     val towardWindow = if (LocalDesktopExteriorNavigationAbove.current) 4.dp else (-4).dp
     val motion = LocalMotionEnabled.current
+    val cue = rememberPersonaCue()
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val solid = accessibility.increaseContrast || accessibility.reduceTransparency
     val colors = MaterialTheme.colorScheme
@@ -112,7 +115,8 @@ internal fun DesktopExteriorNavigation(
             drawPath(outline, Brush.verticalGradient(listOf(surface, base), y, y + diameter))
             clipPath(outline) { this@drawWithContent.drawContent() }
         }) {
-        MotionIconButton(onClick = toggle, modifier = Modifier.align(AbsoluteAlignment.CenterLeft)
+        MotionIconButton(onClick = { cue(); toggle() }, modifier = Modifier.align(AbsoluteAlignment.CenterLeft)
+            .personaContact(true)
             .offset(y = towardWindow).size(AnchorWidth, CapsuleHeight)
             .semantics {
                 contentDescription = "Kayo 工作区导航"
@@ -121,6 +125,7 @@ internal fun DesktopExteriorNavigation(
             if (skin != null) DesktopSkinOrb(skin, growth)
             else Text("K", color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Box(Modifier.size(CapsuleHeight), contentAlignment = Alignment.Center) { status() }
         }
 
         if (painted && maxWidth >= 220.dp) {
@@ -139,7 +144,7 @@ internal fun DesktopExteriorNavigation(
                         zones[index].onOpen()
                     }, Modifier.width(width), indicator = selection, fullWidthIndicator = true,
                         selectionVisible = zoneIndex >= 0, controlHeight = 36.dp, fontSize = 13.sp,
-                        treatment = MotionTabTreatment.Soft, enabled = interactive)
+                        treatment = MotionTabTreatment.Soft, enabled = interactive, hoverLens = true)
                 }
                 MotionIconButton(onClick = {
                     dismiss()
