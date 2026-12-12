@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit
 import java.io.File
 import dev.mangaflow.platform.PlatformContext
 
+internal actual fun platformImageInventory(directory: okio.Path): Map<String, okio.FileMetadata>? = null
+
 internal actual fun playbackDeviceReadings(): kotlinx.coroutines.flow.Flow<PlaybackDeviceReading> =
     kotlinx.coroutines.flow.emptyFlow()
 

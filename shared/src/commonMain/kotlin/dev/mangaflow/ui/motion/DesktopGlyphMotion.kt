@@ -150,9 +150,10 @@ internal fun Modifier.desktopGlyphMotion(
     source: MutableInteractionSource,
     enabled: Boolean,
     glyph: GlyphMotion = GlyphMotion.Lift,
+    iconEngaged: Boolean? = null,
 ): Modifier {
     if (platformKind != PlatformKind.DESKTOP || !enabled || !LocalMotionEnabled.current) return this
-    val active = engaged(source)
+    val active = iconEngaged ?: engaged(source)
     val direction = LocalLayoutDirection.current
     val progress = animateFloatAsState(if (active) 1f else 0f,
         when {

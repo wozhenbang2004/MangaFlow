@@ -231,6 +231,7 @@ kotlin {
             implementation("org.apache.commons:commons-compress:1.28.0")
             implementation("org.tukaani:xz:1.10")
             implementation("com.github.oshi:oshi-core:6.12.0")
+            implementation("com.google.code.gson:gson:2.13.2")
             implementation("net.java.dev.jna:jna-platform:5.18.1")
             val cudaAdapter = providers.gradleProperty("mangaWindowsCudaMpvDesktop").orNull
             if (cudaAdapter == null) {

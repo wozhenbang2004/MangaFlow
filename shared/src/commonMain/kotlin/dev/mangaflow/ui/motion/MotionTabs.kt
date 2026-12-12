@@ -176,6 +176,13 @@ internal fun MotionNavigationColumn(
     }
 }
 
+// Keep each frame's color read inside the affected label, outside the selectable row.
+@Composable
+private fun AnimatedTabLabel(target: Color, motion: Boolean, content: @Composable (Color) -> Unit) {
+    val ink by animateColorAsState(target, if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-label")
+    content(ink)
+}
+
 /** Ovio Minimal Liquid Tabs, 81a1bcb: two independent edges, with stationary labels/hit regions. */
 @Composable
 internal fun MotionTabs(
@@ -385,8 +392,6 @@ internal fun MotionTabs(
                 val hovered = enabled && (localFeedback || inGlassGroup) && interaction.collectIsHoveredAsState().value
                 val pressAlpha = animateFloatAsState(if (pressed) .06f else if (hovered) .035f else 0f,
                     if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-press")
-                val labelColor = animateColorAsState(if (emphasized) foreground else inactiveInk,
-                    if (motion) tween(MangaMotion.Quick) else snap(), label = "tab-label")
                 // Reserve both weights so selecting a compact tab cannot shift its neighbours.
                 val labelWidth = if (compact && itemContent == null) with(density) {
                     labelWidths[i].toDp()
@@ -455,20 +460,22 @@ internal fun MotionTabs(
                         scaleX = 1f + .055f * lift
                         scaleY = scaleX
                     }
-                    if (leadingIcon != null && itemContent != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(response) { leadingIcon(i, interaction, labelColor.value) }
-                            itemContent(i, isSelected, labelColor.value)
+                    AnimatedTabLabel(if (emphasized) foreground else inactiveInk, motion) { ink ->
+                        if (leadingIcon != null && itemContent != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(response) { leadingIcon(i, interaction, ink) }
+                                itemContent(i, isSelected, ink)
+                            }
+                        } else Box(response, contentAlignment = Alignment.Center) {
+                            if (itemContent != null) itemContent(i, isSelected, ink)
+                            else Text(label, color = ink, fontSize = fontSize,
+                                    modifier = if (controlHeight != null) Modifier.padding(
+                                        horizontal = if (treatment == MotionTabTreatment.Capsule) 8.dp else 2.dp) else Modifier,
+                                    textAlign = TextAlign.Center,
+                                    fontWeight = if (emphasized) selectedFontWeight else unselectedFontWeight,
+                                    maxLines = if (wrapLabels) 2 else 1, overflow = TextOverflow.Ellipsis)
                         }
-                    } else Box(response, contentAlignment = Alignment.Center) {
-                        if (itemContent != null) itemContent(i, isSelected, labelColor.value)
-                        else Text(label, color = labelColor.value, fontSize = fontSize,
-                                modifier = if (controlHeight != null) Modifier.padding(
-                                    horizontal = if (treatment == MotionTabTreatment.Capsule) 8.dp else 2.dp) else Modifier,
-                                textAlign = TextAlign.Center,
-                                fontWeight = if (emphasized) selectedFontWeight else unselectedFontWeight,
-                                maxLines = if (wrapLabels) 2 else 1, overflow = TextOverflow.Ellipsis)
                     }
                     DesktopIconTooltip(tooltips?.getOrNull(i), interaction, enabled && tooltips != null)
                 }

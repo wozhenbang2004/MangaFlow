@@ -40,6 +40,8 @@ private val iosDeviceInfo by lazy {
     )
 }
 
+internal actual fun platformImageInventory(directory: okio.Path): Map<String, okio.FileMetadata>? = null
+
 internal actual fun playbackDeviceReadings(): kotlinx.coroutines.flow.Flow<PlaybackDeviceReading> =
     kotlinx.coroutines.flow.emptyFlow()
 

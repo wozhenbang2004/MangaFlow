@@ -1,6 +1,7 @@
 package dev.mangaflow.experience
 
 import com.sun.jna.Function
+import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
@@ -12,6 +13,10 @@ import com.sun.jna.win32.StdCallLibrary
 import dev.mangaflow.platform.PlatformContext
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.FileVisitResult
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.lang.management.ManagementFactory
 import com.sun.management.OperatingSystemMXBean
 import dev.mangaflow.net.DownloadRouteSnapshot
@@ -26,6 +31,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
+import okio.FileMetadata
 import oshi.SystemInfo
 import oshi.util.platform.windows.WmiQueryHandler
 import oshi.util.platform.windows.WmiUtil
@@ -35,8 +41,35 @@ private val desktopSystemInfo by lazy { runCatching { SystemInfo() }.getOrNull()
 
 internal actual fun playbackDeviceReadings(): Flow<PlaybackDeviceReading> = sharedDeviceReadings
 
+// The Windows directory iterator already receives attributes. Avoid sorting every
+// filename and issuing another stat per file. Never use a partial scan for quota.
+internal actual fun platformImageInventory(directory: okio.Path): Map<String, FileMetadata>? {
+    if (!System.getProperty("os.name", "").startsWith("Windows")) return null
+    val root = directory.toFile().toPath()
+    val files = mutableMapOf<String, FileMetadata>()
+    var complete = true
+    try {
+        Files.walkFileTree(root, emptySet(), 1, object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                if (file == root || attrs.isSymbolicLink || attrs.isOther) {
+                    complete = false
+                    return FileVisitResult.TERMINATE
+                }
+                if (attrs.isRegularFile) files[file.fileName.toString()] = FileMetadata(
+                    isRegularFile = true, isDirectory = false, size = attrs.size(),
+                    lastModifiedAtMillis = attrs.lastModifiedTime().toMillis(),
+                )
+                return FileVisitResult.CONTINUE
+            }
+        })
+    } catch (_: java.io.IOException) {
+        return null // Okio distinguishes a removed cache from an unreadable directory.
+    }
+    return files.takeIf { complete }
+}
+
 // All visible meters read the same process. Stop polling when the last one leaves,
-// and restart with a fresh pair of WDDM timestamps on the next subscription.
+// and restart with fresh GPU counters on the next subscription.
 private val sharedDeviceReadings by lazy {
     deviceReadings().shareIn(CoroutineScope(SupervisorJob() + Dispatchers.IO),
         SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
@@ -44,33 +77,70 @@ private val sharedDeviceReadings by lazy {
 
 private fun deviceReadings(): Flow<PlaybackDeviceReading> = flow {
     val os = ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean
-    val pid = ProcessHandle.current().pid()
-    val prefix = "pid_${pid}_"
-    var previous = emptyMap<String, GpuEngineTicks>()
-    while (true) {
-        val current = windowsPlaybackGpuTicks(prefix)
-        val gpu = current.mapNotNull { (name, sample) ->
-            val before = previous[name] ?: return@mapNotNull null
-            val elapsed = sample.timestamp - before.timestamp
-            val busy = sample.running - before.running
-            if (elapsed <= 0L || busy !in 0L..elapsed) return@mapNotNull null
-            val engine = when (val kind = name.substringAfter("_engtype_", "")) {
-                "VideoDecode" -> "视频解码"
-                "VideoEncode" -> "视频编码"
-                "Copy" -> "复制"
-                "" -> "GPU 引擎"
-                else -> kind
-            }
-            PlaybackGpuReading(engine, busy.toDouble() / elapsed * 100.0)
-        }.maxByOrNull { it.percent }
-        previous = current
-        val cpu = os?.processCpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
-        val workingSet = windowsCurrentWorkingSetBytes()
-        emit(PlaybackDeviceReading(cpu, gpu, workingSet))
-        delay(1_500L)
+    val windows = System.getProperty("os.name", "").startsWith("Windows")
+    val meter = if (windows) WindowsGpuMeter() else null
+    try {
+        while (true) {
+            val gpu = meter?.read()
+            val cpu = os?.processCpuLoad?.takeIf { it.isFinite() && it in 0.0..1.0 }?.times(100.0)
+            emit(PlaybackDeviceReading(cpu, gpu, windowsCurrentWorkingSetBytes()))
+            delay(1_500L)
+        }
+    } finally {
+        meter?.close()
     }
 }
 
+internal interface WindowsGpuApi : Library {
+    fun kayo_gpu_open(): Pointer?
+    fun kayo_gpu_read(query: Pointer, engine: CharArray, capacity: Int, percent: DoubleArray): Int
+    fun kayo_gpu_close(query: Pointer)
+}
+
+private val gpuApi by lazy { runCatching { Native.load("kayo_glass", WindowsGpuApi::class.java) }.getOrNull() }
+
+// Owned by one IO flow. A missing engine is unknown, distinct from a failed query.
+private class WindowsGpuMeter {
+    private val engine = CharArray(128)
+    private val percent = DoubleArray(1)
+    private val prefix = "pid_${ProcessHandle.current().pid()}_"
+    private var previous = emptyMap<String, GpuEngineTicks>()
+    private var query = runCatching { gpuApi?.kayo_gpu_open() }.getOrNull()
+
+    fun close() {
+        val current = query ?: return
+        query = null
+        runCatching { gpuApi?.kayo_gpu_close(current) }
+    }
+
+    fun read(): PlaybackGpuReading? {
+        query?.let { handle ->
+            when (runCatching { gpuApi?.kayo_gpu_read(handle, engine, engine.size, percent) }.getOrNull()) {
+                1 -> return PlaybackGpuReading(engineLabel(Native.toString(engine)), percent[0])
+                0 -> return null
+                else -> close()
+            }
+        }
+        val current = windowsPlaybackGpuTicks(prefix)
+        val before = previous
+        previous = current
+        return current.mapNotNull { (name, sample) ->
+            val baseline = before[name] ?: return@mapNotNull null
+            val elapsed = sample.timestamp - baseline.timestamp
+            val busy = sample.running - baseline.running
+            if (elapsed <= 0L || busy !in 0L..elapsed) return@mapNotNull null
+            PlaybackGpuReading(engineLabel(name.substringAfter("_engtype_", "")), busy.toDouble() / elapsed * 100.0)
+        }.maxByOrNull { it.percent }
+    }
+
+    private fun engineLabel(kind: String) = when (kind) {
+        "VideoDecode" -> "视频解码"
+        "VideoEncode" -> "视频编码"
+        "Copy" -> "复制"
+        "" -> "GPU 引擎"
+        else -> kind
+    }
+}
 internal interface WindowsProcessMemoryApi : StdCallLibrary {
     fun GetProcessMemoryInfo(process: HANDLE, counters: Pointer, length: Int): Boolean
 }

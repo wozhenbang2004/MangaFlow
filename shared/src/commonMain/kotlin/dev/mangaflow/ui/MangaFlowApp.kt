@@ -2056,16 +2056,18 @@ private fun MangaFlowContent(
         topNavigation = {
             DesktopEditorialNavigation(desktopZones, onOpenSettings = openDesktopSettings, backdrop = desktopWorkspaceBackdrop)
         },
+        // DesktopPerformance already observes the window's wheel, drag and key events.
+        // Do not take the policy lock a second time on each Compose pointer sample.
         modifier = Modifier.desktopHistoryButtons(desktopHistoryBack, desktopForwardAction).then(if (!preferHighRefresh) Modifier else
-            Modifier.preferredFrameRate(FrameRateCategory.High)).pointerInput(experience) {
+            Modifier.preferredFrameRate(FrameRateCategory.High)).then(if (desktop) Modifier else Modifier.pointerInput(experience) {
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Final)
                     if (event.type == PointerEventType.Scroll || event.changes.any { it.pressed }) experience.noteInteraction()
                 }
             }
-        }.onPreviewKeyEvent { event ->
-            if (event.type == KeyEventType.KeyDown) experience.noteInteraction()
+        }).onPreviewKeyEvent { event ->
+            if (!desktop && event.type == KeyEventType.KeyDown) experience.noteInteraction()
             if (desktopShortcutsActive && frame is Frame.Root && !copyExploreOpen &&
                 (section == Section.DISCOVER || section == Section.BOARDS && !restrictedMode) &&
                 !event.isAltPressed && !event.isShiftPressed && !event.isMetaPressed &&

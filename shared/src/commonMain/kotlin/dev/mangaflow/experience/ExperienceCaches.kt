@@ -223,9 +223,12 @@ internal data class PrefetchDiskQuota(val state: PrefetchDiskState, val usedByte
 
 internal val coilCleanFilename = Regex("[a-f0-9]{64}\\.[01]")
 
+internal expect fun platformImageInventory(directory: Path): Map<String, FileMetadata>?
+
 /** One physical inventory for shared-cache accounting and the image write gate. An unreadable
  * directory is unknown, never an empty cache. A cache just removed by the OS can be empty. */
 internal fun imageCacheFiles(directory: Path, fs: FileSystem = FileSystem.SYSTEM): Map<String, FileMetadata> {
+    if (fs === FileSystem.SYSTEM) platformImageInventory(directory)?.let { return it }
     val paths = try {
         fs.list(directory)
     } catch (failure: IOException) {

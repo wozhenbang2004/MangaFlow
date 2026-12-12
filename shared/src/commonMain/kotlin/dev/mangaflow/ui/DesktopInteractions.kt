@@ -225,18 +225,19 @@ internal val LocalDesktopTooltipSession = staticCompositionLocalOf<DesktopToolti
 /** A non-focusable label lives inside its actual icon's Box, preserving the caller's layout slot. */
 @Composable
 internal fun DesktopIconTooltip(label: String?, interaction: MutableInteractionSource, enabled: Boolean,
-    showOnFocus: Boolean = true) {
+    showOnFocus: Boolean = true, iconEngaged: Boolean? = null) {
     if (platformKind != PlatformKind.DESKTOP || label.isNullOrBlank()) return
-    val hovered by interaction.collectIsHoveredAsState()
-    val focused by interaction.collectIsFocusedAsState()
+    val interested = iconEngaged ?: run {
+        val hovered by interaction.collectIsHoveredAsState()
+        val focused by interaction.collectIsFocusedAsState()
+        hovered || (showOnFocus && motionFocusVisible(focused))
+    }
     val pressed by interaction.collectIsPressedAsState()
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val session = LocalDesktopTooltipSession.current ?: remember { DesktopTooltipSession() }
     val owner = remember(interaction) { Any() }
     var ready by remember(owner) { mutableStateOf(false) }
-    val interested = hovered || (showOnFocus && motionFocusVisible(focused))
-    LaunchedEffect(session, owner, label, enabled, interested, pressed, windowFocused) {
-        if (!enabled || !windowFocused || pressed || !interested) return@LaunchedEffect
+    if (enabled && windowFocused && !pressed && interested) LaunchedEffect(session, owner, label) {
         try {
             delay(session.arm(owner))
             ready = session.show(owner)

@@ -250,6 +250,7 @@ private fun Modifier.motionPressFeedback(
     icon: Boolean,
     showKeyboardFocus: Boolean = true,
     feedbackColor: Color = MaterialTheme.colorScheme.onSurface,
+    iconFocus: DesktopHoverFocus? = null,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
     val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
@@ -259,8 +260,8 @@ private fun Modifier.motionPressFeedback(
     val light = remember(interaction, feedbackEnabled, motion) { mutableFloatStateOf(1f) }
     val interactionPressed by heldPressState(interaction, feedbackEnabled, motion && !desktop, light)
     val accessibility = LocalPlatformAccessibilityPreferences.current
-    val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
-    val focused = desktop && motionFocusVisible(interaction.collectIsFocusedAsState().value) &&
+    val hovered = desktop && (iconFocus?.hovered ?: interaction.collectIsHoveredAsState().value)
+    val focused = desktop && (iconFocus?.focused ?: motionFocusVisible(interaction.collectIsFocusedAsState().value)) &&
         (showKeyboardFocus || accessibility.increaseContrast || accessibility.touchExploration)
     val keyboardFocused = keyboard && feedbackEnabled && showKeyboardFocus && LocalMotionKeyboardFocus.current &&
         interaction.collectIsFocusedAsState().value
@@ -272,13 +273,11 @@ private fun Modifier.motionPressFeedback(
     var release by remember(interaction) { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val pressed = feedbackEnabled && (directPress || (!down && !cancelledContact && interactionPressed))
-    LaunchedEffect(feedbackEnabled) {
-        if (!feedbackEnabled) {
-            release?.cancel()
-            release = null
-            directPress = false
-            down = false
-        }
+    if (!feedbackEnabled) LaunchedEffect(interaction) {
+        release?.cancel()
+        release = null
+        directPress = false
+        down = false
     }
     val persona = LocalInterfaceGradient.current?.tone
     val pressure = animateFloatAsState(
@@ -489,6 +488,12 @@ internal fun Modifier.motionInputGate(active: Boolean): Modifier = if (active) t
         }
     }
 
+// The surface, glyph and tooltip use the same visible focus. Press lifetimes differ:
+// the tooltip follows the physical press, while the surface can hold a brief tap.
+private data class DesktopHoverFocus(val hovered: Boolean, val focused: Boolean) {
+    val engaged get() = hovered || focused
+}
+
 @Composable
 internal fun MotionIconButton(
     onClick: () -> Unit,
@@ -500,15 +505,19 @@ internal fun MotionIconButton(
     content: @Composable () -> Unit,
 ) {
     val interaction = interactionSource ?: remember { MutableInteractionSource() }
+    val focus = if (platformKind == PlatformKind.DESKTOP) DesktopHoverFocus(
+        interaction.collectIsHoveredAsState().value,
+        motionFocusVisible(interaction.collectIsFocusedAsState().value),
+    ) else null
     Box(modifier.size(if (LocalCompactCommands.current) 34.dp else 48.dp)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.Button, onClick = onClick)
-        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true),
+        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true, iconFocus = focus),
         contentAlignment = Alignment.Center) {
-        Box(Modifier.desktopGlyphMotion(interaction, enabled, glyphMotion)
+        Box(Modifier.desktopGlyphMotion(interaction, enabled, glyphMotion, focus?.engaged)
             .graphicsLayer { alpha = if (enabled) 1f else .38f },
             contentAlignment = Alignment.Center) { content() }
-        DesktopIconTooltip(tooltip, interaction, enabled)
+        DesktopIconTooltip(tooltip, interaction, enabled, iconEngaged = focus?.engaged)
     }
 }
 
@@ -608,17 +617,13 @@ internal fun MotionDialog(
     workspaceAlignment: Alignment? = null,
     content: @Composable () -> Unit,
 ) {
-    val motion = LocalMotionEnabled.current
     val state = remember { MutableTransitionState(false) }
     state.targetState = visible
-    val transition = rememberTransition(state, label = "panel-presence")
-    val closed = rememberUpdatedState(onClosed)
-    if (onClosed != null) LaunchedEffect(state.currentState, state.targetState, state.isIdle) {
-        if (state.isIdle && !state.currentState && !state.targetState) closed.value?.invoke()
-    }
-    val reveal = transition.surfaceReveal(motion)
-    val desktop = platformKind == PlatformKind.DESKTOP
     if (state.currentState || state.targetState || !state.isIdle) {
+        val motion = LocalMotionEnabled.current
+        val transition = rememberTransition(state, label = "panel-presence")
+        val reveal = transition.surfaceReveal(motion)
+        val desktop = platformKind == PlatformKind.DESKTOP
         Dialog(onDismissRequest = { if (visible) onDismissRequest() }, properties = properties) {
             val focus = LocalFocusManager.current
             SideEffect { if (!visible) focus.clearFocus(force = true) }
@@ -688,6 +693,11 @@ internal fun MotionDialog(
                     }) { content() }
                 }
             }
+        }
+    } else if (onClosed != null) {
+        val closed = rememberUpdatedState(onClosed)
+        LaunchedEffect(state) {
+            if (state.isIdle && !state.currentState && !state.targetState) closed.value()
         }
     }
 }

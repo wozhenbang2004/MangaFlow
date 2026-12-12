@@ -345,7 +345,7 @@ internal class DesktopPerformance(private val context: PlatformContext) {
                     event.id == MouseEvent.MOUSE_RELEASED || event.id == MouseEvent.MOUSE_DRAGGED ||
                     event.id == MouseEvent.MOUSE_WHEEL)) return@input
             val component = event.source as? Component ?: return@input
-            if (SwingUtilities.getWindowAncestor(component) !== target) return@input
+            if (component !== target && SwingUtilities.getWindowAncestor(component) !== target) return@input
             val now = System.nanoTime()
             timings.onInput(now, event.`when`)
             noteInteractiveWork(now)

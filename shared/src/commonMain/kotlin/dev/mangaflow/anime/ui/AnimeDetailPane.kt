@@ -370,8 +370,7 @@ internal fun AnimeDetailPane(
     val bindings = remember(state.sourceBindings, subject.id) { state.sourceBindings.filter { it.subjectId == subject.id } }
     val firstLines = first?.let { controller.confirmedPlaybackLines(it.id, state) }.orEmpty()
     val firstSourceCount = if (first == null) 0 else firstLines.fold(mutableSetOf<String>()) { ready, line ->
-        if (line.sourceId !in ready && controller.canAttemptPlaybackLine(first.id, line, state) &&
-            controller.recentPlaybackLineFailure(first.id, line, state) == null)
+        if (line.sourceId !in ready && controller.recentPlaybackLineFailure(first.id, line, state) == null)
             ready.add(line.sourceId)
         ready
     }.size

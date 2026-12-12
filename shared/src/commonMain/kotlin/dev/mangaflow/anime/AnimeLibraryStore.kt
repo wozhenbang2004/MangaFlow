@@ -62,6 +62,8 @@ internal data class AnimeLibraryState(
     val confirmedCloudMappings: Map<String, Map<String, String>> = emptyMap(),
     val cloudPreference: CloudPreference = CloudPreference(),
 ) {
+    val bindingsBySubject by lazy { bindings.groupBy { it.subjectId } }
+
     // Derived from this immutable snapshot only; never serialize it as an episode checkpoint.
     val legacyResumeOffsets: Map<String, AnimeWatchProgress> by lazy {
         if (readUnavailable) return@lazy emptyMap()

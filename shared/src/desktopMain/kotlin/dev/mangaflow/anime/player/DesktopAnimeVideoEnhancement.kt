@@ -17,12 +17,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.longOrNull
+import com.google.gson.Strictness
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import org.openani.mediamp.mpv.MPVHandle
 import java.io.File
 
@@ -167,7 +164,9 @@ internal class DesktopAnimeVideoEnhancement(
                 while (current()) {
                     // Property reads synchronize with mpv's engine and may wait behind GPU work.
                     val observed = withContext(Dispatchers.IO) {
-                        readObservation(owner.handle, profile.anime4kSize, profile.model, inspectGraph = configured)
+                        val playing = playbackState.value
+                        readObservation(owner.handle, profile.anime4kSize, profile.model, inspectGraph = configured,
+                            inspectPasses = renderingActive.value && playing.isPlaying && !playing.playbackSuppressed)
                     }
                     if (!current()) return@launch
                     val playback = playbackState.value
@@ -358,13 +357,13 @@ internal class DesktopAnimeVideoEnhancement(
     )
 
     private fun readObservation(handle: MPVHandle, anime4kSize: String?, model: EngineModel?,
-        inspectGraph: Boolean): Observation {
+        inspectGraph: Boolean, inspectPasses: Boolean): Observation {
         val width = positiveDimension(handle, "video-params/w")
         val height = positiveDimension(handle, "video-params/h")
         val gamma = handle.getPropertyString("video-params/gamma")?.lowercase()
         val output = handle.getPropertyString("current-vo")
         val shaderList = if (inspectGraph) handle.getPropertyString("glsl-shaders") else null
-        val passes = if (width != null && height != null &&
+        val passes = if (inspectPasses && width != null && height != null &&
             gamma in SDR_TRANSFERS && output == "libmpv" && !shaderList.isNullOrBlank()) {
             val fresh = readFreshPasses(handle)
             when {
@@ -383,14 +382,50 @@ internal class DesktopAnimeVideoEnhancement(
     /** Mediamp reads raw string properties. mpv serializes this node as JSON and rejects scalar subkeys. */
     private fun readFreshPasses(handle: MPVHandle): List<RenderPass> {
         val payload = handle.getPropertyString("vo-passes") ?: return emptyList()
-        val root = runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return emptyList()
-        val fresh = root["fresh"] as? JsonArray ?: return emptyList()
-        return fresh.mapNotNull { element ->
-            val pass = element as? JsonObject ?: return@mapNotNull null
-            val description = (pass["desc"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
-            val nanos = (pass["last"] as? JsonPrimitive)?.longOrNull?.takeIf { it in 1..1_000_000_000 }
-            RenderPass(description, nanos)
-        }
+        // Skip redraws and per-pass sample histories without allocating a JSON tree.
+        return runCatching {
+            JsonReader(payload.reader()).use { input ->
+                input.strictness = Strictness.STRICT
+                val passes = mutableListOf<RenderPass>()
+                input.beginObject()
+                while (input.hasNext()) {
+                    if (input.nextName() != "fresh") {
+                        input.skipValue()
+                        continue
+                    }
+                    passes.clear()
+                    input.beginArray()
+                    while (input.hasNext()) {
+                        if (input.peek() != JsonToken.BEGIN_OBJECT) {
+                            input.skipValue()
+                            continue
+                        }
+                        input.beginObject()
+                        var description: String? = null
+                        var nanos: Long? = null
+                        while (input.hasNext()) {
+                            when (input.nextName()) {
+                                "desc" -> description = when (input.peek()) {
+                                    JsonToken.STRING, JsonToken.NUMBER -> input.nextString()
+                                    else -> { input.skipValue(); null }
+                                }
+                                "last" -> nanos = when (input.peek()) {
+                                    JsonToken.NUMBER, JsonToken.STRING -> input.nextString().toLongOrNull()
+                                    else -> { input.skipValue(); null }
+                                }
+                                else -> input.skipValue()
+                            }
+                        }
+                        input.endObject()
+                        description?.let { passes.add(RenderPass(it, nanos?.takeIf { n -> n in 1..1_000_000_000 })) }
+                    }
+                    input.endArray()
+                }
+                input.endObject()
+                check(input.peek() == JsonToken.END_DOCUMENT)
+                passes
+            }
+        }.getOrElse { emptyList() }
     }
 
     private fun readArtCnnPasses(passes: List<RenderPass>, name: String): ShaderPasses? {

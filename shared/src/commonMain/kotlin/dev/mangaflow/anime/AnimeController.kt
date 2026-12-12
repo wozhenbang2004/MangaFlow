@@ -4600,11 +4600,37 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun optionKey(option: AnimeEpisodeOption): String {
         val episode = option.episode
         val url = if (option.sourceId == "anime-age") animeContentIdentity(episode.url) else episode.url
-        return listOf(option.sourceId, option.catalog.id, option.catalog.url, episode.id, episode.group,
-            episode.kind, episode.number, episode.edition, episode.playbackData, url,
-            discoverySourceRevision(option.sourceId)).joinToString("") { value ->
-            val text = value?.toString().orEmpty()
-            "${text.length}:$text"
+        return buildString {
+            fun part(value: Any?) {
+                val text = value?.toString().orEmpty()
+                append(text.length).append(':').append(text)
+            }
+            part(option.sourceId)
+            part(option.catalog.id)
+            part(option.catalog.url)
+            part(episode.id)
+            part(episode.group)
+            part(episode.kind)
+            part(episode.number)
+            part(episode.edition)
+            part(episode.playbackData)
+            part(url)
+            part(discoverySourceRevision(option.sourceId))
+        }
+    }
+
+    private inline fun forEachConfirmedLine(episodeId: String, snapshot: AnimeScreenState,
+        visit: (AnimeEpisodeOption) -> Unit) {
+        val offered = snapshot.episodeOptions[episodeId] ?: return
+        val detail = snapshot.detail ?: return
+        if (episodeId !in detail.episodesById) return
+        for (option in offered) {
+            if (!option.confirmed || sources.provider(option.sourceId) == null ||
+                !stillBound(detail.subject.id, option.catalog)) continue
+            if (snapshot.sourceCatalogs.any { catalog -> catalog.title.sourceId == option.sourceId &&
+                    catalog.title.id == option.catalog.id && catalog.title.url == option.catalog.url &&
+                    (projectedEpisodeMembers[option.sourceId]?.takeIf { it.first === catalog }?.second
+                        ?.contains(option.episode) ?: (option.episode in catalog.episodes)) }) visit(option)
         }
     }
 
@@ -4612,16 +4638,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
      * A manual choice is tried first; manual non-number mappings stay exact. */
     internal fun confirmedPlaybackLines(episodeId: String,
         snapshot: AnimeScreenState = mutableState.value): List<AnimeEpisodeOption> {
-        val offered = snapshot.episodeOptions[episodeId].orEmpty().filter { it.confirmed }
-        val detail = snapshot.detail ?: return emptyList()
-        if (offered.isEmpty() || episodeId !in detail.episodesById) return emptyList()
-        return offered.filter { option ->
-            sources.provider(option.sourceId) != null && stillBound(detail.subject.id, option.catalog) &&
-                snapshot.sourceCatalogs.any { catalog -> catalog.title.sourceId == option.sourceId &&
-                    catalog.title.id == option.catalog.id && catalog.title.url == option.catalog.url &&
-                    (projectedEpisodeMembers[option.sourceId]?.takeIf { it.first === catalog }?.second
-                        ?.contains(option.episode) ?: (option.episode in catalog.episodes)) }
-        }.distinctBy(::optionKey)
+        val lines = buildList<AnimeEpisodeOption> { forEachConfirmedLine(episodeId, snapshot) { add(it) } }
+        return if (lines.size < 2) lines else lines.distinctBy(::optionKey)
     }
 
     internal fun episodeAvailability(episodeId: String,
@@ -4629,24 +4647,31 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         confirmedDriveEpisodes: Set<String> = driveResults.value?.takeIf { it.first == snapshot.detail?.subject?.id }
             ?.second?.confirmedEpisodes.orEmpty()): AnimeEpisodeAvailability {
         if (episodeId in confirmedDriveEpisodes) return AnimeEpisodeAvailability.MATCHED
-        val options = confirmedPlaybackLines(episodeId, snapshot)
-        if (options.any { recentPlaybackLineFailure(episodeId, it, snapshot) == null })
-            return AnimeEpisodeAvailability.MATCHED
-        val airDate = snapshot.detail?.episodesById?.get(episodeId)?.airDate
-            ?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-        if (options.isEmpty() && airDate != null && airDate >
-            Instant.fromEpochMilliseconds(wallTimeMillis()).toLocalDateTime(TimeZone.currentSystemDefault()).date)
-            return AnimeEpisodeAvailability.UPCOMING
+        // The grid needs existence only. Keep live route and failure checks, but stop at
+        // the first usable line instead of constructing the full chooser for each cell.
+        var matched = false
+        forEachConfirmedLine(episodeId, snapshot) {
+            matched = true
+            if (recentPlaybackLineFailure(episodeId, it, snapshot) == null)
+                return AnimeEpisodeAvailability.MATCHED
+        }
+        if (!matched) {
+            val airDate = snapshot.detail?.episodesById?.get(episodeId)?.airDate
+                ?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            if (airDate != null && airDate >
+                Instant.fromEpochMilliseconds(wallTimeMillis()).toLocalDateTime(TimeZone.currentSystemDefault()).date)
+                return AnimeEpisodeAvailability.UPCOMING
+        }
         if (snapshot.detailLoading || snapshot.sourceAggregationRunning || snapshot.episodeOptionsLoading)
             return AnimeEpisodeAvailability.CHECKING
-        return if (options.isEmpty()) AnimeEpisodeAvailability.UNMATCHED else AnimeEpisodeAvailability.RECENTLY_FAILED
+        return if (matched) AnimeEpisodeAvailability.RECENTLY_FAILED else AnimeEpisodeAvailability.UNMATCHED
     }
-
     internal fun canAttemptPlaybackLine(episodeId: String, option: AnimeEpisodeOption,
         snapshot: AnimeScreenState = mutableState.value): Boolean {
         val subjectId = snapshot.detail?.subject?.id ?: return false
-        val key = playbackHistoryKey(subjectId, episodeId, option) ?: return false
-        return currentPlaybackFailure(key)?.unsupported != true
+        val route = playbackHistoryRoute(option.sourceId) ?: return false
+        if (playbackFailures.isEmpty()) return true
+        return currentPlaybackFailure(PlaybackHistoryKey(subjectId, episodeId, optionKey(option), route))?.unsupported != true
     }
 
     internal fun hasAutomaticPlaybackLine(episodeId: String): Boolean = automaticPlaybackLines(episodeId).isNotEmpty()
@@ -4661,8 +4686,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal fun recentPlaybackLineFailure(episodeId: String, option: AnimeEpisodeOption,
         snapshot: AnimeScreenState = mutableState.value): String? {
         val subjectId = snapshot.detail?.subject?.id ?: return null
-        val key = playbackHistoryKey(subjectId, episodeId, option) ?: return "线路配置暂不可用"
-        return currentPlaybackFailure(key)?.reason
+        val route = playbackHistoryRoute(option.sourceId) ?: return "线路配置暂不可用"
+        if (playbackFailures.isEmpty()) return null
+        return currentPlaybackFailure(PlaybackHistoryKey(subjectId, episodeId, optionKey(option), route))?.reason
     }
 
     internal fun samePlaybackLine(left: AnimeEpisodeOption, right: AnimeEpisodeOption): Boolean {
@@ -8858,7 +8884,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         ?: library.state.value.entries[id]?.subject
 
     internal fun stillBound(subjectId: String, title: AnimeSourceTitle): Boolean =
-        library.state.value.bindings.any { it.subjectId == subjectId && it.catalog.sourceId == title.sourceId && it.catalog.id == title.id && it.catalog.url == title.url }
+        library.state.value.bindingsBySubject[subjectId].orEmpty().any {
+            it.catalog.sourceId == title.sourceId && it.catalog.id == title.id && it.catalog.url == title.url
+        }
 
     private fun currentDetail(generation: Long, subjectId: String) =
         generation == detailGeneration && mutableState.value.detail?.subject?.id == subjectId
