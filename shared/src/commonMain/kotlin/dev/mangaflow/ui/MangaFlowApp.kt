@@ -6,7 +6,6 @@ import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.ui.AnimeMiniPlaybackHost
 import dev.mangaflow.anime.ui.AnimeWorkspace
 import androidx.compose.material.icons.outlined.AutoStories
-import dev.mangaflow.galgame.GalGameLibrary
 import dev.mangaflow.galgame.GalgameWorkspace
 import dev.mangaflow.galgame.galPlatformAvailable
 import dev.mangaflow.anime.ui.AnimeWorkspaceDestination
@@ -947,8 +946,7 @@ private fun MangaFlowContent(
         it.name == profileName && (it != ContentProfile.GALGAME || galPlatformAvailable)
     } ?: ContentProfile.ORDINARY
     val galMode = contentProfile == ContentProfile.GALGAME
-    val galContext = LocalContext.current
-    val galLibrary = remember(galContext) { lazy { GalGameLibrary(galContext) } }
+    val galLibrary = model.galLibrary
     var galSearchRequest by rememberSaveable { mutableIntStateOf(0) }
     val restrictedMode = contentProfile == ContentProfile.RESTRICTED
     val animeMode = contentProfile == ContentProfile.ANIME

@@ -105,6 +105,7 @@ internal data class GalGame(
     val lastHostSession: String? = null,
     val lastHostMillis: Long = 0L,
     val hostCounters: Map<String, Long> = emptyMap(),
+    val preferEmbeddedWindow: Boolean = true,
 )
 
 internal data class GalFolder(
@@ -342,6 +343,7 @@ internal fun encodeGalGame(game: GalGame): JSONObject = JSONObject()
     .put("hostCounters", JSONObject(game.hostCounters))
     .put("lockedMetadata", JSONArray(game.lockedMetadata.map { it.name }))
     .put("autoSnapshotOnExit", game.autoSnapshotOnExit)
+    .put("preferEmbeddedWindow", game.preferEmbeddedWindow)
     .put("catalogReference", game.catalogReference?.let { JSONObject().put("source", it.source.name).put("page", it.page) })
 
 internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
@@ -379,6 +381,7 @@ internal fun decodeGalGame(entry: JSONObject): GalGame = GalGame(
         counters.keys().asSequence().filter { it.length in 1..80 }.associateWith { counters.optLong(it).coerceAtLeast(0) }
     }.orEmpty(),
     lockedMetadata = entry.galLabels("lockedMetadata").let { names -> GalMetadataField.entries.filter { it.name in names }.toSet() },
+    preferEmbeddedWindow = entry.optBoolean("preferEmbeddedWindow", true),
     autoSnapshotOnExit = entry.optBoolean("autoSnapshotOnExit") && !entry.optString("saveFolder").isBlank(),
     catalogReference = entry.optJSONObject("catalogReference")?.let { reference ->
         val source = GalSource.entries.firstOrNull { it.kind == GalSourceKind.METADATA && it.name == reference.optString("source") }
@@ -416,8 +419,10 @@ internal class GalGameLibrary(private val context: PlatformContext) {
     private val writeLock = Mutex()
     private val saveLock = Mutex()
     private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    var activeSessions by mutableStateOf<Set<String>>(emptySet())
-        private set
+    private var sessions by mutableStateOf<Map<String, GalRunningSession>>(emptyMap())
+    val activeSessions: Set<String> get() = sessions.keys
+
+    fun runningGame(id: String): GalRunningSession? = sessions[id]?.takeUnless { it.completion.isCompleted }
     var activeSaveGame by mutableStateOf<String?>(null)
         private set
     var autoSnapshotFailures by mutableStateOf<Map<String, String>>(emptyMap())
@@ -727,31 +732,73 @@ internal class GalGameLibrary(private val context: PlatformContext) {
         }
     }
 
+    private val starting = mutableSetOf<String>()
+
+    // The OS can create the game even as navigation cancels the waiting screen.
+    // Register the process before crossing that cancellation boundary.
+    suspend fun startWindowsGame(game: GalGame, route: GalRunner): GalLaunchResult {
+        check(game.id !in activeSessions && game.id != activeSaveGame && starting.add(game.id)) {
+            "游戏正在启动或运行中。"
+        }
+        try {
+            return withContext(NonCancellable) {
+                val result = launchGalGame(context, game, route)
+                if (result.status == GalLaunchStatus.STARTED) {
+                    trackSession(game.id, result.session)
+                    sessionScope.launch {
+                        try { noteOpened(game.id) }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { PlatformNotices.show("未能保存游戏启动时间。") }
+                    }
+                }
+                result
+            }
+        } finally {
+            starting.remove(game.id)
+        }
+    }
+
+    private val accounting = Mutex()
+
+    private suspend fun checkpoint(id: String, session: GalRunningSession, elapsed: Long) = accounting.withLock {
+        val increment = elapsed - session.recordedMillis
+        if (increment <= 0L || sessions[id] !== session) return@withLock
+        mutate { current -> current.map { entry ->
+            if (entry.id != id) entry else entry.copy(playtimeMillis =
+                entry.playtimeMillis + increment.coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
+        } }
+        session.recordedMillis = elapsed
+    }
+
+    // Closing the launcher is not the end of the game and must not trigger a save snapshot.
+    suspend fun checkpointSessions(): Boolean = try {
+        sessions.forEach { (id, session) ->
+            val elapsed = if (session.completion.isCompleted) session.completion.await() else session.elapsedMillis()
+            checkpoint(id, session, elapsed)
+        }
+        true
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        false
+    }
+
     fun trackSession(id: String, session: GalRunningSession?) {
         if (session == null || id in activeSessions) return
         val autoSnapshot = if (platformKind == PlatformKind.DESKTOP && galSaveBackupsAvailable) {
             items.orEmpty().firstOrNull { it.id == id && it.autoSnapshotOnExit && it.saveFolderUri != null }
         } else null
-        activeSessions = activeSessions + id
+        sessions = sessions + (id to session)
         sessionScope.launch {
-            var recorded = 0L
             try {
                 while (true) {
                     val finished = withTimeoutOrNull(30_000L) { session.completion.await() }
-                    val elapsed = finished ?: session.elapsedMillis()
-                    val increment = (elapsed - recorded).coerceAtLeast(0)
-                    if (increment > 0) {
-                        try {
-                            mutate { current -> current.map { entry ->
-                                if (entry.id != id) entry else entry.copy(playtimeMillis =
-                                    entry.playtimeMillis + increment.coerceAtMost(Long.MAX_VALUE - entry.playtimeMillis))
-                            } }
-                            recorded = elapsed
-                        } catch (failure: CancellationException) {
-                            throw failure
-                        } catch (_: Exception) {
-                            if (finished != null) PlatformNotices.show("未能保存此次游玩时长。")
-                        }
+                    try {
+                        checkpoint(id, session, finished ?: session.elapsedMillis())
+                    } catch (failure: CancellationException) {
+                        throw failure
+                    } catch (_: Exception) {
+                        if (finished != null) PlatformNotices.show("未能保存此次游玩时长。")
                     }
                     if (finished != null) {
                         if (autoSnapshot != null) snapshotAfterExit(autoSnapshot)
@@ -764,7 +811,7 @@ internal class GalGameLibrary(private val context: PlatformContext) {
                 if (autoSnapshot == null) PlatformNotices.show("无法继续记录此次游玩时长。")
                 else reportAutoSnapshotFailure(autoSnapshot, "无法确认本地游戏进程已退出。")
             } finally {
-                activeSessions = activeSessions - id
+                sessions = sessions - id
             }
         }
     }

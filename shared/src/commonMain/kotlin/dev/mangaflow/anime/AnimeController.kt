@@ -1284,6 +1284,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal val relatedSourceRoutes get() = routing.state
     internal val relatedSourceVisit get() = detailGeneration to library.state.value.restoreEpoch
 
+    /** The clicked native record is already a work identity, even before its episode list arrives.
+     * Never promote a different member of a grouped search result to this role. */
+    private fun nativeWorkReference(subject: AnimeSubject, stored: AnimeLibraryState): AnimeSourceTitle? {
+        val sourceId = subject.externalIds["native-source"] ?: return null
+        val revision = discoverySourceRevision(sourceId) ?: return null
+        val reference = retryNativeReference ?: onlineBindings(stored, subject.id)
+            .firstOrNull { it.catalog.sourceId == sourceId }?.catalog ?: return null
+        return reference.takeIf { it.sourceId == sourceId && it.id.isNotBlank() && it.url.isNotBlank() &&
+            (it.sourceRevision == null || it.sourceRevision == revision) && sourceSubject(it).id == subject.id }
+    }
+
     /** A play catalogue can recommend its own titles without making a Bangumi association. */
     internal fun relatedSourceRequests(snapshot: AnimeScreenState): List<AnimeRelatedSourceRequest> {
         val subject = snapshot.detail?.subject ?: return emptyList()
@@ -1294,9 +1305,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             return emptyList()
         val stored = library.state.value
         val currentBindings = onlineBindings(stored, subject.id)
-        val candidates = snapshot.sourceBindings.mapNotNull { binding ->
-            val reference = binding.catalog
-            if (binding.subjectId != subject.id || binding !in currentBindings) return@mapNotNull null
+        val native = nativeWorkReference(subject, stored)
+        val candidates = snapshot.sourceBindings.filter { it.subjectId == subject.id && it in currentBindings }
+            .map { it.preferred to it.catalog } + listOfNotNull(native?.let { true to it })
+        val requests = candidates.mapNotNull { (preferred, reference) ->
             val source = sources.extensions.state.value.firstOrNull {
                 it.id == reference.sourceId && it.installed && it.enabled && it.kind == LanercSourceKind.VIDEO &&
                     "related" in it.capabilities
@@ -1304,18 +1316,17 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             val revision = source.revision ?: return@mapNotNull null
             if (sources.provider(source.id) == null || reference.sourceRevision?.let { it != revision } == true)
                 return@mapNotNull null
-            val verified = snapshot.sourceCatalogs.singleOrNull { catalog ->
-                catalog.title.let { title -> title.sourceId == source.id && title.id == reference.id &&
-                    title.url == reference.url && title.sourceRevision == revision }
-            } ?: return@mapNotNull null
+            // Other playback sources still require a confirmed binding and the matching live catalogue.
+            if (native != reference && snapshot.sourceCatalogs.none { catalog ->
+                    catalog.title.let { title -> title.sourceId == source.id && title.id == reference.id &&
+                        title.url == reference.url && title.sourceRevision == revision }
+                }) return@mapNotNull null
             val route = runCatching { routing.sourceSnapshot(source.id, DownloadCategory.ANIME) }.getOrNull()
                 ?: return@mapNotNull null
-            binding.preferred to AnimeRelatedSourceRequest(subject.id, source.id, source.name,
-                verified.title.id, verified.title.url, revision, detailGeneration, stored.restoreEpoch, route)
+            preferred to AnimeRelatedSourceRequest(subject.id, source.id, source.name,
+                reference.id, reference.url, revision, detailGeneration, stored.restoreEpoch, route)
         }
-        // Only already verified catalogues participate. A preferred source is the initial
-        // choice; other supported catalogues remain available to the related page.
-        return candidates.sortedByDescending { it.first }.map { it.second }.distinct()
+        return requests.sortedByDescending { it.first }.map { it.second }.distinct()
     }
 
     internal fun ownsRelatedSource(request: AnimeRelatedSourceRequest): Boolean =
@@ -1359,12 +1370,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         check(results.all { row -> row.sourceId == request.sourceId && row.sourceRevision == request.revision &&
             row.id.isNotBlank() && row.url.isNotBlank() }) { "推荐条目的来源身份已变化。" }
         val items = results.filterNot { it.id == request.titleId }.distinctBy { it.id }
-        if (metadata.cacheGeneration == cacheGeneration) {
-            val key = request.copy(generation = 0L)
-            relatedSourceSnapshots.remove(key)
-            relatedSourceSnapshots[key] = RelatedSourceSnapshot(items, cacheGeneration)
-            while (relatedSourceSnapshots.size > 24) relatedSourceSnapshots.remove(relatedSourceSnapshots.keys.first())
-        }
+        check(metadata.cacheGeneration == cacheGeneration) { "资料缓存已清理，请重新读取来源推荐。" }
+        val key = request.copy(generation = 0L)
+        relatedSourceSnapshots.remove(key)
+        relatedSourceSnapshots[key] = RelatedSourceSnapshot(items, cacheGeneration)
+        while (relatedSourceSnapshots.size > 24) relatedSourceSnapshots.remove(relatedSourceSnapshots.keys.first())
         return items
     }
 
@@ -1866,7 +1876,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         // The force-fresh source read must never queue ahead of the first visible catalogue.
         if (request == null && foreground && initialDetail.episodes.isNotEmpty()) prepareSavedResume(initialDetail)
         if ("native-source" in subject.externalIds || subject.canonicalDoubanId() != null) {
-            refreshNativeDiscussion(subject, supplementarySubject(initialDetail), generation)
+            val reference = supplementarySubject(initialDetail)
+            refreshNativeDiscussion(subject, reference, generation)
+            if (reference == null && !mutableState.value.libraryReadUnavailable &&
+                library.state.value.entries[subject.id]?.metadataAutoMatchDisabled != true &&
+                subject.externalIds["native-source"]?.let(::isRetiredAnimeSource) != true)
+                discussion.setWorkReferencePending(subject.id, true)
             if (subject.canonicalDoubanId() != null) mutableState.update { it.copy(detailScoreChecks =
                 it.detailScoreChecks + (AnimeDiscoveryProvider.DOUBAN to AnimeScoreCheck(loading = true))) }
         } else {
@@ -1909,7 +1924,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             detailJob = scope.launch {
                 try {
                     library.awaitLoaded()
+                    if (!currentDetail(generation, subject.id) || library.state.value.restoreEpoch != openingRestoreEpoch)
+                        return@launch
+                    // A work lookup uses the source title, never its unverified episode count.
+                    // It must not wait for the play catalogue, its bindings or the extension bootstrap.
+                    resolveNativeMetadata(forceRefresh = forceSourceRefresh)
                     sources.extensions.ready.await()
+                    if (!currentDetail(generation, subject.id) || library.state.value.restoreEpoch != openingRestoreEpoch)
+                        return@launch
+                    if (nativeMetadataAutoRequest == null) resolveNativeMetadata(forceRefresh = forceSourceRefresh)
                     val sourceId = subject.externalIds.getValue("native-source")
                     val saved = library.state.value.bindings.firstOrNull { it.subjectId == subject.id && it.catalog.sourceId == sourceId }
                     val reference = nativeOpeningReference ?: saved?.catalog ?: error("原始来源记录未找到，请重新搜索打开。")
@@ -1925,9 +1948,10 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     if (cached != null && cachedGroup != null && cached.episodes.any { it.group == cachedGroup } &&
                         currentDetail(generation, subject.id) && library.state.value.restoreEpoch == openingRestoreEpoch) {
                         mutableState.update { it.copy(
-                            detail = nativeDetail(subject, cached, cachedGroup, initialDetail.metadataSubject), detailFromCache = true,
+                            detail = nativeDetail(subject, cached, cachedGroup, it.detail?.metadataSubject), detailFromCache = true,
                             sourceCatalogs = it.sourceCatalogs.filterNot { row -> row.title.sourceId == sourceId } + cached,
                         ) }
+                        resolveNativeMetadata()
                         rebuildOptions()
                     }
                     val catalog = sources.catalog(provider, reference, forceRefresh = forceSourceRefresh || cached != null)
@@ -1987,9 +2011,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             catalog.copy(notice = catalog.notice + " 已保留原线路与续看位置，待对应剧集加载后继续。")
                         else -> catalog
                     }
-                    val knownMetadata = initialDetail.metadataSubject?.takeIf {
-                        animeNativeMetadataSubjectsMatch(catalogSubject, it) &&
-                            library.state.value.entries[subject.id]?.metadataAutoMatchDisabled != true
+                    val selection = library.state.value.entries[subject.id]
+                    val knownMetadata = mutableState.value.detail?.metadataSubject?.takeIf {
+                        if (selection?.nativeMetadata != null) selection.nativeMetadata.id == it.id
+                        else selection?.metadataAutoMatchDisabled != true &&
+                            animeNativeMetadataSubjectsMatch(catalogSubject.copy(episodeCount = null), it)
                     }
                     val visibleCatalog = retainPartialCatalog(cached, shownCatalog)
                     mutableState.update { it.copy(detail = group?.let { selected ->
@@ -2005,7 +2031,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                         if (shownCatalog.notice == null) AnimeAssociationPhase.LINKED else AnimeAssociationPhase.UNAVAILABLE,
                         shownCatalog.notice))
                     mutableState.value.detail?.let { startSourceAggregation(it) }
-                    resolveNativeMetadata(forceRefresh = forceSourceRefresh)
+                    mutableState.value.detail?.let { refreshDetailDiscussion(it, generation) }
+                    resolveNativeMetadata()
                     sources.persistCatalog(provider, catalog, route, cacheGeneration)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (failure: Exception) {
@@ -2016,14 +2043,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             detailError = message.takeIf { _ -> it.detail?.episodes.isNullOrEmpty() },
                             sourceCatalogErrors = it.sourceCatalogErrors + (sourceId to message)) }
                         publishAssociation(sourceId, AnimeAssociationProgress(AnimeAssociationPhase.UNAVAILABLE, message))
+                        if (nativeMetadataAutoJob == null) discussion.setWorkReferencePending(subject.id, false)
                     }
                 }
             }
             return
         }
         if (subject.canonicalBangumiId() != null) loadDetailRelated()
-        if (subject.canonicalDoubanId() != null && library.state.value.entries[subject.id]?.metadataAutoMatchDisabled != true)
-            discussion.setWorkReferencePending(subject.id, true)
         detailJob = scope.launch {
             try {
                 library.awaitLoaded()
@@ -2043,13 +2069,48 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     runCatching { DownloadRoutingStore.activeSourceSnapshot(id, DownloadCategory.ANIME) }.getOrNull()
                 }
                 val requestedRoutes = routes()
-                fun currentMetadata() = currentDetail(generation, subject.id) &&
-                    library.state.value.restoreEpoch == openingRestoreEpoch && requestedRoutes == routes()
+                val cacheGeneration = metadata.cacheGeneration
+                fun currentMetadata(): Boolean {
+                    val stored = library.state.value
+                    val entry = stored.entries[subject.id]
+                    return currentDetail(generation, subject.id) && stored.restoreEpoch == openingRestoreEpoch &&
+                        requestedRoutes == routes() && cacheGeneration == metadata.cacheGeneration &&
+                        entry?.nativeMetadata?.id == saved?.nativeMetadata?.id &&
+                        (entry?.metadataAutoMatchDisabled == true) == (saved?.metadataAutoMatchDisabled == true)
+                }
                 val result = metadata.detail(subject, previous = mutableState.value.detail,
                     reference = saved?.nativeMetadata, allowAutoMatch = saved?.metadataAutoMatchDisabled != true,
+                    forceRefresh = forceSourceRefresh,
+                    onReferenceAvailable = { reference -> withContext(Dispatchers.Main.immediate) {
+                        if (!currentMetadata() || mutableState.value.nativeMetadataSearch?.saving == true) return@withContext
+                        val previous = mutableState.value.detail ?: return@withContext
+                        val manual = saved?.nativeMetadata
+                        if (manual != null && manual.id != reference?.id) return@withContext
+                        if (reference != null && manual == null && !animeMetadataSubjectsMatch(previous.subject, reference))
+                            return@withContext
+                        val keepEpisodes = reference != null && previous.metadataSubject?.id == reference.id
+                        val ready = previous.copy(metadataSubject = reference,
+                            subject = if (reference == null) withoutStaleMetadata(previous.subject, previous.metadataSubject)
+                                else previous.subject,
+                            episodes = if (keepEpisodes || previous.metadataSubject == null) previous.episodes
+                                else previous.episodes.map { it.copy(metadataSubjectId = null, metadataEpisodeId = null) })
+                        mutableState.update { it.copy(detail = ready) }
+                        refreshDetailDiscussion(ready, generation)
+                        discussion.setWorkReferencePending(subject.id, false)
+                        if (previous.episodes !== ready.episodes) rebuildOptions()
+                    } },
                     onSubjectAvailable = { primary, problem -> withContext(Dispatchers.Main.immediate) {
                         if (!currentMetadata()) return@withContext
                         val previous = mutableState.value.detail ?: return@withContext
+                        if (primary.canonicalBangumiId() != null) {
+                            // Publish the actual synopsis immediately even if the episode catalogue
+                            // needs more pages. The final merge still owns episode loading and errors.
+                            val ready = previous.copy(subject = primary)
+                            mutableState.update { it.copy(detail = ready) }
+                            refreshDetailDiscussion(ready, generation)
+                            startSourceAggregation(ready)
+                            return@withContext
+                        }
                         val reference = supplementarySubject(previous)?.takeIf { selected ->
                             saved?.nativeMetadata?.id == selected.id || animeMetadataSubjectsMatch(primary, selected)
                         }
@@ -2069,6 +2130,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                 state.detailScoreChecks + (AnimeDiscoveryProvider.DOUBAN to AnimeScoreCheck(error = problem,
                                     message = "豆瓣 暂无评分".takeIf { problem == null && score == null }))) }
                         refreshDetailDiscussion(ready, generation)
+                        if (reference == null && saved?.metadataAutoMatchDisabled != true)
+                            discussion.setWorkReferencePending(subject.id, true)
                         rebuildOptions()
                         startSourceAggregation(ready)
                         scheduleCatalogBootstrap()
@@ -2176,23 +2239,31 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         owner?.let { discussion.setWorkReferencePending(it, false) }
     }
 
-    /** Only the currently bound, verified native catalogue can supply automatic metadata evidence. */
+    /** Use the exact native record for a head start. Only a verified consecutive catalogue
+     * can add an episode count. The latest-episode number on a card is never evidence. */
     private fun currentNativeMetadataSubject(): AnimeSubject? {
         val detail = mutableState.value.detail ?: return null
         val sourceId = detail.subject.externalIds["native-source"] ?: return null
         if (sources.provider(sourceId) == null || isRetiredAnimeSource(sourceId)) return null
-        val binding = onlineBindings(library.state.value, detail.subject.id)
-            .firstOrNull { it.catalog.sourceId == sourceId } ?: return null
+        val stored = library.loadedReadableSnapshot() ?: return null
+        val binding = onlineBindings(stored, detail.subject.id).firstOrNull { it.catalog.sourceId == sourceId }
         val catalog = mutableState.value.sourceCatalogs.singleOrNull {
-            it.title.sourceId == sourceId && it.title.id == binding.catalog.id && it.title.url == binding.catalog.url
-        } ?: return null
-        if (sourceSubject(catalog.title).id != detail.subject.id) return null
-        val main = catalog.episodes.filter { it.group == binding.selectedGroup && it.kind == AnimeEpisodeKind.MAIN }
-        val verifiedEpisodeCount = main.size.takeIf { count ->
-            catalog.notice == null && count > 1 && main.mapNotNull { it.number }.sorted() == (1..count).map(Int::toDouble)
+            binding != null && it.title.sourceId == sourceId && it.title.id == binding.catalog.id && it.title.url == binding.catalog.url &&
+                (it.title.sourceRevision == null || it.title.sourceRevision == discoverySourceRevision(sourceId))
         }
-        // A consecutive catalogue is independent evidence. A headline's latest episode is not.
-        return nativeDetailSubject(detail.subject, catalog).copy(coverUrl = "", description = "",
+        val work = if (catalog != null) {
+            if (sourceSubject(catalog.title).id != detail.subject.id) return null
+            nativeDetailSubject(detail.subject, catalog)
+        } else {
+            val reference = nativeWorkReference(detail.subject, stored) ?: return null
+            sourceSubject(reference)
+        }
+        val main = catalog?.episodes.orEmpty().filter { it.group == binding?.selectedGroup && it.kind == AnimeEpisodeKind.MAIN }
+        val verifiedEpisodeCount = main.size.takeIf { count ->
+            catalog != null && catalog.notice == null && count > 1 &&
+                main.mapNotNull { it.number }.sorted() == (1..count).map(Int::toDouble)
+        }
+        return work.copy(coverUrl = "", description = "",
             episodeCount = verifiedEpisodeCount,
             tags = emptyList(), airWeekday = null, rating = null, rank = null, ratingCount = null)
     }
@@ -2201,8 +2272,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val snapshot = mutableState.value
         val detail = snapshot.detail?.takeIf { "native-source" in it.subject.externalIds } ?: return
         val stored = library.state.value
-        if (relatedSourceOpening != (detailGeneration to stored.restoreEpoch) || snapshot.detailLoading ||
-            stored.readUnavailable) {
+        if (relatedSourceOpening != (detailGeneration to stored.restoreEpoch) || stored.readUnavailable) {
             cancelNativeMetadataResolution()
             return
         }
@@ -2210,8 +2280,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val primary = currentNativeMetadataSubject()
         val disabled = saved?.metadataAutoMatchDisabled == true
         // A manual choice/undo is authoritative for description, tags, scores and discussion alike.
-        if (detail.metadataSubject != null && (saved?.nativeMetadata != null || disabled ||
-                primary != null && !animeNativeMetadataSubjectsMatch(primary, detail.metadataSubject))) {
+        val manual = saved?.nativeMetadata
+        if (detail.metadataSubject != null && (disabled || manual != null && manual.id != detail.metadataSubject.id ||
+                manual == null && primary != null && !animeNativeMetadataSubjectsMatch(primary, detail.metadataSubject))) {
             val cleared = detail.copy(metadataSubject = null)
             mutableState.update { it.copy(detail = cleared) }
             refreshDetailDiscussion(cleared, detailGeneration)
@@ -2219,6 +2290,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
         if (saved?.nativeMetadata != null || disabled || primary == null) {
             cancelNativeMetadataResolution()
+            if (disabled || saved?.nativeMetadata != null || !snapshot.detailLoading)
+                discussion.setWorkReferencePending(detail.subject.id, false)
             mutableState.update { it.copy(nativeMetadataError = null) }
             return
         }
@@ -2228,12 +2301,19 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             dev.mangaflow.anime.sources.BANGUMI_PROVIDER, DownloadCategory.ANIME) }
         catch (failure: Exception) {
             cancelNativeMetadataResolution()
+            discussion.setWorkReferencePending(detail.subject.id, false)
             mutableState.update { it.copy(nativeMetadataError = failure.message ?: "Bangumi 资料线路未能读取。") }
             return
         }
         val request = NativeMetadataRequest(primary, detailGeneration, stored.restoreEpoch,
             discoverySourceRevision(sourceId), playbackHistoryRoute(sourceId), route, metadata.cacheGeneration)
-        if (!forceRefresh && nativeMetadataAutoRequest == request) return
+        val earlier = nativeMetadataAutoRequest
+        if (!forceRefresh && earlier == request) return
+        // The catalogue often arrives during the title lookup. A verified count can
+        // only narrow the set, so finish that lookup and recheck it against the count.
+        if (!forceRefresh && earlier != null && earlier.subject.episodeCount == null &&
+            primary.episodeCount != null && earlier.copy(subject = earlier.subject.copy(episodeCount = primary.episodeCount)) == request &&
+            (nativeMetadataAutoJob?.isActive == true || mutableState.value.detail?.metadataSubject != null)) return
         cancelNativeMetadataResolution()
         nativeMetadataAutoRequest = request
         mutableState.update { it.copy(nativeMetadataError = null) }
@@ -2241,10 +2321,12 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         nativeMetadataAutoJob = scope.launch {
             fun current(): Boolean {
                 val entry = library.state.value.entries[primary.id]
+                val live = currentNativeMetadataSubject() ?: return false
                 return nativeMetadataAutoRequest === request && currentDetail(request.generation, primary.id) &&
                     library.state.value.restoreEpoch == request.restoreEpoch && !library.state.value.readUnavailable &&
                     entry?.nativeMetadata == null && entry?.metadataAutoMatchDisabled != true &&
-                    currentNativeMetadataSubject() == primary && discoverySourceRevision(sourceId) == request.sourceRevision &&
+                    (live == primary || primary.episodeCount == null && live.copy(episodeCount = null) == primary) &&
+                    discoverySourceRevision(sourceId) == request.sourceRevision &&
                     playbackHistoryRoute(sourceId) == request.sourceRoute &&
                     playbackHistoryRoute(dev.mangaflow.anime.sources.BANGUMI_PROVIDER) == route
             }
@@ -2261,6 +2343,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }
                 if (!current()) return@launch
                 check(metadata.cacheGeneration == request.cacheGeneration) { "资料缓存已清理，请重新匹配。" }
+                val latest = currentNativeMetadataSubject() ?: return@launch
+                if (!animeNativeMetadataSubjectsMatch(latest, reference)) return@launch
                 val ready = mutableState.value.detail?.copy(metadataSubject = reference) ?: return@launch
                 mutableState.update { it.copy(detail = ready, nativeMetadataError = null) }
                 refreshDetailDiscussion(ready, request.generation)
@@ -2275,6 +2359,9 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 if (nativeMetadataAutoRequest === request) {
                     nativeMetadataAutoJob = null
                     if (currentDetail(request.generation, primary.id)) discussion.setWorkReferencePending(primary.id, false)
+                    if (current() && metadata.cacheGeneration == request.cacheGeneration &&
+                        mutableState.value.detail?.metadataSubject == null && currentNativeMetadataSubject() != primary)
+                        resolveNativeMetadata()
                 }
             }
         }
@@ -2342,7 +2429,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 runCatching { routing.sourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) }.getOrNull() == request.route
             try {
                 val items = withTimeoutOrNull(12_000L) {
-                    metadata.related(reference, request.route, forceRefresh)
+                    metadata.related(reference, request.route, forceRefresh) { cached ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (current() && mutableState.value.related.items.isEmpty()) mutableState.update {
+                                it.copy(related = it.related.copy(items = cached, loaded = true))
+                            }
+                        }
+                    }
                 } ?: error("读取相关番剧超时，请重试。")
                 if (current()) mutableState.update { it.copy(related = AnimeRelatedState(
                     referenceId = reference.id, items = items, loaded = true)) }
@@ -2551,12 +2644,18 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                             metadata.subjectByBangumiId(requireNotNull(subject.canonicalBangumiId()), route)
                                 ?: error("返回的作品资料与当前番剧不一致。")
                         } ?: error("等待读取评分超时。")
+                        // A manually selected search row can be missing its synopsis. Reuse
+                        // this exact-ID document for display without rewriting the saved choice.
+                        if (current() && library.state.value.entries[ownerId]?.nativeMetadata?.id == fresh.id &&
+                            fresh.description.isNotBlank()) mutableState.update { screen ->
+                            screen.copy(detail = screen.detail?.copy(metadataSubject = fresh))
+                        }
                         fresh.rating?.takeIf { it.isFinite() && it > 0.0 && it <= 10.0 }
                             ?.let { AnimeSourceScore(provider, it, 10, fresh.ratingCount) }
                             .also { if (it == null) message = "Bangumi 暂无评分" }
                     }
                     AnimeDiscoveryProvider.ANILIST -> {
-                        val match = discovery.lookupAniListMatch(subject, forceRefresh, reportFailure = true)
+                        val match = discussion.aniListRatingMatch(subject, forceRefresh)
                         match?.rating?.let { AnimeSourceScore(provider, it, 100, match.ratingCount) }
                             .also { if (it == null) message = if (match == null)
                                 "AniList 未匹配到同一部番剧" else "AniList 暂无评分" }

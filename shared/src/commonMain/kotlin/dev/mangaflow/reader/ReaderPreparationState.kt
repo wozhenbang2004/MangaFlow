@@ -98,9 +98,34 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
     private val mutableState = MutableStateFlow(snapshot)
     val state = mutableState.asStateFlow()
 
+    private var activeNetwork: Set<Int>? = null
+    private var activeDecode: Set<Int>? = null
+    private var activeAhead: List<Int>? = null
+    private var activeBehind: List<Int>? = null
+    private var activeNearby: Set<Int>? = null
+
     fun window(owner: Any, first: Int, last: Int, direction: Int, ahead: List<Int>, behind: List<Int>,
         network: Set<Int>, decoded: Set<Int>, nearby: Set<Int>, active: Boolean, reason: String?,
         windowBytesUsed: Long? = null, windowBytesLimit: Long? = null) = synchronized(lock) {
+        // Immutable lists and sets are shared by one cursor plan. Transfer events
+        // update their own rows, so there is no reason to reclassify every page.
+        if (this.owner === owner && activeNetwork === network && activeDecode === decoded &&
+            activeAhead === ahead && activeBehind === behind && activeNearby === nearby &&
+            snapshot.firstVisible == first && snapshot.lastVisible == last &&
+            snapshot.direction == direction && snapshot.active == active) {
+            if (snapshot.windowBytesUsed != windowBytesUsed || snapshot.windowBytesLimit != windowBytesLimit ||
+                snapshot.pauseReason != reason) {
+                snapshot = snapshot.copy(windowBytesUsed = windowBytesUsed, windowBytesLimit = windowBytesLimit,
+                    pauseReason = reason)
+                sampleChanged = true
+            }
+            return@synchronized
+        }
+        activeNetwork = network
+        activeDecode = decoded
+        activeAhead = ahead
+        activeBehind = behind
+        activeNearby = nearby
         if (this.owner !== owner) finishScanLocked(interrupted = true)
         this.owner = owner
         val roles = linkedMapOf<Int, ReaderPreparationRole>()
@@ -165,6 +190,11 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
         if (this.owner === owner) {
             finishScanLocked(interrupted = true)
             this.owner = null
+            activeNetwork = null
+            activeDecode = null
+            activeAhead = null
+            activeBehind = null
+            activeNearby = null
             // Layout effects can restart without changing this tracker's exact chapter,
             // page list or headers. Keep only their still-expiring artifact observations;
             // retiring a job must not erase a separately verified cached original.
@@ -241,6 +271,7 @@ internal class ReaderPreparationTracker(private val sourceId: String, private va
     }
     /** Layout sizes changed, not original identity or the time of its last verification. */
     fun invalidateLayoutPreviews(retiredChecks: Set<Long>) = synchronized(lock) {
+        activeDecode = null
         rows.toMap().forEach { (index, row) ->
             val key = index to PrefetchStage.CHECKING
             val ticket = tickets[key]

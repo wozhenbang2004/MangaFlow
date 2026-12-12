@@ -55,7 +55,7 @@ internal fun decodeExperienceOverrides(value: String?): ExperienceOverrides = ru
     ExperienceOverrides(
         prefetchMode = PrefetchMode.entries.firstOrNull { it.name == json["prefetch"]?.jsonPrimitive?.content } ?: PrefetchMode.SMART,
         ahead = int("ahead", 0), behind = int("behind", 0), prefetchRequests = int("requests", 1),
-        prefetchMiB = int("bytesMiB", 1), crossChapter = bool("cross", true), allowMeteredPrefetch = bool("metered", false),
+        prefetchMiB = int("bytesMiB", 0), crossChapter = bool("cross", true), allowMeteredPrefetch = bool("metered", false),
         readerRequests = int("reader", 1), resolveRequests = int("resolve", 1), decodeRequests = int("decode", 1),
         downloadPages = int("pages", 1),
         sourcePages = int("source", 1), chapters = int("chapters", 1), yieldToReading = bool("yield", true),

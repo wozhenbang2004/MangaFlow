@@ -9,7 +9,8 @@ enum class ExperienceRuntimeGroup { READING, PARALLEL, CACHE, SOURCES, BACKGROUN
 
 /** User-controlled pipeline parameters. Null follows the platform/selected profile, never a hidden manual ceiling. */
 data class ExperienceRuntimePreferences(
-    val nextChapterPages: Int = 3,
+    /** Keep the stored choice separate from the concrete count consumed by the reader. */
+    val nextChapterPageLimit: Int? = null,
     val predictionSeconds: Int? = null,
     val idleWindowSeconds: Int = 8,
     val prefetchRetries: Int = 2,
@@ -48,6 +49,7 @@ data class ExperienceRuntimePreferences(
     val automaticCleanup: Boolean = true,
     val evictionOrder: CacheEvictionOrder = CacheEvictionOrder.UNUSED_FIRST,
 ) {
+    val nextChapterPages: Int get() = nextChapterPageLimit ?: DEFAULT_NEXT_CHAPTER_PAGES
     val maxImageBytes: Long get() = maxImageMiB.toLong() * EXPERIENCE_MIB
     fun checked(): ExperienceRuntimePreferences = ExperienceRuntimeField.entries.fold(this) { value, field ->
         field.withValue(value, field.value(value))
@@ -60,7 +62,8 @@ enum class ExperienceRuntimeField(
     val minimum: Int = 1, val followsAutomatic: Boolean = false, val semanticMaximum: Int? = null,
     val help: String,
 ) {
-    NEXT_CHAPTER("下章原图", "页", ExperienceRuntimeGroup.READING, minimum = 0, help = "紧接当前章节的原图准备范围；0关闭。"),
+    NEXT_CHAPTER("下章原图", "页", ExperienceRuntimeGroup.READING, minimum = 0, followsAutomatic = true,
+        help = "可只准备下一章，选择不设上限时以该章实际页数为界。"),
     PREDICTION("预测时间", "秒", ExperienceRuntimeGroup.READING, followsAutomatic = true, help = "根据实际翻页速度预测的时间跨度。"),
     IDLE_WINDOW("静止收拢", "秒", ExperienceRuntimeGroup.READING, help = "停止翻页后收拢自动窗口的等待时间。"),
     PREFETCH_RETRIES("预读重试", "次", ExperienceRuntimeGroup.READING, minimum = 0, help = "每页真实失败后的额外尝试；排队和资源暂停不计入。"),
@@ -98,7 +101,7 @@ enum class ExperienceRuntimeField(
     ;
 
     fun value(p: ExperienceRuntimePreferences): Int? = when (this) {
-        NEXT_CHAPTER -> p.nextChapterPages; PREDICTION -> p.predictionSeconds; IDLE_WINDOW -> p.idleWindowSeconds
+        NEXT_CHAPTER -> p.nextChapterPageLimit; PREDICTION -> p.predictionSeconds; IDLE_WINDOW -> p.idleWindowSeconds
         PREFETCH_RETRIES -> p.prefetchRetries; RETRY_BASE -> p.prefetchRetryBaseSeconds; RETRY_MAX -> p.prefetchRetryMaxSeconds
         PREVIEW_WIDTH -> p.previewWidthPx; PREVIEW_HEIGHT -> p.previewHeightPx; STANDBY_WIDTH -> p.standbyPreviewWidthPx; STANDBY_HEIGHT -> p.standbyPreviewHeightPx
         CHAPTER_PREPARATION -> p.chapterPreparationRequests; TILE_DECODES -> p.tileDecodeRequests
@@ -114,7 +117,7 @@ enum class ExperienceRuntimeField(
         val n = (requested ?: if (followsAutomatic) null else value(ExperienceRuntimePreferences()))
             ?.coerceAtLeast(minimum)?.let { if (semanticMaximum == null) it else it.coerceAtMost(semanticMaximum) }
         return when (this) {
-            NEXT_CHAPTER -> p.copy(nextChapterPages = n!!); PREDICTION -> p.copy(predictionSeconds = n); IDLE_WINDOW -> p.copy(idleWindowSeconds = n!!)
+            NEXT_CHAPTER -> p.copy(nextChapterPageLimit = n); PREDICTION -> p.copy(predictionSeconds = n); IDLE_WINDOW -> p.copy(idleWindowSeconds = n!!)
             PREFETCH_RETRIES -> p.copy(prefetchRetries = n!!); RETRY_BASE -> p.copy(prefetchRetryBaseSeconds = n!!); RETRY_MAX -> p.copy(prefetchRetryMaxSeconds = n!!)
             PREVIEW_WIDTH -> p.copy(previewWidthPx = n!!); PREVIEW_HEIGHT -> p.copy(previewHeightPx = n!!); STANDBY_WIDTH -> p.copy(standbyPreviewWidthPx = n!!); STANDBY_HEIGHT -> p.copy(standbyPreviewHeightPx = n!!)
             CHAPTER_PREPARATION -> p.copy(chapterPreparationRequests = n); TILE_DECODES -> p.copy(tileDecodeRequests = n)
@@ -134,6 +137,7 @@ enum class ExperienceRuntimeField(
         if (this == IMAGE_CONNECT) return (effectiveImageTransportTimeoutMillis(p.imageConnectSeconds.toLong() * 1_000L) / 1_000L).toInt()
         if (this == IMAGE_TOTAL) return (effectiveImageTransportTimeoutMillis(p.imageTotalMinutes.toLong() * 60_000L) / 60_000L).toInt()
         return value(p) ?: when (this) {
+            NEXT_CHAPTER -> p.nextChapterPages
             PREDICTION -> when (budget.mode) { ExperienceMode.ECO -> 2; ExperienceMode.AUTO -> 5; ExperienceMode.PERFORMANCE -> 8 }
             CHAPTER_PREPARATION -> 2
             TILE_DECODES -> if (desktop) 2 else 1

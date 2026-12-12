@@ -10,5 +10,7 @@ internal fun desktopGalRunningSession(process: Process): GalRunningSession {
         if (failure == null) completion.complete(started.elapsedNow().inWholeMilliseconds)
         else completion.completeExceptionally(failure)
     }
-    return GalRunningSession({ started.elapsedNow().inWholeMilliseconds }, completion)
+    return GalRunningSession({ started.elapsedNow().inWholeMilliseconds }, completion) { title, release ->
+        WindowsGameStage(process, title, release)
+    }
 }

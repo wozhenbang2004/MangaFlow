@@ -7,6 +7,16 @@ enum class PrefetchMode { SMART, OFF, MANUAL }
 enum class RefreshPreference { SYSTEM, INTERACTION, MANUAL }
 enum class SourceRecoveryMode { OFF, BALANCED, AGGRESSIVE }
 
+// Only reading-window preferences use this marker. It is never a byte allocation or worker count.
+internal const val UNLIMITED_PREFETCH = Int.MAX_VALUE
+internal const val DEFAULT_NEXT_CHAPTER_PAGES = 3
+
+internal fun prefetchPageLabel(pages: Int): String = when (pages) {
+    UNLIMITED_PREFETCH -> "不设上限"
+    0 -> "关闭"
+    else -> "$pages 页"
+}
+
 /** Null follows the adaptive goal. Explicit values are the user's requested allocation, without a product ceiling. */
 data class ExperienceOverrides(
     val prefetchMode: PrefetchMode = PrefetchMode.SMART,
@@ -106,9 +116,13 @@ data class ExperienceBudget(
 ) {
     val standbyPrefetchBytes: Long get() = if (standbySources > 0)
         standbyBytes ?: (prefetchBytes / 4L) else 0L
-    val nextChapterPrefetchBytes: Long get() = if (crossChapter) prefetchBytes / 4L else 0L
-    val adjacentPrefetchBytes: Long get() = (prefetchBytes - nextChapterPrefetchBytes -
-        (if (standbyBytes == null) standbyPrefetchBytes else 0L)).coerceAtLeast(0L)
+    private val sharedStandbyBytes: Long get() = if (standbyBytes == null) standbyPrefetchBytes else 0L
+    val nextChapterPrefetchBytes: Long get() = when {
+        !crossChapter || runtime.nextChapterPages == 0 -> 0L
+        prefetchAhead == 0 && prefetchBehind == 0 -> (prefetchBytes - sharedStandbyBytes).coerceAtLeast(0L)
+        else -> prefetchBytes / 4L
+    }
+    val adjacentPrefetchBytes: Long get() = (prefetchBytes - nextChapterPrefetchBytes - sharedStandbyBytes).coerceAtLeast(0L)
 }
 
 /** Only actual sensors are populated. JVM heap is labelled separately from physical RAM. */

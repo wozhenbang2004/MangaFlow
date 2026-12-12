@@ -1,5 +1,9 @@
 package dev.mangaflow.reader
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -44,11 +50,14 @@ import dev.mangaflow.data.ReaderSourceStandbyPhase
 import dev.mangaflow.data.approximateReaderPage
 import dev.mangaflow.experience.ExperienceBudget
 import dev.mangaflow.experience.ExperienceMemoryCacheUsage
+import dev.mangaflow.experience.ExperienceOverrides
 import dev.mangaflow.experience.ExperiencePolicyStore
 import dev.mangaflow.experience.ExperienceUsage
 import dev.mangaflow.experience.PrefetchDiskState
 import dev.mangaflow.experience.ReaderStatusPlacement
 import dev.mangaflow.experience.SourceRecoveryMode
+import dev.mangaflow.experience.UNLIMITED_PREFETCH
+import dev.mangaflow.experience.prefetchPageLabel
 import dev.mangaflow.enhancement.EnhancementPolicy
 import dev.mangaflow.enhancement.EnhancementContent
 import dev.mangaflow.enhancement.EnhancementSettingsStore
@@ -69,6 +78,7 @@ import dev.mangaflow.ui.experienceCacheSize
 import dev.mangaflow.ui.mangaStatusColors
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -309,6 +319,10 @@ internal fun ReaderExperienceStatus(
                                         if (preparingBackwards) "往回预读原图" else "前方原图",
                                         aheadPages,
                                         preparation.pauseReason, expandedWork == ReaderWork.AHEAD, bodyEnabled) { toggle(ReaderWork.AHEAD) }
+                                    if (aheadPages.isNotEmpty()) {
+                                        val sequence = if (preparingBackwards) aheadPages.asReversed() else aheadPages
+                                        StatusExplanation(nextOriginalSummary(sequence))
+                                    }
                                     StatusReveal(expandedWork == ReaderWork.AHEAD) {
                                         PreparationPages(aheadPages, ReaderWork.ORIGINAL)
                                     }
@@ -320,6 +334,7 @@ internal fun ReaderExperienceStatus(
                                             preparation.pages.isEmpty() -> "预读范围尚未建立"
                                             atEdge && preparingBackwards -> "已到本章首页"
                                             atEdge -> "已到本章末页"
+                                            budget.prefetchAhead == 0 -> "前方原图已关闭，可在预读设置中调整"
                                             else -> "当前窗口没有可预读页"
                                         })
                                     }
@@ -348,6 +363,7 @@ internal fun ReaderExperienceStatus(
                                         NextWorkRow(next, counterWidths.workMaximum, expandedWork == ReaderWork.NEXT, bodyEnabled) { toggle(ReaderWork.NEXT) }
                                         StatusReveal(expandedWork == ReaderWork.NEXT) { NextChapterDetails(next) }
                                     }
+                                    ReaderStatusDestination(Icons.Outlined.Tune, "预读设置", bodyEnabled) { pendingPolicy = true; close(false) }
                                     ReaderStatusDestination(Icons.Outlined.MoreHoriz, "更多阅读状态", bodyEnabled) { inspect(ReaderStatusSection.MORE) }
                                 }
                                 ReaderStatusSection.MORE -> {
@@ -359,13 +375,12 @@ internal fun ReaderExperienceStatus(
                                         expandedWorks[ReaderStatusSection.CACHE] = null
                                         inspect(ReaderStatusSection.CACHE)
                                     }
-                                    ReaderStatusDestination(Icons.Outlined.Tune, "预读设置", bodyEnabled) { pendingPolicy = true; close(false) }
                                     ReaderStatusDestination(Icons.Outlined.Info, "预读读数说明", bodyEnabled,
                                         expanded = scopeHelp[ReaderStatusSection.PREPARATION] == true) {
                                         scopeHelp[ReaderStatusSection.PREPARATION] = scopeHelp[ReaderStatusSection.PREPARATION] != true
                                     }
                                     StatusReveal(scopeHelp[ReaderStatusSection.PREPARATION] == true) {
-                                        ReaderStatusLegend(ReaderStatusSection.PREPARATION, budget, preparation)
+                                        ReaderStatusLegend(ReaderStatusSection.PREPARATION, budget, custom, preparation)
                                     }
                                 }
                                 ReaderStatusSection.QUALITY -> {
@@ -473,7 +488,7 @@ internal fun ReaderExperienceStatus(
                                 shownSection == ReaderStatusSection.SOURCES) {
                                 ReaderStatusDestination(Icons.Outlined.Info, "读数说明", bodyEnabled,
                                     expanded = scopeHelp[shownSection] == true) { scopeHelp[shownSection] = scopeHelp[shownSection] != true }
-                                StatusReveal(scopeHelp[shownSection] == true) { ReaderStatusLegend(shownSection, budget, preparation) }
+                                StatusReveal(scopeHelp[shownSection] == true) { ReaderStatusLegend(shownSection, budget, custom, preparation) }
                             }
                         }
                         if (desktop && bodyEnabled) Box(Modifier.matchParentSize()) {
@@ -515,13 +530,35 @@ private enum class ReaderStatusSection(val title: String) {
     SOURCES("来源与补页"), CACHE("缓存与空间")
 }
 
+/** Page counts in the popup and the toolbar refer to verified encoded originals only. */
+private fun nextOriginalSummary(ordered: List<ReaderPreparationPage>): String {
+    val gap = ordered.indexOfFirst { it.originalPresent != true }
+    if (gap < 0) return "接下来的 ${ordered.size} 页原图已备好"
+    val page = ordered[gap]
+    val step = listOf(page.resolve, page.original).firstOrNull {
+        it.phase != ReaderPreparationPhase.COMPLETE && it.phase != ReaderPreparationPhase.SKIPPED
+    }
+    val state = when (step?.phase) {
+        ReaderPreparationPhase.ACTIVE -> if (step === page.resolve) "正在解析" else "正在加载"
+        ReaderPreparationPhase.QUEUED -> "正在排队"
+        ReaderPreparationPhase.DEFERRED -> "暂缓"
+        ReaderPreparationPhase.FAILED -> "未载入"
+        else -> if (page.originalPresent == null) "待核实" else "未缓存"
+    }
+    val lead = if (gap == 0) "" else "连续 $gap 页已备好 · "
+    return "${lead}第 ${page.pageIndex + 1} 页$state" +
+        step?.takeUnless { it.phase == ReaderPreparationPhase.FAILED }?.reason?.takeIf { it.isNotBlank() }
+            ?.let { " · $it" }.orEmpty()
+}
+
 private data class ButtonReadiness(val value: String, val mark: ReaderStatusMark, val reason: String?,
-    val hasPages: Boolean, val backwards: Boolean)
+    val hasPages: Boolean, val backwards: Boolean, val fraction: Float)
 
 private fun ReaderPreparationState.buttonReadiness(): ButtonReadiness {
     val ahead = pages.filter { it.role == ReaderPreparationRole.AHEAD }
     return ButtonReadiness(originalReadinessValue(ahead), originalReadinessMark(ahead, pauseReason),
-        pauseReason, ahead.isNotEmpty(), direction < 0)
+        pauseReason.takeUnless { ahead.isNotEmpty() && ahead.all { it.originalPresent == true } },
+        ahead.isNotEmpty(), direction < 0, ahead.count { it.originalPresent == true }.toFloat() / ahead.size.coerceAtLeast(1))
 }
 
 @Composable
@@ -538,14 +575,37 @@ internal fun ReaderPrefetchButton(preparation: StateFlow<ReaderPreparationState>
             stateDescription = "$label ${reading.value}，${reading.reason ?: reading.mark.description}"
         }, contentPadding = PaddingValues(horizontal = 2.dp)) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(if (reading.backwards) "回看" else "预读", style = MaterialTheme.typography.labelMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (reading.hasPages || reading.reason != null) OriginalReadinessRing(reading)
+                Text(if (reading.backwards) "回看" else "预读", style = MaterialTheme.typography.labelMedium)
+            }
             if (reading.hasPages || reading.reason != null) Row(
                 horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (reading.mark == ReaderStatusMark.PAUSED || reading.mark == ReaderStatusMark.ERROR) StatusMark(reading.mark, Modifier.size(10.dp))
                 Text(reading.value, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
             }
         }
+    }
+}
+
+@Composable
+private fun OriginalReadinessRing(reading: ButtonReadiness) {
+    if (reading.mark == ReaderStatusMark.PAUSED || reading.mark == ReaderStatusMark.ERROR ||
+        reading.mark == ReaderStatusMark.READY) {
+        val mark = if (reading.mark == ReaderStatusMark.READY) Icons.Outlined.CheckCircle else
+            if (reading.mark == ReaderStatusMark.ERROR) Icons.Outlined.ErrorOutline else Icons.Outlined.Pause
+        Icon(mark, null, Modifier.size(13.dp), tint = statusTone(reading.mark))
+        return
+    }
+    val fraction = animateFloatAsState(reading.fraction,
+        if (LocalMotionEnabled.current) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+        label = "original-ready")
+    val ink = statusTone(reading.mark)
+    Canvas(Modifier.size(12.dp).padding(1.dp)) {
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(ink.copy(alpha = .26f), style = stroke)
+        if (fraction.value > 0f) drawArc(ink, -90f, 360f * fraction.value, useCenter = false, style = stroke)
+        if (reading.mark == ReaderStatusMark.ACTIVE) drawCircle(ink, radius = 1.4.dp.toPx())
     }
 }
 
@@ -588,7 +648,8 @@ private fun StatusReveal(expanded: Boolean, content: @Composable ColumnScope.() 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReaderStatusLegend(section: ReaderStatusSection, budget: ExperienceBudget, preparation: ReaderPreparationState) {
+private fun ReaderStatusLegend(section: ReaderStatusSection, budget: ExperienceBudget,
+    custom: ExperienceOverrides, preparation: ReaderPreparationState) {
     val status = mangaStatusColors()
     FlowRow(Modifier.fillMaxWidth().padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -614,10 +675,19 @@ private fun ReaderStatusLegend(section: ReaderStatusSection, budget: ExperienceB
             StatusExplanation("手动模式按章节页序分别预读和回看；智能模式跟随连续翻页。? 表示有原图待核实，内存预览和任务完成单独统计。")
             FlowRow(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatusToken(Icons.Outlined.KeyboardDoubleArrowRight, "前读配置", "${budget.prefetchAhead} 页")
-                StatusToken(Icons.Outlined.KeyboardDoubleArrowLeft, "回看配置", "${budget.prefetchBehind} 页")
-                StatusToken(Icons.Outlined.PhotoSizeSelectLarge, "双向预解码合计", "${budget.decodedPrefetchPages} 页")
+                StatusToken(Icons.Outlined.KeyboardDoubleArrowRight, "前方原图", prefetchPageLabel(budget.prefetchAhead))
+                StatusToken(Icons.Outlined.KeyboardDoubleArrowLeft, "回看原图", prefetchPageLabel(budget.prefetchBehind))
+                StatusToken(Icons.Outlined.SkipNext, "下一章原图", when {
+                    !custom.crossChapter || custom.runtime.nextChapterPages == 0 -> "关闭"
+                    !budget.crossChapter -> "暂缓"
+                    else -> prefetchPageLabel(custom.runtime.nextChapterPages)
+                })
+                StatusToken(Icons.Outlined.PhotoSizeSelectLarge, "双向预解码合计",
+                    if (custom.decodedPrefetchPages == UNLIMITED_PREFETCH) "不设上限 · 当前 ${budget.decodedPrefetchPages} 页"
+                    else prefetchPageLabel(budget.decodedPrefetchPages))
             }
+            if (custom.prefetchMiB == UNLIMITED_PREFETCH)
+                StatusExplanation("原图额度不设上限，当前可用 ${experienceCacheSize(budget.prefetchBytes)}。计费网络和设备保护仍生效。")
             StatusExplanation(budget.reason)
             val observation = preparation.observations
             StatusExplanation("预读与回看观测：未核实 ${observation.unobserved} · 过期 ${observation.expired} · 核验不确定 ${observation.uncertain} · 未检出有效原图 ${observation.absent}")
@@ -665,14 +735,15 @@ private fun originalReadinessValue(pages: List<ReaderPreparationPage>): String =
 }
 
 private fun originalReadinessMark(pages: List<ReaderPreparationPage>, pauseReason: String?): ReaderStatusMark {
-    val steps = pages.flatMap { listOf(it.resolve, it.original) }
+    fun has(phase: ReaderPreparationPhase) = pages.any { it.originalPresent != true &&
+        (it.resolve.phase == phase || it.original.phase == phase) }
     return when {
         pages.isEmpty() -> ReaderStatusMark.UNKNOWN
         pages.all { it.originalPresent == true } -> ReaderStatusMark.READY
-        steps.any { it.phase == ReaderPreparationPhase.FAILED } -> ReaderStatusMark.ERROR
-        steps.any { it.phase == ReaderPreparationPhase.ACTIVE } -> ReaderStatusMark.ACTIVE
-        pauseReason != null || steps.any { it.phase == ReaderPreparationPhase.DEFERRED } -> ReaderStatusMark.PAUSED
-        steps.any { it.phase == ReaderPreparationPhase.QUEUED } -> ReaderStatusMark.QUEUED
+        has(ReaderPreparationPhase.FAILED) -> ReaderStatusMark.ERROR
+        has(ReaderPreparationPhase.ACTIVE) -> ReaderStatusMark.ACTIVE
+        pauseReason != null || has(ReaderPreparationPhase.DEFERRED) -> ReaderStatusMark.PAUSED
+        has(ReaderPreparationPhase.QUEUED) -> ReaderStatusMark.QUEUED
         pages.any { it.originalPresent == null } -> ReaderStatusMark.UNKNOWN
         else -> ReaderStatusMark.IDLE
     }

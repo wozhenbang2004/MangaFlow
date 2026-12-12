@@ -91,6 +91,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.*
 import dev.mangaflow.enhancement.ui.AnimeEnhancementDock
+import dev.mangaflow.enhancement.ui.AndroidAnimeEnhancementButton
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
@@ -1134,9 +1135,9 @@ internal fun AnimePlayerPane(
                                 }
                                 if (platformKind == PlatformKind.ANDROID && canControl && playback.supportsEnhancement &&
                                     playback.hasVideoTracks != false) {
-                                    MotionIconButton(onClick = { openSettings(AnimePlayerPanel.VIDEO) },
-                                        modifier = Modifier.size(44.dp), tooltip = "画质与补帧") {
-                                        AnimeGlassIcon(Icons.Outlined.AutoAwesome, "画质与补帧", Modifier.size(20.dp))
+                                    AndroidAnimeEnhancementButton(observations,
+                                        "anime:${playback.assetKey}:${playback.sessionGeneration}") {
+                                        openSettings(AnimePlayerPanel.VIDEO)
                                     }
                                 }
                                 if (!desktop) MotionIconButton(onClick = ::showSettings, modifier = Modifier.size(44.dp).focusRequester(settingsFocus),

@@ -81,6 +81,7 @@ internal data class ReaderEnhancementPresentation(
     val comparisonFraction: FloatState? = null,
     val comparisonPageIndex: Int? = null,
     val onComparisonFractionChange: ((Float) -> Unit)? = null,
+    val displays: ReaderEnhancementDisplays = controller.displays,
 )
 internal val LocalReaderEnhancementPresentation = staticCompositionLocalOf<ReaderEnhancementPresentation?> { null }
 
@@ -90,6 +91,23 @@ private data class EnhancedTileBatch(val tiles: List<EnhancedTileBitmap>, val co
         source.left >= coverage.left - .01f && source.top >= coverage.top - .01f &&
         source.right <= coverage.right + .01f && source.bottom <= coverage.bottom + .01f
 }
+
+// The spread has one outer zoom transform. Map the viewport back into this page's slot.
+private fun ReaderSpreadViewport.visiblePageBounds(): Rect = runCatching {
+    val view = viewport
+    val page = slot
+    with(zoom.coordinateSystem) {
+        val bounds = unscaledContentBounds.rectIn(CoordinateSpace.ZoomableContent)
+        if (bounds.width <= 0f || bounds.height <= 0f) return@runCatching Rect.Zero
+        val start = SpatialOffset(Offset.Zero, CoordinateSpace.Viewport).offsetIn(CoordinateSpace.ZoomableContent)
+        val end = SpatialOffset(Offset(view.width.toFloat(), view.height.toFloat()),
+            CoordinateSpace.Viewport).offsetIn(CoordinateSpace.ZoomableContent)
+        Rect((start.x - bounds.left) / bounds.width * view.width - page.left,
+            (start.y - bounds.top) / bounds.height * view.height - page.top,
+            (end.x - bounds.left) / bounds.width * view.width - page.left,
+            (end.y - bounds.top) / bounds.height * view.height - page.top)
+    }
+}.getOrDefault(Rect.Zero)
 
 /**
  * Draws into the ORIGINAL page's viewport/camera. It never changes its request,
@@ -107,10 +125,28 @@ internal fun ReaderEnhancedLayer(
     visibleWindow: (() -> VerticalPageWindow?)? = null,
     comparisonFraction: FloatState? = null,
     onComparisonFractionChange: ((Float) -> Unit)? = null,
+    pageIndex: Int = -1,
+    pageVisible: Boolean = true,
 ) {
-    if (asset == null) return
+    val presentation = LocalReaderEnhancementPresentation.current
+    val displays = if (pageVisible) presentation?.displays else null
+    if (asset == null) {
+        // A zoomed spread can contain only the enhanced half. Exclude an off-screen
+        // original page from the denominator, without loading an image or adding a layer.
+        if (displays != null && spread != null && spread.viewport.width > 0 && spread.viewport.height > 0 &&
+            presentation?.assets?.value?.isNotEmpty() == true) {
+            val original = rememberReaderLayerReceipt(displays, pageIndex, null)
+            if (original != null) LaunchedEffect(original, spread) {
+                val slot = Rect(0f, 0f, spread.slot.width.toFloat(), spread.slot.height.toFloat())
+                snapshotFlow { spread.visiblePageBounds().intersect(slot).isEmpty }.collectLatest {
+                    original.record(if (it) ReaderLayerCoverage.OUTSIDE else ReaderLayerCoverage.PENDING)
+                }
+            }
+        }
+        return
+    }
     val context = LocalMangaContext.current
-    val controller = LocalReaderEnhancementPresentation.current?.controller
+    val controller = presentation?.controller
     val policy = remember(context) { ExperiencePolicyStore.get(context) }
     var lease by remember(controller, asset.identity) { mutableStateOf<EnhancedAssetLease?>(null) }
     LaunchedEffect(controller, context, asset.identity) {
@@ -125,6 +161,7 @@ internal fun ReaderEnhancedLayer(
         finally { held?.close(); lease = null }
     }
     val liveLease = lease ?: return
+    val receipt = rememberReaderLayerReceipt(displays, pageIndex, asset)
     var displayAttempt by remember(liveLease) { mutableIntStateOf(0) }
     var tileReadFailed by remember(liveLease, displayAttempt) { mutableStateOf(false) }
     val previewSize = pagePreviewSize
@@ -174,34 +211,31 @@ internal fun ReaderEnhancedLayer(
 
     fun visibleBounds(): Rect {
         val spread = currentSpread
-        return if (spread != null && spread.viewport.width > 0 && spread.viewport.height > 0) runCatching {
-            // The spread has one outer zoom transform; map its viewport back into this page's slot.
-            with(spread.zoom.coordinateSystem) {
-                val bounds = unscaledContentBounds.rectIn(CoordinateSpace.ZoomableContent)
-                val start = SpatialOffset(Offset.Zero, CoordinateSpace.Viewport).offsetIn(CoordinateSpace.ZoomableContent)
-                val end = SpatialOffset(Offset(spread.viewport.width.toFloat(), spread.viewport.height.toFloat()),
-                    CoordinateSpace.Viewport).offsetIn(CoordinateSpace.ZoomableContent)
-                Rect((start.x - bounds.left) / bounds.width * spread.viewport.width - spread.slot.left,
-                    (start.y - bounds.top) / bounds.height * spread.viewport.height - spread.slot.top,
-                    (end.x - bounds.left) / bounds.width * spread.viewport.width - spread.slot.left,
-                    (end.y - bounds.top) / bounds.height * spread.viewport.height - spread.slot.top)
-            }
-        }.getOrDefault(Rect.Zero) else {
+        return if (spread != null && spread.viewport.width > 0 && spread.viewport.height > 0) {
+            spread.visiblePageBounds()
+        } else {
             val window = liveWindow
             if (window == null) Rect(0f, 0f, viewport.width.toFloat(), viewport.height.toFloat())
             else window()?.let { Rect(0f, it.top.toFloat(), viewport.width.toFloat(), it.bottom.toFloat()) } ?: Rect.Zero
         }
     }
 
-    fun comparisonBounds(): Rect = visibleBounds().intersect(drawingBounds())
+    fun visibleImageBounds(drawn: Rect): Rect = visibleBounds().intersect(drawn)
         .intersect(Rect(0f, 0f, viewport.width.toFloat(), viewport.height.toFloat())).takeIf {
             it.left.isFinite() && it.top.isFinite() && it.right.isFinite() && it.bottom.isFinite() &&
                 it.width > 0f && it.height > 0f
         } ?: Rect.Zero
 
-    fun sourceBounds(drawn: Rect): Rect {
+    fun comparisonBounds(): Rect = visibleImageBounds(drawingBounds())
+
+    // Scrolling a tall preview or panning a spread usually changes only the clip.
+    // Repaint the full preview only when it crosses the viewport boundary.
+    val intersectsViewport by remember(image, alignment, zoom) {
+        derivedStateOf(structuralEqualityPolicy()) { !comparisonBounds().isEmpty }
+    }
+
+    fun sourceBounds(drawn: Rect, overlap: Rect = visibleBounds().intersect(drawn)): Rect {
         if (drawn.width <= 0f || drawn.height <= 0f) return Rect.Zero
-        val overlap = visibleBounds().intersect(drawn)
         if (overlap.width <= 0f || overlap.height <= 0f) return Rect.Zero
         return Rect(((overlap.left - drawn.left) / drawn.width * image.width).coerceIn(0f, image.width.toFloat()),
             ((overlap.top - drawn.top) / drawn.height * image.height).coerceIn(0f, image.height.toFloat()),
@@ -285,13 +319,26 @@ internal fun ReaderEnhancedLayer(
     Box(modifier.onSizeChanged { viewport = it }, contentAlignment = AbsoluteAlignment.TopLeft) {
         Canvas(Modifier.matchParentSize()) {
             val bounds = drawingBounds()
-            if (bounds.width <= 0 || bounds.height <= 0) return@Canvas
+            if (bounds.width <= 0f || bounds.height <= 0f || size.width <= 0f || size.height <= 0f) {
+                receipt?.record(ReaderLayerCoverage.PENDING)
+                return@Canvas
+            }
+            if (!intersectsViewport) {
+                receipt?.record(ReaderLayerCoverage.OUTSIDE)
+                return@Canvas
+            }
             val complete = batch
-            if (displayedPreview == null && complete?.covers(sourceBounds(bounds)) != true) return@Canvas
-            val divider = fraction?.floatValue?.coerceIn(0f, 1f)?.let {
-                val comparison = comparisonBounds()
-                comparison.left + it * comparison.width
-            } ?: 0f
+            val split = fraction?.floatValue?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+            val visible = if (split > 0f || displayedPreview == null) visibleImageBounds(bounds) else Rect.Zero
+            if (displayedPreview == null && complete?.covers(sourceBounds(bounds, visible)) != true) {
+                receipt?.record(ReaderLayerCoverage.PENDING)
+                return@Canvas
+            }
+            val divider = if (split > 0f) visible.left + split * visible.width else 0f
+            if (split >= 1f || split > 0f && divider >= visible.right) {
+                receipt?.record(ReaderLayerCoverage.ORIGINAL)
+                return@Canvas
+            }
             clipRect(left = divider, top = 0f, right = size.width, bottom = size.height) {
                 translate(bounds.left, bounds.top) {
                     if (displayedPreview != null) with(displayedPreview.painter) {
@@ -309,6 +356,8 @@ internal fun ReaderEnhancedLayer(
                     }
                 }
             }
+            receipt?.record(if (divider > visible.left) ReaderLayerCoverage.COMPARISON
+                else ReaderLayerCoverage.SHOWN)
         }
         if (comparisonFraction != null && onComparisonFractionChange != null &&
             (displayedPreview != null || batch?.covers(sourceBounds(drawingBounds())) == true)) {

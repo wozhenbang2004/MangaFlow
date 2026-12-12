@@ -71,6 +71,7 @@ internal class ReaderEnhancementController(
     workSourceId: String = sourceId,
 ) : AutoCloseable {
     val sessionKey = "reader-enhancement:${content.directory}:${randomUuid()}"
+    val displays = ReaderEnhancementDisplays()
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val center = EnhancementCenter.get(context)
     private val cache = EnhancedAssetCache.get(context)

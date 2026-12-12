@@ -94,6 +94,7 @@ private const val INVALID_EXPERIENCE_VALUE = "请修正当前数值，或取消�
 
 /** One retained workspace saves each accepted edit, with a single serialized latest-value writer. */
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, onDismiss: () -> Unit,
     onOpenStorage: (() -> Unit)? = null, onOpenNetwork: (() -> Unit)? = null,
     onOpenSourceChecks: (() -> Unit)? = null, onClosed: (() -> Unit)? = null) {
@@ -336,14 +337,15 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                             Icon(Icons.Outlined.CleaningServices, "管理与清理缓存", Modifier.size(20.dp))
                         }
                         MotionIconButton(onClick = { requestExit() }, enabled = active,
-                            modifier = Modifier.size(44.dp), tooltip = "关闭体验与资源") {
-                            Icon(Icons.Outlined.Close, "关闭体验与资源", Modifier.size(20.dp))
+                            modifier = Modifier.size(44.dp), tooltip = "关闭体验策略") {
+                            Icon(Icons.Outlined.Close, "关闭体验策略", Modifier.size(20.dp))
                         }
                     }
                     val destinations = listOf(
                         Triple(ExperienceWorkspace.OVERVIEW, "概览", Icons.Outlined.Dashboard),
                         Triple(ExperienceWorkspace.TUNING, "配置", Icons.Outlined.Tune)) +
-                        if (desktop) listOf(Triple(ExperienceWorkspace.RESOURCES, "资源", Icons.Outlined.Memory)) else emptyList()
+                        if (desktop || platformKind == PlatformKind.ANDROID)
+                            listOf(Triple(ExperienceWorkspace.RESOURCES, "资源", Icons.Outlined.Memory)) else emptyList()
                     ExperienceIconChoices(destinations,
                         workspace, enabled = interactive, selectedLabel = true, navigation = true, onSelected = ::selectWorkspace)
                     Spacer(Modifier.height(8.dp))
@@ -384,7 +386,8 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                                 }
                             }
                             if (workspace == ExperienceWorkspace.OVERVIEW) {
-                                ExperienceOverview(preview, draft, draftMode, interactive,
+                                ExperienceOverview(preview, savedBudget, draft, savedCustom, interactive,
+                                    applying = applying, backdrop = backdrop,
                                     resourceSummary = if (desktop) resources else null,
                                     onMode = { mode ->
                                         if (interactive && settleEditor()) {
@@ -399,7 +402,7 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                                 LaunchedEffect(active) { if (active) store.refreshResources() }
                                 ExperienceResourceReport(report, usage, savedBudget, preview, draftBudget, interactive,
                                     onConfigure = ::selectCategory)
-                            } else if (workspace == ExperienceWorkspace.TUNING || !desktop) when (shownCategory) {
+                            } else if (workspace == ExperienceWorkspace.TUNING) when (shownCategory) {
                                 "manga-enhancement", "anime-enhancement" -> ExperienceEnhancementSettings(
                                     if (shownCategory == "anime-enhancement") EnhancementContent.ANIME else EnhancementContent.MANGA,
                                     interactive)
@@ -421,8 +424,7 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                             Modifier.fillMaxWidth().padding(vertical = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (conflict) statusColors.waiting else statusColors.error)
-                        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.End) {
+                        FlowRow(Modifier.fillMaxWidth().heightIn(min = 44.dp), horizontalArrangement = Arrangement.End) {
                             if (!applying) {
                                 if (desktop && notice == INVALID_EXPERIENCE_VALUE) {
                                     MotionTextButton(onClick = {
@@ -454,50 +456,60 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
     }
 }
 
-/** Overview of the chosen strategy and its configuration categories. */
+/** The left column owns mode selection. Every shortcut describes the last applied budget. */
 @Composable
-private fun ExperienceOverview(budget: ExperienceBudget, custom: ExperienceOverrides, mode: ExperienceMode,
-    enabled: Boolean, resourceSummary: (@Composable () -> Unit)?,
-    onMode: (ExperienceMode) -> Unit, onCategory: (String) -> Unit) {
-    val categories: @Composable () -> Unit = {
-      Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        ExperienceOverviewLink(Icons.Outlined.AutoAwesome, "漫画增强",
-            "画质 · 提前增强 · 阅读时显示", enabled) { onCategory("manga-enhancement") }
-        ExperienceOverviewLink(Icons.Outlined.SlowMotionVideo, "番剧增强与补帧",
-            "画质与帧率分别控制 · 提前准备", enabled) { onCategory("anime-enhancement") }
-        ExperienceOverviewLink(Icons.Outlined.DataUsage, "播放缓冲",
-            "前方可播时长 · 缓存容量 · 下一集准备", enabled) { onCategory("playback") }
-        ExperienceOverviewLink(Icons.Outlined.AutoStories, "阅读与预读",
-            "待读 ${budget.goal.prefetchAhead} 页 · 回看 ${budget.goal.prefetchBehind} 页", enabled) { onCategory("reading") }
-        ExperienceOverviewLink(Icons.Outlined.AccountTree, "并行调度",
-            "预取 ${custom.prefetchRequests ?: budget.goal.prefetchRequests} 个 · 解码 ${custom.decodeRequests ?: budget.goal.decodeRequests} 个", enabled) { onCategory("parallel") }
-        ExperienceOverviewLink(Icons.Outlined.Layers, "多源补页",
-            "备用 ${budget.goal.standbySources} 源", enabled) { onCategory("sources") }
-        ExperienceOverviewLink(Icons.Outlined.Download, "后台任务",
-            if (custom.allowBackgroundDownloads) (if (custom.yieldToReading) "退到后台继续下载 · 阅读优先" else "退到后台继续下载") else "退到后台暂停下载", enabled) { onCategory("downloads") }
-        ExperienceOverviewLink(Icons.Outlined.Storage, "缓存",
-            "原图与解码缓存的保留规则", enabled) { onCategory("cache") }
-        ExperienceOverviewLink(Icons.Outlined.Shield, "设备保护",
-            "流量 · 电量 · 刷新率", enabled) { onCategory("resources") }
-      }
-    }
-    if (resourceSummary != null) PreferenceWorkspace(preview = {
+private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBudget, custom: ExperienceOverrides,
+    saved: ExperienceOverrides, enabled: Boolean, applying: Boolean, backdrop: HazeState?,
+    resourceSummary: (@Composable () -> Unit)?, onMode: (ExperienceMode) -> Unit, onCategory: (String) -> Unit) {
+    val customized = remember(custom) { buildList {
+        if (experienceReadingCustom(custom)) add("阅读")
+        if (experienceParallelCustom(custom)) add("并行")
+        if (experienceSourceCustom(custom)) add("多源")
+        if (experienceDownloadCustom(custom)) add("后台")
+        if (experienceCacheCustom(custom)) add("缓存")
+        if (experienceDeviceCustom(custom)) add("设备保护")
+    } }
+    PreferenceWorkspace(splitWidth = 660.dp, preview = {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("当前策略", style = MaterialTheme.typography.titleSmall)
-            ExperienceModeChoices(mode, enabled, onMode)
-            resourceSummary()
+            ExperienceStrategyPanel(preview, applied, custom, saved, customized, enabled, applying, backdrop, onMode)
+            resourceSummary?.invoke()
         }
-    }, controls = categories)
-    else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        ExperienceModeChoices(mode, enabled, onMode)
-        categories()
-    }
-}
-
-@Composable
-private fun ExperienceOverviewLink(icon: ImageVector, title: String, value: String,
-    enabled: Boolean, onClick: () -> Unit) {
-    SettingsLinkRow(title, value, icon, enabled = enabled, onClick = onClick)
+    }, controls = {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            PreferenceSectionLabel("常用设置", Modifier.padding(vertical = 6.dp))
+            val next = when {
+                !saved.crossChapter || saved.runtime.nextChapterPages == 0 -> "关闭"
+                !applied.crossChapter -> "暂缓"
+                else -> prefetchPageLabel(applied.runtime.nextChapterPages)
+            }
+            val back = if (applied.prefetchBehind == 0 && !(saved.prefetchMode == PrefetchMode.MANUAL && saved.behind == 0))
+                "暂缓" else prefetchPageLabel(applied.prefetchBehind)
+            SettingsLinkRow("阅读与预读", if (saved.prefetchMode == PrefetchMode.OFF) "预读已关闭"
+                else "回看 $back · 下一章 $next", Icons.Outlined.AutoStories, enabled = enabled) { onCategory("reading") }
+            SettingsLinkRow("播放缓冲", "前方可播时长 · 缓存容量 · 下一集准备",
+                Icons.Outlined.DataUsage, enabled = enabled) { onCategory("playback") }
+            SettingsLinkRow("漫画增强", "画质 · 提前增强 · 阅读时显示",
+                Icons.Outlined.AutoAwesome, enabled = enabled) { onCategory("manga-enhancement") }
+            SettingsLinkRow("番剧增强与补帧", "画质 · 帧率 · 提前准备",
+                Icons.Outlined.SlowMotionVideo, enabled = enabled) { onCategory("anime-enhancement") }
+            PreferenceSectionLabel("任务与设备", Modifier.padding(vertical = 6.dp))
+            SettingsLinkRow("并行调度", "预读上限 ${applied.prefetchRequests} 个 · 解码上限 ${applied.decodeRequests} 个",
+                Icons.Outlined.AccountTree, enabled = enabled) { onCategory("parallel") }
+            SettingsLinkRow("多源补页", if (applied.standbySources > 0) "可预热 ${applied.standbySources} 个备用源"
+                else if (applied.sourceRecovery == SourceRecoveryMode.OFF) "按需切源" else "备用预热暂缓",
+                Icons.Outlined.Layers, enabled = enabled) { onCategory("sources") }
+            SettingsLinkRow("后台任务", when {
+                applied.downloadsYieldingToReader -> "正在为当前页让行"
+                !saved.allowBackgroundDownloads -> "退到后台暂停下载"
+                saved.yieldToReading -> "后台继续下载 · 阅读优先"
+                else -> "退到后台继续下载"
+            }, Icons.Outlined.Download, enabled = enabled) { onCategory("downloads") }
+            SettingsLinkRow("缓存", "磁盘预算 ${experienceCacheSize(applied.diskCacheBytes)} · 保留规则",
+                Icons.Outlined.Storage, enabled = enabled) { onCategory("cache") }
+            SettingsLinkRow("设备保护", "流量 · 电量 · 刷新率",
+                Icons.Outlined.Shield, enabled = enabled) { onCategory("resources") }
+        }
+    })
 }
 
 /** Reuse the reader/player editor in the same retained experience surface. */
@@ -646,10 +658,10 @@ private fun ExperienceDurationNumber(title: String, valueMillis: Int, defaultMil
 private fun ExperienceCategoryNavigation(selectedCategory: String, custom: ExperienceOverrides,
     enabled: Boolean, vertical: Boolean = false, onSelect: (String) -> Unit) {
     val entries = listOf(
+        Triple("reading", "阅读", Icons.Outlined.AutoStories),
+        Triple("playback", "播放缓冲", Icons.Outlined.DataUsage),
         Triple("manga-enhancement", "漫画增强", Icons.Outlined.AutoAwesome),
         Triple("anime-enhancement", "番剧增强", Icons.Outlined.SlowMotionVideo),
-        Triple("playback", "播放缓冲", Icons.Outlined.DataUsage),
-        Triple("reading", "阅读", Icons.Outlined.AutoStories),
         Triple("parallel", "并行", Icons.Outlined.AccountTree),
         Triple("sources", "多源", Icons.Outlined.Layers),
         Triple("downloads", "后台", Icons.Outlined.Download),
@@ -682,15 +694,6 @@ private fun ExperienceCategoryNavigation(selectedCategory: String, custom: Exper
 }
 
 @Composable
-private fun ExperienceModeChoices(mode: ExperienceMode, enabled: Boolean, onSelected: (ExperienceMode) -> Unit) {
-    ExperienceIconChoices(listOf(
-        Triple(ExperienceMode.AUTO, "自动", Icons.Outlined.AutoMode),
-        Triple(ExperienceMode.ECO, "节能", Icons.Outlined.BatterySaver),
-        Triple(ExperienceMode.PERFORMANCE, "流畅", Icons.Outlined.Speed),
-    ), mode, enabled = enabled, selectedLabel = true, onSelected = onSelected)
-}
-
-@Composable
 private fun <T> ExperienceIconChoices(choices: List<Triple<T, String, ImageVector>>, selectedValue: T,
     enabled: Boolean = true, selectedLabel: Boolean = false, modified: ((T) -> Boolean)? = null,
     stackedLabels: Boolean = false, navigation: Boolean = false, onSelected: (T) -> Unit) {
@@ -705,8 +708,24 @@ private fun <T> ExperienceIconChoices(choices: List<Triple<T, String, ImageVecto
             else -> 44.dp
         }
         val trackWidth = maxOf(maxWidth, minimumSlot * choices.size)
+        val index = choices.indexOfFirst { it.first == selectedValue }
+        val motion = LocalMotionEnabled.current
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val viewport = maxWidth
+        // Opening the last category directly should also reveal its tab on a narrow phone.
+        LaunchedEffect(index, trackWidth, viewport, density, motion) {
+            if (trackWidth > viewport && index >= 0) {
+                val slot = with(density) { trackWidth.toPx() } / choices.size
+                val width = with(density) { viewport.toPx() }
+                if (index * slot < scroll.value || (index + 1) * slot > scroll.value + width) {
+                    val target = ((index + .5f) * slot - width / 2f).roundToInt().coerceAtLeast(0)
+                    if (motion && scroll.value != 0) scroll.animateScrollTo(target, tween(MangaMotion.Content))
+                    else scroll.scrollTo(target)
+                }
+            }
+        }
         Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
-            MotionTabs(selected = choices.indexOfFirst { it.first == selectedValue }, labels = choices.map { it.second },
+            MotionTabs(selected = index, labels = choices.map { it.second }, enabled = enabled,
                 onSelect = { if (enabled) onSelected(choices[it].first) }, role = if (navigation) Role.Tab else Role.RadioButton,
                 modifier = Modifier.width(trackWidth).motionInputGate(enabled),
                 foreground = colors.primary, muted = colors.onSurfaceVariant,
@@ -714,8 +733,8 @@ private fun <T> ExperienceIconChoices(choices: List<Triple<T, String, ImageVecto
                 indicator = colors.primary.copy(alpha = if (navigation) .85f else .10f),
                 fullWidthIndicator = !navigation, controlHeight = if (stackedLabels) 56.dp * fontScale else 48.dp,
                 treatment = if (navigation) MotionTabTreatment.Underline else MotionTabTreatment.Soft,
-                itemContent = { index, selected, color ->
-                    val (id, title, icon) = choices[index]
+                itemContent = { item, selected, color ->
+                    val (id, title, icon) = choices[item]
                     val labelModifier = Modifier.semantics {
                         contentDescription = title
                         stateDescription = if (modified?.invoke(id) == true) "已自定义" else ""
@@ -757,7 +776,7 @@ private fun ExperienceNavigationLegend() {
         ResourceValue(Icons.Outlined.Download, "后台", "下载与任务让行")
         ResourceValue(Icons.Outlined.Storage, "缓存", "容量、时效与清理")
         ResourceValue(Icons.Outlined.Shield, "设备", "流量、电量与刷新率")
-        ExperienceHint("蓝点表示自定义，自动图标表示跟随策略。拖动即保存，键盘输入点勾或回车保存。")
+        ExperienceHint("圆点表示已自定义，自动图标表示跟随策略。拖动即保存，键盘输入点勾或回车保存。")
     }
 }
 
@@ -835,26 +854,47 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
                 if (finishEditor()) change(currentDraft().copy(prefetchMode = it))
             }
             ExperienceReveal(custom.prefetchMode == PrefetchMode.MANUAL) {
-                ExperienceLiveNumber("待读原图", custom.ahead, budget.goal.prefetchAhead, 0..40, "页",
-                    editor, active && expanded == "reading" && custom.prefetchMode == PrefetchMode.MANUAL, effective = appliedBudget.prefetchAhead) { change(custom.copy(ahead = it)) }
+                val manual = active && expanded == "reading" && custom.prefetchMode == PrefetchMode.MANUAL
+                ExperienceLiveNumber("前方原图", custom.ahead, budget.goal.prefetchAhead, 0..40, "页",
+                    editor, manual, effective = appliedBudget.prefetchAhead, allowUnlimited = true) {
+                    change(custom.copy(ahead = it))
+                }
                 ExperienceLiveNumber("回看原图", custom.behind, budget.goal.prefetchBehind, 0..8, "页",
-                    editor, active && expanded == "reading" && custom.prefetchMode == PrefetchMode.MANUAL, effective = appliedBudget.prefetchBehind) { change(custom.copy(behind = it)) }
+                    editor, manual, effective = appliedBudget.prefetchBehind, allowUnlimited = true) {
+                    change(custom.copy(behind = it))
+                }
+                ExperienceHint(if (custom.ahead == UNLIMITED_PREFETCH || custom.behind == UNLIMITED_PREFETCH)
+                    "不设上限的方向会按本章实际页数准备，优先当前画面和附近几页。"
+                    else "点开页数可选自动、关闭或不设上限，前方和回看分别生效。")
             }
             ExperienceReveal(custom.prefetchMode != PrefetchMode.OFF) {
+                val reading = active && expanded == "reading" && custom.prefetchMode != PrefetchMode.OFF
                 ExperienceLiveNumber("双向预解码合计", custom.decodedPrefetchPages, budget.goal.decodedPrefetchPages, 0..8, "页",
-                    editor, active && expanded == "reading" && custom.prefetchMode != PrefetchMode.OFF,
-                    effective = appliedBudget.decodedPrefetchPages) { change(custom.copy(decodedPrefetchPages = it)) }
-                SettingsToggle("提前准备下一章", custom.crossChapter, Icons.Outlined.SkipNext) { change(custom.copy(crossChapter = it)) }
+                    editor, reading, effective = appliedBudget.decodedPrefetchPages, allowUnlimited = true) {
+                    change(custom.copy(decodedPrefetchPages = it))
+                }
+                if (custom.decodedPrefetchPages == UNLIMITED_PREFETCH) ExperienceHint(
+                    if (budget.decodedPrefetchPages > 0) "按可用内存和近期单页大小，当前最多预热 ${budget.decodedPrefetchPages} 页本地预览。"
+                    else "当前预解码暂缓。可用内存或设备负载变化后会自动调整。")
+                SettingsToggle("提前准备下一章", custom.crossChapter, Icons.Outlined.SkipNext) {
+                    if (finishEditor()) change(currentDraft().copy(crossChapter = it))
+                }
                 ExperienceReveal(custom.crossChapter) {
-                    ExperienceLiveNumber("下一章准备", custom.runtime.nextChapterPages, 3, 0..24, "页",
-                        editor, active && expanded == "reading" && custom.crossChapter && custom.prefetchMode != PrefetchMode.OFF,
-                        effective = appliedBudget.runtime.nextChapterPages, automaticLabel = "默认值") {
-                        change(custom.copy(runtime = custom.runtime.copy(nextChapterPages = it ?: 3)))
+                    ExperienceLiveNumber("下一章准备", custom.runtime.nextChapterPageLimit, DEFAULT_NEXT_CHAPTER_PAGES, 0..24, "页",
+                        editor, reading && custom.crossChapter, effective = appliedBudget.runtime.nextChapterPages,
+                        allowUnlimited = true) {
+                        change(custom.copy(runtime = custom.runtime.copy(nextChapterPageLimit = it)))
                     }
                 }
                 ExperienceHint(when {
-                    !custom.crossChapter -> "翻到下一章时再加载。"
-                    else -> "临近章末时，最多准备下一章前 ${budget.runtime.nextChapterPages} 页原图。"
+                    !custom.crossChapter || custom.runtime.nextChapterPages == 0 -> "翻到下一章时再加载。"
+                    custom.runtime.nextChapterPages == UNLIMITED_PREFETCH -> "按下一章实际页数准备，前方和回看页数不会限制下一章。"
+                    else -> "准备下一章前 ${custom.runtime.nextChapterPages} 页原图，单独计算页数。"
+                })
+                ExperienceHint(when {
+                    custom.prefetchMiB == 0 -> "联网预读已关闭。可在「缓存」调整原图预读额度。"
+                    custom.prefetchMiB == UNLIMITED_PREFETCH -> "原图额度不设上限，当前可用 ${experienceCacheSize(budget.prefetchBytes)}，仍受流量和设备保护。"
+                    else -> "当前原图预读额度 ${experienceCacheSize(budget.prefetchBytes)}，可在「缓存」调整。"
                 })
             }
             SettingsToggle("浏览时提前准备", custom.browseWarmup, Icons.Outlined.AutoStories) { change(custom.copy(browseWarmup = it)) }
@@ -876,11 +916,11 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
                     ExperienceRuntimeSettings(ExperienceRuntimeGroup.READING, custom, budget, appliedBudget, usage, store,
                         editor, active && expanded == "reading" && detail == "reading-advanced", ::change)
                 }) {
-                ExperienceBudgetRow("窗口目标", budget.goal.prefetchAhead.toString() + " 待读 · " + budget.goal.prefetchBehind + " 回看")
-                ExperienceHint("待读和回看是磁盘原图的准备窗口，跟随主阅读方向，不固定为屏幕左右；40 页不代表 40 张图常驻内存。解析、传输、解码各有并发额度。")
-                ExperienceHint("临近预解码是当前画面前后两侧合计的内存预览页数：单页阅读配置 8 页通常前后各 4 页，奇数优先主方向，章首尾余量给另一侧；双页不拆组。只读取本地原图，不额外扩大联网窗口，也不保证全部常驻。")
-                ExperienceHint("预读准备是后台任务，已备是核实原图存在，预览是可显示的解码图像；缓存是这些结果的存放与回收。范围、容量与闲置过期在“缓存”中独立管理。")
-                ExperienceHint("自动图标表示跟随策略，强调色表示手动值。拖动直接保存，手动输入不设业务上限；配置数量不等于正在执行的数量。")
+                ExperienceBudgetRow("当前窗口", "前方 ${prefetchPageLabel(budget.prefetchAhead)} · 回看 ${prefetchPageLabel(budget.prefetchBehind)}")
+                ExperienceHint("前方和回看控制磁盘原图的准备范围。手动模式按章节页序，智能模式跟随翻页方向。")
+                ExperienceHint("预解码只读取本地原图，前后共用一份内存预览额度。奇数页优先主方向，章首尾余量给另一侧，双页不拆组。")
+                ExperienceHint("已备表示核实了原图，预览表示图像已解码。缓存范围、容量和过期时间可在「缓存」设置。")
+                ExperienceHint("点开数值可选择自动、关闭或不设上限。每一项单独保存，并发、计费网络和设备保护仍生效。")
                 ExperienceHint("点一下漫画可以显示工具栏。点击「预读」可查看前方原图和等待原因。")
             }
         }
@@ -1088,10 +1128,15 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
                 automaticLabel = "默认值") { change(custom.copy(contentCache = custom.contentCache.copy(imageRetentionHours = it ?: 0))) }
             if (custom.contentCache.imageRetentionHours == 0) ExperienceHint(if (custom.runtime.automaticCleanup) "0 小时：不过期，满额时仍按所选顺序淘汰。" else "0 小时：不过期；容量整理、范围清理仍独立生效。")
             }
-            ExperienceLiveNumber("原图预取额度", custom.prefetchMiB, (budget.goal.prefetchBytes / EXPERIENCE_MIB).toInt(), 1..512, "MB",
-                editor, active && expanded == "cache", effective = (appliedBudget.prefetchBytes / EXPERIENCE_MIB).toInt()) {
-                change(custom.copy(prefetchMiB = it))
-            }
+            ExperienceLiveNumber("原图预读额度", custom.prefetchMiB, (budget.goal.prefetchBytes / EXPERIENCE_MIB).toInt(), 0..512, "MiB",
+                editor, active && expanded == "cache", effective = (appliedBudget.prefetchBytes / EXPERIENCE_MIB).toInt(),
+                allowUnlimited = true) { change(custom.copy(prefetchMiB = it)) }
+            ExperienceHint(when (custom.prefetchMiB) {
+                0 -> "不再联网预读原图，当前页照常加载。已缓存原图仍可生成预览。"
+                UNLIMITED_PREFETCH -> "按磁盘缓存可用额度准备，当前预算 ${experienceCacheSize(budget.prefetchBytes)}。计费网络、磁盘留空和系统保护仍生效。"
+                null -> "自动跟随模式。原图页数不设上限时，可按当前磁盘缓存额度扩大。"
+                else -> "固定原图预读额度，前方、回看和下一章共用。"
+            })
             ExperienceBudgetRow("邻页 / 跨章 / 备用", experienceCacheSize(budget.adjacentPrefetchBytes) + " / " +
                 experienceCacheSize(budget.nextChapterPrefetchBytes) + " / " + experienceCacheSize(budget.standbyPrefetchBytes))
             } else {
@@ -1340,9 +1385,10 @@ internal fun ExperienceReveal(expanded: Boolean, content: @Composable ColumnScop
 @Composable
 private fun ExperienceLiveNumber(title: String, value: Int?, automatic: Int?, range: IntRange, unit: String,
     editor: ExperienceEditor, active: Boolean, effective: Int? = null, automaticLabel: String = "模式目标",
-    semanticMaximum: Int? = null, automaticDisplay: String? = null, onChange: (Int?) -> Unit) {
+    semanticMaximum: Int? = null, automaticDisplay: String? = null, allowUnlimited: Boolean = false,
+    onChange: (Int?) -> Unit) {
     ExperienceNumber(title, value, automatic, range, unit, editor, active, effective, automaticLabel,
-        semanticMaximum, liveSlider = true, automaticDisplay = automaticDisplay, onChange = onChange)
+        semanticMaximum, liveSlider = true, automaticDisplay = automaticDisplay, allowUnlimited = allowUnlimited, onChange = onChange)
 }
 
 @Composable
@@ -1350,13 +1396,28 @@ private fun ExperienceLiveNumber(title: String, value: Int?, automatic: Int?, ra
 internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range: IntRange, unit: String,
     editor: ExperienceEditor, active: Boolean, effective: Int? = null, automaticLabel: String = "模式目标",
     semanticMaximum: Int? = null, liveSlider: Boolean = false, automaticDisplay: String? = null,
-    onChange: (Int?) -> Unit) {
+    allowUnlimited: Boolean = false, onChange: (Int?) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val selected = value ?: effective ?: automatic
+    // The unlimited marker never enters a draft text field or the slider's floating-point scale.
+    val unlimited = allowUnlimited && value == UNLIMITED_PREFETCH
+    val selected = if (unlimited) null else (value ?: effective?.takeUnless { allowUnlimited && it == UNLIMITED_PREFETCH } ?: automatic)
     // An automatic byte budget can be fractional; do not truncate 30.7 MB into a competing 30 MB label.
-    val displayed = if (value == null) automaticDisplay ?: selected?.toString() else value.toString()
-    val displayedWithUnit = if (selected == null) displayed else displayed?.let { "$it $unit" }
-    val current = (selected ?: range.first).coerceAtLeast(range.first)
+    val displayed = if (value == null) automaticDisplay ?: selected?.toString() else selected?.toString()
+    val displayedWithUnit = when {
+        unlimited -> "不设上限"
+        allowUnlimited && value == 0 -> "关闭"
+        allowUnlimited && value == null && selected == 0 -> if (automatic == 0) "自动 · 关闭" else "自动 · 暂缓"
+        selected == null -> displayed
+        else -> displayed?.let { "$it $unit" }
+    }
+    // A stronger desktop or phone profile can exceed the original slider shortcuts.
+    val shortcutEnd = if (allowUnlimited && automatic != null && automatic != UNLIMITED_PREFETCH)
+        maxOf(range.last, automatic) else range.last
+    val current = when {
+        unlimited -> shortcutEnd
+        allowUnlimited -> (selected ?: range.first).coerceIn(range.first, shortcutEnd)
+        else -> (selected ?: range.first).coerceAtLeast(range.first)
+    }
     val editing = active && editor.field == title
     val desktop = platformKind == PlatformKind.DESKTOP
     val fieldFocus = remember { FocusRequester() }
@@ -1369,12 +1430,18 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
     }
     // Freeze the shortcut scale for this edit: saving a step must not move the thumb's
     // coordinate system, especially after a manually entered value exceeds the shortcut.
-    val sliderMaximum = if (editing) maxOf(range.last, editor.sliderMaximum) else maxOf(range.last, current)
+    val sliderMaximum = if (editing) maxOf(range.last, editor.sliderMaximum) else maxOf(shortcutEnd, current)
     val focus = LocalFocusManager.current
     var draft by editor.input
     var sliding by editor.position
     var invalid by editor.invalidInput
     fun acceptsInput() = active && editor.field == title
+    fun choosePreset(choice: Int?) {
+        if (!acceptsInput()) return
+        editor.clear()
+        focus.clearFocus(force = true)
+        onChange(choice)
+    }
     fun commit(): Boolean {
         if (!acceptsInput()) return false
         val parsed = draft.toIntOrNull()
@@ -1384,6 +1451,11 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
             return true
         }
         if (parsed == null || parsed < range.first || (semanticMaximum != null && parsed > semanticMaximum)) { invalid = true; return false }
+        if (allowUnlimited && parsed == UNLIMITED_PREFETCH) {
+            draft = ""
+            choosePreset(UNLIMITED_PREFETCH)
+            return true
+        }
         val accepted = parsed
         draft = accepted.toString()
         sliding = accepted.toFloat()
@@ -1405,7 +1477,7 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
                         if (editing) editor.clear() else {
                             draft = selected?.toString().orEmpty()
                             sliding = current.toFloat()
-                            editor.sliderMaximum = maxOf(range.last, current)
+                            editor.sliderMaximum = maxOf(shortcutEnd, current)
                             invalid = false
                             editor.clear()
                             editor.field = title
@@ -1442,6 +1514,22 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
             }
         }
         ExperienceReveal(editing) {
+            if (allowUnlimited) FlowRow(Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf<Pair<Int?, String>>(null to "自动", 0 to "关闭", UNLIMITED_PREFETCH to "不设上限").forEach { (choice, label) ->
+                    val currentChoice = value == choice
+                    MotionTextButton(onClick = { choosePreset(choice) }, enabled = editing,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 44.dp).semantics(mergeDescendants = true) {
+                            contentDescription = "$title，$label"
+                            stateDescription = if (currentChoice) "已选择" else "未选择"
+                        }) {
+                        if (currentChoice) Icon(Icons.Outlined.Check, null, Modifier.size(16.dp))
+                        Text(label, style = MaterialTheme.typography.labelLarge,
+                            color = if (currentChoice) colors.primary else colors.onSurfaceVariant)
+                    }
+                }
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 BasicTextField(draft, onValueChange = {
@@ -1477,13 +1565,8 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
                     }) {
                     Icon(Icons.Outlined.Check, "保存数值", Modifier.size(18.dp))
                 }
-                MotionIconButton(onClick = {
-                    if (acceptsInput()) {
-                        editor.clear()
-                        focus.clearFocus(force = true)
-                        onChange(null)
-                    }
-                }, enabled = editing, modifier = Modifier.size(44.dp), tooltip = "恢复" + title + "跟随" + automaticLabel) {
+                if (!allowUnlimited) MotionIconButton(onClick = { choosePreset(null) },
+                    enabled = editing, modifier = Modifier.size(44.dp), tooltip = "恢复" + title + "跟随" + automaticLabel) {
                     Icon(Icons.Outlined.Sync, "恢复" + title + "跟随" + automaticLabel, Modifier.size(18.dp))
                 }
             }
@@ -1510,7 +1593,7 @@ internal fun ExperienceNumber(title: String, value: Int?, automatic: Int?, range
                 Text(range.first.toString() + " " + unit, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 Text(sliderMaximum.toString() + " " + unit, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             }
-            if (liveSlider) ExperienceHint(if (semanticMaximum == null) "拖动即保存；更大数值可直接输入。" else "拖动即保存。")
+            if (liveSlider) ExperienceHint(if (semanticMaximum == null) "拖动即保存，也可输入更大的数值。" else "拖动即保存。")
         }
     }
 }

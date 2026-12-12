@@ -164,15 +164,50 @@ class AnimeMetadataRepository(context: PlatformContext) {
         previous: AnimeDetail? = null,
         reference: AnimeSubject? = null,
         allowAutoMatch: Boolean = true,
+        forceRefresh: Boolean = false,
         onSubjectAvailable: suspend (AnimeSubject, String?) -> Unit = { _, _ -> },
+        onReferenceAvailable: suspend (AnimeSubject?) -> Unit = {},
         onEpisodesAvailable: suspend (List<AnimeEpisode>) -> Unit = {},
     ): AnimeMetadataDetailResult = withContext(Dispatchers.Default) {
-        if (subject.canonicalDoubanId() != null)
-            return@withContext doubanDetail(subject, previous, reference, allowAutoMatch, onSubjectAvailable, onEpisodesAvailable)
+        if (subject.canonicalDoubanId() != null) {
+            val seed = previous?.subject?.takeIf { it.id == subject.id } ?: subject
+            val known = previous?.metadataSubject?.takeIf { animeMetadataSubjectsMatch(seed, it) }
+            // Resolve independently of the Douban document. A title-only card can warm
+            // the candidate search, but cannot grant a work identity or episode link.
+            val early = if (allowAutoMatch && reference == null && known == null) async<Result<AnimeSubject>?> {
+                if (seed.year == null || seed.format == null) {
+                    val name = seed.originalTitle.ifBlank { seed.title }.trim()
+                    if (name.length in 1..500) catalogueRead {
+                        withTimeoutOrNull(8_000L) { browse(query = name, year = seed.year, forceRefresh = forceRefresh) }
+                    }
+                    null
+                } else {
+                    val result = catalogueRead { doubanReference(seed, forceRefresh) }
+                    result.getOrNull()?.let { onReferenceAvailable(it) }
+                    result
+                }
+            } else null
+            try {
+                return@withContext doubanDetail(subject, previous, reference, allowAutoMatch, forceRefresh,
+                    onSubjectAvailable, { selected ->
+                        // A final selection or retraction supersedes any title-only lookup.
+                        early?.cancel()
+                        onReferenceAvailable(selected)
+                    }, onEpisodesAvailable) { primary ->
+                    // A richer or different identity requires a new uniqueness check.
+                    val same = seed.year == primary.year && seed.format == primary.format &&
+                        seed.episodeCount == primary.episodeCount && seed.externalIds == primary.externalIds &&
+                        animeCatalogueNames(seed) == animeCatalogueNames(primary)
+                    if (!same) early?.cancel()
+                    val attempted = if (same) early?.await() else null
+                    attempted?.getOrThrow() ?: doubanReference(primary, forceRefresh)
+                }
+            } finally { early?.cancel() }
+        }
         require(subject.id.startsWith("bangumi:")) { "请选择有效的番剧条目。" }
         val id = animeNumericId(subject.id.removePrefix("bangumi:"))
         val key = "detail:${subject.id}"
-        cache.read(key)?.takeIf { cache.isFresh(it, ContentCacheKind.DETAILS) }?.let {
+        cache.read(key)?.takeIf { !forceRefresh && cache.isFresh(it, ContentCacheKind.DETAILS) }?.let {
             // Old cache entries can still render immediately through cachedDetail,
             // but refresh them once to recover Bangumi's subject-relative episode numbers.
             runCatching {
@@ -196,7 +231,7 @@ class AnimeMetadataRepository(context: PlatformContext) {
                     if (result.id != subject.id)
                         throw AnimeMetadataIdentityException("返回的番剧身份与请求不一致，请重新选择条目。")
                     result
-                } }
+                }.also { ready -> ready.getOrNull()?.let { onSubjectAvailable(it, null) } } }
                 val catalogue = async { metadataRead {
                     bangumiEpisodes(http, id).map { episode ->
                         val number = episode.finiteNumber("sort")
@@ -229,23 +264,35 @@ class AnimeMetadataRepository(context: PlatformContext) {
         } finally { http.close() }
     }
 
+    private suspend fun doubanReference(primary: AnimeSubject, forceRefresh: Boolean): AnimeSubject {
+        val lookup = withTimeoutOrNull(15_000L) { Result.success(resolveBangumiReference(primary, forceRefresh = forceRefresh)) }
+            ?: error("Bangumi 资料匹配超时，可稍后重试。")
+        return lookup.getOrThrow() ?: error("尚未确认同一部番剧的 Bangumi 资料，播放来源仍可独立匹配。")
+    }
+
     private suspend fun doubanDetail(
         subject: AnimeSubject,
         previous: AnimeDetail?,
         reference: AnimeSubject?,
         allowAutoMatch: Boolean,
+        forceRefresh: Boolean,
         onSubjectAvailable: suspend (AnimeSubject, String?) -> Unit,
+        onReferenceAvailable: suspend (AnimeSubject?) -> Unit,
         onEpisodesAvailable: suspend (List<AnimeEpisode>) -> Unit,
+        lookup: suspend (AnimeSubject) -> AnimeSubject,
     ): AnimeMetadataDetailResult {
         require(previous == null || previous.subject.id == subject.id) { "本地目录属于另一部作品。" }
         val cached = catalogueRead { cachedDetail(subject) }.getOrNull()
         val baseline = previous?.takeIf { it.episodes.isNotEmpty() } ?: cached ?: previous
         val mainRead = catalogueRead {
-            douban.detail(subject).also { require(it.canonicalDoubanId() == subject.canonicalDoubanId()) {
+            douban.detail(subject, forceRefresh).also { require(it.canonicalDoubanId() == subject.canonicalDoubanId()) {
                 "豆瓣返回了其他作品的资料。"
             } }
         }
-        (mainRead.exceptionOrNull() as? AnimeMetadataIdentityException)?.let { throw it }
+        (mainRead.exceptionOrNull() as? AnimeMetadataIdentityException)?.let {
+            if (reference == null) onReferenceAvailable(null)
+            throw it
+        }
         val readPrimary = mainRead.getOrNull() ?: previous?.subject ?: cached?.subject ?: subject
         val primary = if (reference == null && !allowAutoMatch)
             readPrimary.copy(externalIds = readPrimary.externalIds - "bangumi") else readPrimary
@@ -264,30 +311,35 @@ class AnimeMetadataRepository(context: PlatformContext) {
             } else {
                 val known = listOfNotNull(previous?.metadataSubject, cached?.metadataSubject)
                     .firstOrNull { animeMetadataSubjectsMatch(primary, it) }
-                known ?: run {
-                    val lookup = withTimeoutOrNull(15_000L) { Result.success(resolveBangumiReference(primary)) }
-                        ?: error("Bangumi 资料匹配超时；豆瓣作品与播放来源保留，可稍后重试。")
-                    lookup.getOrThrow() ?: error("尚未确认同一部番剧的 Bangumi 资料；播放来源仍可独立匹配。")
-                }
+                known ?: lookup(primary)
             }
         }
         val selected = resolved.getOrNull() ?: return AnimeMetadataDetailResult(primary, null, subjectError,
             resolved.exceptionOrNull()?.message ?: "补充资料未能匹配。")
-        val supplementary = catalogueRead { withTimeoutOrNull(15_000L) { detail(selected) } }
+        // Work-level sections can now start. Nothing here maps a local episode.
+        onReferenceAvailable(selected)
+        fun complete(fresh: AnimeSubject) = fresh.copy(format = fresh.format ?: selected.format,
+            aliases = (fresh.aliases + selected.aliases).distinct().take(64))
+        val supplementary = catalogueRead { withTimeoutOrNull(15_000L) {
+            detail(selected, forceRefresh = forceRefresh, onSubjectAvailable = { fresh, _ ->
+                val verified = complete(fresh)
+                if (reference == null && !animeMetadataSubjectsMatch(primary, verified))
+                    throw AnimeMetadataIdentityException("补充资料与当前作品的年份、格式或季度不一致。")
+                onReferenceAvailable(verified)
+            })
+        } }
         // An already confirmed work can own comments when the optional episode read times out.
         // Identity/route failures are not a new confirmation, and no episode mapping is inferred.
         val loaded = supplementary.getOrElse { failure ->
+            if (failure is AnimeMetadataIdentityException && reference == null) onReferenceAvailable(null)
             return AnimeMetadataDetailResult(primary, null, subjectError,
                 failure.message ?: "Bangumi 剧集资料未能读取。")
         } ?: return AnimeMetadataDetailResult(primary, null, subjectError,
             "Bangumi 补充剧集读取超时；豆瓣作品与本地选集保留，可稍后重试。", metadataSubject = selected)
-        val metadata = loaded.subject?.let { fresh ->
-            // Legacy cache rows may predate format/alias fields; the freshly resolved record owns them.
-            fresh.copy(format = fresh.format ?: selected.format,
-                aliases = (fresh.aliases + selected.aliases).distinct().take(64))
-        } ?: selected
+        val metadata = loaded.subject?.let(::complete) ?: selected
         if (metadata.canonicalBangumiId() != selected.canonicalBangumiId() ||
             reference == null && !animeMetadataSubjectsMatch(primary, metadata)) {
+            if (reference == null) onReferenceAvailable(null)
             return AnimeMetadataDetailResult(primary, null, subjectError,
                 "补充资料与当前作品的年份、格式或季度不一致，已保留豆瓣作品和本地选集。")
         }
@@ -407,7 +459,8 @@ class AnimeMetadataRepository(context: PlatformContext) {
     catch (failure: Exception) { Result.failure(failure) }
 
     suspend fun related(subject: AnimeSubject, route: DownloadRouteSnapshot,
-        forceRefresh: Boolean = false): List<AnimeRelatedSubject> = withContext(Dispatchers.Default) {
+        forceRefresh: Boolean = false, onCached: suspend (List<AnimeRelatedSubject>) -> Unit = {},
+    ): List<AnimeRelatedSubject> = withContext(Dispatchers.Default) {
         require(subject.id.startsWith("bangumi:")) { "请选择有效的番剧条目。" }
         val id = animeNumericId(subject.id.removePrefix("bangumi:"))
         fun checkRoute() { check(DownloadRoutingStore.activeSourceSnapshot(BANGUMI_PROVIDER, DownloadCategory.ANIME) == route) {
@@ -415,10 +468,11 @@ class AnimeMetadataRepository(context: PlatformContext) {
         } }
         checkRoute()
         val key = "related:v1:${subject.id}:${animeHash(route.identity())}"
-        if (!forceRefresh) cache.read(key)?.takeIf { cache.isFresh(it, ContentCacheKind.DETAILS) }?.let {
-            runCatching { decodeRelated(it.text, subject.id) }.getOrNull()?.let { cached ->
+        if (!forceRefresh) cache.read(key)?.let { saved ->
+            runCatching { decodeRelated(saved.text, subject.id) }.getOrNull()?.let { cached ->
                 checkRoute()
-                return@withContext cached
+                if (cache.isFresh(saved, ContentCacheKind.DETAILS)) return@withContext cached
+                if (cached.isNotEmpty()) onCached(cached)
             }
         }
         val cacheGeneration = cache.generation

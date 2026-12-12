@@ -10,6 +10,10 @@ private val chineseSynopsisHeading = Regex(
     """^\s*(?:[\[［【(（]\s*(?:中文(?:简介|翻译)|剧情简介)\s*[\]］】)）]|(?:中文(?:简介|翻译)|剧情简介)\s*[:：])\s*""",
 )
 private val kana = Regex("[ぁ-ゖァ-ヺゝゞヽヾｦ-ﾟ]")
+// A literal empty-state label from the playback site must not mask a verified synopsis.
+private val missingSynopsis = Regex(
+    """(?:暂无(?:中文|相关|本片)?(?:剧情|内容|介绍|简介|描述|资料|剧情简介)?|(?:简介|剧情|介绍|资料)?(?:待补充|更新中|待更新))[。.…！!]*""",
+)
 
 internal fun animeChineseSynopsis(subject: AnimeSubject, metadata: AnimeSubject?): String {
     return sequenceOf(subject.description, metadata?.description.orEmpty())
@@ -18,7 +22,7 @@ internal fun animeChineseSynopsis(subject: AnimeSubject, metadata: AnimeSubject?
             val original = originalSynopsisHeading.find(text)
             val localized = if (original == null) text else text.substring(0, original.range.first)
                 .trimEnd(' ', '\n', '\r', ':', '：')
-            localized.lineSequence().map(String::trim).filter { line ->
+            localized.lineSequence().map(String::trim).filterNot(missingSynopsis::matches).filter { line ->
                 val han = line.count { it in '\u3400'..'\u9fff' }
                 val japanese = kana.findAll(line).count()
                 han > 0 && (japanese < 4 || japanese * 5 < han)

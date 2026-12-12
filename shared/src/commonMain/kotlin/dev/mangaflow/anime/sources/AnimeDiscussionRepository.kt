@@ -82,7 +82,11 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
     }
 
     private data class Selection(val subjectId: String, val metadata: AnimeSubject?)
-    private data class MatchContext(val selectionRevision: Long, val route: DownloadRouteSnapshot?)
+    private data class MatchContext(val selectionRevision: Long, val route: DownloadRouteSnapshot?, val cacheEpoch: Long)
+
+    // Fetching a synopsis, poster or score must not cancel the ongoing season check.
+    private fun AnimeSubject.discussionIdentity() = copy(coverUrl = "", description = "", tags = emptyList(),
+        airWeekday = null, rating = null, ratingCount = null, rank = null)
     private class Lane(val provider: Provider, val remoteId: Int, val route: DownloadRouteSnapshot?, var source: ReviewSource) {
         var initialized = false
         var request: Job? = null
@@ -115,7 +119,7 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
         val chosen = subject?.let { current ->
             val metadata = if ("native-source" in current.externalIds || current.id.startsWith("douban:"))
                 confirmedNativeMetadata else current
-            Selection(current.id, metadata?.takeIf { it.canonicalBangumiId() != null })
+            Selection(current.id, metadata?.takeIf { it.canonicalBangumiId() != null }?.discussionIdentity())
         }
         if (chosen == selection) return
         if (chosen?.subjectId != selection?.subjectId) workReferencePending = false
@@ -181,6 +185,20 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
         matchFailure = null
         forceMatch = true
         updateSources()
+    }
+
+    /** The automatically started comment check already requests AniList's rating document. */
+    suspend fun aniListRatingMatch(subject: AnimeSubject, forceRefresh: Boolean): AnimeAniListMatch? {
+        val context = matchContext
+        if (!forceRefresh && context != null && subject.discussionIdentity() == selection?.metadata) {
+            matchRequest?.join()
+            if (matchContext == context && matchFinished && cache.generation == context.cacheEpoch &&
+                runCatching { Provider.ANILIST.route() }.getOrNull() == context.route) {
+                matchFailure?.let { error(it) }
+                return match
+            }
+        }
+        return discovery.lookupAniListMatch(subject, forceRefresh, reportFailure = true)
     }
 
     suspend fun readEpisode(episode: AnimeEpisode, catalogue: List<AnimeEpisode>, force: Boolean,
@@ -279,13 +297,15 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                     if (lane.initialized) "正在读取更多评论" else "正在读取评论"
                 lane?.initialized == true -> AnimeDiscussionCheckStatus.READY to
                     if (lane.source.reviews.isEmpty()) "已检查，暂时没有评论" else "已载入 ${lane.source.reviews.size} 条评论"
-                lane != null -> AnimeDiscussionCheckStatus.WAITING to "打开评论时读取"
-                chosen.metadata == null -> AnimeDiscussionCheckStatus.NO_MATCH to "先在简介中确认对应作品与季度"
+                lane != null -> AnimeDiscussionCheckStatus.WAITING to "准备读取评论"
+                chosen.metadata == null && workReferencePending ->
+                    AnimeDiscussionCheckStatus.CHECKING to "正在核对作品与季度"
+                chosen.metadata == null -> AnimeDiscussionCheckStatus.NO_MATCH to "尚未确认对应作品与季度"
                 provider == Provider.MAL && conflictingMalIds(chosen.metadata) ->
                     AnimeDiscussionCheckStatus.NO_MATCH to "来源中的 MAL 编号冲突，未混入评论"
                 matchRequest != null -> AnimeDiscussionCheckStatus.CHECKING to "正在核对作品与季度"
                 matchFailure != null -> AnimeDiscussionCheckStatus.UNAVAILABLE to matchFailure.orEmpty()
-                !matchFinished -> AnimeDiscussionCheckStatus.WAITING to "打开评论时核对作品与季度"
+                !matchFinished -> AnimeDiscussionCheckStatus.WAITING to "正在核对作品与季度"
                 else -> AnimeDiscussionCheckStatus.NO_MATCH to "未确认对应作品与季度，未混入评论"
             }
             AnimeDiscussionSourceCheck(provider.id, provider.label, status, message)
@@ -316,7 +336,8 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
     private fun updateSources() {
         val chosen = selection
         val metadata = chosen?.metadata
-        val context = metadata?.let { MatchContext(selectionRevision, runCatching { Provider.ANILIST.route() }.getOrNull()) }
+        val context = metadata?.let { MatchContext(selectionRevision,
+            runCatching { Provider.ANILIST.route() }.getOrNull(), cache.generation) }
         if (context != matchContext) {
             matchToken++
             matchRequest?.cancel()
@@ -352,7 +373,9 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 reviewsError = failure?.message ?: "评论网络线路暂不可用。".takeIf { failure != null })
             lanes[provider] = Lane(provider, remote, snapshot, initial)
         }
-        if (visibleWork != null && workContext == visibleWork) {
+        // First pages belong to the confirmed detail visit. Visibility only grants the
+        // current tab permission to page, refresh or retry an individual provider.
+        if (workContext != null) {
             lanes.values.filter { !it.initialized && it.failedPage == null }.forEach { load(it, 0, force = false) }
             if (metadata != null && context != null && !matchFinished && matchRequest == null &&
                 (forceMatch || targets[Provider.ANILIST] == null || targets[Provider.MAL] == null)) {
@@ -365,6 +388,7 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                     try {
                         val found = discovery.lookupAniListMatch(metadata, forceRefresh = force, reportFailure = true)
                         if (!current()) return@launch
+                        check(cache.generation == context.cacheEpoch) { "评论资料已清理，请重试。" }
                         match = found
                         matchFailure = null
                         matchFinished = true
@@ -396,7 +420,8 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
         val key = "discussion:v2:${provider.id}:${lane.remoteId}:$page:${animeHash(route.identity())}"
         lane.source = lane.source.copy(loadingMore = true, reviewsError = null)
         lane.request = scope.launch(start = CoroutineStart.LAZY) {
-            fun current() = lanes[provider] === lane && runCatching { provider.route() }.getOrNull() == route
+            fun current() = lanes[provider] === lane && cache.generation == cacheEpoch &&
+                runCatching { provider.route() }.getOrNull() == route
             fun show(result: ReviewPage, reading: Boolean = false) {
                 if (!current()) return
                 val previous = lane.source
@@ -439,6 +464,10 @@ internal class AnimeDiscussionController(context: PlatformContext, private val s
                 }
             } finally {
                 if (lanes[provider] === lane) {
+                    if (cache.generation != cacheEpoch && lane.source.loadingMore) {
+                        lane.failedPage = page
+                        lane.source = lane.source.copy(loadingMore = false, reviewsError = "评论缓存已清理，请重新读取。")
+                    }
                     lane.request = null
                     publish()
                 }

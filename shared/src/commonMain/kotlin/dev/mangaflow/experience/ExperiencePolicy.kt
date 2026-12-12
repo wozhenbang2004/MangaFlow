@@ -127,7 +127,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
     private fun normalized(value: ExperienceOverrides): ExperienceOverrides = value.copy(
             ahead = value.ahead?.coerceAtLeast(0), behind = value.behind?.coerceAtLeast(0),
             prefetchRequests = value.prefetchRequests?.coerceAtLeast(1),
-            prefetchMiB = value.prefetchMiB?.coerceAtLeast(1),
+            prefetchMiB = value.prefetchMiB?.coerceAtLeast(0),
             readerRequests = value.readerRequests?.coerceAtLeast(1),
             resolveRequests = value.resolveRequests?.coerceAtLeast(1),
             decodeRequests = value.decodeRequests?.coerceAtLeast(1),
@@ -713,7 +713,8 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         // CPU/thermal pressure already reduces the published capacity/window. Rejecting
         // an otherwise retained candidate would make its completion immediately requeue it.
         return budget.foreground &&
-            (budget.prefetchAhead > 0 || budget.prefetchBehind > 0 || budget.decodedPrefetchPages > 0 || budget.browseWarmup)
+            (budget.prefetchAhead > 0 || budget.prefetchBehind > 0 || budget.decodedPrefetchPages > 0 ||
+                budget.crossChapter || budget.browseWarmup)
     }
 
     private fun canDecodeOptional(): Boolean {
@@ -721,7 +722,8 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         // Original restoration (e.g. script JM) is CPU work even with preview warming off.
         // Severe protection closes the candidate window; moderate load reduces decode capacity.
         return budget.foreground &&
-            (budget.prefetchAhead > 0 || budget.prefetchBehind > 0 || budget.decodedPrefetchPages > 0 || budget.browseWarmup)
+            (budget.prefetchAhead > 0 || budget.prefetchBehind > 0 || budget.decodedPrefetchPages > 0 ||
+                budget.crossChapter || budget.browseWarmup)
     }
 
     internal fun canDecodePrefetch(): Boolean = synchronized(lock) {
@@ -909,6 +911,18 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         ((sources[source]?.blockedUntil ?: 0L) - monotonicTimeMillis()).coerceAtLeast(0L)
     }
 
+    /** A reader may start a healthy source above one transfer. Never guess at
+     * metered traffic or override the provider's cooldown and learned reductions. */
+    private fun readerStartSlots(budget: ExperienceBudget): Int {
+        if (readerUsers == 0 || !budget.foreground || budget.protections.isNotEmpty() ||
+            budget.mode == ExperienceMode.ECO || resources.metered != false ||
+            budget.prefetchRequests <= 1 || mutableOverrides.value.sourcePages != null) return 1
+        val desktop = platformKind == PlatformKind.DESKTOP
+        val eager = budget.mode == ExperienceMode.PERFORMANCE
+        val start = if (desktop) (if (eager) 4 else 3) else (if (eager) 3 else 2)
+        return minOf(start, budget.prefetchRequests, (budget.sourceParallelism - 1).coerceAtLeast(1))
+    }
+
     private fun sourceAvailable(source: String, reader: Boolean = false, visibleImage: Boolean = false): Boolean {
         val now = monotonicTimeMillis()
         val observed = sources[source]
@@ -921,7 +935,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         if (platformKind == PlatformKind.DESKTOP && (reader || visibleImage) && !manualSourceLimit && visibleHealthy)
             return true
         val ceiling = budget.sourceParallelism.coerceAtLeast(1)
-        val learned = if (manualSourceLimit) ceiling else minOf(observed?.parallelism ?: 1, ceiling)
+        val learned = if (manualSourceLimit) ceiling else minOf(observed?.parallelism ?: readerStartSlots(budget), ceiling)
         val active = sourceActive[source] ?: 0
         if (reader) {
             // One foreground lane may sit above learned optional concurrency, but never above
@@ -988,7 +1002,17 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                     }
                 }
             }
-            val observed = sources.getOrPut(source) { SourceObservation() }
+            val current = mutableState.value
+            val startSlots = readerStartSlots(current)
+            val observed = sources.getOrPut(source) { SourceObservation(parallelism = startSlots) }
+            // A catalogue thumbnail can precede the first reader request on this source.
+            // Prime once and never override a previous congestion or cooldown decision.
+            if (!observed.readerPrimed && startSlots > 1 && observed.recoverAfter == 0L &&
+                observed.nextIncreaseAt == 0L && observed.trialFrom == 0) {
+                observed.parallelism = maxOf(observed.parallelism, startSlots)
+                observed.readerPrimed = true
+                observed.resetWindow()
+            }
             val slow = bytes >= 64L * 1024L && elapsed > 0L &&
                 bytes.toDouble() * 1000.0 / elapsed < 64L * 1024L
             if (code == 429 || code == 503) {
@@ -1013,12 +1037,20 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                 observed.windowLatencies.addLast(elapsed)
                 if (observed.windowLatencies.size > 32) observed.windowLatencies.removeFirst()
                 val duration = now - observed.windowStartedAt
-                if (observed.windowSuccesses >= 4 && duration >= 4_000L && observed.windowBytes >= 256L * 1024L) {
+                val fastReader = startSlots > 1
+                val sampleMillis = when {
+                    !fastReader -> 4_000L
+                    platformKind == PlatformKind.DESKTOP -> 1_200L
+                    else -> 1_800L
+                }
+                if (observed.windowSuccesses >= 4 && duration >= sampleMillis && observed.windowBytes >= 256L * 1024L) {
                     val rate = observed.windowBytes.toDouble() * 1000.0 / duration
                     val meanBytes = observed.windowBytes.toDouble() / observed.windowSuccesses
                     val sorted = observed.windowLatencies.sorted()
                     val tail = sorted[((sorted.size * 95 + 99) / 100 - 1).coerceIn(sorted.indices)]
-                    val limit = mutableState.value.sourceParallelism
+                    val interval = if (!fastReader) 8_000L else sampleMillis * 2L
+                    val limit = if (fastReader) minOf(current.prefetchRequests, current.sourceParallelism - 1)
+                        else current.sourceParallelism
                     val saturated = observed.windowPeak >= observed.parallelism
                     if (observed.trialFrom > 0) {
                         // Compare completed-byte throughput and similar-size request tails,
@@ -1035,7 +1067,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                             observed.clearTrial()
                         } else if (gain >= 1.08) {
                             observed.clearTrial()
-                            observed.nextIncreaseAt = maxOf(observed.nextIncreaseAt, now + 8_000L)
+                            observed.nextIncreaseAt = maxOf(observed.nextIncreaseAt, now + interval)
                         }
                     } else if (saturated && now >= observed.nextIncreaseAt && observed.parallelism < limit) {
                         observed.trialFrom = observed.parallelism
@@ -1043,7 +1075,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
                         observed.baselineTailMillis = tail
                         observed.baselineMeanBytes = meanBytes
                         observed.parallelism++
-                        observed.nextIncreaseAt = now + 8_000L
+                        observed.nextIncreaseAt = now + interval
                     }
                     observed.resetWindow()
                 }
@@ -1297,12 +1329,18 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             else -> goal.memoryCacheFraction
         }
         val ceiling = o.diskMiB?.toLong()?.times(EXPERIENCE_MIB) ?: goal.diskCacheBytes
-        val bytes = if (o.diskMiB != null || free == null) ceiling else minOf(ceiling,
-            (free + sampledDiskBytes - reserve).coerceAtLeast(0L)) / EXPERIENCE_MIB * EXPERIENCE_MIB
+        // Occupied cache bytes can be reused. Saturate the inventory sum before deducting the reserve.
+        val diskCapacity = free?.coerceAtLeast(0L)?.let { available ->
+            val occupied = sampledDiskBytes.coerceIn(0L, Long.MAX_VALUE - available)
+            (available + occupied - reserve).coerceAtLeast(0L) / EXPERIENCE_MIB * EXPERIENCE_MIB
+        }
+        val bytes = if (o.diskMiB != null || diskCapacity == null) ceiling else minOf(ceiling, diskCapacity)
         val heapHeadroom = resources.processHeapLimitBytes?.let { limit ->
             resources.processHeapBytes?.let { used -> (limit - used).coerceAtLeast(0L) }
         }
-        val pixelReserve = maxOf(32L * EXPERIENCE_MIB, measurements.estimatedDecodedPageBytes() * 2L)
+        val previewEstimate = measurements.estimatedDecodedPageBytes()
+        val twoPreviews = previewEstimate.coerceAtMost(Long.MAX_VALUE / 2L) * 2L
+        val pixelReserve = maxOf(32L * EXPERIENCE_MIB, twoPreviews)
         // Script fetches can hold complete encoded arrays plus transform copies. Only a
         // fraction of measured app headroom can be optional encoded work at one time.
         val heapTransferBudget = heapHeadroom?.let { ((it - pixelReserve).coerceAtLeast(0L) / 3L) }
@@ -1311,23 +1349,56 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         val transportHeadroom = minOf(heapTransferBudget, physicalTransferBudget)
         val networkAllowed = resources.networkAvailable != false && !diskLow &&
             !(resources.metered == true && !o.allowMeteredPrefetch)
-        var prefetchBytes = if (ahead == 0 && behind == 0 || !networkAllowed) 0L
-            else o.prefetchMiB?.toLong()?.times(EXPERIENCE_MIB) ?: minOf(goal.prefetchBytes, bytes)
-        if (o.prefetchMiB == null && resources.metered == null && !o.allowMeteredPrefetch)
+        val manualReading = o.prefetchMode == PrefetchMode.MANUAL
+        val adjacent = ahead > 0 || behind > 0
+        // The next chapter is an independent window. A zero page count reserves no share,
+        // and disabling both directions must not turn off a selected next chapter.
+        val nextChapter = o.crossChapter && o.runtime.nextChapterPages > 0 && foreground &&
+            o.prefetchMode != PrefetchMode.OFF && !severe &&
+            (manualReading || !warm && !power && !cpuBusy && !lowRam) &&
+            (resources.metered == false || o.allowMeteredPrefetch)
+        val wholeChapter = ahead == UNLIMITED_PREFETCH || behind == UNLIMITED_PREFETCH ||
+            nextChapter && o.runtime.nextChapterPages == UNLIMITED_PREFETCH
+        val useCacheCapacity = o.prefetchMiB == UNLIMITED_PREFETCH || (o.prefetchMiB == null && wholeChapter)
+        var prefetchBytes = when {
+            (!adjacent && !nextChapter) || !networkAllowed || o.prefetchMiB == 0 -> 0L
+            useCacheCapacity && severe -> 0L
+            useCacheCapacity -> {
+                // The storage owner can give Coil less space than the shared cache target.
+                // Unknown capacity falls back to the current profile, never a sentinel-sized request.
+                val grant = mutablePrefetchDiskQuota.value.limitBytes ?: bytes
+                val available = minOf(bytes, grant, diskCapacity ?: goal.diskCacheBytes).coerceAtLeast(0L)
+                // Ignore sub-MiB cache accounting changes when publishing a new reading window.
+                val usable = if (available < EXPERIENCE_MIB) available else available / EXPERIENCE_MIB * EXPERIENCE_MIB
+                if (warm || power || lowRam || cpuBusy || frameBusy || decodeBusy) minOf(usable, goal.prefetchBytes)
+                else usable
+            }
+            o.prefetchMiB != null -> o.prefetchMiB.toLong() * EXPERIENCE_MIB
+            else -> minOf(goal.prefetchBytes, bytes)
+        }
+        if ((o.prefetchMiB == null || useCacheCapacity) && resources.metered == null && !o.allowMeteredPrefetch)
             prefetchBytes = minOf(prefetchBytes, (if (mode == ExperienceMode.PERFORMANCE) 64L else 24L) * EXPERIENCE_MIB)
-        var decodedPages = o.decodedPrefetchPages ?: goal.decodedPrefetchPages
-        if (o.decodedPrefetchPages == null && warm) decodedPages = minOf(decodedPages, maxOf(1, goal.decodedPrefetchPages / 2))
-        if (o.decodedPrefetchPages == null && (severe || power || cpuBusy || lowRam || frameBusy)) decodedPages = 0
-        else if (o.decodedPrefetchPages == null && decodeBusy) decodedPages = minOf(decodedPages, 1)
-        // Keep at least half the live Coil budget for visible/backward images and details.
-        // The recent decode p90 is only a conservative sizing estimate, never a hit guarantee.
-        val previewEstimate = measurements.estimatedDecodedPageBytes()
-        val memoryLimit = o.memoryMiB?.toLong()?.times(EXPERIENCE_MIB)
-            ?: memoryCache?.automaticBasisBytes?.let { (it * fraction).toLong() } ?: 64L * EXPERIENCE_MIB
-        val protectedPreviewBytes = maxOf(memoryLimit / 2L, previewEstimate * 2L)
-        val warmPageLimit = ((memoryLimit - protectedPreviewBytes).coerceAtLeast(0L) / previewEstimate)
-            .coerceAtMost(8L).toInt()
-        if (o.decodedPrefetchPages == null) decodedPages = minOf(decodedPages, ahead, warmPageLimit)
+
+        // Reserve room for the visible viewport. Removing the page cap only expands to
+        // the number of recent P90-sized previews that current memory can accommodate.
+        val automaticMemory = memoryCache?.automaticBasisBytes?.let { (it * fraction).toLong() } ?: 64L * EXPERIENCE_MIB
+        val memoryLimit = o.memoryMiB?.toLong()?.times(EXPERIENCE_MIB) ?: automaticMemory
+        val warmBytes = (memoryLimit - maxOf(memoryLimit / 2L, twoPreviews)).coerceAtLeast(0L)
+        val safeWarmBytes = minOf(warmBytes,
+            heapHeadroom?.let { (it - pixelReserve).coerceAtLeast(0L) / 2L } ?: automaticMemory / 2L,
+            resources.availableMemoryBytes?.coerceAtLeast(0L)?.div(8L) ?: automaticMemory / 2L)
+        val warmPageLimit = (safeWarmBytes / previewEstimate).coerceAtMost(Int.MAX_VALUE.toLong() - 1L).toInt()
+        val unlimitedDecode = o.decodedPrefetchPages == UNLIMITED_PREFETCH
+        var decodedPages: Int = when (val selected = o.decodedPrefetchPages) {
+            null -> minOf(goal.decodedPrefetchPages, maxOf(ahead, behind), warmPageLimit)
+            UNLIMITED_PREFETCH -> warmPageLimit
+            else -> selected
+        }
+        if (o.decodedPrefetchPages == null || unlimitedDecode) {
+            if (warm) decodedPages = minOf(decodedPages, maxOf(1, decodedPages / 2))
+            if (severe || power || cpuBusy || lowRam || frameBusy) decodedPages = 0
+            else if (decodeBusy) decodedPages = minOf(decodedPages, 1)
+        }
         if (!foreground || o.prefetchMode == PrefetchMode.OFF) decodedPages = 0
         val recovery = o.sourceRecovery ?: goal.sourceRecovery
         val standbyPause = when {
@@ -1343,14 +1414,15 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             o.standbySources == null && power -> "省电保护，恢复电量或退出省电后继续"
             o.standbySources == null && cpuBusy -> "处理器繁忙，负载恢复后自动继续"
             o.standbySources == null && lowRam -> "低内存设备暂缓额外来源，当前源继续阅读"
+            o.prefetchMiB == 0 -> "原图预读额度已关闭"
+            !adjacent -> "前方与回看预读已关闭"
             prefetchBytes <= 0L -> "没有可用预取预算，恢复窗口或空间后继续"
             else -> null
         }
         val requestedStandbys = o.standbySources ?: if (recovery == SourceRecoveryMode.AGGRESSIVE) 2 else 1
         val standby = if (standbyPause != null) 0 else o.standbySources ?: minOf(requestedStandbys, networkCap,
             o.prefetchRequests ?: goal.prefetchRequests)
-        val manualReading = o.prefetchMode == PrefetchMode.MANUAL
-        val browseWarmup = o.browseWarmup && (manualReading || goal.browseWarmup) && foreground && readerUsers == 0 &&
+        val browseWarmup = adjacent && o.browseWarmup && (manualReading || goal.browseWarmup) && foreground && readerUsers == 0 &&
             prefetchBytes > 0L && (manualReading || !warm && !power && !cpuBusy && !lowRam) &&
             (resources.metered == false || o.allowMeteredPrefetch)
         val protections = buildList {
@@ -1374,6 +1446,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         val requestedHz = if (high && refresh == RefreshPreference.MANUAL) o.refreshHz else null
         val reason = protections.firstOrNull()?.let { it + "；自动项调整，手动值保留" } ?: when {
             o.prefetchMode == PrefetchMode.OFF -> "预取已关闭，当前页按需加载"
+            o.prefetchMiB == 0 -> "原图联网预读已关闭，仍可准备本地预览"
             reading && readerWaiting -> "优先加载当前页，后台下载让路"
             reading -> "当前页优先，按方向与速度准备"
             mode == ExperienceMode.ECO -> "减少预取与后台唤醒"
@@ -1390,8 +1463,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             decodeRequests = o.decodeRequests ?: minOf(goal.decodeRequests, decodeCap).coerceAtLeast(1),
             prefetchRequests = if (prefetchBytes == 0L) 0 else o.prefetchRequests ?: minOf(goal.prefetchRequests, networkCap),
             prefetchBytes = prefetchBytes, materializationBytes = o.runtime.materializationMiB?.toLong()?.times(EXPERIENCE_MIB) ?: transportHeadroom,
-            crossChapter = o.crossChapter && prefetchBytes > 0L && (manualReading || !warm && !power && !cpuBusy && !lowRam) &&
-                (resources.metered == false || o.allowMeteredPrefetch),
+            crossChapter = nextChapter && prefetchBytes > 0L,
             downloadsYieldingToReader = reading && readerWaiting,
             memoryCacheBytes = o.memoryMiB?.toLong()?.times(EXPERIENCE_MIB),
             refreshHz = requestedHz, protections = protections, foreground = foreground,
@@ -1416,8 +1488,9 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         if (resources.lowMemoryDevice == true || total != null && total < 3L * 1024L * EXPERIENCE_MIB ||
             heap != null && heap < 192L * EXPERIENCE_MIB || cores != null && cores < 4) return 0
         if (total == null || cores == null) return 0
-        if (desktop && total >= 16L * 1024L * EXPERIENCE_MIB && cores >= 8 && heap != null && heap >= 1024L * EXPERIENCE_MIB) return 3
-        if (total >= 8L * 1024L * EXPERIENCE_MIB && cores >= 6 &&
+        // OS totals exclude reserved hardware memory, including on nominal 16/8 GiB machines.
+        if (desktop && total >= 14L * 1024L * EXPERIENCE_MIB && cores >= 8 && heap != null && heap >= 1024L * EXPERIENCE_MIB) return 3
+        if (total >= 7L * 1024L * EXPERIENCE_MIB && cores >= 6 &&
             heap != null && heap >= (if (desktop) 512L else 384L) * EXPERIENCE_MIB) return 2
         // iOS has real physical/core observations but no portable process heap limit.
         // Keep its unknown per-process allowance conservative rather than inventing one.
@@ -1438,20 +1511,38 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
             sourceRecovery = SourceRecoveryMode.OFF,
         )
         val performance = mode == ExperienceMode.PERFORMANCE
-        val ahead = if (performance) listOf(8, 16, 24, 40)[tier] else listOf(6, 12, 18, 24)[tier]
-        val behind = if (performance) listOf(1, 2, 4, 8)[tier] else listOf(1, 2, 3, 4)[tier]
-        val network = if (performance) listOf(2, 4, 6, 12)[tier] else listOf(2, 3, 4, 8)[tier]
-        val decode = if (performance) listOf(1, 2, 3, 4)[tier] else listOf(1, 2, 2, 3)[tier]
-        val decoded = if (performance) listOf(1, 3, 5, 8)[tier] else listOf(1, 2, 3, 5)[tier]
-        val bytesMiB = if (performance) listOf(64L, 128L, 256L, 512L)[tier] else listOf(48L, 96L, 160L, 256L)[tier]
-        val background = if (performance) listOf(2, 4, if (desktop) 8 else 6, 12)[tier]
-            else listOf(2, 3, if (desktop) 6 else 4, 8)[tier]
+        // Encoded pages occupy disk, not the decoded-image queue. Give high-memory
+        // desktops a longer runway, with a smaller mobile window for the same tier.
+        fun byTier(low: Int, normal: Int, high: Int, workstation: Int) = when (tier) {
+            0 -> low
+            1 -> normal
+            2 -> high
+            else -> workstation
+        }
+        val ahead = when {
+            desktop && performance -> byTier(10, 32, 56, 80)
+            desktop -> byTier(8, 20, 32, 48)
+            performance -> byTier(8, 20, 36, 48)
+            else -> byTier(6, 14, 24, 32)
+        }
+        val behind = if (performance) byTier(2, 4, 6, 10) else byTier(1, 2, 4, 6)
+        val network = if (performance) byTier(2, 5, 8, 12) else byTier(2, 4, 6, 8)
+        val decode = if (performance) byTier(1, 2, 3, 4) else byTier(1, 2, 2, 3)
+        val decoded = if (performance) byTier(1, 4, 7, 12) else byTier(1, 3, 4, 7)
+        val bytesMiB = when {
+            desktop && performance -> byTier(64, 192, 384, 640)
+            desktop -> byTier(48, 128, 224, 384)
+            performance -> byTier(64, 144, 256, 384)
+            else -> byTier(48, 96, 160, 256)
+        }.toLong()
+        val background = if (performance) byTier(2, 4, if (desktop) 8 else 6, 12)
+            else byTier(2, 3, if (desktop) 6 else 4, 8)
         return ExperienceGoalBudget(
             prefetchAhead = ahead, prefetchBehind = behind, decodedPrefetchPages = decoded,
             backgroundPages = minOf(background, maximumBackgroundPageParallelism),
             chapterParallelism = if (tier >= 2) 4 else 2,
-            sourceParallelism = if (performance) listOf(2, 4, 6, 8)[tier] else listOf(2, 3, 4, 6)[tier],
-            readerRequests = if (performance) 4 else 3, resolveRequests = listOf(2, 4, 6, 8)[tier],
+            sourceParallelism = if (performance) byTier(2, 5, 8, 10) else byTier(2, 4, 6, 8),
+            readerRequests = if (performance) 4 else 3, resolveRequests = byTier(2, 4, 6, 8),
             decodeRequests = decode, prefetchRequests = network, prefetchBytes = bytesMiB * EXPERIENCE_MIB,
             standbySources = if (performance) 2 else 1, browseWarmup = true,
             memoryCacheFraction = if (performance) (if (tier >= 2) .28 else .24) else (if (tier >= 2) .24 else .18),
@@ -1543,6 +1634,7 @@ class ExperiencePolicyStore private constructor(context: PlatformContext) {
         var parallelism: Int = 1,
         var nextIncreaseAt: Long = 0L,
     ) {
+        var readerPrimed = false
         var windowStartedAt = 0L
         var windowBytes = 0L
         var windowSuccesses = 0

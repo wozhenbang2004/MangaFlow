@@ -7,7 +7,10 @@ import kotlinx.coroutines.Deferred
 internal class GalRunningSession(
     val elapsedMillis: () -> Long,
     val completion: Deferred<Long>,
-)
+    val display: (@Composable (title: String, onRelease: () -> Unit) -> Unit)? = null,
+) {
+    var recordedMillis = 0L
+}
 
 internal data class GalSaveBackup(
     val id: String,

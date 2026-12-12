@@ -12,7 +12,14 @@ enum class ReaderKeyboardAction(val label: String) {
     PAGE_NAVIGATOR("定位书页"),
 }
 
+/** One owner per desktop window. Detached readers cannot remove a newer reader's shortcut handler. */
+class ReaderWindowKeys {
+    internal var handler: ((KeyEvent) -> Boolean)? = null
+    fun dispatch(event: KeyEvent): Boolean = handler?.invoke(event) == true
+}
+
 class ReaderKeyboardConfiguration(
+    val windowKeys: ReaderWindowKeys,
     val actionFor: (KeyEvent, Boolean) -> ReaderKeyboardAction?,
     val settings: @Composable (Boolean) -> Unit,
 )

@@ -108,10 +108,10 @@ private class DesktopKeyBindings(context: PlatformContext) {
 
 /** Instantiated once per real desktop window; no user keys enter account/history data. */
 @Composable
-fun ProvideDesktopReaderKeyboard(context: PlatformContext, content: @Composable () -> Unit) {
+fun ProvideDesktopReaderKeyboard(context: PlatformContext, windowKeys: ReaderWindowKeys, content: @Composable () -> Unit) {
     val bindings = remember(context) { DesktopKeyBindings(context) }
-    val configuration = remember(bindings) {
-        ReaderKeyboardConfiguration(bindings::action) { rtl -> DesktopShortcutSettings(bindings, rtl) }
+    val configuration = remember(bindings, windowKeys) {
+        ReaderKeyboardConfiguration(windowKeys, bindings::action) { rtl -> DesktopShortcutSettings(bindings, rtl) }
     }
     CompositionLocalProvider(LocalReaderKeyboard provides configuration, content = content)
 }
@@ -124,7 +124,7 @@ private fun DesktopShortcutSettings(bindings: DesktopKeyBindings, rtl: Boolean) 
     LaunchedEffect(recording) { if (recording != null) requester.requestFocus() }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("键盘快捷键", color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
-        Text("左右方向键随翻页方向调整。PageUp / PageDown、空格也可翻页。",
+        Text("点过工具栏也能直接翻页。输入文字或录入快捷键时暂停。左右键跟随阅读方向，PageUp、PageDown 和空格也可翻页。",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
         Text("Ctrl+F 查找本书章节，Ctrl+K 搜索其他作品。",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)

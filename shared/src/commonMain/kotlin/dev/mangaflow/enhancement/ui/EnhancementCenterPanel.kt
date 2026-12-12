@@ -56,6 +56,7 @@ internal fun EnhancementCenterPanel(
     readerState: ReaderEnhancementState? = null,
     onRetryTask: ((String) -> Boolean)? = null,
     onCancelTask: ((String) -> Boolean)? = null,
+    readerDisplays: ReaderEnhancementDisplays? = null,
 ) {
     val canSwitchMedia = allowMediaSwitch && sessionKey == null
     val mediaCategories = listOf(EnhancementContent.MANGA, EnhancementContent.ANIME)
@@ -148,7 +149,8 @@ internal fun EnhancementCenterPanel(
                         editorState.SaveableStateProvider(editorKey) {
                             EnhancementSettingsContent(content, sessionKey, page = navigation.page, onPageChange = ::navigate,
                                 showContentRecords = !canSwitchMedia,
-                                readerState = readerState, onRetryTask = onRetryTask, onCancelTask = onCancelTask,
+                                readerState = readerState, readerDisplays = readerDisplays,
+                                onRetryTask = onRetryTask, onCancelTask = onCancelTask,
                                 onCompare = onCompare?.let { { compareAfterClose = true; onDismiss() } })
                         }
                     }
@@ -174,6 +176,7 @@ internal fun EnhancementSettingsContent(
     readerState: ReaderEnhancementState? = null,
     onRetryTask: ((String) -> Boolean)? = null,
     onCancelTask: ((String) -> Boolean)? = null,
+    readerDisplays: ReaderEnhancementDisplays? = null,
 ) {
     val context = LocalMangaContext.current
     val center = remember(context) { EnhancementCenter.get(context) }
@@ -256,6 +259,12 @@ internal fun EnhancementSettingsContent(
     fun openModel(key: String) { modelKey = key; onPageChange(EnhancementPage.MODEL_DETAIL) }
     fun openEngine(id: String) { engineId = id; onPageChange(EnhancementPage.ENGINE_DETAIL) }
     val anime = content == EnhancementContent.ANIME
+    val signals = if (anime && sessionKey != null && animePlayback?.assetKey != null &&
+        sessionKey == animeEnhancementSessionKey(animePlayback) &&
+        (page == EnhancementPage.QUALITY || page == EnhancementPage.FRAME)) {
+        val applied = sessions[sessionKey]?.takeIf { it.content == content }?.policy ?: saved.getValue(content)
+        animeEnhancementSignals(rememberUpdatedState(animePlayback), sessionKey, applied)
+    } else null
     val presetTier = QualityTier.entries.firstOrNull { it.name == editingPreset }
     val presetStyle = mangaStyles.firstOrNull { it.name == presetStyleName } ?: ImageStyle.MONOCHROME
     val modelDraft = when {
@@ -299,7 +308,7 @@ internal fun EnhancementSettingsContent(
                         activeKey == animeEnhancementSessionKey(current)
                 }
                 if (mobileVideo != null) {
-                    AndroidCombinedPlayback(mobileVideo, draft, inventory, progress, pending == 0, beforeCombined,
+                    AndroidCombinedPlayback(mobileVideo, draft, inventory, progress, pending == 0, beforeCombined, signals,
                         onInstall = { center.installEngine(it) },
                         onApply = { choice ->
                             beforeCombined = draft
@@ -330,6 +339,7 @@ internal fun EnhancementSettingsContent(
                     val effect = animePlayback.videoEnhancement
                     val submission = animePlayback.currentPictureSubmission()
                     val protection = animePlayback.currentEnhancementProtection()?.takeIf { it.picture }
+                    signals?.picture?.let { EnhancementSignalValue("播放画质", it, it.label) }
                     val actualReason = when {
                         animePlayback.preEnhanced || submission != null -> null
                         effect.phase in setOf(AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED) -> effect.detail
@@ -352,10 +362,17 @@ internal fun EnhancementSettingsContent(
                     val task = readerState?.currentTask
                     val actual = center.settings.policy(content, sessionKey)
                     val enabled = actual.tier != QualityTier.ORIGINAL
+                    val signal = when {
+                        !enabled -> EnhancementSignal.OFF
+                        readerState != null -> readerDisplays?.signal(readerState)
+                        else -> null
+                    }
                     val failure = task?.takeIf { enabled && it.phase == EnhancementTaskPhase.FAILED }
                     val stopped = task?.takeIf { enabled && it.id in readerState?.manuallyStoppedTaskIds.orEmpty() }
-                    EnhancementValue("当前画面", when {
+                    EnhancementSignalValue("当前画面", signal, when {
                         !enabled -> "原图 · 增强已关闭"
+                        signal != null && (signal.showing || signal == EnhancementSignal.ORIGINAL ||
+                            signal == EnhancementSignal.READY) -> signal.label
                         readerState?.currentEnhanced == true -> "增强已就绪"
                         failure != null -> "增强未完成 · 原图可读"
                         stopped != null -> "增强已停止 · 原图可读"
@@ -450,11 +467,14 @@ internal fun EnhancementSettingsContent(
                         current.hasVideoTracks != false && current.firstFrameRendered != false
                     EnhancementDivider()
                     Text("当前播放", style = MaterialTheme.typography.titleSmall)
-                    EnhancementValue("补帧状态", when {
+                    EnhancementSignalValue("补帧状态", signals?.frames, when {
                         !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
                         currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
+                        platformKind == PlatformKind.DESKTOP && signals != null && !signals.frames.showing &&
+                            motion?.phase == AnimeVideoEnhancementPhase.ACTIVE ->
+                            signals.frames.label
                         platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
-                        else -> current.mobileMotionStatus()
+                        else -> current.mobileMotionStatus(signals?.frames)
                     })
                     motion?.detail?.takeIf { detail ->
                         detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP ||
@@ -753,7 +773,16 @@ private suspend fun readEnhancementUsage(context: PlatformContext, content: Enha
         image.temporaryBytes + media.temporaryBytes, image.entries + media.entries, image.leasedEntries + media.leasedEntries)
 }
 
-private fun AnimePlayerState.mobileMotionStatus(): String {
+@Composable
+private fun EnhancementSignalValue(name: String, signal: EnhancementSignal?, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (signal != null) EnhancementSignalMark(signal)
+        Box(Modifier.weight(1f)) { EnhancementValue(name, value) }
+    }
+}
+
+private fun AnimePlayerState.mobileMotionStatus(signal: EnhancementSignal?): String {
     val motion = realtimeMotion
     val flowing = isPlaying && !isBuffering && !playbackSuppressed && hasVideoTracks != false && firstFrameRendered != false
     return when {
@@ -763,11 +792,11 @@ private fun AnimePlayerState.mobileMotionStatus(): String {
         motion?.phase == AnimeVideoEnhancementPhase.WAITING -> "正在准备"
         motion?.phase == AnimeVideoEnhancementPhase.CONFIGURED -> "已配置，等待输出"
         motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && !flowing -> "已接通，等待播放"
+        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && signal?.showing == true -> "已有补帧输出"
         motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.graphFps ?: 0.0) > 0.0 &&
             (motion.synthesizedFrames == 0L || motion.generationFps == 0.0) -> "保留原帧"
-        motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && (motion.outputInterpolatedFrames ?: 0L) > 0L -> "正在补帧"
         motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L &&
-            motion.outputInterpolatedFrames == 0L -> "已生成，等待视频输出"
+            motion.outputInterpolatedFrames != null -> "已生成，等待视频输出"
         motion?.phase == AnimeVideoEnhancementPhase.ACTIVE && motion.synthesizedFrames > 0L -> "已生成插值帧"
         else -> "尚无运行回执"
     }
@@ -782,6 +811,7 @@ private fun AndroidCombinedPlayback(
     progress: Map<String, EngineProgress>,
     canSave: Boolean,
     previous: EnhancementPolicy?,
+    signals: AnimeEnhancementSignals?,
     onInstall: (String) -> Unit,
     onApply: (EnhancementPolicy) -> Unit,
     onRestore: (EnhancementPolicy) -> Unit,
@@ -821,7 +851,7 @@ private fun AndroidCombinedPlayback(
     val scales = remember(choice, inventory) { enhancementOutputScales(EnhancementContent.ANIME, choice, inventory) }
     if (choice.scale !in scales || 1 !in scales) return
     if (policy == choice) {
-        val submitted = playback.currentPictureSubmission()
+        val submitted = playback.currentPictureSubmission()?.takeIf { signals?.picture?.showing == true }
         val picture = when {
             submitted != null -> listOfNotNull("画质增强中", submitted.dimensions).joinToString(" ")
             playback.currentEnhancementProtection()?.picture == true -> "画质保护中"
@@ -831,7 +861,10 @@ private fun AndroidCombinedPlayback(
         val fps = playback.frameMetrics?.outputFps?.takeIf {
             playback.isPlaying && !playback.playbackSuppressed && it.isFinite() && it > 0.0
         }?.let { "视频输出 " + formatDecimal(it, 1) + " FPS" }
-        EnhancementQuiet(listOfNotNull(picture, playback.mobileMotionStatus(), fps).joinToString(" · "))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (signals != null) EnhancementSignalMark(signals.combined)
+            EnhancementQuiet(listOfNotNull(picture, playback.mobileMotionStatus(signals?.frames), fps).joinToString(" · "))
+        }
         if (submitted?.dimensions != null && playback.videoEnhancement.outputWidth == playback.videoEnhancement.inputWidth) {
             EnhancementQuiet("当前按原尺寸修复，优先保持播放流畅。")
         }

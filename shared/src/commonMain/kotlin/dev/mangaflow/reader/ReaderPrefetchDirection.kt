@@ -41,7 +41,7 @@ internal class ReaderPrefetchDirection {
 
 /** Nearby previews share one image-count budget across both sides of the viewport.
  * Prefer the reading direction only to break equal-distance ties. Keep whole spreads
- * together; an odd remainder never splits a spread or expands the requested budget.
+ * together. A positive first slot covers the immediate spread, even with a one-page goal.
  */
 internal fun readerNearbyPreviewPages(
     first: Int, last: Int, pageCount: Int, count: Int, direction: Int, groups: List<PageSpread>?,
@@ -76,7 +76,7 @@ internal fun readerNearbyPreviewPages(
     fun appendNext(iterator: Iterator<List<Int>>): Boolean {
         if (!iterator.hasNext()) return false
         val unit = iterator.next()
-        if (unit.size > count - result.size) return false
+        if (unit.size > count - result.size && result.isNotEmpty()) return false
         result += unit
         return true
     }

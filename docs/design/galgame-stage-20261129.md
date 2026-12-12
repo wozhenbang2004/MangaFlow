@@ -1,5 +1,16 @@
 # Galgame 专区 · 大画幅主机模式
 
+## Windows 游戏窗口与两端游戏库 · 2026-12-12
+
+用户原话「galgame 电脑下载好入库启动怎么还是弹一个独立窗口啊对于 galgame 专区我希望你学习其他优秀开源作品进行好好重做增强优化」。消息时间未提供。对照 [Gal Launcher](https://github.com/KamiNeko-pre/gal-launcher) 的大图与选中作品操作、[PotatoVN](https://potatovn.net/usage/quick-start/start-game.html) 的启动与进程跟踪、[Vnite](https://github.com/ximu3/vnite) 的游戏库与时长。沿用审美库的媒体层级、手柄与键盘焦点、渐进披露。
+
+- GAL-12A 作品库可直接切筛选、导入、继续游玩，选中项与主操作一致。运行中再次点击回到同一会话。保持已绑定的版本、下载和实际时长。
+- GAL-12B Windows 直接启动本地游戏时优先在当前窗口游玩。按此次启动进程、真实可交互主窗口和有效可见区域决定能否嵌入。离开、切换和关闭宿主时释放原窗口，保留游戏进程及存档。Steam 和转区工具未提供所属游戏窗口时保留外部启动。参考 [Win32 SetParent](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setparent) 关于样式、DPI 和跨进程的限制。启动成功不能代替画面或输入验收。
+
+本次实现将本地 EXE 会话归到游戏库。每部作品可保存「在漫流窗口内游玩」。当前游戏库支持列表和封面切换，窄屏仍可看到主操作，快速切换时先复用已有缩略图。发现页保留偏好的站点，输入搜索词默认并发查已启用来源。确认启动后记录本次进程，重进时复用。时长在运行中、游戏进程退出、漫流正常关闭前分别按增量写入，只有确认游戏退出才触发已开启的存档快照。
+
+同 DPI 的普通窗口尝试真子窗口。透明窗口和不同 DPI 通过 [Win32 窗口所有权](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowlongptra) 和 [窗口定位](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowpos) 将无边框游戏画面对齐到漫流可见区，保留游戏原生输入。后台串行确认句柄归属、实际位置和尺寸。顶层启动窗口仍可能短暂可见。独占全屏、交接给其他进程或游戏自行锁定尺寸时不能保证嵌入。漫流退出后无法再为独立进程累计时长或做退出快照。须在真实 Windows 的普通和透明窗口、多显示器缩放、原生游戏对话框和退出路径核对。
+
 ## 用户目标
 
 2026-11-29 用户原话「而且关于这个我们的galgem专区可以做成那种安卓里的那种xbox还是switch模拟器那样的uiux那种很好啊就是大画幅大画幅这种设计真的太棒了这种也很好但还可以更好准备好了就直接开始动工吧我要的是彻底的实现」。本轮截图是 Gal Launcher Cinema 构图参考。用户认可画面主导感、封面条与主启动入口，并授权直接实现。第一条要求包含 Android 和电脑，电脑按漫流 Windows 当前发行目标落地。精确消息 ID 未提供。[社区调研](../research/GALGAME-20261129.md)

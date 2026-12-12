@@ -203,7 +203,7 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -346,7 +346,10 @@ private data class ReaderBehaviorBudget(
 )
 
 private fun ExperienceBudget.readerBehaviorBudget() = ReaderBehaviorBudget(
-    standbySources, crossChapter, runtime.nextChapterPages, recovery, prefetchAhead, protections.isNotEmpty(),
+    standbySources, crossChapter,
+    // The requested size of the next chapter is independent of when to begin fetching it.
+    if (runtime.nextChapterPages == Int.MAX_VALUE) goal.prefetchAhead.coerceAtLeast(1) else runtime.nextChapterPages,
+    recovery, prefetchAhead, protections.isNotEmpty(),
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1243,7 +1246,6 @@ fun ReaderScreen(
 
     val keyboard = LocalReaderKeyboard.current
     val keyboardFocus = remember { FocusRequester() }
-    var keyboardFocused by remember { mutableStateOf(false) }
     var keyboardSerial by remember(sourceIdentity) { mutableIntStateOf(0) }
     var keyboardRequests by remember(sourceIdentity) { mutableStateOf(emptyList<ReaderKeyboardRequest>()) }
     var waitingAtVerticalEnd by remember(sourceIdentity, pages, headers, preferences.mode, preferences.panelEngine) {
@@ -1283,35 +1285,43 @@ fun ReaderScreen(
         }
     }
     var heldToolKey by remember(sourceIdentity, keyboardReady) { mutableStateOf<Pair<Key, ReaderKeyboardAction>?>(null) }
+    val handleReadingKey by rememberUpdatedState<(KeyEvent) -> Boolean>(handle@{ event ->
+        if (keyboard == null || !keyboardReady) return@handle false
+        val action = keyboard.actionFor(event, preferences.mode != ReadingMode.VERTICAL &&
+            preferences.swipeRightForNext(desktop = true))
+        val held = heldToolKey
+        if (event.type == KeyEventType.KeyUp) {
+            if (held == null || held.first != event.key) return@handle false
+            heldToolKey = null
+            if (action == held.second) {
+                if (action == ReaderKeyboardAction.TOGGLE_CONTROLS) controlsVisible = !controlsVisible
+                else if (pages.isNotEmpty() && !chapterChangeRequested) openPageNavigator()
+            }
+            true
+        } else if (event.type != KeyEventType.KeyDown || action == null) false
+        else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS || action == ReaderKeyboardAction.PAGE_NAVIGATOR) {
+            if (held == null) heldToolKey = event.key to action
+            true
+        } else if (keyboardTurnOwned) {
+            // An image waiting on a slow source must not lock navigation. Reading
+            // time and completion still require a visible image.
+            requestTurn(action)
+            true
+        } else false
+    })
+    // Window preview precedes focused buttons and the slider. An open inspector keeps
+    // its own editors, while the reading pane can still handle its descendants' keys.
+    val windowKeys = keyboard?.windowKeys?.takeIf { keyboardReady && !inspectorOpen }
+    DisposableEffect(windowKeys) {
+        val dispatch: (KeyEvent) -> Boolean = { handleReadingKey(it) }
+        if (windowKeys != null) windowKeys.handler = dispatch
+        onDispose { if (windowKeys != null && windowKeys.handler === dispatch) windowKeys.handler = null }
+    }
     val keyboardModifier = if (keyboard == null) Modifier else Modifier
         .focusRequester(keyboardFocus)
-        .onFocusChanged {
-            keyboardFocused = it.isFocused
-            if (!it.isFocused) heldToolKey = null
-        }
-        .onKeyEvent { event ->
-            if (!keyboardReady || !keyboardFocused) return@onKeyEvent false
-            val action = keyboard.actionFor(event, preferences.mode != ReadingMode.VERTICAL &&
-                preferences.swipeRightForNext(desktop = true))
-            val held = heldToolKey
-            if (event.type == KeyEventType.KeyUp) {
-                if (held == null || held.first != event.key) return@onKeyEvent false
-                heldToolKey = null
-                if (action == held.second) {
-                    if (action == ReaderKeyboardAction.TOGGLE_CONTROLS) controlsVisible = !controlsVisible
-                    else if (pages.isNotEmpty() && !chapterChangeRequested) openPageNavigator()
-                }
-                true
-            } else if (event.type != KeyEventType.KeyDown || action == null) false
-            else if (action == ReaderKeyboardAction.TOGGLE_CONTROLS || action == ReaderKeyboardAction.PAGE_NAVIGATOR) {
-                if (held == null) heldToolKey = event.key to action
-                true
-            } else if (keyboardTurnOwned && (readingEligible || waitingAtVerticalEnd &&
-                    (action == ReaderKeyboardAction.NEXT_PAGE || action == ReaderKeyboardAction.SCROLL_DOWN))) {
-                requestTurn(action)
-                true
-            } else false
-        }.focusable(enabled = keyboardReady)
+        .onFocusChanged { if (!it.hasFocus) heldToolKey = null }
+        .onPreviewKeyEvent { windowKeys == null && handleReadingKey(it) }
+        .focusable(enabled = keyboardReady)
 
     val desktopMouseRevealAllowed = desktopCanvasReady && !inspectorOpen && !touchExploration
     val revealDesktopTools by rememberUpdatedState<() -> Unit> {
@@ -1632,7 +1642,8 @@ fun ReaderScreen(
                         readerDirectionalPages(first, last, pages.size, 1, direction,
                             viewport?.groups, completeSpreads = true).toSet()
                     }.orEmpty()
-                    val ahead = range?.let { (first, last) ->
+                    val ahead = range?.takeIf { enhancementPolicy.tier != QualityTier.ORIGINAL &&
+                        PreparationMode.SMART in enhancementPolicy.preparation }?.let { (first, last) ->
                         readerDirectionalPages(first, last, pages.size, experienceBudget.enhancementAhead,
                             direction, viewport?.groups, completeSpreads = true).toSet()
                     }.orEmpty()
@@ -1716,6 +1727,14 @@ fun ReaderScreen(
             !showEnhancement && !compareEnhancement && !showSpreadAdjustment && !showComments && !pageNavigatorBlocking &&
             !sourcePickerBlocking && !chapterChangeRequested && !showReaderActions && !readerActionsPresent &&
             repairState.selection == null
+        key(enhancement) {
+            ReaderEnhancementPulse(enhancementPolicy, enhancementState,
+                visible = statusAvailable && !controlsVisible && !readerStatusOpen && !inspectorOpen &&
+                    !touchExploration && !sourceLoading && sourceError == null,
+                modifier = Modifier.align(Alignment.TopEnd)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                    .padding(14.dp))
+        }
         val statusButton: @Composable () -> Unit = {
             ReaderPrefetchButton(preparationTracker.state, enabled = readerToolsVisible && statusAvailable,
                 modifier = Modifier.widthIn(min = 48.dp, max = (68.dp * readerFontScale).coerceAtMost(100.dp))
@@ -1792,9 +1811,13 @@ fun ReaderScreen(
                     } else if (desktop) ReaderIcon(Icons.AutoMirrored.Outlined.MenuBook,
                         if (showChapters) "收起章节目录" else "章节目录", interactive = readerToolsVisible,
                         buttonSize = 42.dp, emphasis = if (showChapters) 1f else .82f, onClick = ::toggleReaderChapters)
-                    if (!desktop) ReaderIcon(Icons.Rounded.AutoAwesome, "画质与性能", interactive = readerToolsVisible,
-                        emphasis = if (enhancementState.currentEnhanced || showEnhancement) 1f else .82f,
-                        onClick = openQuality)
+                    Box {
+                        val signal = readerEnhancementSignal(enhancementPolicy, enhancementState)
+                        ReaderIcon(Icons.Rounded.AutoAwesome, "画质与性能，${signal.label}", interactive = readerToolsVisible,
+                            buttonSize = if (desktop) 42.dp else 48.dp,
+                            emphasis = if (signal.showing || showEnhancement) 1f else .82f, onClick = openQuality)
+                        EnhancementSignalMark(signal, Modifier.align(Alignment.TopEnd).padding(4.dp))
+                    }
                     if (!compactDesktop) ReaderIcon(Icons.Rounded.Tune, if (desktop) "阅读设置与快捷键" else "阅读设置",
                         interactive = readerToolsVisible, emphasis = if (showSettings) 1f else .82f,
                         buttonSize = if (desktop) 42.dp else 48.dp,
@@ -1853,14 +1876,14 @@ fun ReaderScreen(
                                 },
                                 statusContent = if (statusPlacement == ReaderStatusPlacement.BOTTOM) statusButton else null,
                                 pageControls = { counter ->
-                                    val mayTurn = readerToolsVisible && keyboardTurnOwned && readingEligible
+                                    val mayTurn = readerToolsVisible && keyboardTurnOwned
                                     ReaderPageStepButtons(
                                         showSteps = wideReaderChrome && preferences.panelEngine == PanelEngine.OFF,
                                         forwardOnLeft = preferences.mode != ReadingMode.VERTICAL && preferences.swipeRightForNext(desktop = true),
                                         previousEnabled = mayTurn && (currentSpread?.first ?: pageIndex) > 0,
-                                        nextEnabled = readerToolsVisible && keyboardTurnOwned && (waitingAtVerticalEnd ||
-                                            readingEligible && (if (preferences.mode == ReadingMode.VERTICAL)
-                                                !atChapterEnd else (currentSpread?.last ?: pageIndex) < pages.lastIndex)),
+                                        nextEnabled = mayTurn && (waitingAtVerticalEnd ||
+                                            if (preferences.mode == ReadingMode.VERTICAL) !atChapterEnd
+                                            else (currentSpread?.last ?: pageIndex) < pages.lastIndex),
                                         counter = counter,
                                     ) { action -> requestTurn(action) }
                                 },
@@ -2188,7 +2211,8 @@ fun ReaderScreen(
     EnhancementCenterPanel(
         visible = showEnhancement, backdrop = readerBackdrop, initialContent = enhancementContent,
         sessionKey = enhancement.sessionKey, onDismiss = { showEnhancement = false },
-        readerState = enhancementState, onRetryTask = enhancement::retryTask, onCancelTask = enhancement::cancelTask,
+        readerState = enhancementState, readerDisplays = enhancement.displays,
+        onRetryTask = enhancement::retryTask, onCancelTask = enhancement::cancelTask,
         onClosed = { keyboardFocusRestore++ },
         onCompare = enhancementState.assets[pageIndex]?.let { result ->
             val target = ReaderComparisonTarget(enhancement, pageIndex, result, enhancementPolicy)
@@ -3113,7 +3137,7 @@ private fun readerDirectionalPages(
         if (selected.size >= count) break
         val spread = groups.getOrNull(owner + step * offset) ?: break
         val unit = listOfNotNull(spread.first, spread.second)
-        if (!completeSpreads && selected.size + unit.size > count) break
+        if (!completeSpreads && selected.isNotEmpty() && selected.size + unit.size > count) break
         selected += unit
     }
     return selected
@@ -3138,13 +3162,64 @@ private data class PrefetchWindow(
     val first: Int, val last: Int, val composed: Set<Int>, val inFlight: Set<Int>, val enabled: Boolean,
     val visibleReady: Boolean, val ahead: Int, val behind: Int, val prefetchMode: PrefetchMode,
     val position: Float, val bytes: Long, val parallel: Int, val decoded: Int,
-    val viewport: IntSize, val checking: Set<Int>, val resolving: Set<Int>, val resolved: Set<Int>,
+    val viewport: IntSize, val checking: Set<Int>, val resolving: Set<Int>, val resolvedCount: Int,
     val resolveParallel: Int, val decodeParallel: Int, val decodeEnabled: Boolean, val foregroundActive: Boolean,
     val runtime: ExperienceRuntimePreferences,
     val scrollDirection: Int?, val directionAnchor: Long?, val directionBaseline: Pair<Long, Long>?,
     val groups: List<PageSpread>?, val layoutKey: Any?, val originalCacheRevision: Long, val diskWaitReason: String?,
     val prepareEnhancementAhead: Boolean, val download: ReaderDownloadAvailability?,
 )
+
+/** Only navigation and policy change membership. A transfer starting or completing does
+ * not rebuild the original/preview queues, even for an entire unbounded chapter. */
+private data class ReaderPrefetchBounds(
+    val first: Int, val last: Int, val direction: Int, val groups: List<PageSpread>?,
+    val ahead: Int, val behind: Int, val lead: Int, val decoded: Int,
+    val enabled: Boolean, val originals: Boolean, val saved: Boolean,
+)
+
+private class ReaderPrefetchPlan(val bounds: ReaderPrefetchBounds, pages: List<Page>, sourceId: String) {
+    val ahead = with(bounds) {
+        readerDirectionalPages(first, last, pages.size, bounds.ahead, direction, groups, completeSpreads = true)
+    }
+    val behind = with(bounds) {
+        readerDirectionalPages(first, last, pages.size, bounds.behind, -direction, groups, completeSpreads = false)
+    }
+    private fun eligible(page: Page, sourceId: String): Boolean =
+        page.url.startsWith("file:") || page.url.startsWith("https:") || page.url.startsWith("http:") ||
+            sourceId.startsWith("js_") && page.sourceImageToken.isNotBlank()
+
+    val originals = buildSet {
+        if (bounds.enabled && bounds.originals) {
+            for (index in ahead) if (eligible(pages[index], sourceId)) add(index)
+            for (index in behind) if (eligible(pages[index], sourceId)) add(index)
+        }
+    }
+    val previews = with(bounds) {
+        if (enabled) readerNearbyPreviewPages(first, last, pages.size, decoded, direction, groups).toSet()
+        else emptySet()
+    }
+    val memory = if (bounds.saved) previews else previews.filterTo(linkedSetOf()) { eligible(pages[it], sourceId) }
+    val next = with(bounds) {
+        if (memory.isEmpty()) emptySet() else readerDirectionalPages(first, last, pages.size, 1, direction,
+            groups, completeSpreads = true).filterTo(mutableSetOf()) { it in memory }
+    }
+    // Cadence affects priority, never the number of promised originals. Resolve the
+    // next full spread before decode-only neighbours, then continue toward chapter end.
+    val desired = buildSet {
+        addAll(next)
+        originals.asSequence().take(bounds.lead).forEach { add(it) }
+        addAll(memory)
+        addAll(originals)
+    }
+    val resolve = if (bounds.saved) buildSet { addAll(desired); addAll(ahead); addAll(behind) } else desired
+    val observation = buildSet {
+        addAll(ahead); addAll(behind)
+        for (i in bounds.first..bounds.last) if (i in pages.indices) add(i)
+    }
+    val inspect = previews + observation
+    val background = inspect.filterTo(linkedSetOf()) { it !in bounds.first..bounds.last }
+}
 
 private data class PrefetchedReaderPage(val page: Page, val diskCacheKey: String?)
 
@@ -3286,6 +3361,9 @@ internal fun AdjacentPagePrefetch(
         val workTokens = mutableMapOf<Int, PrefetchWork>()
         val allTickets = mutableMapOf<Pair<Int, PrefetchStage>, Long>()
         val memoryKeys = mutableMapOf<Int, coil3.memory.MemoryCache.Key>()
+        var plan: ReaderPrefetchPlan? = null
+        var previousPromoted = emptySet<Int>()
+        var previousComposed = emptySet<Int>()
         var inspectTargets = emptySet<Int>()
         var inspectVisible = emptySet<Int>()
         var nextPreviewPages = emptySet<Int>()
@@ -3485,9 +3563,13 @@ internal fun AdjacentPagePrefetch(
                     }
                 }
                 val now = monotonicTimeMillis()
-                val targets = inspectTargets - inspectVisible
+                val targets = plan?.background.orEmpty()
                 val fullScan = now - cacheAt >= currentBudget.runtime.cacheSampleSeconds.coerceAtLeast(1).toLong() * 1000L
-                val scanTargets = if (fullScan) targets else (targets - lastTargets) + newlyAvailable.intersect(targets)
+                val scanTargets = when {
+                    fullScan -> targets
+                    targets === lastTargets -> newlyAvailable.intersect(targets)
+                    else -> (targets - lastTargets) + newlyAvailable.intersect(targets)
+                }
                 lastTargets = targets
                 if (scanTargets.isNotEmpty()) {
                     if (fullScan) cacheAt = now
@@ -3573,7 +3655,7 @@ internal fun AdjacentPagePrefetch(
                     ((currentPosition?.invoke() ?: first.toFloat()) * 10f).roundToInt() / 10f,
                     currentBudget.adjacentPrefetchBytes, currentBudget.prefetchRequests,
                     currentBudget.decodedPrefetchPages, IntSize(currentViewportWidth(), currentHeight),
-                    checks.keys.toSet(), resolutionJobs.keys.toSet(), resolvedPages.keys.toSet(),
+                    checks.keys.toSet(), resolutionJobs.keys.toSet(), resolvedPages.size,
                     currentBudget.resolveRequests, currentBudget.decodeRequests, experience.canDecodePrefetch(), readerActive,
                     currentBudget.runtime, currentScrollDirection?.invoke(), currentDirectionAnchor?.invoke(),
                     currentDirectionBaseline?.invoke(), currentGroups, currentLayout, originalCacheRevision, diskState.waitReason,
@@ -3653,40 +3735,21 @@ internal fun AdjacentPagePrefetch(
                         readyLead.toLong() else if (speed == 0f) readyLead.toLong() * 2L else
                         maxOf(readyLead.toLong(), kotlin.math.ceil(speed.toDouble() * seconds.toDouble()).toLong()))
                         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                fun candidates(count: Int, forward: Boolean): List<Int> {
-                    val step = if (forward) direction else -direction
-                    return readerDirectionalPages(window.first, window.last, pages.size, count,
-                        step, groups, completeSpreads = window.prepareEnhancementAhead && forward)
-                }
-                fun eligible(index: Int) = window.enabled && index in pages.indices &&
-                    index !in visiblePages &&
-                    (pages[index].url.startsWith("file:") || pages[index].url.startsWith("https:") ||
-                        pages[index].url.startsWith("http:") ||
-                        sourceId.startsWith("js_") && pages[index].sourceImageToken.isNotBlank())
-                // Cadence chooses new work, while observations follow the actual cursor and the
-                // applied window size. A slow turn cannot discard verified overlapping originals.
-                val aheadTargets = candidates(window.ahead, true).filter { it in pages.indices }
-                val behindTargets = candidates(window.behind, false).filter { it in pages.indices }
-                val networkDesired = if (window.bytes > 0L)
-                    (candidates(ahead, true) + behindTargets).filter(::eligible).toSet() else emptySet()
-                // One total preview count covers both sides; it does not double the
-                // encoded/network window. Extra nearby pages are cache-only candidates.
-                val previewTargets = if (window.enabled) readerNearbyPreviewPages(window.first, window.last,
-                    pages.size, window.decoded, direction, groups).toSet() else emptySet()
-                val hasSavedPages = window.enabled && (window.download?.completed ?: 0) > 0
-                val memoryWindow = if (hasSavedPages) previewTargets else previewTargets.filter(::eligible).toSet()
-                nextPreviewPages = if (memoryWindow.isEmpty()) emptySet() else readerDirectionalPages(
-                    window.first, window.last, pages.size, 1, direction, groups, completeSpreads = true)
-                    .filterTo(mutableSetOf()) { it in memoryWindow }
+                val bounds = ReaderPrefetchBounds(window.first, window.last, direction, groups, window.ahead,
+                    window.behind, maxOf(window.parallel, ahead, 1), window.decoded, window.enabled,
+                    window.bytes > 0L, window.enabled && (window.download?.completed ?: 0) > 0)
+                val previousPlan = plan
+                val targets = previousPlan?.takeIf { it.bounds == bounds }
+                    ?: ReaderPrefetchPlan(bounds, pages, sourceId).also { plan = it }
+                val aheadTargets = targets.ahead
+                val behindTargets = targets.behind
+                val networkDesired = targets.originals
+                val previewTargets = targets.previews
+                val memoryWindow = targets.memory
+                nextPreviewPages = targets.next
                 rewarmedNextPreviews.retainAll(nextPreviewPages)
-                // Resolve the next original(s) before cache-only preview work on the other
-                // side. Keep nearby previews ahead of distant, speculative originals.
-                val leadingOriginals = networkDesired.take(window.parallel.coerceAtLeast(1))
-                val desired = leadingOriginals.toSet() + memoryWindow + networkDesired
-                // Saved pages live outside Coil. Their exact local owner can be read even
-                // when the current policy permits neither another GET nor a warmed preview.
-                val savedCandidates = if (hasSavedPages) aheadTargets + behindTargets else emptyList()
-                val resolveDesired = desired + savedCandidates
+                val desired = targets.desired
+                val resolveDesired = targets.resolve
                 val writable = window.diskWaitReason == null && window.bytes > 0L
                 val recovery = PrefetchRecoveryKey(window.bytes, window.parallel, window.resolveParallel,
                     window.decodeParallel, writable, window.foregroundActive)
@@ -3713,8 +3776,8 @@ internal fun AdjacentPagePrefetch(
                 }
                 // Admission can pause while a newly visible page is loading. That does not
                 // remove the overlapping target window or its completed cache evidence.
-                val observationWindow = (aheadTargets + behindTargets).toSet() + visiblePages
-                inspectTargets = previewTargets + observationWindow
+                val observationWindow = targets.observation
+                inspectTargets = targets.inspect
                 inspectVisible = visiblePages
                 // A remounted current image can temporarily be unready. Keep existing
                 // original resolution and transfers within the same observation window;
@@ -3723,36 +3786,44 @@ internal fun AdjacentPagePrefetch(
                 // whose original or preview is still inside the live window.
                 val retainedOriginals = if (retainOriginalsAcrossLayouts && window.enabled &&
                     window.foregroundActive && window.bytes > 0L) pending().intersect(observationWindow) else emptySet()
-                val running = desired + foreground + promoted + retainedOriginals + resolutionJobs.keys.intersect(resolveDesired)
-                (pending() + checks.keys).filter { it !in running }.forEach(::stop)
+                (pending() + checks.keys).filter { it !in desired && it !in foreground &&
+                    it !in promoted && it !in retainedOriginals && !(it in resolutionJobs && it in resolveDesired)
+                }.forEach(::stop)
                 // Preview preparation can extend beyond the original-image window when
                 // its independent decoded-page setting is larger. Keep that admitted work's
                 // exact resources without inflating the original-readiness target count.
-                val retained = observationWindow + previewTargets + desired + promoted
-                cacheRangeOwner?.let { rangeStore.updateReadingRange(it, retained + window.composed) }
-                resolvedAttempts.retainAll(retained)
-                waitingForDownload.retainAll(retained)
-                resolvedPages.keys.retainAll(retained)
-                originalFinished.retainAll(retained)
-                retainedPages.keys.retainAll(retained)
-                originalEpochs.keys.retainAll(retained)
-                originalStamps.keys.retainAll(retained)
-                originalBytes.keys.retainAll(retained)
-                verifiedOriginals.retainAll(retained)
-                retriedMissingOriginals.retainAll(retained)
-                newlyAvailable.retainAll(retained)
-                memoryKeys.keys.retainAll(retained)
-                inspected.keys.retainAll(retained)
-                previewChecks.keys.retainAll(retained)
-                deferredChecks.keys.retainAll(retained)
-                retryAttempts.keys.removeAll { it.first !in retained }
-                retryAfter.keys.removeAll { it.first !in retained }
-                resourceDeferred.removeAll { it.first !in retained }
-                diskDeferred.retainAll(retained)
-                budgetDeferred.keys.retainAll(retained)
-                transientDeferred.keys.removeAll { it.first !in retained }
-                capacityDeferred.keys.removeAll { it.first !in retained }
-                pageLimits.keys.removeAll { it.first !in retained }
+                val membershipChanged = targets !== previousPlan || promoted != previousPromoted
+                val retained = if (promoted.isEmpty()) targets.inspect else targets.inspect + promoted
+                if (membershipChanged || window.composed != previousComposed) {
+                    cacheRangeOwner?.let { rangeStore.updateReadingRange(it, retained + window.composed) }
+                    previousComposed = window.composed
+                }
+                if (membershipChanged) {
+                    previousPromoted = promoted
+                    resolvedAttempts.retainAll(retained)
+                    waitingForDownload.retainAll(retained)
+                    resolvedPages.keys.retainAll(retained)
+                    originalFinished.retainAll(retained)
+                    retainedPages.keys.retainAll(retained)
+                    originalEpochs.keys.retainAll(retained)
+                    originalStamps.keys.retainAll(retained)
+                    originalBytes.keys.retainAll(retained)
+                    verifiedOriginals.retainAll(retained)
+                    retriedMissingOriginals.retainAll(retained)
+                    newlyAvailable.retainAll(retained)
+                    memoryKeys.keys.retainAll(retained)
+                    inspected.keys.retainAll(retained)
+                    previewChecks.keys.retainAll(retained)
+                    deferredChecks.keys.retainAll(retained)
+                    retryAttempts.keys.removeAll { it.first !in retained }
+                    retryAfter.keys.removeAll { it.first !in retained }
+                    resourceDeferred.removeAll { it.first !in retained }
+                    diskDeferred.retainAll(retained)
+                    budgetDeferred.keys.retainAll(retained)
+                    transientDeferred.keys.removeAll { it.first !in retained }
+                    capacityDeferred.keys.removeAll { it.first !in retained }
+                    pageLimits.keys.removeAll { it.first !in retained }
+                }
                 if (window.bytes < budgetLimit) {
                     transfers().filter { it !in foreground && it !in promoted }.forEach(::stop)
                 }
@@ -3776,7 +3847,7 @@ internal fun AdjacentPagePrefetch(
                     for (index in budgetOwner) if (index in originalFinished && index in retainedPages)
                         accountCachedOriginal(index, originalBytes[index])
                 }
-                val waitingForOriginal = networkDesired.any {
+                val waitingForOriginal = byteWindow.remaining <= 0L && networkDesired.any {
                     it !in originalFinished || it in budgetDeferred || (it to PrefetchStage.DOWNLOADING) in retryAfter
                 }
                 val waitingForWrite = window.visibleReady && window.foregroundActive && window.parallel > 0 &&
@@ -3850,8 +3921,8 @@ internal fun AdjacentPagePrefetch(
                 if (!window.visibleReady) return@collectLatest
                 // Resolution owns a small independent queue and never suspends this window collector.
                 for (index in resolveDesired) {
-                    if (index in resolvedAttempts || index in resolutionJobs) continue
                     if (resolutionJobs.size >= window.resolveParallel) break
+                    if (index in resolvedAttempts || index in resolutionJobs) continue
                     if (pageLimits[index to PrefetchStage.RESOLVING]?.limitRaised(window.runtime) == false) continue
                     if (capacityDeferred[index to PrefetchStage.RESOLVING]?.let {
                             !experience.canRetryPrefetchCapacity(it)
@@ -3939,8 +4010,9 @@ internal fun AdjacentPagePrefetch(
                     // A changed capacity still waits for the preceding receipt to settle.
                     if (!writable || !currentWindow || windowReplayPage != null ||
                         replay != null && optionalTransfers.isNotEmpty()) break
+                    if (requests.size + scriptRequests.size >= window.parallel || byteWindow.remaining <= 0L) break
+                    if (index in originalFinished || transferring(index)) continue
                     val resource = resolvedPages[index] ?: continue
-                    if (transferring(index) || index in originalFinished) continue
                     // A due retry may have waited for a request slot after clearing finished.
                     // Keep its demand authoritative until this actual dispatch, not just the timer.
                     if (capacityDeferred[index to PrefetchStage.DOWNLOADING]?.let {
@@ -3948,10 +4020,6 @@ internal fun AdjacentPagePrefetch(
                         } == true) continue
                     if (pageLimits[index to PrefetchStage.DOWNLOADING]?.limitRaised(window.runtime) == false ||
                         budgetDeferred[index]?.fits(byteWindow) == false) continue
-                    if (requests.size + scriptRequests.size >= window.parallel) break
-                    // An estimate cannot prove this page exceeds the remaining window.
-                    // Transport admission and real body bytes bound the attempted transfer.
-                    if (byteWindow.remaining <= 0L) break
                     val windowBytes = byteWindow
                     if (replay == index) windowReplayPage = index
                     val token = token(index, PrefetchStage.DOWNLOADING)
@@ -4082,19 +4150,19 @@ internal fun AdjacentPagePrefetch(
                 // Inspect existing originals, then warm the exact preview when the decode
                 // budget allows it. Unresolved network pages do not occupy decoder slots.
                 for (index in desired) {
+                    if (checks.size >= window.decodeParallel) break
                     val retainedPage = retainedPages[index] ?: continue
                     val resource = retainedPage.page
                     val epoch = originalEpochs[index] ?: 0
+                    val warmMemory = window.decodeEnabled && index in memoryWindow && window.viewport.width > 0
+                    if (index in checks || (!warmMemory && inspected[index] == epoch) ||
+                        now < (deferredChecks[index] ?: 0L)) continue
                     val paired = groups?.let { it.getOrNull(it.indexOfReaderPage(index))?.second } != null
                     val size = readerPreviewSize(
                         if (paired) window.viewport.width / 2 else window.viewport.width,
                         window.viewport.height, maxWidthPx = window.runtime.previewWidthPx,
                         maxHeightPx = window.runtime.previewHeightPx)
-                    val warmMemory = window.decodeEnabled && index in memoryWindow && window.viewport.width > 0
-                    if (index in checks || (!warmMemory && inspected[index] == epoch) ||
-                        (warmMemory && previewChecks[index] == (size to epoch)) ||
-                        now < (deferredChecks[index] ?: 0L)) continue
-                    if (checks.size >= window.decodeParallel) break
+                    if (warmMemory && previewChecks[index] == (size to epoch)) continue
                     val token = token(index, PrefetchStage.CHECKING)
                     val check = requestScope.launch(start = CoroutineStart.LAZY) {
                         val owned = currentCoroutineContext()[Job]
@@ -4829,6 +4897,7 @@ private fun ReaderPageImage(
                         )
                     }
                     ReaderEnhancedLayer(enhancedAsset, Modifier.matchParentSize(), pagedAlignment,
+                        pageIndex = logicalPageIndex, pageVisible = pageVisible,
                         pagePreviewSize = loadedImage?.requestedSize ?: previewSize,
                         zoom = imageState.zoomableState, spread = spreadViewport,
                         comparisonFraction = comparison?.comparisonFraction,
@@ -4874,6 +4943,7 @@ private fun ReaderPageImage(
                         }
                     }
                     ReaderEnhancedLayer(enhancedAsset, Modifier.matchParentSize(), Alignment.TopCenter,
+                        pageIndex = logicalPageIndex, pageVisible = pageVisible,
                         pagePreviewSize = loadedImage?.requestedSize ?: previewSize,
                         visibleWindow = visibleWindow, comparisonFraction = comparison?.comparisonFraction,
                         onComparisonFractionChange = comparison?.onComparisonFractionChange)
@@ -5223,6 +5293,38 @@ private fun ReaderPageJump(
             actions.placeRelative(bounds.maxWidth - actions.width, if (inline) (height - actions.height) / 2 else field.height)
         }
     }
+}
+
+/** When controls are tucked away, acknowledge a real transition once. A fast
+ * page turn must not flash a pending badge between two already enhanced pages. */
+@Composable
+private fun ReaderEnhancementPulse(policy: EnhancementPolicy, state: ReaderEnhancementState,
+    visible: Boolean, modifier: Modifier) {
+    val signal = readerEnhancementSignal(policy, state)
+    val motion = LocalMotionEnabled.current
+    val pulseOpacity = remember { Animatable(0f) }
+    var previous by remember { mutableStateOf(EnhancementSignal.OFF) }
+    var shown by remember { mutableStateOf(EnhancementSignal.OFF) }
+    LaunchedEffect(signal, visible, motion) {
+        if (!visible || !signal.enabled) {
+            previous = signal
+            shown = EnhancementSignal.OFF
+            pulseOpacity.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (!signal.showing) delay(320L)
+        if (previous.showing != signal.showing || previous.partial != signal.partial || !previous.enabled) {
+            previous = signal
+            shown = signal
+            if (motion) pulseOpacity.animateTo(1f, tween(MangaMotion.Quick)) else pulseOpacity.snapTo(1f)
+            delay(850L)
+        }
+        if (motion) pulseOpacity.animateTo(0f, tween(MangaMotion.Content)) else pulseOpacity.snapTo(0f)
+        shown = EnhancementSignal.OFF
+    }
+    if (visible && shown.enabled) EnhancementSignalMark(shown, modifier.graphicsLayer {
+        alpha = pulseOpacity.value
+    })
 }
 
 @Composable

@@ -22,7 +22,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.anime.player.AnimeVideoEnhancementPhase
-import dev.mangaflow.anime.ui.currentEnhancementProtection
 import dev.mangaflow.anime.ui.AnimeGlassIcon
 import dev.mangaflow.anime.ui.AnimeGlassLabel
 import dev.mangaflow.anime.ui.AnimeTextField
@@ -93,11 +92,12 @@ internal fun AnimeEnhancementDock(
 
     val pictureOn = policy.realtimeEnhancementEnabled && policy.tier != QualityTier.ORIGINAL
     val framesOn = policy.realtimeInterpolationEnabled && policy.frameMode != FrameMode.ORIGINAL
-    val pictureScale by remember(observations, sessionKey) {
+    val signals = animeEnhancementSignals(observations, sessionKey, policy)
+    val pictureScale by remember(observations, sessionKey, signals.picture) {
         derivedStateOf {
             val playback = observations.value
             val effect = playback.videoEnhancement
-            if (animeEnhancementSessionKey(playback) != sessionKey || playback.playbackSuppressed ||
+            if (!signals.picture.showing || animeEnhancementSessionKey(playback) != sessionKey || playback.playbackSuppressed ||
                 effect.phase != AnimeVideoEnhancementPhase.ACTIVE) null
             else effect.shaderScale ?: effect.outputWidth?.takeIf { it > 0 }?.let { outputWidth ->
                 val width = effect.inputWidth?.takeIf { it > 0 } ?: return@let null
@@ -105,21 +105,20 @@ internal fun AnimeEnhancementDock(
             }
         }
     }
-    val pictureStatus by remember(observations, sessionKey) {
+    val pictureStatus by remember(observations, sessionKey, signals.picture) {
         derivedStateOf {
             val playback = observations.value
             val effect = playback.videoEnhancement
             when {
                 animeEnhancementSessionKey(playback) != sessionKey -> ""
-                playback.currentEnhancementProtection()?.picture == true -> "画质增强暂缓"
-                effect.phase == AnimeVideoEnhancementPhase.ACTIVE -> effect.detail ?: "画质增强已生效"
+                signals.picture.showing -> effect.detail ?: signals.picture.label
                 effect.phase == AnimeVideoEnhancementPhase.UNAVAILABLE -> effect.detail ?: "当前画质增强未生效"
                 effect.phase == AnimeVideoEnhancementPhase.FAILED -> effect.detail ?: "画质增强失败"
-                else -> "等待画质增强输出"
+                else -> signals.picture.label
             }
         }
     }
-    val frameStatus by remember(observations, sessionKey) {
+    val frameStatus by remember(observations, sessionKey, signals.frames) {
         derivedStateOf {
             val playback = observations.value
             if (animeEnhancementSessionKey(playback) != sessionKey) ""
@@ -128,16 +127,17 @@ internal fun AnimeEnhancementDock(
                 when (result?.phase) {
                     AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED ->
                         result.detail ?: playback.desktopMotionStatus()
-                    else -> playback.desktopMotionStatus()
+                    else -> if (signals.frames.showing) playback.desktopMotionStatus() else signals.frames.label
                 }
             }
         }
     }
-    val outputRate by remember(observations, sessionKey) {
+    val outputRate by remember(observations, sessionKey, signals.frames) {
         derivedStateOf {
             val playback = observations.value
             playback.frameMetrics?.outputFps?.takeIf {
-                animeEnhancementSessionKey(playback) == sessionKey && playback.isPlaying &&
+                signals.frames.showing && it.isFinite() && it > 0.0 &&
+                    animeEnhancementSessionKey(playback) == sessionKey && playback.isPlaying &&
                     !playback.playbackSuppressed && playback.realtimeMotion?.phase == AnimeVideoEnhancementPhase.ACTIVE
             }?.roundToInt()
         }
@@ -145,7 +145,7 @@ internal fun AnimeEnhancementDock(
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         DockEffectControl(
-            label = "画质增强", on = pictureOn,
+            label = "画质增强", on = pictureOn, signal = signals.picture,
             status = if (pictureOn) pictureStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.PICTURE,
             backdrop = backdrop, onPopupShortcut = onPopupShortcut, onToggle = {
@@ -164,7 +164,7 @@ internal fun AnimeEnhancementDock(
         }
         Spacer(Modifier.width(3.dp))
         DockEffectControl(
-            label = "补帧", on = framesOn,
+            label = "补帧", on = framesOn, signal = signals.frames,
             status = if (framesOn) frameStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.FRAMES,
             backdrop = backdrop, onPopupShortcut = { !editingFps && onPopupShortcut(it) }, onToggle = {
@@ -203,7 +203,7 @@ private fun PlaybackUsageMeter(active: Boolean, modifier: Modifier = Modifier) {
 
 @Composable
 private fun DockEffectControl(
-    label: String, on: Boolean, status: String, enabled: Boolean,
+    label: String, on: Boolean, signal: EnhancementSignal, status: String, enabled: Boolean,
     settingsEnabled: Boolean, expanded: Boolean, backdrop: HazeState, onToggle: () -> Unit,
     onExpand: () -> Unit, onDismiss: () -> Unit, onPopupShortcut: (KeyEvent) -> Boolean,
     options: @Composable ColumnScope.() -> Unit,
@@ -221,9 +221,13 @@ private fun DockEffectControl(
                 AnimeGlassLabel(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 MotionSwitchThumb(on, interaction)
             }
-            MotionIconButton(onClick = onExpand, enabled = settingsEnabled, tooltip = "${label}设置",
-                modifier = Modifier.width(32.dp).height(42.dp)) {
-                AnimeGlassIcon(Icons.Outlined.ExpandMore, "${label}设置", Modifier.size(17.dp))
+            val description = "${label}设置，" + if (on) signal.label else "已关闭"
+            Box {
+                MotionIconButton(onClick = onExpand, enabled = settingsEnabled, tooltip = description,
+                    modifier = Modifier.width(32.dp).height(42.dp)) {
+                    AnimeGlassIcon(Icons.Outlined.ExpandMore, description, Modifier.size(17.dp))
+                }
+                EnhancementSignalMark(signal, Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp))
             }
         }
         CompactGlassPopover(visible = expanded && settingsEnabled, backdrop = backdrop,

@@ -328,6 +328,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     val sourcePlugins = services.sourcePlugins
     internal val starterSources = services.starterSources
     val library = services.library
+    internal val galLibrary = lazy { dev.mangaflow.galgame.GalGameLibrary(application) }
+
+    suspend fun checkpointGames(): Boolean =
+        !galLibrary.isInitialized() || galLibrary.value.checkpointSessions()
     val downloads = services.downloads
     val updates = services.updates
     val community = services.community
@@ -3292,7 +3296,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         readerStandbys.rescue(session.manga.id, current.id, enabled)
     }
 
-    private data class NextChapterLimits(val allowed: Boolean, val ahead: Int, val bytes: Long,
+    private data class NextChapterLimits(val allowed: Boolean, val bytes: Long,
         val foreground: Boolean, val pages: Int, val manifestSeconds: Int, val imageSeconds: Int, val cacheSeconds: Int)
 
     private fun resumeNextChapterIntent(intent: NextChapterIntent?) {
@@ -3384,6 +3388,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val request = ++chapterPrefetchRequest
         val configuration = repository.sourceConfigurationKey()
         val sourceEpoch = scriptSourceImageEpoch(application, source)
+        // One directory snapshot is immutable. Recheck membership only when its
+        // contents or completeness change, not on every chunk or worker wake-up.
+        var confirmedDirectory: List<Chapter>? = null
+        var confirmedComplete = false
         fun currentSession(): Boolean {
             if (request != chapterPrefetchRequest || epoch != readingRequestId || chapterPrefetchKey != key ||
                 visibleReading?.first?.id != manga.id || visibleReading?.second?.id != currentChapter ||
@@ -3391,12 +3399,19 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 scriptSourceImageEpoch(application, source) != sourceEpoch ||
                 (sourceImageRevisions.value[source] ?: 0L) != imageRevision) return false
             val reading = _reading.value?.takeIf { it.manga.id == manga.id } ?: return false
+            if (repository.sources.none { it.id == source }) return false
+            val complete = !reading.chaptersLoading && reading.chaptersError == null
+            if (reading.chapters === confirmedDirectory && complete == confirmedComplete) return true
             val origin = reading.chapters.firstOrNull { it.id == currentChapter } ?: return false
-            if (chapterSourceMangaId(manga.id, origin) != currentOwner || repository.sources.none { it.id == source }) return false
-            val ordered = ChapterSemantics.readingSequence(reading.chapters, origin,
-                catalogComplete = !reading.chaptersLoading && reading.chaptersError == null)
-            val target = ordered.getOrNull(ordered.indexOfFirst { it.id == origin.id } + 1) ?: return false
-            return target.id == chapter.id && chapterSourceMangaId(manga.id, target) == owner
+            if (chapterSourceMangaId(manga.id, origin) != currentOwner) return false
+            val ordered = ChapterSemantics.readingSequence(reading.chapters, origin, catalogComplete = complete)
+            val position = ordered.indexOfFirst { it.id == origin.id }
+            if (position < 0) return false
+            val target = ordered.getOrNull(position + 1) ?: return false
+            if (target.id != chapter.id || chapterSourceMangaId(manga.id, target) != owner) return false
+            confirmedDirectory = reading.chapters
+            confirmedComplete = complete
+            return true
         }
         val initial = ReaderNextChapterPreparation(epoch, manga.id, currentChapter, chapter.id,
             chapter.title, source, owner, ReaderNextChapterPreparationPhase.QUEUED)
@@ -3408,11 +3423,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 currentCoroutineContext().ensureActive()
                 if (!currentSession()) throw CancellationException("下一话准备已更新")
                 val policy = ExperiencePolicyStore.get(application)
-                policy.state.map { NextChapterLimits(it.crossChapter, it.prefetchAhead, it.nextChapterPrefetchBytes, it.foreground,
+                policy.state.map { NextChapterLimits(it.crossChapter, it.nextChapterPrefetchBytes, it.foreground,
                     it.runtime.nextChapterPages, it.recovery.manifestTimeoutSeconds, it.recovery.imageTimeoutSeconds, it.runtime.cacheSampleSeconds) }
-                    .distinctUntilChanged().collectLatest { (allowed, ahead, limit, foreground, pageLimit, manifestSeconds, imageSeconds, cacheSeconds) ->
+                    .distinctUntilChanged().collectLatest { (allowed, limit, foreground, pageLimit, manifestSeconds, imageSeconds, cacheSeconds) ->
                         if (!currentSession()) throw CancellationException("下一话准备已更新")
-                        if (!allowed || !foreground || limit <= 0L || ahead <= 0 || pageLimit <= 0) {
+                        if (!allowed || !foreground || limit <= 0L || pageLimit <= 0) {
                             _nextChapterPreparation.value = initial.copy(phase = ReaderNextChapterPreparationPhase.DEFERRED,
                                 reason = if (!foreground) "阅读不在前台，下一话准备暂缓" else "当前策略未开启下一话原图准备")
                             return@collectLatest
@@ -3480,7 +3495,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                             var recoveries = 0
                             var retryAt = 0L
                         }
-                        val pages = upcoming.take(minOf(ahead, pageLimit)).map { NextPage(it, window.child()) }
+                        val pages = upcoming.take(pageLimit).map { NextPage(it, window.child()) }
                         var windowLive = true
                         fun publish() {
                             if (!windowLive || !currentSession()) return
@@ -3515,9 +3530,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                     else -> null
                                 })
                         }
-                        fun newWork() = PrefetchWork(policy::wakeAdmissions) {
-                            viewModelScope.launch { publish() }
-                        }
+                        // A body can report hundreds of chunks. Sample those counters in the
+                        // coordinator instead of launching a full-chapter scan for every chunk.
+                        fun newWork() = PrefetchWork(policy::wakeAdmissions)
                         pages.forEach { item -> item.work = newWork() }
                         fun admissionDeferred(item: NextPage, stage: PrefetchStage) {
                             item.recoveryStage = stage
@@ -3593,12 +3608,27 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                     catch (_: DownloadRouteException) { item.deferred = "线路配置暂不可用，下一话稍后准备" }
                                     catch (_: OutOfMemoryError) { item.deferred = "内存压力下暂缓下一话准备" }
                                     catch (_: Exception) { item.failure = "下一话图片准备失败，翻章时可重试" }
-                                    finally { item.done = true; publish() }
+                                    finally { item.done = true }
                                 }
-                                val jobs = pages.associateWith { launchPage(it) }.toMutableMap()
-                                publish()
+                                // Keep the next chapter behind current-page work. Only acquire a
+                                // timeout and a worker when the page reaches the front of the queue.
+                                val queue = ArrayDeque(pages)
+                                val jobs = mutableSetOf<Job>()
+                                val completion = Channel<Unit>(Channel.CONFLATED)
+                                var sampledAt = 0L
                                 while (currentSession()) {
-                                    if (jobs.values.all { it.isCompleted }) {
+                                    jobs.removeAll { it.isCompleted }
+                                    val live = policy.state.value
+                                    val available = minOf(live.prefetchRequests, live.sourceParallelism).coerceAtLeast(1)
+                                    // Leave workers for the current chapter until its original window closes.
+                                    val parallel = if (live.adjacentPrefetchBytes > 0L)
+                                        maxOf(1, available / 2) else available
+                                    while (queue.isNotEmpty() && jobs.size < parallel) {
+                                        val job = launchPage(queue.removeFirst())
+                                        jobs.add(job)
+                                        job.invokeOnCompletion { completion.trySend(Unit) }
+                                    }
+                                    if (jobs.isEmpty()) {
                                         val scanStarted = monotonicTimeMillis()
                                         val admissionRevision = policy.admissionChanges.value
                                         // Verify before refunding a failed attempt: successfully cached originals
@@ -3635,13 +3665,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                             item.recoveries++
                                             item.done = false; item.deferred = null; item.ready = null
                                             item.work = newWork()
-                                            jobs[item] = launchPage(item)
+                                            queue.addLast(item)
                                         }
                                         publish()
-                                        if (jobs.values.all { it.isCompleted }) {
+                                        if (queue.isEmpty()) {
                                             // Release events wake recovery without cancelling siblings or resetting
                                             // source failures. Sampling remains bounded when no event arrives.
-                                            withTimeoutOrNull(cacheSeconds.coerceAtLeast(1).toLong() * 1_000L) {
+                                            val interval = cacheSeconds.coerceAtLeast(1).toLong() * 1_000L
+                                            val recoverable = pages.any { it.recoveryStage != null && it.ready != true &&
+                                                it.failure == null && it.recoveries < policy.state.value.runtime.prefetchRetries }
+                                            if (!recoverable) delay(interval)
+                                            else withTimeoutOrNull(interval) {
                                                 policy.admissionChanges.first { it != admissionRevision }
                                             }
                                             // A burst of unrelated permit events must not turn cache
@@ -3649,11 +3683,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                                             delay((250L - (monotonicTimeMillis() - scanStarted)).coerceAtLeast(1L))
                                         } else delay(250L)
                                     } else {
-                                        publish()
-                                        delay(250L)
+                                        val now = monotonicTimeMillis()
+                                        if (sampledAt == 0L || now - sampledAt >= 150L) {
+                                            publish()
+                                            sampledAt = now
+                                        }
+                                        withTimeoutOrNull(200L) { completion.receive() }
                                     }
                                 }
-                                jobs.values.forEach { it.cancel() }
+                                jobs.forEach { it.cancel() }
                                 if (!currentSession()) throw CancellationException("下一话准备已更新")
                             }
                         } finally {

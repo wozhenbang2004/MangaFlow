@@ -161,20 +161,25 @@ internal fun AnimeDetailPane(
     val douban = subject.canonicalDoubanId() != null
     val supportsMetadataLink = native || douban
     val entry = state.library.firstOrNull { it.subject.id == subject.id }
-    val linkedMetadata = (entry?.nativeMetadata.takeIf { supportsMetadataLink }
-        ?: detail.metadataSubject.takeUnless { entry?.metadataAutoMatchDisabled == true })
+    val manual = entry?.nativeMetadata.takeIf { supportsMetadataLink }
+    val linkedMetadata = (if (manual != null) detail.metadataSubject?.takeIf {
+        it.id == manual.id && it.description.isNotBlank()
+    } ?: manual else detail.metadataSubject.takeUnless { entry?.metadataAutoMatchDisabled == true })
         ?.takeIf { it.canonicalBangumiId() != null }
     val canonicalInfo = subject.takeIf { it.canonicalBangumiId() != null } ?: linkedMetadata
     val tagOwner = subject.takeIf { it.tags.any(String::isNotBlank) }
         ?: canonicalInfo?.takeIf { it.tags.any(String::isNotBlank) }
-    val workReferenceId = subject.canonicalBangumiId() ?: (entry?.nativeMetadata
-        ?: detail.metadataSubject.takeUnless { entry?.metadataAutoMatchDisabled == true })?.canonicalBangumiId()
+    val workReferenceId = canonicalInfo?.canonicalBangumiId()
     val currentDiscussion by controller.discussion.state.collectAsStateWithLifecycle()
     val observedWork = currentDiscussion.workContext?.takeIf {
         it.subjectId == subject.id && it.referenceId == workReferenceId
     }
     val canMatchCommentWork = supportsMetadataLink && entry?.metadataAutoMatchDisabled != true && !state.libraryReadUnavailable
-    val checkingCommentWork = canMatchCommentWork && currentDiscussion.subjectId == subject.id && currentDiscussion.workReferencePending
+    val checkingCommentWork = canMatchCommentWork && workReferenceId == null &&
+        (state.detailLoading || currentDiscussion.subjectId == subject.id && currentDiscussion.workReferencePending)
+    val synopsis = remember(subject.description, canonicalInfo?.description) {
+        animeChineseSynopsis(subject, canonicalInfo)
+    }
     var detailTab by rememberSaveable(subject.id, "detail-sections") { mutableIntStateOf(0) }
     var discussionFilter by remember(subject.id) { mutableStateOf(false) }
     var discussionFilterChanged by remember(subject.id) { mutableStateOf(false) }
@@ -196,19 +201,21 @@ internal fun AnimeDetailPane(
         onDispose { if (commentsVisible && observedWork != null) controller.discussion.setVisible(observedWork, false) }
     }
     val relatedRoutes by controller.relatedSourceRoutes.collectAsStateWithLifecycle()
-    val availableRelatedRequests = remember(controller, subject.id, state.sourceBindings, state.sourceCatalogs,
-        state.sourceExtensions, state.libraryReadUnavailable, relatedRoutes, controller.relatedSourceVisit) {
-        (controller.relatedSourceRequests(state) + controller.retainedRelatedSourceRequests(state)).distinct()
+    val (liveRelatedRequests, availableRelatedRequests) = remember(controller, subject.id, state.sourceBindings,
+        state.sourceCatalogs, state.sourceExtensions, state.libraryReadUnavailable, relatedRoutes, controller.relatedSourceVisit) {
+        val live = controller.relatedSourceRequests(state)
+        live to (live + controller.retainedRelatedSourceRequests(state)).distinct()
     }
     var leavingRelatedRequests by remember(subject.id) { mutableStateOf(emptyList<AnimeRelatedSourceRequest>()) }
     SideEffect { if (active) leavingRelatedRequests = availableRelatedRequests }
     val relatedRequests = if (active) availableRelatedRequests else leavingRelatedRequests
     var selectedRelatedSource by rememberSaveable(subject.id, "related-source") { mutableStateOf<String?>(null) }
-    val relatedRequest = relatedRequests.firstOrNull { detailRelatedSourceKey(it) == selectedRelatedSource }
-        ?: relatedRequests.firstOrNull()
     val relatedSourceResults = remember(controller, subject.id) {
         mutableStateMapOf<AnimeRelatedSourceRequest, AnimeDetailRecommendations>()
     }
+    val relatedRequest = relatedRequests.firstOrNull { detailRelatedSourceKey(it) == selectedRelatedSource }
+        ?: relatedRequests.firstOrNull { !relatedSourceResults[it]?.items.isNullOrEmpty() }
+        ?: relatedRequests.firstOrNull()
     val retainedRecommendations = remember(controller, relatedRequest) {
         relatedRequest?.let(controller::cachedDetailSourceRelated)
     }
@@ -217,28 +224,30 @@ internal fun AnimeDetailPane(
             result = retainedRecommendations?.let { Result.success(it) }, items = retainedRecommendations.orEmpty())
     }
     val ownsRecommendations = relatedRequest?.let(controller::ownsRelatedSource) == true
-    val relatedVisible = active && detailTab == 3 && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null
-    SideEffect {
-        if (relatedVisible && relatedRequest != null) selectedRelatedSource = detailRelatedSourceKey(relatedRequest)
-    }
     val relatedLifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(active, availableRelatedRequests) {
         if (active) relatedSourceResults.keys.filterNot { it in availableRelatedRequests }.forEach { relatedSourceResults.remove(it) }
     }
-    LaunchedEffect(relatedRequest, sourceRecommendations?.revision, ownsRecommendations, relatedVisible, relatedLifecycle) {
-        val request = relatedRequest ?: return@LaunchedEffect
-        val reading = sourceRecommendations ?: return@LaunchedEffect
-        if (!relatedVisible || !ownsRecommendations) return@LaunchedEffect
-        relatedLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val latest = relatedSourceResults[request] ?: reading
-            if (!latest.pending) return@repeatOnLifecycle
-            val result = try { Result.success(controller.readDetailSourceRelated(request)) }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (failure: Exception) { Result.failure(failure) }
-            if (controller.ownsRelatedSource(request)) {
-                val current = relatedSourceResults[request] ?: reading
-                if (current.revision == latest.revision) relatedSourceResults[request] = current.copy(
-                    result = result, items = result.getOrNull() ?: current.items, completedRevision = latest.revision)
+    // Each confirmed catalogue owns one read per visit. Switching tabs or selecting
+    // another source does not cancel its siblings, and retry only restarts that source.
+    liveRelatedRequests.forEach { request ->
+        key(request) {
+            val revision = relatedSourceResults[request]?.revision ?: 0
+            LaunchedEffect(controller, revision, relatedLifecycle) {
+                relatedLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    if (!controller.ownsRelatedSource(request)) return@repeatOnLifecycle
+                    val reading = relatedSourceResults[request] ?: AnimeDetailRecommendations(
+                        items = controller.cachedDetailSourceRelated(request).orEmpty())
+                    if (!reading.pending) return@repeatOnLifecycle
+                    val result = try { Result.success(controller.readDetailSourceRelated(request)) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (failure: Exception) { Result.failure(failure) }
+                    if (controller.ownsRelatedSource(request)) {
+                        val current = relatedSourceResults[request] ?: reading
+                        if (current.revision == revision) relatedSourceResults[request] = current.copy(
+                            result = result, items = result.getOrNull() ?: current.items, completedRevision = revision)
+                    }
+                }
             }
         }
     }
@@ -263,9 +272,16 @@ internal fun AnimeDetailPane(
                 reviewedMetadata = null
                 controller.dismissNativeMetadataSearch(subject.id)
             }, forComments = forComments,
-            automaticPending = native && checkingCommentWork,
-            automaticError = state.nativeMetadataError.takeIf { native },
-            onRetryAutomatic = { controller.retryNativeMetadata(subject.id) })
+            automaticPending = checkingCommentWork,
+            automaticError = when {
+                native -> state.nativeMetadataError
+                douban && linkedMetadata == null && !forComments && canMatchCommentWork -> state.detailError
+                else -> null
+            },
+            onRetryAutomatic = {
+                if (native) controller.retryNativeMetadata(subject.id)
+                else if (controller.state.value.detail?.subject?.id == subject.id) controller.retryCurrentDetail()
+            })
     }
     val completed = entry?.completedEpisodeIds.orEmpty()
     var episodeTab by rememberSaveable(subject.id) { mutableIntStateOf(0) }
@@ -677,11 +693,17 @@ internal fun AnimeDetailPane(
                                         state = position, userScrollEnabled = paneActive,
                                         contentPadding = PaddingValues(start = horizontal, end = horizontal, bottom = listEnd)) {
                                         item(key = "description") {
-                                            val description = animeChineseSynopsis(subject, canonicalInfo)
-                                            if (description.isNotBlank() || tagOwner != null) AnimeDetailDescription(
-                                                subject.id, description, tagOwner, paneActive, onTag)
-                                            if (description.isBlank() && (!native || !checkingCommentWork))
-                                                AnimeQuietLabel("暂无中文简介", Modifier.padding(vertical = 12.dp))
+                                            if (synopsis.isNotBlank() || tagOwner != null) AnimeDetailDescription(
+                                                subject.id, synopsis, tagOwner, paneActive, onTag)
+                                            if (synopsis.isBlank() && !checkingCommentWork) {
+                                                when {
+                                                    state.detailLoading -> AnimeDetailStatus("正在读取简介", Icons.Outlined.Info, loading = true)
+                                                    state.detailError != null && !supportsMetadataLink ->
+                                                        AnimeDiscoveryInlineStatus("简介暂未载入", detail = state.detailError,
+                                                            retry = if (paneActive) ({ controller.retryCurrentDetail() }) else null)
+                                                    else -> AnimeQuietLabel("暂无中文简介", Modifier.padding(vertical = 12.dp))
+                                                }
+                                            }
                                         }
                                         if (supportsMetadataLink && !state.libraryReadUnavailable) metadataPicker(paneActive)
                                     }
@@ -754,9 +776,8 @@ internal fun AnimeDetailPane(
                                                         AnimeDiscoveryInlineStatus(if (relatedItems.isEmpty()) "关联动画暂未载入" else "关联动画更新失败",
                                                         detail = related.error,
                                                         retry = if (paneActive) ({ controller.retryDetailRelated() }) else null)
-                                                    related?.loaded != true -> AnimeDiscoveryInlineStatus("作品关联尚未读取",
-                                                        retry = if (paneActive) ({ controller.retryDetailRelated() }) else null,
-                                                        retryLabel = "读取资料", showIssue = false)
+                                                    related?.loaded != true ->
+                                                        AnimeDetailStatus("正在读取关联动画", Icons.Outlined.Info, loading = true)
                                                     relatedItems.isEmpty() -> AnimeQuietLabel("Bangumi 暂未收录关联动画")
                                                     else -> Unit
                                                 }
@@ -1104,7 +1125,7 @@ internal fun AnimeDetailPane(
                     Column(Modifier.fillMaxSize().verticalScroll(summaryPosition)
                         .padding(end = 12.dp, bottom = if (showDock) 8.dp else listEnd)) {
                         hero()
-                        val summary = animeChineseSynopsis(subject, canonicalInfo)
+                        val summary = synopsis
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
                             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -1161,7 +1182,7 @@ internal fun AnimeDetailPane(
     }
 }
 
-/** Keep a failed refresh beside the last real rows, with one read revision per selected catalogue. */
+/** Keep a failed refresh beside the last real rows, with one read revision per catalogue. */
 private data class AnimeDetailRecommendations(
     val result: Result<List<AnimeSourceTitle>>? = null,
     val items: List<AnimeSourceTitle> = emptyList(),
@@ -1229,6 +1250,10 @@ private fun LazyListScope.nativeMetadataPicker(
     onRetryAutomatic: () -> Unit,
 ) {
     item(key = "native-metadata") {
+        if (automaticPending && search == null && linked == null) {
+            AnimeDetailStatus("正在查找简介与作品资料", Icons.Outlined.Search, loading = true)
+            return@item
+        }
         Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             AnimeSectionTitle(
                 if (forComments) "尚未关联作品评论" else "补充资料",
@@ -1245,11 +1270,8 @@ private fun LazyListScope.nativeMetadataPicker(
                     }
                 }
             }
-            if (search == null) {
-                if (automaticPending) AnimeDetailStatus("正在补充作品资料", Icons.Outlined.Search, loading = true)
-                else if (automaticError != null) AnimeDiscoveryInlineStatus(automaticError,
-                    retry = onRetryAutomatic.takeIf { active })
-            }
+            if (search == null && automaticError != null)
+                AnimeDiscoveryInlineStatus(automaticError, retry = onRetryAutomatic.takeIf { active })
             if (search != null) {
                 val editable = active && !search.saving
                 if (unlink && linked != null) {

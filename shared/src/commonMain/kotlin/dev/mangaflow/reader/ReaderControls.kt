@@ -458,10 +458,10 @@ internal fun ReaderSeekBar(
             changeValue(valueRange.start + position * (valueRange.endInclusive - valueRange.start))
         }
         awaitEachGesture {
-            val down = awaitFirstDown(pass = PointerEventPass.Initial)
-            if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
-            // The mouse tracks the full rail, including clicks away from the thumb.
-            // Leave touch, keyboard and accessibility actions with the existing Slider.
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            // One hit surface owns the whole desktop lane. Crossing the thumb or
+            // exiting the rail must not hand the drag to the slider/window underneath.
             down.consume()
             val drag = DragInteraction.Start()
             interactions.tryEmit(drag)
@@ -471,10 +471,11 @@ internal fun ReaderSeekBar(
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (pointer.isConsumed) break
                     pointer.consume()
-                    if (!pointer.pressed || pointer.position.x != pointer.previousPosition.x) seek(pointer.position.x)
-                    if (!pointer.pressed) {
+                    val up = !pointer.pressed || (down.type == PointerType.Mouse &&
+                        event.type == PointerEventType.Release && !event.buttons.isPrimaryPressed)
+                    if (up || pointer.position.x != pointer.previousPosition.x) seek(pointer.position.x)
+                    if (up) {
                         released = true
                         finishChange()
                         break
@@ -505,7 +506,7 @@ internal fun ReaderSeekBar(
             }
         }
     }
-    BoxWithConstraints(modifier.height(48.dp).then(mouseSeek).then(readPointer)) {
+    BoxWithConstraints(modifier.height(48.dp).then(readPointer)) {
         val bubbleWidth = minOf(76.dp * fontScale, maxWidth)
         val travel = (maxWidth - 24.dp).coerceAtLeast(0.dp)
         val bubbleLimit = (maxWidth - bubbleWidth).coerceAtLeast(0.dp)
@@ -611,6 +612,9 @@ internal fun ReaderSeekBar(
                 }
             },
         )
+        // Avoid competing pointer detectors. Material still owns keyboard and accessibility
+        // semantics, as well as all pointer input on Android and non-page sliders.
+        if (canInspect) Box(Modifier.matchParentSize().then(mouseSeek))
     }
 }
 

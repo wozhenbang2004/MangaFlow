@@ -52,6 +52,9 @@ import dev.mangaflow.platform.WindowFullscreen
 import dev.mangaflow.update.DesktopUpdateExit
 import dev.mangaflow.update.UpdateManager
 import dev.mangaflow.reader.ProvideDesktopReaderKeyboard
+import dev.mangaflow.reader.ReaderWindowKeys
+import dev.mangaflow.galgame.DesktopGameHost
+import dev.mangaflow.galgame.LocalDesktopGameHost
 import dev.mangaflow.ui.MangaFlowTheme
 import androidx.compose.material3.MaterialTheme
 import com.sun.jna.Native
@@ -154,6 +157,7 @@ fun main(args: Array<String>) {
                     if (settled != null) windowPreferences.save()
                 }
             }
+            val gameHost = remember { DesktopGameHost() }
             val requestClose: () -> Unit = remember(windowState, scope) {
                 {
                     if (!closing) {
@@ -164,8 +168,11 @@ fun main(args: Array<String>) {
                         windowPreferences.save()
                         scope.launch {
                             val saved = withContext(Dispatchers.IO) { model?.library?.flushPendingWrites() ?: flushLocalPreferences() }
-                            if (saved) exitApplication()
-                            else { closing = false; model?.notifyStorageFailure() }
+                            if (!saved || model?.checkpointGames() == false) {
+                                closing = false
+                                model?.notifyStorageFailure()
+                            } else if (gameHost.release()) exitApplication()
+                            else closing = false
                         }
                     }
                 }
@@ -175,6 +182,7 @@ fun main(args: Array<String>) {
                 onDispose { DesktopUpdateExit.requestExit = null }
             }
             val appIcon = painterResource("mangaflow.png")
+            val readerKeys = remember { ReaderWindowKeys() }
             Window(onCloseRequest = requestClose, title = title,
                 state = windowState,
                 undecorated = liveGlass, transparent = liveGlass,
@@ -194,7 +202,7 @@ fun main(args: Array<String>) {
                             if (event.type == KeyEventType.KeyUp) fullscreen.exit()
                             true
                         }
-                        else -> false
+                        else -> !closing && readerKeys.dispatch(event)
                     }
                 },
                 onKeyEvent = { event ->
@@ -232,6 +240,7 @@ fun main(args: Array<String>) {
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
                     LocalWindowsVideoOwner provides window,
+                    LocalDesktopGameHost provides gameHost,
                     LocalDesktopStorageLocation provides storageLocation,
                     LocalDesktopGlassAppearance provides glassAppearance.takeIf { liveGlass },
                     LocalDesktopLiveGlass provides liveGlass,
@@ -248,7 +257,7 @@ fun main(args: Array<String>) {
                                 maximized = windowState.placement == WindowPlacement.Maximized,
                                 onRestore = { windowState.placement = WindowPlacement.Floating })
                             Box(clientDrag.fillMaxSize()) {
-                                ProvideDesktopReaderKeyboard(context) {
+                                ProvideDesktopReaderKeyboard(context, readerKeys) {
                                     ProvideWindowsVideoDock(supportsLiveVideo) {
                                         val initialWindow = remember(window) { startup.claimWindow() }
                                         MangaFlowHost(context,

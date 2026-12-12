@@ -250,7 +250,9 @@ internal fun GalgameWorkspace(
         option.name !in hiddenSources && (option != GalSource.TOUCHGAL || touchGalConfigured)
     } }
     val queryText = discoverQuery.trim()
-    var searchAll by rememberSaveable(queryText.isEmpty(), sourceName) { mutableStateOf(false) }
+    // Discovery can stay on a favourite catalogue. Each new search starts across
+    // enabled providers, with an explicit single-source selection for the active query.
+    var searchAll by rememberSaveable(queryText.isEmpty()) { mutableStateOf(queryText.isNotEmpty()) }
     val source = enabledSources.firstOrNull { it.name == sourceName }?.takeUnless { searchAll && queryText.isNotEmpty() }
     val sourceList = if (source == null) enabledSources else listOf(source)
     var sourcePickerOpen by remember { mutableStateOf(false) }
@@ -327,7 +329,17 @@ internal fun GalgameWorkspace(
             }
         }
     }
-    val acceptsStageInput = active && !importing && editor == null && launchIssue == null && windowsEntryChoice == null &&
+    var playingId by remember(library) { mutableStateOf<String?>(null) }
+    val playingGame = playingId?.let { id -> items.firstOrNull { it.id == id } }
+    val playingSession = playingGame?.let { library.runningGame(it.id) }
+    val gameSurface = playingSession?.display
+    LaunchedEffect(playingId, playingSession) {
+        if (playingId != null) {
+            playingSession?.completion?.join()
+            playingId = null
+        }
+    }
+    val acceptsStageInput = active && gameSurface == null && !importing && editor == null && launchIssue == null && windowsEntryChoice == null &&
         !sourcePickerOpen && discoveryTool == null && !runtimePanelOpen && !appPickerOpen && !libraryToolsOpen &&
         !downloadQueueOpen && website == null && selectedOnlineDetail == null
     var stageBack by remember { mutableStateOf(false) }
@@ -400,6 +412,10 @@ internal fun GalgameWorkspace(
         windowsEntry: String? = null, showWindowsChoices: Boolean = false,
     ) {
         if (working) return
+        if (library.runningGame(game.id)?.display != null) {
+            playingId = game.id
+            return
+        }
         if (library.activeSaveGame == game.id || game.id in library.activeSessions) {
             notify("游戏正在运行或正在处理存档。")
             return
@@ -433,20 +449,26 @@ internal fun GalgameWorkspace(
                     }
                     if (route == GalRunner.AUTO || windowsEntry != null) route = resolveGalRunner(target)
                 }
-                var result = launchGalGame(context, target, route)
+                suspend fun startTarget() = if (route == GalRunner.WINDOWS)
+                    library.startWindowsGame(target, route) else launchGalGame(context, target, route)
+                var result = startTarget()
                 if (target.hasWindowsFolder && result.status == GalLaunchStatus.INVALID_ENTRY && windowsEntry == null) {
                     val recovered = resolveWindowsEntry(target) ?: return@launch
                     if (recovered.executable != target.executable) {
                         target = recovered
                         route = resolveGalRunner(recovered)
-                        result = launchGalGame(context, target, route)
+                        result = startTarget()
                     }
                 }
+                ensureActive()
                 when (result.status) {
                     GalLaunchStatus.STARTED -> {
-                        library.trackSession(game.id, result.session)
-                        save { library.noteOpened(game.id) }
-                        notify(result.message)
+                        if (route != GalRunner.WINDOWS) {
+                            library.trackSession(game.id, result.session)
+                            save { library.noteOpened(game.id) }
+                        }
+                        if (target.preferEmbeddedWindow && result.session?.display != null) playingId = game.id
+                        else notify(result.message)
                     }
                     GalLaunchStatus.OPENING, GalLaunchStatus.HANDED_OFF -> {
                         save { library.noteLaunchRequest(game.id, route) }
@@ -822,6 +844,7 @@ internal fun GalgameWorkspace(
                 ({ libraryFilter = clearFilter }) else null,
             primaryLabel = { game ->
                 if (discover) "查看详情" else when {
+                    library.runningGame(game.id)?.display != null -> "回到游戏"
                     game.androidPackageName != null && game.onlinePage != null && !galGameReadyToOpen(game) -> "查看安装"
                     game.hasGalLaunchTarget() -> game.playLabel()
                     game.folderUri != null -> "选择运行方式"
@@ -860,7 +883,7 @@ internal fun GalgameWorkspace(
                 val tabUiState = rememberSaveableStateHolder()
                 CompositionLocalProvider(websiteOpener) {
                     GalOnlinePanel(online, visit.openingTab, catalogOrigins, enabledSources, library, library.loaded && !library.unreadable,
-                        active = active && editor == null && launchIssue == null && website == null &&
+                        active = active && gameSurface == null && editor == null && launchIssue == null && website == null &&
                             !downloadQueueOpen && !runtimePanelOpen && !appPickerOpen && windowsEntryChoice == null && !working,
                         state = tabUiState, visitState = visit.state, modifier = routeArrival,
                         onDismiss = { closeDetail(visit) }, onOpen = ::openSourcePage,
@@ -886,6 +909,11 @@ internal fun GalgameWorkspace(
                         } })
                 }
             }
+        }
+        if (active && gameSurface != null && playingGame != null) key(playingSession) {
+            val release: () -> Unit = { playingId = null }
+            BackHandler(true, onBack = release)
+            gameSurface(playingGame.title, release)
         }
     }
 
@@ -1409,6 +1437,13 @@ private fun GalgameEditor(
                 GalRunner.KIRIKIRI_NATIVE, GalRunner.ONS_NATIVE, GalRunner.RENPY, GalRunner.ENGINEHOST,
                 GalRunner.PPSSPP, GalRunner.WINLATOR)) {
             MotionTextButton(onClick = { onManageCore(preview) }, enabled = !busy) { Text("管理此作品的运行器") }
+        }
+        if (selectedRunner == GalRunner.WINDOWS && preview.hasWindowsFolder) {
+            val inside = draft.game.preferEmbeddedWindow
+            GalSourceChoice("在漫流窗口内游玩", if (inside) "不兼容时保留独立窗口" else "启动时使用独立窗口",
+                inside, !busy, Modifier.fillMaxWidth()) {
+                onChange(draft.copy(game = draft.game.copy(preferEmbeddedWindow = !inside)))
+            }
         }
         if (selectedRunner == GalRunner.WINDOWS_JAPANESE) {
             val launcherName = draft.game.localeLauncherUri?.substringAfterLast('/') ?: "还未选择"
