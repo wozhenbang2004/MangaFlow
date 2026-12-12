@@ -3408,6 +3408,7 @@ private fun CopyShelfSyncOverlay(
     focusMangaId: String?,
 ) {
     // Background merge/progress updates belong to this retained overlay, not the app shell.
+    if (platformKind == PlatformKind.DESKTOP && !retainAfterFirstOpen(visible)) return
     val sync by snapshot
     CopyShelfSyncSheet(
         visible = visible && accountOwner != null && sync.owner == accountOwner,
@@ -3418,6 +3419,14 @@ private fun CopyShelfSyncOverlay(
         onApply = model.copyShelfSync::applyMerge, onDismiss = onDismiss,
         focusMangaId = focusMangaId,
     )
+}
+
+/** Delay subscriptions and scroll state until first use, then keep drafts through exits. */
+@Composable
+internal fun retainAfterFirstOpen(visible: Boolean): Boolean {
+    var opened by remember { mutableStateOf(false) }
+    if (visible && !opened) SideEffect { opened = true }
+    return visible || opened
 }
 
 @Composable

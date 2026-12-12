@@ -101,6 +101,7 @@ private const val INVALID_EXPERIENCE_VALUE = "请修正当前数值，或取消�
 internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, onDismiss: () -> Unit,
     onOpenStorage: (() -> Unit)? = null, onOpenNetwork: (() -> Unit)? = null,
     onOpenSourceChecks: (() -> Unit)? = null, onClosed: (() -> Unit)? = null) {
+    if (platformKind == PlatformKind.DESKTOP && onClosed == null && !retainAfterFirstOpen(visible)) return
     val context = LocalMangaContext.current
     val store = remember(context) { ExperiencePolicyStore.get(context) }
     val savedBudget by store.state.collectAsStateWithLifecycle()

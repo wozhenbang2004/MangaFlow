@@ -901,10 +901,15 @@ internal fun desktopTabContentWidth(labels: List<String>): Dp {
     val style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     val measure = rememberTextMeasurer()
     val density = LocalDensity.current
-    return with(density) {
-        val longest = labels.maxOfOrNull { measure.measure(it, style, maxLines = 1).size.width } ?: 0
-        maxOf(48.dp, longest.toDp() + 22.dp) * labels.size
+    // Font resolution can change after first layout. Retain the snapshot dependency
+    // without measuring every label again on unrelated shell updates.
+    val width by remember(labels, measure, density, style) {
+        derivedStateOf {
+            val longest = labels.maxOfOrNull { measure.measure(it, style, maxLines = 1).size.width } ?: 0
+            with(density) { maxOf(48.dp, longest.toDp() + 22.dp) * labels.size }
+        }
     }
+    return width
 }
 
 @Composable

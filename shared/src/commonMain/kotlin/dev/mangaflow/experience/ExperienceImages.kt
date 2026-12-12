@@ -26,6 +26,7 @@ import coil3.request.*
 import coil3.request.Options
 import coil3.size.Scale
 import coil3.size.Size
+import dev.mangaflow.background.ApplicationOperations
 import dev.mangaflow.data.Page
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
@@ -33,6 +34,8 @@ import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.net.DownloadRouteSnapshot
 import dev.mangaflow.net.DownloadRoutingStore
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.monotonicTimeMillis
@@ -52,6 +55,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okio.*
@@ -590,17 +594,19 @@ internal fun initializeExperienceImages(context: PlatformContext) {
     val app = applicationContext(context)
     val policy = ExperiencePolicyStore.get(app)
     DownloadRoutingStore.get(app)
-    SingletonImageLoader.setSafe { imageContext ->
+    // The disk owner survives a failed loader build. A retry must not reopen its journal.
+    val storage by lazy { dev.mangaflow.storage.StorageCacheStore.get(app) }
+    val disk by lazy {
+        ExperienceDiskCache(StorageFile(cacheDirectory(app), "image-cache").nativePath,
+            policy.state.value.diskCacheBytes, policy::refreshCacheUsage, storage::cacheWorkFinished,
+            policy::publishPrefetchDiskQuota)
+    }
+    val factory = SingletonImageLoader.Factory { imageContext ->
         // Resolve Coil's platform memory estimate once, then let the policy own the live LRU
         // size. A fixed backing maximum would silently truncate a later manual allocation.
         val automaticTotal = (MemoryCache.Builder().maxSizePercent(imageContext, .32).build().maxSize / .32).toLong()
         val memory = ExperienceMemoryCache(MemoryCache.Builder().maxSizeBytes(Long.MAX_VALUE)
             .weakReferencesEnabled(false).build(), automaticTotal)
-        val storage = dev.mangaflow.storage.StorageCacheStore.get(app)
-        val disk = ExperienceDiskCache(StorageFile(cacheDirectory(app), "image-cache").nativePath,
-            policy.state.value.diskCacheBytes, policy::refreshCacheUsage, storage::cacheWorkFinished,
-            policy::publishPrefetchDiskQuota)
-        storage.attach(disk)
         ImageLoader.Builder(imageContext)
             .components {
                 add(NetworkFetcher.Factory(networkClient = { ExperienceImageNetworkClient(createExperienceNetworkClient(), policy) }))
@@ -623,7 +629,27 @@ internal fun initializeExperienceImages(context: PlatformContext) {
             .memoryCache(memory).diskCache(disk)
             .eventListenerFactory { request -> ExperienceImageEvents(policy, request) }
             .crossfade(160)
-            .build().also { policy.attachImageLoader(it, memory, disk) }
+            .build().also {
+                storage.attach(disk)
+                policy.attachImageLoader(it, memory, disk)
+            }
+    }
+    if (platformKind != PlatformKind.DESKTOP) {
+        SingletonImageLoader.setSafe(factory)
+        return
+    }
+    // Coil's first get can race another factory call before its CAS. Journal ownership
+    // and policy attachment must happen only once, even if the first cover arrives early.
+    val desktopLoader by lazy { factory.newImageLoader(imagePlatformContext(app)) }
+    SingletonImageLoader.setSafe { desktopLoader }
+    ApplicationOperations.get(app).scope.launch(Dispatchers.IO) {
+        try {
+            SingletonImageLoader.get(imagePlatformContext(app))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A failed lazy initializer can be retried by the regular request path.
+        }
     }
 }
 
