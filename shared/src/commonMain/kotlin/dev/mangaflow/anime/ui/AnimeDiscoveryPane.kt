@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -514,6 +515,17 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
     val loadingScroll = remember(key, feed?.query) { LazyGridState() }
     val hasWorks = feed?.items?.isNotEmpty() == true
     val scroll = if (hasWorks) retainedScroll else loadingScroll
+    // Treat a change of broadcast period as a filter. Enter once with the first usable batch,
+    // and never pull a header that was already visible during a cold load back out of view.
+    val destination = if (key == animeDiscoveryFeedKey(AnimeDiscoveryTab.SEASON))
+        animeDiscoveryFeedKey(AnimeDiscoveryTab.CALENDAR) else key
+    val firstBatchReady = remember(destination) { hasWorks }
+    val atStart = remember(destination) {
+        retainedScroll.firstVisibleItemIndex == 0 && retainedScroll.firstVisibleItemScrollOffset == 0
+    }
+    val arrival = if (atStart && key != animeDiscoveryFeedKey(AnimeDiscoveryTab.GENRES))
+        rememberSceneArrival(destination, active && hasWorks) else null
+    val headerArrival = arrival.takeIf { firstBatchReady }
     val galleryInView by remember(scroll) {
         derivedStateOf { scroll.layoutInfo.visibleItemsInfo.any { it.key == "featured" } }
     }
@@ -547,6 +559,12 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val gridWidth = maxWidth
         val columns = animeDiscoveryColumns(gridWidth, preference)
+        fun enterWork(index: Int): Modifier {
+            if (arrival == null || index >= minOf(columns * 3, 18)) return Modifier
+            val start = if (featured.isNotEmpty()) 4 else 1
+            val offset = index / columns + minOf(index % columns, 2)
+            return Modifier.sceneArrival(arrival, (start + offset).coerceAtMost(6), 14.dp)
+        }
         val inset = animeDiscoveryInset(gridWidth, preference, columns)
         val readableWidth = gridWidth - inset * 2
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -587,16 +605,19 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 else -> 16.dp
             })) {
             if (featured.isNotEmpty()) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {
-                AnimeFeaturedCarousel(featured, active = active, visible = active && galleryInView,
+                AnimeFeaturedCarousel(featured, active = active, visible = active && galleryInView, arrival = arrival,
                     selectedKey = scrolls.featuredKey, onSelected = { scrolls.featuredKey = it },
                     onOpenScores = { entry -> if (active) onScores(entry.discoveryItem) },
                     onOpen = { entry -> if (active) onOpen(entry.discoveryItem) },
                     wide = wideFeature, navigationInset = if (wideFeature) contentTopPadding else 0.dp,
                     viewportHeight = heroBudget + if (wideFeature) contentTopPadding else 0.dp)
             }
-            if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) { watchShelf() }
+            if (watchShelf != null) item(key = "continue-watching", span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.fillMaxWidth().sceneArrival(headerArrival, 2)) { watchShelf() }
+            }
             if (catalogueHeader != null || homeShortcuts != null) item(key = "discovery-heading", span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.sceneArrival(headerArrival, if (featured.isEmpty()) 0 else 3),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     homeShortcuts?.invoke()
                     catalogueHeader?.invoke(gridWidth)
                 }
@@ -653,14 +674,18 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                     }
                 }
             } else if (fullWeek) {
+                var offset = 0
                 calendarDays.forEach { (day, shows) ->
+                    val start = offset
+                    offset += shows.size
                     item(key = "weekday:$day", span = { GridItemSpan(maxLineSpan) }) {
                         AnimeDiscoverySectionHeading(
                             if (day in 1..7) animeBroadcastDateLabel(day, calendarDate) else "放送日期待定",
                             if (day == calendarDate?.dayOfWeek?.isoDayNumber) "今天 · ${shows.size} 部" else "${shows.size} 部")
                     }
-                    items(shows, key = { it.key }, contentType = { "anime-work" }) { item ->
-                        AnimeDiscoveryCard(item, feed.query, list = columns == 1, showPoster = hasCalendarArtwork,
+                    itemsIndexed(shows, key = { _, it -> it.key }, contentType = { _, _ -> "anime-work" }) { index, item ->
+                        AnimeDiscoveryCard(item, feed.query, modifier = enterWork(start + index),
+                            list = columns == 1, showPoster = hasCalendarArtwork,
                             onScores = onScores.takeIf { active },
                             workActions = workActions.takeIf { active },
                             onOpen = { if (active) onOpen(item) })
@@ -674,8 +699,9 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                         if (weekday == calendarDate?.dayOfWeek?.isoDayNumber) "今天 · ${works.size} 部" else "${works.size} 部",
                         refreshing = feed.loading)
                 }
-                items(works, key = { it.key }, contentType = { "anime-work" }) { item ->
-                    AnimeDiscoveryCard(item, feed.query, list = columns == 1, showPoster = hasCalendarArtwork, onScores = onScores.takeIf { active },
+                itemsIndexed(works, key = { _, it -> it.key }, contentType = { _, _ -> "anime-work" }) { index, item ->
+                    AnimeDiscoveryCard(item, feed.query, modifier = enterWork(index), list = columns == 1,
+                        showPoster = hasCalendarArtwork, onScores = onScores.takeIf { active },
                         workActions = workActions.takeIf { active },
                         onOpen = { if (active) onOpen(item) })
                 }

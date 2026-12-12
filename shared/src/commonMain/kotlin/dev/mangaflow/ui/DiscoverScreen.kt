@@ -173,6 +173,8 @@ import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTabs
@@ -398,6 +400,15 @@ internal fun Modifier.searchReceipt(phase: State<Float>): Modifier = graphicsLay
     scaleY = scaleX
 }
 
+/** Only the first rows participate. One clock covers all lanes, even on an eight-column shelf. */
+internal fun Modifier.mangaRowArrival(clock: State<Float>?, slot: Int, columns: Int, first: Int): Modifier {
+    if (clock == null || slot < 0) return this
+    val row = slot / columns
+    if (row >= (if (columns == 1) 9 else 4)) return this
+    val lane = (slot % columns) * 3 / columns
+    return sceneArrival(clock, (first + row + lane).coerceAtMost(6), if (columns == 1) 10.dp else 14.dp)
+}
+
 /** Lives with the root search host, so dismissing the shell retains per-query positions. */
 @Composable
 internal fun DiscoverySearchResults(
@@ -483,6 +494,7 @@ internal fun DiscoverySearchResults(
     }
     val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
     if (maxHeight <= 0.dp) return
+    val returningToResults = remember(searchKey) { searchKey in positions }
     val retainedResults = remember(searchKey) {
         val saved = positions.remove(searchKey) ?: LazyGridState()
         positions[searchKey] = saved
@@ -514,6 +526,9 @@ internal fun DiscoverySearchResults(
     val searchFocus = if (desktopMainContent || scopeInToolbar) LocalDesktopSearchFocus.current else null
     val rowTargets = if (searchFocus != null) remember(retainedResults) { mutableStateMapOf<String, FocusRequester>() } else null
     val canFocusResults = contentActive && showResults && search.items.isNotEmpty()
+    // Freeze the first batch's order while the remaining providers merge their results.
+    val resultClock = rememberSceneArrival(searchKey, canFocusResults && !returningToResults)
+    val firstResults = remember(searchKey, resultKeys.isNotEmpty()) { resultKeys.take(10) }
     if (searchFocus != null && rowTargets != null && canFocusResults) DisposableEffect(searchFocus, retainedResults) {
         val enter: () -> Boolean = {
             val layout = retainedResults.layoutInfo
@@ -550,8 +565,7 @@ internal fun DiscoverySearchResults(
         (search.loading || search.refreshing || search.loadingMore)
     val slowSearch = (desktopSearch || phoneSearch) && rememberDelayedBusy(initialSearchWait && contentActive)
     val desktopMotion = desktopSearch && contentActive && LocalMotionEnabled.current
-    // Only a wait long enough to be visible gets an arrival. A cache hit or a
-    // change in result count must not replay an entrance for the whole list.
+    // Only the waiting or empty state uses this fade. Real results have their own row sequence.
     val awaitingInk = if (desktopMotion) animateFloatAsState(if (slowSearch) 1f else 0f,
         tween(if (slowSearch) MangaMotion.Quick else MangaMotion.Content, easing = MangaMotion.EnterEasing),
         label = "desktop-search-arrival") else null
@@ -717,7 +731,7 @@ internal fun DiscoverySearchResults(
                     search, index, adultProfile, contentActive, slowSearch, onEditQuery,
                     onRetry, onMore, onTarget, onTag, desktopSearch,
                     Modifier.weight(1f, fill = desktopMainContent).fillMaxWidth().then(arrival), paired = paired)
-                else -> Box(Modifier.fillMaxWidth().weight(1f, fill = desktopMainContent).then(arrival).motionInputGate(contentActive)) {
+                else -> Box(Modifier.fillMaxWidth().weight(1f, fill = desktopMainContent).motionInputGate(contentActive)) {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(if (paired) 2 else 1),
                         state = retainedResults,
@@ -749,7 +763,9 @@ internal fun DiscoverySearchResults(
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
                                     val record = historyByWork[manga.sourceId to manga.id]
-                                    SearchResultRow(manga, repository, "search-$searchKey", modifier = rowFocus,
+                                    val slot = if (resultClock != null) firstResults.indexOf(manga.id) else -1
+                                    SearchResultRow(manga, repository, "search-$searchKey",
+                                        modifier = rowFocus.mangaRowArrival(resultClock, slot, if (paired) 2 else 1, 0),
                                         lastSelected = selectedResultId == manga.id,
                                         resume = if (record != null && onContinue != null) {
                                             { SearchResumeAction(record, contentActive, phoneSearch) {
@@ -1079,6 +1095,7 @@ private fun DiscoveryPane(
 ) {
     val paneKey = browseContentKey(state)
     var layoutPresent by remember(paneKey) { mutableStateOf(false) }
+    val returningToPane = remember(paneKey) { paneKey in positions }
     val retainedGrid = remember(paneKey) {
         val saved = positions.remove(paneKey) ?: LazyGridState()
         positions[paneKey] = saved
@@ -1115,6 +1132,11 @@ private fun DiscoveryPane(
     }
     val motion = LocalMotionEnabled.current
     val firstEntranceIndex = remember(paneKey) { retainedGrid.firstVisibleItemIndex }
+    // Returning through a shared cover or restoring a tab keeps its original geometry.
+    // The ranking already follows the selected tab's transition.
+    val paneClock = rememberSceneArrival(paneKey, active && !returningToPane && !ranking && !initialLoad)
+    // Controls that were already present over placeholders remain visible when the covers arrive.
+    val controlsClock = if (remember(paneKey) { initialLoad }) null else paneClock
     val bookPlacement = remember(motion) {
         if (motion) spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness,
             visibilityThreshold = IntOffset(1, 1)) else snap()
@@ -1228,6 +1250,7 @@ private fun DiscoveryPane(
         visibleColumns >= 4 -> 8.dp
         else -> 12.dp
     }
+    val sectionOrder = if (showFeatured) 3 else 0
     val sectionControls: @Composable () -> Unit = {
         val colors = MaterialTheme.colorScheme
         val access = LocalPlatformAccessibilityPreferences.current
@@ -1247,7 +1270,8 @@ private fun DiscoveryPane(
                 editorial -> 18.dp
                 else -> 23.dp
             }
-            Row(Modifier.fillMaxWidth().padding(top = headingTop, bottom = 9.dp),
+            Row(Modifier.fillMaxWidth().padding(top = headingTop, bottom = 9.dp)
+                .sceneArrival(controlsClock, sectionOrder, 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -1269,7 +1293,7 @@ private fun DiscoveryPane(
                 BrowseCacheStatus(state, backdrop, active)
                 DiscoveryRefresh(state, onRefresh, active)
             }
-        } else Layout(modifier = Modifier.fillMaxWidth(), content = {
+        } else Layout(modifier = Modifier.fillMaxWidth().sceneArrival(controlsClock, sectionOrder, 8.dp), content = {
             Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                 Text(title, color = colors.onSurface, style = MaterialTheme.typography.titleLarge.copy(
                     fontSize = if (desktop) 22.sp else 20.sp, lineHeight = if (desktop) 28.sp else 26.sp,
@@ -1331,13 +1355,14 @@ private fun DiscoveryPane(
     val gallery: @Composable () -> Unit = {
         if (embeddedArtworkStage && phoneStage) {
             PhoneProfileHighlights(featured, selectedFeature, repository, stageWindow, inset,
-                active = active && !layoutPresent, visible = heroVisible, onSelect = onSelectFeatured, onOpen = onOpen)
+                active = active && !layoutPresent, visible = heroVisible, onSelect = onSelectFeatured, onOpen = onOpen,
+                scene = paneClock)
         } else if (embeddedArtworkStage) {
             DiscoverArtworkStage(
                 featured, selectedFeature, repository, stageWindow, inset, 0.dp,
                 active = active && !layoutPresent, visible = heroVisible,
                 onSelect = onSelectFeatured, onOpen = onOpen, onRatings = null,
-                desktopActions = desktopActions, embedded = true, showSource = true,
+                desktopActions = desktopActions, embedded = true, showSource = true, scene = paneClock,
             )
         } else if (showFeatured) FeaturedCarousel(featured, repository,
             active && heroVisible && canAutoAdvance && !layoutPresent,
@@ -1369,7 +1394,7 @@ private fun DiscoveryPane(
                         featured, selectedFeature, repository, stageWindow, inset, topPadding,
                         active = active && !layoutPresent, visible = heroVisible, history = history,
                         onSelect = onSelectFeatured, onOpen = onOpen, onRatings = onRatings,
-                        onContinue = onContinue,
+                        onContinue = onContinue, scene = paneClock,
                     )
                 } else if (artworkStage) {
                     DiscoverReadingArtwork(
@@ -1377,7 +1402,7 @@ private fun DiscoveryPane(
                         active = active && !layoutPresent, visible = heroVisible,
                         onSelect = onSelectFeatured,
                         onOpen = onOpen, onRatings = onRatings, desktopActions = desktopActions,
-                        progress = selectedProgress, onContinue = onContinue,
+                        progress = selectedProgress, onContinue = onContinue, scene = paneClock,
                     )
                 } else gallery()
             }
@@ -1390,7 +1415,8 @@ private fun DiscoveryPane(
                     sectionControls()
                     if (indexed && columns == 1) DesktopIndexLabels(
                         if (state.mode == DiscoveryMode.LATEST) "最新章节" else if (mixedSources) "正文来源" else "题材",
-                        if (adultProfile) null else "热度与评分")
+                        if (adultProfile) null else "热度与评分",
+                        modifier = Modifier.sceneArrival(controlsClock, sectionOrder, 8.dp))
                 }
             }
         if (indexed && ranking) item(span = { GridItemSpan(maxLineSpan) }, key = "section", contentType = "rank-heading") {
@@ -1514,9 +1540,11 @@ private fun DiscoveryPane(
                     }
                 }
             } else {
-                items(displayedBooks, key = Manga::id, contentType = { "browse-book" }) { manga ->
+                itemsIndexed(displayedBooks, key = { _, work -> work.id },
+                    contentType = { _, _ -> "browse-book" }) { slot, manga ->
                     Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null,
                         placementSpec = bookPlacement)
+                        .mangaRowArrival(paneClock, slot, visibleColumns, sectionOrder + 1)
                         .padding(bottom = afterCover)) {
                         DesktopBrowseActions(if (desktop) desktopActions(manga) else emptyList(), active) {
                             MotionTabContent(selected = columns == 1, modifier = Modifier.fillMaxWidth(),

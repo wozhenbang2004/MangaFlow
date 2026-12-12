@@ -82,6 +82,15 @@ internal fun AnimeSourcesPanel(
     openCloud: Boolean = false,
 ) {
     val subject = state.detail?.subject
+    LaunchedEffect(visible, subject?.id, focusEpisode?.id) {
+        if (visible && subject != null) controller.verifyEpisodeSources(focusEpisode?.id)
+    }
+    // Direct entry owns one sheet from the first frame. Inside the source picker and
+    // over playback keep navigating in the existing host, without stacking a second sheet.
+    if (visible && openCloud && !overVideo && state.detail != null && controller.cloud != null) {
+        CloudSourceSheet(controller, state.detail, focusEpisode, controller.cloud, backdrop, onDismiss)
+        return
+    }
     val uriHandler = LocalUriHandler.current
     var websiteError by remember { mutableStateOf<String?>(null) }
     val openWebsite: (String) -> Unit = { sourceId ->
@@ -259,9 +268,6 @@ internal fun AnimeSourcesPanel(
     }
     val measuring = measurementBatch?.running == true
     val motion = LocalMotionEnabled.current
-    LaunchedEffect(visible, subjectId, focusEpisode?.id) {
-        if (visible && subjectId != null) controller.verifyEpisodeSources(focusEpisode?.id)
-    }
     LaunchedEffect(visible, subjectId, manageExpanded) {
         if (visible && manageExpanded && subjectId != null && state.sourceResults.isEmpty()) controller.searchSources()
     }
@@ -275,9 +281,9 @@ internal fun AnimeSourcesPanel(
             }) mapping = null
     }
     var cloudPage by remember(subjectId, focusEpisode?.id) { mutableStateOf<CloudNavigation?>(null) }
-    LaunchedEffect(visible, openCloud, subjectId, focusEpisode?.id) {
-        if (visible && openCloud && controller.cloud != null && cloudPage == null) cloudPage = CloudNavigation()
-    }
+    val firstCloudPage = if (visible && openCloud && controller.cloud != null && cloudPage == null)
+        remember(subjectId, focusEpisode?.id) { CloudNavigation() } else null
+    if (firstCloudPage != null) SideEffect { cloudPage = firstCloudPage }
     fun goBack() {
         val page = cloudPage
         if (page != null) {
@@ -323,7 +329,7 @@ internal fun AnimeSourcesPanel(
             val eligibleBindings = if (quickSources.isEmpty()) orderedBindings
                 else orderedBindings.filter { it.catalog.sourceId in quickSources }
             val otherCount = orderedBindings.size - eligibleBindings.size
-            val page = cloudPage
+            val page = cloudPage ?: firstCloudPage
             if (page != null && state.detail != null && controller.cloud != null) {
                 val frame = when {
                     overVideo -> Modifier.height(window.height)
@@ -333,7 +339,7 @@ internal fun AnimeSourcesPanel(
                 Column(Modifier.fillMaxWidth().imePadding().then(frame)
                     .motionInputGate(visible)) {
                     CloudSourceBrowser(controller, state.detail, focusEpisode, controller.cloud, page, visible,
-                        back = ::goBack, dismiss = onDismiss)
+                        back = ::goBack, dismiss = onDismiss, direct = openCloud)
                 }
                 return@AnimeLinePanel
             }

@@ -27,11 +27,10 @@ import dev.mangaflow.ui.glass.ContinuousGlassCorners
 import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.glass.desktopGlassFinish
-import dev.mangaflow.ui.glass.glassEdgeLight
 import dev.mangaflow.ui.glass.interfaceWash
+import dev.mangaflow.ui.glass.menuEdgeLight
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.motion.LocalCompactCommands
-import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 
 /** Share the existing scene capture only with its first floating layer. */
@@ -78,9 +77,8 @@ internal fun DesktopFloatingSurface(
         // panels keep a stationary edge. Neither motion nor a colour edit changes text measurement.
         val finishLayer = when {
             solid || tooltip -> Modifier
-            menu -> Modifier.interfaceWash(glass = true, strength = .50f).glassEdgeLight(
-                colors.primary, light, finish == GlassFinish.SOFT, LocalMotionEnabled.current,
-                source = null, search = false)
+            menu -> Modifier.interfaceWash(glass = true, strength = .50f)
+                .menuEdgeLight(shape, colors.primary, light, finish == GlassFinish.SOFT)
             else -> Modifier.interfaceWash(glass = true, strength = .34f)
                 .desktopGlassFinish(shape, accent = colors.primary)
         }

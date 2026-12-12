@@ -2,7 +2,6 @@ package dev.mangaflow.novel
 
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Document
-import com.fleeksoft.ksoup.nodes.Element
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceHttp
 import dev.mangaflow.net.HttpUrl
@@ -49,7 +48,7 @@ internal class BiliNovelSource : NovelSource {
                 id = bookId,
                 title = title,
                 author = row.selectFirst(".book-author")?.ownText().orEmpty(),
-                cover = image(row.selectFirst(".book-cover img"), url),
+                cover = novelCover(row.selectFirst(".book-cover img"), url),
                 summary = row.selectFirst(".book-desc, .book-intro")?.text().orEmpty(),
                 url = bookUrl(bookId).toString(),
             )
@@ -82,7 +81,7 @@ internal class BiliNovelSource : NovelSource {
             id = bookId,
             title = title,
             author = document.selectFirst(".book-rand-a .authorname, .authorname")?.text().orEmpty(),
-            cover = image(document.selectFirst(".module-item-cover img.book-cover, img.book-cover"), url),
+            cover = novelCover(document.selectFirst(".module-item-cover img.book-cover, img.book-cover"), url),
             summary = document.selectFirst("#bookSummary content, #bookSummary")?.text().orEmpty(),
             url = url.toString(),
             latest = document.selectFirst(".book-status .book-meta-r p")?.text().orEmpty()
@@ -179,7 +178,4 @@ internal class BiliNovelSource : NovelSource {
         href.isNotBlank() && it.isHttps && it.port == 443 && it.host == origin.host &&
             it.username.isEmpty() && it.password.isEmpty()
     }
-
-    private fun image(element: Element?, base: HttpUrl): String =
-        element?.let { novelMediaUrl(it.attr("data-src").ifBlank { it.attr("src") }, base.toString()) }.orEmpty()
 }

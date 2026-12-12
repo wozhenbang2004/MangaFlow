@@ -5,7 +5,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,8 +14,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
+import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.enhancement.ui.mediaSettingsPage
+import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.cloud.*
 import dev.mangaflow.anime.downloads.AnimeDownloadStatus
@@ -33,6 +33,8 @@ internal class CloudNavigation {
     var transfer by mutableStateOf<ShareHint?>(null)
     var folder by mutableStateOf<DriveFolder?>(null)
     val resources = LazyListState()
+
+    val atRoot get() = selected == null && folder == null && transfer == null && website == null
 
     fun open(hint: ShareHint, website: CloudShareWebsite) {
         this.hint = hint
@@ -72,26 +74,39 @@ internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail
     val downloads by controller.downloads.state.collectAsStateWithLifecycle()
     val local = downloads.entries.firstOrNull { it.status == AnimeDownloadStatus.COMPLETED &&
         it.subject.id == detail.subject.id && it.episode.id == focus?.id }
-    val fileCount = remember(snapshot.items, focus?.id) {
-        snapshot.items.count { focus == null || it.episodeId == focus.id && it.confidence != Confidence.LOW }
+    val fileCount = remember(snapshot.items, focus?.id) { snapshot.cloudMatchCount(focus) }
+    val status = remember(index, fileCount, snapshot.running, snapshot.failures) {
+        index.cloudStatus(fileCount, snapshot.running.isNotEmpty(), snapshot.failures.isNotEmpty())
     }
-    val shareCount = remember(index.rows) { index.rows.count { it.website != null } }
-    val status = buildList {
-        if (fileCount > 0) add(if (focus == null) "$fileCount 个文件" else "本集 $fileCount 个文件")
-        if (shareCount > 0) add("$shareCount 个分享")
-        if (index.busy || snapshot.running.isNotEmpty()) add("查找中")
-        else if (isEmpty() && (index.error != null || snapshot.failures.isNotEmpty())) add("查找未完成，可重试")
-    }.joinToString(" · ").ifBlank { null }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         if (local != null) AnimePaneChoice("播放已下载文件", false,
             { dismiss(); controller.playDownload(local.id) }, Icons.Outlined.DownloadDone)
-        AnimePaneChoice("网盘播放与下载", false, open, Icons.Outlined.Cloud, detail = status)
+        AnimePaneChoice("网盘资源", false, open, Icons.Outlined.Cloud, detail = status)
+    }
+}
+
+/** Opening from the episode toolbar goes straight to the results, even on a cold search. */
+@Composable
+internal fun CloudSourceSheet(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
+    media: CloudMedia, backdrop: HazeState, dismiss: () -> Unit) {
+    val navigation = remember(detail.subject.id, focus?.id) { CloudNavigation() }
+    MotionBottomSheet(onDismissRequest = dismiss, backdrop = backdrop, desktopWidth = 800.dp) { close ->
+        BackHandler(enabled = !navigation.atRoot) { navigation.back() }
+        val window = LocalMangaWindow.current
+        val frame = if (navigation.atRoot || navigation.selected != null)
+            Modifier.heightIn(max = minOf(640.dp, window.panelHeight))
+            else Modifier.height(window.panelHeight)
+        Column(Modifier.fillMaxWidth().then(frame)) {
+            CloudSourceBrowser(controller, detail, focus, media, navigation, visible = true,
+                back = { if (!navigation.back()) close() }, dismiss = dismiss, direct = true, close = close)
+        }
     }
 }
 
 @Composable
 internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    media: CloudMedia, navigation: CloudNavigation, visible: Boolean, back: () -> Unit, dismiss: () -> Unit) {
+    media: CloudMedia, navigation: CloudNavigation, visible: Boolean, back: () -> Unit, dismiss: () -> Unit,
+    direct: Boolean, close: () -> Unit = dismiss) {
     val accounts by media.accounts.accounts.collectAsStateWithLifecycle()
     val enabled = remember(accounts) { accounts.filter { it.enabled } }
     val projection by controller.driveResults.collectAsStateWithLifecycle()
@@ -111,36 +126,28 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
         navigation.website = null
         navigation.hint = null
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        MotionIconButton(back, Modifier.size(44.dp), tooltip = "返回上一级") {
-            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(when {
-                selected != null -> "网盘文件"
-                folder != null -> "网盘目录"
-                transfer != null -> "转存到网盘"
-                website != null -> website.provider
-                else -> "网盘播放与下载"
-            }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            AnimeQuietLabel(listOfNotNull(focus?.let { animeEpisodeLabel(it) }, detail.subject.title).joinToString(" · "))
-        }
-        if (selected == null && folder == null && website == null && transfer == null) {
-            if (index.busy || snapshot.running.isNotEmpty()) {
-                Box(Modifier.size(44.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    contentAlignment = Alignment.Center) {
-                    MotionBusyIndicator(Modifier.size(17.dp), strokeWidth = 1.5.dp)
-                }
-            } else MotionIconButton({ controller.refreshDrives() }, Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
-                Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(20.dp))
-            }
-        }
-        MotionIconButton(dismiss, Modifier.size(44.dp), tooltip = "关闭来源面板") {
-            Icon(Icons.Outlined.Close, "关闭", Modifier.size(20.dp))
-        }
+    val root = navigation.atRoot
+    val clock = rememberSceneArrival(navigation, visible)
+    // A cold lookup can outlive the sheet transition. Reveal its first batch once, then
+    // keep the user's list and position as other channels arrive or a share closes.
+    val resultsClock = rememberSceneArrival(navigation, visible && root &&
+        (index.rows.isNotEmpty() || snapshot.items.isNotEmpty()))
+    val episode = focus?.let(::animeEpisodeLabel)
+    val title = when {
+        selected != null -> "网盘文件"
+        folder != null -> "网盘目录"
+        transfer != null -> "转存到网盘"
+        website != null -> website.provider
+        else -> listOfNotNull("网盘资源", episode).joinToString(" · ")
     }
+    val status = if (root) remember(index, snapshot.items.size, snapshot.running, snapshot.failures) {
+        index.cloudStatus(snapshot.items.size, snapshot.running.isNotEmpty(), snapshot.failures.isNotEmpty())
+    } else episode
+    CloudResultHeading(title, status, clock, close, back = back.takeUnless { root && direct },
+        refresh = if (root) ({ controller.refreshDrives() }) else null,
+        busy = index.busy || snapshot.running.isNotEmpty(), active = visible)
     Column(Modifier.fillMaxWidth().weight(1f, fill = website != null || folder != null || transfer != null)
-        .padding(horizontal = 16.dp)
+        .padding(horizontal = 12.dp)
         .mediaSettingsPage(selected?.file?.key ?: folder ?: transfer ?: website ?: "resources", true)) {
         when {
             selected != null -> {
@@ -161,7 +168,7 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }
                 })
-            else -> CloudResources(detail, focus, snapshot, index, enabled, navigation,
+            else -> CloudResources(detail, focus, snapshot, index, enabled, navigation, resultsClock,
                 retry = { controller.refreshDrives(it) },
                 play = { episode, file ->
                     dismiss()

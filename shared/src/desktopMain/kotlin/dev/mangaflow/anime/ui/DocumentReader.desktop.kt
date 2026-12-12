@@ -66,7 +66,7 @@ internal actual fun DocumentReader(
     val reader = remember(url, automatic) {
         runCatching {
             initializeJavaFx()
-            DesktopDocument(DocumentOrigin(url), automatic, { link.value(it) },
+            DesktopDocument(DocumentOrigin(url, automatic), automatic, { link.value(it) },
                 { snapshot.value(it) }, { busy, error -> status.value(busy, error) }, { finished.value() })
         }.getOrNull()
     }
@@ -112,7 +112,7 @@ private class DesktopDocument(
     private val settled = PauseTransition(Duration.millis(480.0)).apply {
         setOnFinished { capture() }
     }
-    private val waitingForDocument = PauseTransition(Duration.seconds(3.0)).apply {
+    private val waitingForDocument = PauseTransition(Duration.seconds(10.0)).apply {
         setOnFinished {
             if (!disposed && !origin.loaded(engine?.location.orEmpty())) {
                 status(false, "内嵌资源需要登录或访问权限。")
@@ -120,9 +120,8 @@ private class DesktopDocument(
             }
         }
     }
-    private val sweep = Timeline(KeyFrame(Duration.millis(750.0), EventHandler<ActionEvent> { advance() })).apply {
-        // The shared index owns the deadline. A fixed number of steps cuts off long catalogues.
-        cycleCount = javafx.animation.Animation.INDEFINITE
+    private val sweep = PauseTransition(Duration.seconds(1.0)).apply {
+        setOnFinished { advance() }
     }
 
     private fun advance() {
@@ -137,9 +136,11 @@ private class DesktopDocument(
             return
         }
         atEnd = if (moved) 0 else atEnd + 1
-        if (atEnd >= 15) {
-            sweep.stop()
+        if (atEnd >= 8) {
             finishRead()
+        } else {
+            sweep.duration = Duration.millis(if (moved) 350.0 else 1_400.0)
+            sweep.playFromStart()
         }
     }
 
@@ -224,7 +225,10 @@ private class DesktopDocument(
                         document?.addEventListener("click", click, true)
                         status(false)
                         if (origin.loaded(browser.location.orEmpty())) {
-                            if (automatic) sweep.playFromStart() else initial.playFromStart()
+                            if (automatic) {
+                                sweep.duration = Duration.seconds(1.0)
+                                sweep.playFromStart()
+                            } else initial.playFromStart()
                         } else if (automatic) waitingForDocument.playFromStart()
                     }
                 }
@@ -282,6 +286,7 @@ private class DesktopDocument(
             if (manual || automatic) status(false, "暂时无法读取正文，请重试。")
         } else if (manual || json != lastSnapshot) {
             lastSnapshot = json
+            atEnd = 0
             publish { onSnapshot(json) }
         }
     }

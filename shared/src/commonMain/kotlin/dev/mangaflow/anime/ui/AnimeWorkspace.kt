@@ -126,6 +126,14 @@ internal fun AnimeWorkspace(
     onHomeResumeConsumed: () -> Unit = {},
     onFullscreenOrientationChange: (Boolean) -> Unit = {},
 ) {
+    // Keep a running document scan mounted across search -> detail -> playback.
+    // The catalog composes no WebView until the index actually requests a read.
+    controller.cloud?.index?.documents?.let { documents ->
+        BuiltInResourceCatalog(documents)
+        LaunchedEffect(documents, active) {
+            if (active) documents.refreshBuiltIn()
+        }
+    }
     AnimeRatingHost(controller, backdrop, active,
         listOf(navigationRequest, searchRequest, backRequest, requestedDestination)) {
         AnimeWorkspaceContent(controller, backdrop, navigation, navigationVisible, modifier, active,
@@ -1369,8 +1377,6 @@ private fun AnimeWorkspaceContent(
         val live = controller.state.value.detail?.takeIf { it.subject.id == pickerSubjectId } ?: return null
         return live.episodes.firstOrNull { it.id == id && it.subjectId == live.subject.id }
     }
-    if (active && (state.detail != null || searchIndex != null))
-        controller.cloud?.let { BuiltInResourceCatalog(it.index.documents) }
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
         overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,

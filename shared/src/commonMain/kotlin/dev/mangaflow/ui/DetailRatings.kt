@@ -58,9 +58,10 @@ import dev.mangaflow.ui.motion.motionPress
 
 /** One measured band shares heat priority and source stacking with discovery cards. */
 @Composable
-internal fun DetailRatingStrip(manga: Manga, foreground: Color, enabled: Boolean = true, compact: Boolean = false, onExpand: () -> Unit) {
+internal fun DetailRatingStrip(manga: Manga, foreground: Color, enabled: Boolean = true, compact: Boolean = false,
+    modifier: Modifier = Modifier, onExpand: () -> Unit) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
-    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
+    Row(modifier.fillMaxWidth().heightIn(min = 44.dp)
         .clickable(interactionSource = interaction, indication = null, enabled = enabled,
             role = Role.Button, onClickLabel = "查看各站评分与热度", onClick = onExpand)
         .motionPress(interaction, enabled = enabled, pressedScale = .99f),

@@ -26,7 +26,7 @@ internal fun isDocumentPage(url: String): Boolean {
 }
 
 /** Keep a second document opened inside the first one out of its saved index. */
-internal class DocumentOrigin(original: String) {
+internal class DocumentOrigin(original: String, private val automatic: Boolean = false) {
     private val initial = path(original)
     @kotlin.concurrent.Volatile private var resolved: String? = null
 
@@ -44,7 +44,9 @@ internal class DocumentOrigin(original: String) {
 
     fun loaded(url: String): Boolean {
         if (!allows(url) || !isDocumentPage(url)) return false
-        if (resolved == null) resolved = path(url)
+        // The short share can finish loading before its editor route is mounted.
+        // Reserve the one redirect for that route, not the original address.
+        if (resolved == null) resolved = path(url)?.takeUnless { automatic && it == initial }
         return true
     }
 }
@@ -56,12 +58,18 @@ internal val documentShareHosts = setOf(
     "115.com", "115cdn.com", "anxia.com", "www.123pan.com", "123pan.com", "www.123pan.cn",
     "www.123865.com", "www.123684.com", "www.123912.com", "cloud.189.cn", "1drv.ms", "onedrive.live.com"
 )
+// These two providers also have non-share website routes. Limit document imports to
+// public share paths without restricting the separate website navigation flow.
+internal val documentCaptureHosts = documentShareHosts + setOf("pan.xunlei.com", "yun.139.com")
 private val sharePath = Regex("""^/s/[a-zA-Z0-9_-]+(?:/|$)""")
 
 internal fun isDocumentShare(url: String): Boolean {
     val link = documentUrl(url) ?: return false
-    if (link.host !in documentShareHosts) return false
+    if (link.host !in documentCaptureHosts) return false
     return when (link.host) {
+        "yun.139.com" -> link.encodedPath.startsWith("/q/") || link.encodedPath.startsWith("/w/i/") ||
+            (link.encodedPath.startsWith("/shareweb") && link.fragment?.startsWith("/w/i/") == true) ||
+            sharePath.containsMatchIn(link.encodedPath)
         "1drv.ms" -> link.encodedPath.length > 1
         "onedrive.live.com" -> link.encodedPath.startsWith("/redir") || link.encodedPath.startsWith("/:") ||
             link.queryParameterNames.any { it == "id" || it == "resid" || it == "cid" }
@@ -76,13 +84,13 @@ internal const val DOCUMENT_LINK_LIMIT = 2000
 internal const val DOCUMENT_ADDRESS = """https://[^\s<>"“”【】。；，,、）)\]]+"""
 internal const val DOCUMENT_CODE = """(?:提取码|访问码|密碼|密码)\s*[:：]?\s*([a-zA-Z0-9]{1,32})(?![a-zA-Z0-9])"""
 internal const val DOCUMENT_SEASON = """(20\d\d)\s*[年☆·./-]\s*(1[0-2]|0?[1-9])\s*月(?:新番|番剧|番)"""
-internal const val DOCUMENT_GENERIC = """^(?:点击|打开|查看|下载|夸克|百度|阿里云|网盘|分享|链接|地址|直达|资源|云盘|盘|[:：\s])+$"""
+internal const val DOCUMENT_GENERIC = """^(?:点击|打开|查看|下载|夸克|百度|阿里|迅雷|移动|天翼|UC|115|123|云|网盘|分享|链接|地址|直达|资源|盘|[：:\s|｜/（）()【】\[\]])+$"""
 private val typographySpace = Regex("""[\u00a0\u2000-\u200b\u3000]""")
 private val address = Regex(DOCUMENT_ADDRESS, RegexOption.IGNORE_CASE)
 private val season = Regex(DOCUMENT_SEASON)
 private val extraction = Regex(DOCUMENT_CODE)
 private val codeColumn = Regex("""^[\t,， ]+[" ]*([a-zA-Z0-9]{4,8})[" ]*$""")
-private val genericTitle = Regex(DOCUMENT_GENERIC)
+private val genericTitle = Regex(DOCUMENT_GENERIC, RegexOption.IGNORE_CASE)
 
 /** Text pasted by the reader, including cells copied together or a URL on the line below its title. */
 internal fun pastedDocumentShares(text: String): List<ShareHint> {
@@ -108,6 +116,7 @@ internal fun pastedDocumentShares(text: String): List<ShareHint> {
             continue
         }
         codeMayFollow = false
+        var rowTitle = previous
         for ((i, match) in matches.withIndex()) {
             if (rows.size >= DOCUMENT_LINK_LIMIT) break
             val url = match.value
@@ -116,7 +125,8 @@ internal fun pastedDocumentShares(text: String): List<ShareHint> {
             val end = matches.getOrNull(i + 1)?.range?.first ?: line.length
             val label = line.substring(start, match.range.first).replace(extraction, "")
                 .trim(' ', '\t', ',', '，', '"', '✨', '：', ':').take(150).takeUnless { genericTitle.matches(it) }
-                .orEmpty().ifBlank { previous }.trimStart('✨', ' ')
+                .orEmpty().ifBlank { rowTitle }.trimStart('✨', ' ')
+            if (label.isNotBlank()) rowTitle = label
             val tail = line.substring(match.range.last + 1, end).trimStart('"')
             val code = extraction.find(tail)?.groupValues?.get(1) ?: codeColumn.find(tail)?.groupValues?.get(1)
                 ?: if (matches.size == 1) extraction.find(line)?.groupValues?.get(1) else null

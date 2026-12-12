@@ -88,3 +88,5 @@ actual fun releaseAssetSuffixes(): List<String> = emptyList() // iOS updates thr
 actual fun platformUpdateChannel(context: PlatformContext): String? =
     (NSBundle.mainBundle.objectForInfoDictionaryKey("MangaFlowDistributionURL") as? String)
         ?.takeIf { it.startsWith("https://") }
+
+internal actual fun titleWordSegments(value: String): List<String> = value.split(Regex("""[^\p{L}\p{N}]+"""))

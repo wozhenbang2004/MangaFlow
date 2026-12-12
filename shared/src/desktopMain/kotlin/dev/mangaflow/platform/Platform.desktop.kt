@@ -53,3 +53,18 @@ actual fun openDownloadedInstaller(context: PlatformContext, path: String): Bool
 }.getOrDefault(false)
 actual fun releaseAssetSuffixes(): List<String> = listOf("-windows-x64.msi", "-windows-x64.exe")
 actual fun platformUpdateChannel(context: PlatformContext): String? = null
+
+internal actual fun titleWordSegments(value: String): List<String> {
+    val words = com.ibm.icu.text.BreakIterator.getWordInstance(Locale.CHINESE)
+    words.setText(value)
+    return buildList {
+        var start = words.first()
+        var end = words.next()
+        while (end != com.ibm.icu.text.BreakIterator.DONE) {
+            val word = value.substring(start, end)
+            if (word.any(Char::isLetterOrDigit)) add(word)
+            start = end
+            end = words.next()
+        }
+    }
+}

@@ -37,3 +37,5 @@ expect fun openPlatformUrl(context: PlatformContext, url: String): Boolean
 expect fun openDownloadedInstaller(context: PlatformContext, path: String): Boolean
 expect fun releaseAssetSuffixes(): List<String>
 expect fun platformUpdateChannel(context: PlatformContext): String?
+
+internal expect fun titleWordSegments(value: String): List<String>

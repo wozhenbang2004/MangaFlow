@@ -1,5 +1,6 @@
 package dev.mangaflow.anime.cloud
 
+import dev.mangaflow.data.titleFragments
 import dev.mangaflow.anime.AnimeDetail
 import dev.mangaflow.anime.AnimeDiscoveryFormat
 import dev.mangaflow.anime.AnimeEpisode
@@ -150,7 +151,18 @@ internal class DriveMatching(private val detail: AnimeDetail) {
     private val byCaption = uniqueAnimeEpisodeCaptions(episodes, AnimeEpisode::title)
     private val movie = subjects.any { it.format == AnimeDiscoveryFormat.MOVIE } || names.any(movieLabel::containsMatchIn)
 
+    private val fragments by lazy {
+        subjects.flatMap { listOf(it.title, it.originalTitle) }.distinct()
+            .flatMap(::titleFragments).map(::animeWorkTitleKey).filter { it.length >= 3 }.distinct()
+    }
+
     fun relevant(path: String): Boolean {
+        if (hasWorkName(path)) return true
+        val key = animeWorkTitleKey(path)
+        return fragments.any { it in key }
+    }
+
+    private fun hasWorkName(path: String): Boolean {
         if (idLabel.find(path)?.groupValues?.get(1)?.let(bangumi::contains) == true) return true
         val key = animeWorkTitleKey(path)
         return roots.any { key.contains(it) } || fullKeys.any { it.length >= 2 && key.contains(it) } ||
@@ -161,7 +173,12 @@ internal class DriveMatching(private val detail: AnimeDetail) {
         val subs = Sidecars(files)
         return files.filter { it.isVideo }.mapNotNull { file ->
             val forced = pinned.any { file.path.startsWith(it.trimEnd('/') + "/") }
-            if (!forced && !relevant(file.path) && !selected(file)) return@mapNotNull null
+            if (!forced && !hasWorkName(file.path) && !selected(file)) {
+                val key = animeWorkTitleKey(file.path)
+                if (fragments.none { it in key }) return@mapNotNull null
+                // An episode number from a partial title is never a playback selection.
+                return@mapNotNull identify(file, subs.forVideo(file)).copy(episodeId = null, confidence = Confidence.LOW)
+            }
             identify(file, subs.forVideo(file))
         }
     }

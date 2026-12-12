@@ -56,12 +56,12 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.LocalGlassFinish
-import dev.mangaflow.ui.glass.glassEdgeLight
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.discoveryGlassShadow
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import kotlin.math.sqrt
 
 internal enum class GlassSurfaceRole {
     CONTROL, ARTWORK, NAVIGATION, SEARCH, PANEL, THUMB, TAB_LENS, READING_DOCK, POPOVER, DRAWER, GALLERY, DETAIL_HERO,
@@ -120,7 +120,8 @@ internal fun LiquidGlassSurface(
     val foreground = contentColor ?: if (surfaceColor == null) colors.onSurface
         else if (light) Color(0xFF242426) else Color.White
     val toolbar = role == GlassSurfaceRole.NAVIGATION || role == GlassSurfaceRole.SEARCH || role == GlassSurfaceRole.READING_DOCK
-    val desktopReadingDock = platformKind == PlatformKind.DESKTOP && role == GlassSurfaceRole.READING_DOCK && surfaceColor == null
+    val adaptiveDock = role == GlassSurfaceRole.READING_DOCK && surfaceColor == null
+    val desktopReadingDock = platformKind == PlatformKind.DESKTOP && adaptiveDock
     val compactHeader = headerInk != null && role == GlassSurfaceRole.NAVIGATION
     val tabLens = role == GlassSurfaceRole.TAB_LENS
     val desktopVideoDock = role == GlassSurfaceRole.VIDEO_DOCK && platformKind == PlatformKind.DESKTOP
@@ -134,6 +135,7 @@ internal fun LiquidGlassSurface(
         else -> surface
     }
     val protectArtworkInk = role == GlassSurfaceRole.ARTWORK && contentColor != null
+    val adaptiveAction = protectArtworkInk && surfaceColor == null
     val shape = remember(cornerRadius, surfaceShape) { surfaceShape ?: RoundedCornerShape(cornerRadius) }
     val liquid = role != GlassSurfaceRole.PANEL && role != GlassSurfaceRole.POPOVER && role != GlassSurfaceRole.DRAWER
     val clear = role == GlassSurfaceRole.CONTROL || role == GlassSurfaceRole.ARTWORK ||
@@ -151,8 +153,8 @@ internal fun LiquidGlassSurface(
     // supply keyboard or ancestor presses, but never move the light of an adjacent glass member.
     val interactive = liquid && !solid && motion && !tabLens && (trackPointer || interactionSource != null)
     val pointerLens = platformKind == PlatformKind.DESKTOP && (toolbar || clear) && !solid
-    val edgeLight = !solid && (toolbar || role == GlassSurfaceRole.CONTROL ||
-        role == GlassSurfaceRole.THUMB || role == GlassSurfaceRole.ARTWORK)
+    val edgeLight = toolbar || role == GlassSurfaceRole.CONTROL ||
+        role == GlassSurfaceRole.THUMB || role == GlassSurfaceRole.ARTWORK
     val expansion = rememberUpdatedState(materialExpansion)
     val lensDirection = if (tabLens) rememberUpdatedState(lensTravel) else null
     // Popups/dialogs, artwork-specific samples and nested glass controls need the
@@ -170,17 +172,18 @@ internal fun LiquidGlassSurface(
         Modifier.background(tintColor.copy(alpha = 1f))
     } else if (liquid) {
         val themedGlass = (if (clear && (!soft || tabLens)) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
-        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk, compactHeader, pointerLens, desktopReadingDock, frosted, soft) {
+        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk,
+            adaptiveAction, compactHeader, pointerLens, adaptiveDock, desktopReadingDock, frosted, soft) {
             themedGlass.then {
                 shape(shape)
                 val progress = expansion.value().coerceIn(0f, 1f)
                 tint(tintColor.copy(alpha = if (role == GlassSurfaceRole.GALLERY) .05f else .025f + .025f * progress))
-                // The exterior shadow gives the surface lift. Keep only directional light on the glass itself.
-                edgeShadow(Color.Transparent)
+                // Let the native rim follow the lens normal, including during a press or merge.
+                // On white paper only a slight shaded shoulder is needed to read the curve.
+                edgeShadow(if (edgeLight && light) Color(0x0D202832) else Color.Transparent)
                 if (role != GlassSurfaceRole.DETAIL_HERO) {
-                    if (edgeLight) lightPosition(BiasAlignment(if (toolbar) -.62f else -.72f, -.96f))
-                    else lightPosition(Alignment.TopStart)
-                    edgeSoftness(if (edgeLight) .85.dp else 1.dp)
+                    lightPosition(Alignment.TopStart)
+                    edgeSoftness(1.dp)
                 }
                 when (role) {
                     GlassSurfaceRole.CONTROL, GlassSurfaceRole.THUMB -> {
@@ -191,8 +194,8 @@ internal fun LiquidGlassSurface(
                             refractionProfile = RefractionProfile.Edge(if (thumb) 3.dp else 4.dp),
                             refractionDetailIntensity = .12f) }
                         tint(tintColor.copy(alpha = if (light) .13f else .17f))
-                        whitePoint(if (light) .08f else -.12f)
-                        specularIntensity(if (thumb) .36f else .32f)
+                        whitePoint(if (light) .015f else -.075f)
+                        specularIntensity(if (thumb) .30f else .24f)
                         specularExponent(36f)
                         ambientResponse(.08f)
                         chromaticAberrationStrength(0f)
@@ -256,12 +259,12 @@ internal fun LiquidGlassSurface(
                             blurRadius = if (soft) softToolbarBlur else if (desktopReadingDock) desktopReadingDockBlur else readingDockBlur,
                             depth = toolbarDepth) }
                         val bodyTint = when {
-                            desktopReadingDock -> if (light) .36f else .46f
+                            adaptiveDock -> if (light) .36f else .46f
                             light -> .60f
                             else -> .71f
                         }
                         tint(tintColor.copy(alpha = bodyTint + .025f * progress))
-                        whitePoint(if (desktopReadingDock) 0f else if (light) .045f else -.08f)
+                        whitePoint(if (adaptiveDock) 0f else if (light) .045f else -.08f)
                         specularIntensity(if (light) .28f else .22f)
                         specularExponent(36f)
                         ambientResponse(.06f)
@@ -323,11 +326,13 @@ internal fun LiquidGlassSurface(
                         refractionDisplacement = 7.dp, depth = OpticalSizeValue.Fixed(.50f),
                         blurRadius = OpticalSizeValue.Fixed(if (soft) 8.dp else 2.5.dp), refractionProfile = RefractionProfile.Edge(4.dp),
                         refractionDetailIntensity = .12f) }
-                    val artworkTint = if (protectArtworkInk) {
-                        if (light) .54f else .56f
-                    } else if (light) .13f else .17f
+                    val artworkTint = when {
+                        adaptiveAction -> if (light) .24f else .36f
+                        protectArtworkInk -> if (light) .54f else .56f
+                        else -> if (light) .13f else .17f
+                    }
                     tint(tintColor.copy(alpha = artworkTint))
-                    whitePoint(if (light) .08f else -.10f)
+                    whitePoint(if (light) .015f else -.055f)
                     contrast(0f)
                     chromaMultiplier(1.015f)
                     ambientResponse(.07f)
@@ -430,12 +435,12 @@ internal fun LiquidGlassSurface(
                 if (soft) {
                     colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha = if (light) .89f else .92f))))
                 } else if (role == GlassSurfaceRole.POPOVER) {
-                    colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha = if (light) .74f else .79f))))
+                    colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha = if (light) .68f else .74f))))
                 } else {
                     // A single frosted sheet. The heading has a clear paper ground; more of the
                     // underlying colour comes through as the surface falls away from the light.
-                    val top = if (role == GlassSurfaceRole.DRAWER) .75f else .83f
-                    val base = if (role == GlassSurfaceRole.DRAWER) .60f else .72f
+                    val top = if (role == GlassSurfaceRole.DRAWER) .75f else .77f
+                    val base = if (role == GlassSurfaceRole.DRAWER) .60f else .69f
                     val density = if (light) 0f else .06f
                     colorEffects(listOf(HazeColorEffect.tint(Brush.verticalGradient(listOf(
                         tintColor.copy(alpha = top + density), tintColor.copy(alpha = base + density))))))
@@ -445,8 +450,11 @@ internal fun LiquidGlassSurface(
         }
         Modifier.hazeBlur(input = input, style = blurStyle)
     }
-    val shadow = if (compactHeader) Modifier.discoveryGlassShadow(shape, light,
-        strength = elevation?.let { (it.value / 10f).coerceIn(0f, 1f) } ?: 1f)
+    // A shallow action needs a contact shadow at 1dp too. Reserve the wide diffuse shadow for sheets.
+    val shadow = if (elevation == 0.dp) Modifier
+    else if (role == GlassSurfaceRole.NAVIGATION || adaptiveDock || adaptiveAction)
+        Modifier.discoveryGlassShadow(shape, light,
+            strength = elevation?.let { sqrt((it.value / 10f).coerceIn(0f, 1f)) } ?: 1f)
     else if (softCard) Modifier.softSurfaceShadow(shape, light,
         strength = elevation?.let { (it.value / 16f).coerceIn(0f, 1f) } ?: if (toolbar) .72f else 1f,
         radius = if (toolbar || role == GlassSurfaceRole.POPOVER) 14.dp else 20.dp,
@@ -463,15 +471,18 @@ internal fun LiquidGlassSurface(
                 startY = inputHeight * .72f, endY = inputHeight * 1.55f)
             onDrawBehind { if (size.height > inputHeight) drawRect(paper) }
         }
-    } else if ((role == GlassSurfaceRole.NAVIGATION || tabLens || desktopReadingDock) && !solid) {
+    } else if ((role == GlassSurfaceRole.NAVIGATION || tabLens || adaptiveDock || adaptiveAction) && !solid) {
         val darkInk = foreground.luminance() < .5f
-        val tone = if (darkInk) Color(0xFFA0A0A0) else Color(0xFF56565A)
+        val actionInk = adaptiveAction || adaptiveDock
+        val tone = if (actionInk) {
+            if (darkInk) Color(0xFFBDC1C7) else Color(0xFF42454B)
+        } else if (darkInk) Color(0xFFA0A0A0) else Color(0xFF56565A)
         val blend = if (darkInk) BlendMode.Lighten else BlendMode.Darken
         if (headerInk != null) Modifier.headerInkContrast(headerInk, tone, blend)
         else Modifier.drawWithCache {
             // A comic can be solid black or white. Support the ink through the middle of the
             // dock while the outer curve keeps the page colour and its original contrast.
-            val featherSize = if (desktopReadingDock) 9.dp else 4.dp
+            val featherSize = if (actionInk) 9.dp else 4.dp
             val feather = (featherSize.toPx() / size.height.coerceAtLeast(1f)).coerceAtMost(.49f)
             val edge = tone.copy(alpha = 0f)
             val center = tone.copy(alpha = .85f)
@@ -485,12 +496,10 @@ internal fun LiquidGlassSurface(
     // An outer header container draws its members below all its children. Keep this moving lens
     // in its own paint order, above the rail and below the stationary tab labels.
     val lensContainer = if (tabLens) Modifier.hazeGlassContainer(mergeDistance = 0.dp) else Modifier
-    val reflection = if (edgeLight) Modifier.glassEdgeLight(colors.primary, light, soft,
-        interactive, interactionSource, search = role == GlassSurfaceRole.SEARCH) else Modifier
     CompositionLocalProvider(LocalContentColor provides foreground) {
-        // Keep both reflected colour and contact light below the ink guard and the actual glyphs.
-        Box(modifier.then(shadow).clip(shape).then(lensContainer).then(material)
-            .then(reflection).then(inkContrast), content = content)
+        // Only Haze tracks the contact and draws the light. A painted overlay would stay fixed
+        // when the material deforms and turn the upper and lower edges into coloured stripes.
+        Box(modifier.then(shadow).clip(shape).then(lensContainer).then(material).then(inkContrast), content = content)
     }
 }
 

@@ -1,6 +1,8 @@
 package dev.mangaflow.ui
 
 import androidx.compose.material.icons.outlined.ViewList
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.APP_DISPLAY_NAME
 import dev.mangaflow.anime.AnimeController
 import dev.mangaflow.anime.ui.AnimeMiniPlaybackHost
@@ -2147,6 +2149,7 @@ private fun MangaFlowContent(
                     LiquidGlassSurface(drawerBackdrop, Modifier.fillMaxSize()
                         .onGloballyPositioned { drawerSheet = it }, cornerRadius = panelRadius,
                         role = GlassSurfaceRole.DRAWER, elevation = 0.dp) {
+                        val drawerScene = rememberSceneArrival(Unit, drawerVisible)
                         val selection = pendingSidebarDestination ?: highlightedSection
                         val (destinations, tools) = remember(profileSections, galgameNavigation) {
                             profileSections.filterNot {
@@ -2162,7 +2165,8 @@ private fun MangaFlowContent(
                                 .focusProperties { canFocus = false })
                             .padding(horizontal = if (compactLandscape) 8.dp else 12.dp,
                                 vertical = if (compactLandscape) 4.dp else 8.dp)) {
-                            Row(Modifier.fillMaxWidth().padding(start = if (compactLandscape) 8.dp else 12.dp),
+                            Row(Modifier.fillMaxWidth().sceneArrival(drawerScene, 0, 6.dp)
+                                .padding(start = if (compactLandscape) 8.dp else 12.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Text(APP_DISPLAY_NAME, Modifier.weight(1f).semantics { heading() },
                                     style = MaterialTheme.typography.titleLarge, letterSpacing = (-.5f).sp,
@@ -2189,8 +2193,10 @@ private fun MangaFlowContent(
                                 }, zone.icon)
                             } }
                             val moduleTabs: @Composable () -> Unit = {
-                                DrawerModuleTabs(moduleChoices, zones.indexOfFirst { it == owningModule }, compactLandscape,
-                                    enabled = drawerCanSelect && !rootHandoff, onSelect = { selectPhoneZone(zones[it]) })
+                                Box(Modifier.fillMaxWidth().sceneArrival(drawerScene, 1, 8.dp)) {
+                                    DrawerModuleTabs(moduleChoices, zones.indexOfFirst { it == owningModule }, compactLandscape,
+                                        enabled = drawerCanSelect && !rootHandoff, onSelect = { selectPhoneZone(zones[it]) })
+                                }
                             }
                             val toolsRow: @Composable () -> Unit = {
                                 if (tools.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -2233,12 +2239,13 @@ private fun MangaFlowContent(
                                     val selectedRow = rows.indexOf(SidebarNavigationRow.Destination(destinations.indexOf(selection)))
                                     MotionNavigationColumn(selected = selectedRow, itemCount = rows.size,
                                         selectionVisible = selectedRow >= 0, routeMarker = true) { index, itemModifier ->
+                                        val arrived = itemModifier.sceneArrival(drawerScene, 2 + index / 2, 9.dp)
                                         when (val row = rows[index]) {
-                                            is SidebarNavigationRow.Heading -> SidebarGroupLabel(row.title, itemModifier)
+                                            is SidebarNavigationRow.Heading -> SidebarGroupLabel(row.title, arrived)
                                             is SidebarNavigationRow.Destination -> {
                                                 val destination = destinations[row.index]
                                                 DrawerDestinationLink(destination, contentProfile, destination == selection,
-                                                    drawerCanSelect, itemModifier.fillMaxWidth().onGloballyPositioned {
+                                                    drawerCanSelect, arrived.fillMaxWidth().onGloballyPositioned {
                                                         drawerTargets[destination] = it.boundsInRoot()
                                                     }, onSelect = selectDrawer)
                                             }
@@ -2782,7 +2789,9 @@ private fun MangaFlowContent(
                                 // can pass beneath the floating header without an inset clip.
                                 Box(Modifier.fillMaxSize().desktopSectionArrival(current.profile,
                                     desktopSections.indexOfFirst { it.section == current.section && !it.experience },
-                                    available = desktopNavigationVisible && !rootHandoff && !playerOwnsScreen)) {
+                                    // The other destinations animate their own first visible groups.
+                                    available = desktopNavigationVisible && !rootHandoff && !playerOwnsScreen &&
+                                        (current.section == Section.ACCOUNT || current.section == Section.BOARDS))) {
                                 // Discovery retains its own complete per-query grid keys. Replacing
                                 // this host for every feed/filter discarded its in-flight UI state.
                                 savedState.SaveableStateProvider(current.key) {

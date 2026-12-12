@@ -60,7 +60,7 @@ internal class EsjNovelSource : NovelSource {
             author = document.select("li").firstOrNull { row ->
                 row.selectFirst("strong")?.text()?.startsWith("作者") == true
             }?.selectFirst("a")?.text().orEmpty(),
-            cover = image(document.selectFirst(".product-gallery img"), url),
+            cover = novelCover(document.selectFirst(".product-gallery img"), url),
             summary = document.select(".description p").joinToString("\n") { it.text() }
                 .ifBlank { document.selectFirst(".description")?.text().orEmpty() },
             url = url.toString(),
@@ -122,13 +122,14 @@ internal class EsjNovelSource : NovelSource {
             val bookId = bookPath.matchEntire(target.encodedPath)?.groupValues?.get(1) ?: return@mapNotNull null
             val title = anchor.text().trim()
             if (title.isEmpty()) return@mapNotNull null
-            val artwork = row.parent()?.selectFirst(".card-img-tiles [data-src], .card-img-tiles img")
+            val artwork = row.parent()?.selectFirst(".card-img-tiles img, .card-img-top img, img.card-img-top")
+                ?: row.parent()?.selectFirst(".card-img-tiles [data-src], .card-img-tiles[data-src]")
             NovelBook(
                 sourceId = id,
                 id = bookId,
                 title = title,
                 author = row.selectFirst(".card-author a, .card-author")?.text().orEmpty(),
-                cover = image(artwork, url),
+                cover = novelCover(artwork, url),
                 url = bookUrl(bookId).toString(),
                 latest = row.selectFirst(".card-ep a, .card-ep")?.text().orEmpty(),
             )
@@ -188,7 +189,4 @@ internal class EsjNovelSource : NovelSource {
         href.isNotBlank() && it.isHttps && it.port == 443 && it.host in siteHosts &&
             it.username.isEmpty() && it.password.isEmpty()
     }
-
-    private fun image(element: Element?, base: HttpUrl): String =
-        element?.let { novelMediaUrl(it.attr("data-src").ifBlank { it.attr("src") }, base.toString()) }.orEmpty()
 }

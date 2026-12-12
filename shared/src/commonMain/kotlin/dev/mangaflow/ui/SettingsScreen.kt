@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.data.Manga
 
 import dev.mangaflow.APP_DISPLAY_NAME
@@ -311,6 +313,7 @@ fun SettingsScreen(
         foundSetting = key
         findRequest++
     }
+    val settingsScene = rememberSceneArrival(Unit, screenActive)
     fun searchTarget(key: String): Modifier = if (desktop && key == foundSetting) {
         Modifier.bringIntoViewRequester(foundHeader)
             .then(if (key in focusableSearchHeaders) Modifier.focusRequester(foundHeaderFocus) else Modifier)
@@ -324,7 +327,13 @@ fun SettingsScreen(
                     strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
             }
         }
-    } else Modifier
+    } else Modifier.sceneArrival(settingsScene, when (key) {
+        "mode", "cover-tone", "backup", "experience" -> 1
+        "page-turn", "gradient", "network" -> 2
+        "paper", "glass-material", "updates" -> 3
+        "awake", "fonts", "update-options" -> 4
+        else -> 5
+    }, 9.dp)
     LaunchedEffect(findRequest, foundSetting, settingsCategory, screenActive, motion) {
         arrival.snapTo(0f)
         if (!desktop || !screenActive || foundSetting == null || findRequest <= lastFindArrival) return@LaunchedEffect
@@ -809,7 +818,8 @@ fun SettingsScreen(
             else -> null
         }
         SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
-            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().sceneArrival(settingsScene, 0, (-7).dp)
+                .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
             MotionTabs(settingsCategory, labels, onSelect = { settingsCategory = it },
                 modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
                 indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,

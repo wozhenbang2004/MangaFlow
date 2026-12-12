@@ -27,6 +27,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
@@ -73,6 +75,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -116,6 +119,7 @@ import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopSectionTabs
 import dev.mangaflow.ui.desktopTabContentWidth
 import dev.mangaflow.ui.rememberSearchReceipt
+import dev.mangaflow.ui.searchReceipt
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.screenFitContentInsets
@@ -123,6 +127,7 @@ import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
+import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.platform.softwareBitmap
@@ -159,6 +164,8 @@ internal fun AnimeDetailPane(
     contentTopPadding: Dp = 0.dp,
 ) {
     val subject = detail.subject
+    // One clock for this work. Episodes, ratings, tab data and the collapsing header change independently.
+    val arrival = rememberSceneArrival(subject.id, active)
     val nativeSource = subject.externalIds["native-source"]
     val native = nativeSource != null
     val retiredNativeSource = nativeSource?.let(::isRetiredAnimeSource) == true
@@ -500,7 +507,8 @@ internal fun AnimeDetailPane(
                 val dockActive = visible && active && !statusPresent && !discussionChecksPresent && !discussionFilter && episodeMenuOwner == null
                 val opensSources = control.mode == AnimeDetailPlayMode.SOURCES || control.mode == AnimeDetailPlayMode.UPCOMING
                 AnimeDetailPlayAction(subject.id, control, backdrop = backdrop, active = dockActive,
-                    persistent = wide, collapseProgress = { dockCollapse }, modifier = dockModifier,
+                    persistent = wide, collapseProgress = { dockCollapse },
+                    modifier = if (landscapeStage) dockModifier else dockModifier.sceneArrival(arrival, 6, 16.dp),
                     onHeightChanged = { measuredDock = maxOf(measuredDock, it) },
                     onEpisodes = {
                         if (dockActive && controller.state.value.detail?.subject?.id == subject.id) locateSavedEpisode()
@@ -593,6 +601,7 @@ internal fun AnimeDetailPane(
         } }
         val follow: @Composable () -> Unit = {
             AnimeDetailFollow(entry, backdrop, !state.libraryReadUnavailable, active && !stageCollapsed, native,
+                modifier = Modifier.sceneArrival(arrival, 3, 9.dp),
                 iconsOnly = landscapeStage || phone && width < 280.dp * fontScale,
                 onFollow = { controller.setFollowed(subject, entry?.followed != true) },
                 onStatus = { controller.setWatchStatus(subject.id, it) }, onTracking = onTracking,
@@ -602,14 +611,15 @@ internal fun AnimeDetailPane(
             if (landscapeStage) {
                 val primary: (@Composable (Modifier) -> Unit)? = if (showDock) ({ slot ->
                     playDock(slot.onGloballyPositioned(dockTransfer::recordHome)
+                        .sceneArrival(arrival, 3, 9.dp)
                         .animeDetailDockPresence(false, !toolbarOwnsPlay, movePlay, dockTransferFraction), !toolbarOwnsPlay)
                 }) else null
                 AnimeDetailStage(subject, canonicalInfo, synopsisInfo.excerpt, liveScores, backdrop, contentTopPadding,
                     stageHeight, compactStage, active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null,
-                    stageCollapsed, primary, follow, onSummary = { selectDetailTab(1) })
+                    stageCollapsed, primary, follow, arrival, onSummary = { selectDetailTab(1) })
             } else AnimeDetailHero(subject, canonicalInfo, liveScores, wide, compactHero, active, backdrop,
                 contentTopPadding = contentTopPadding + if (wide) 8.dp else 0.dp,
-                roomForCover = roomForPortraitCover, followAction = follow)
+                roomForCover = roomForPortraitCover, arrival = arrival, followAction = follow)
         }
         val commentControls: @Composable () -> Unit = {
             if (detailTab == 2 && observedWork != null) {
@@ -650,7 +660,7 @@ internal fun AnimeDetailPane(
                 Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp).heightIn(min = 48.dp)
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
+                    Box(Modifier.weight(1f).sceneArrival(arrival, 3, 12.dp)) {
                         val minimum = if (desktop && wide) desktopTabContentWidth(detailTabs) else 0.dp
                         val arrivals = Modifier.detailTabArrivals(synopsisArrival, commentArrival, relatedArrival,
                             minimum, MaterialTheme.colorScheme.primary)
@@ -905,12 +915,15 @@ internal fun AnimeDetailPane(
                             }
                             else -> Column(Modifier.fillMaxSize()) {
                                 if (!episodeSearch) AnimeDetailSourceRow(first, firstAvailability, firstSourceCount, firstCanRetry, lastSource,
-                                    sourceSearchInProgress, hasSourceIssues, paneActive, Modifier.padding(horizontal = horizontal),
+                                    sourceSearchInProgress, hasSourceIssues, paneActive,
+                                    Modifier.padding(horizontal = horizontal).sceneArrival(arrival, 4, 10.dp),
                                     checked = state.sourceAggregationCompleted, total = state.sourceAggregationTotal,
                                     driveMatched = first != null && first.id in confirmedDriveEpisodes,
                                     compact = landscapeStage || compactHero, phone = phone, managementInDock = phone && showDock,
                                     onOpen = { onSources(first) },
-                                    onCloud = controller.cloud?.let { { onCloudSources(first) } },
+                                    cloudAction = if (controller.cloud == null) null else ({ short ->
+                                        AnimeDetailCloudAction(controller, subject.id, first, short, paneActive) { onCloudSources(first) }
+                                    }),
                                     onManage = { onSources(null) })
                                 if (episodeSearch) {
                                     val requester = remember { FocusRequester() }
@@ -933,7 +946,7 @@ internal fun AnimeDetailPane(
                                             hitSize = 48.dp, onClick = ::closeEpisodeSearch)
                                     }
                                 } else Row(Modifier.fillMaxWidth().heightIn(min = if (phone) 48.dp else 44.dp).padding(horizontal = horizontal)
-                                    .motionInputGate(paneActive),
+                                    .sceneArrival(arrival, 4, 12.dp).motionInputGate(paneActive),
                                     verticalAlignment = Alignment.CenterVertically) {
                                     if (main.isNotEmpty() && extra.isNotEmpty()) MotionTabs(selectedTab,
                                         if (desktop && wide) listOf("正片 · ${main.size}", "特别篇 · ${extra.size}") else listOf("正片", "特别篇"),
@@ -1091,8 +1104,10 @@ internal fun AnimeDetailPane(
                                                             detail = "当前目录尚未找到对应剧集，不会用其他集替代。",
                                                             actionLabel = "查看作品来源", actionIcon = Icons.Outlined.Link, onAction = { onSources(null) })
                                                     }
-                                                    items(rows, key = { row -> "episodes:" + row.first().id }) { row ->
-                                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    itemsIndexed(rows, key = { _, row -> "episodes:" + row.first().id }) { index, row ->
+                                                        val enter = if (index < 3 && !episodeSearch) Modifier.sceneArrival(
+                                                            arrival, (5 + index).coerceAtMost(6), 13.dp) else Modifier
+                                                        Row(enter, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                             row.forEach { episode -> key(episode.id) {
                                                                 fun activateEpisode(sources: Boolean) {
                                                                     val latest = controller.state.value
@@ -1153,7 +1168,7 @@ internal fun AnimeDetailPane(
                         val summary = synopsisInfo.excerpt
                         if (desktop && detailTab != 1 && summary.isNotBlank()) {
                             var clipped by remember(summary) { mutableStateOf(false) }
-                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp).sceneArrival(arrival, 4)) {
                                 Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = if (compactHero) 3 else 5, overflow = TextOverflow.Ellipsis,
                                     onTextLayout = { clipped = it.hasVisualOverflow })
@@ -1382,6 +1397,20 @@ private fun LazyListScope.nativeMetadataPicker(
     }
 }
 
+/** Keep a short subtitle together when the break after a full-width colon still fits in two lines. */
+@Composable
+private fun phoneAnimeHeading(title: String, style: TextStyle, width: Dp): String {
+    val split = title.indexOf('：')
+    if (split !in 2 until title.lastIndex || '\n' in title) return title
+    val measurer = rememberTextMeasurer()
+    val room = with(LocalDensity.current) { width.roundToPx() }
+    return remember(measurer, room, style, title) {
+        if (measurer.measure(title, style, maxLines = 1).size.width <= room) return@remember title
+        val candidate = title.take(split + 1) + "\n" + title.drop(split + 1).trimStart()
+        if (measurer.measure(candidate, style, maxLines = 2).size.width <= room) candidate else title
+    }
+}
+
 @Composable
 private fun AnimeDetailHero(
     subject: AnimeSubject,
@@ -1393,6 +1422,7 @@ private fun AnimeDetailHero(
     backdrop: HazeState,
     contentTopPadding: Dp,
     roomForCover: Boolean,
+    arrival: State<Float>?,
     followAction: @Composable () -> Unit,
 ) {
     val surface = MaterialTheme.colorScheme.surface
@@ -1435,17 +1465,27 @@ private fun AnimeDetailHero(
             rememberAsyncImagePainter(request, contentScale = ContentScale.Fit, onSuccess = { decoded = it.result.image })
         }
         val hue = rememberAnimePosterTint(artwork.coverUrl, source, decoded)
+        val washTone = hue?.takeUnless { posterPanel || opaque }
+        val washAmount = animateFloatAsState(if (washTone == null) 0f else 1f,
+            if (motion && !opaque) tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing) else snap(),
+            label = "anime-poster-wash")
         Box(Modifier.matchParentSize().mangaHazeSource(backdrop).background(surface).drawWithCache {
             val x = gutter.toPx() + posterWidth.toPx() * .48f
             val origin = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - x else x, size.height * .36f)
-            val radius = maxOf(size.width * .54f, size.height * .68f, 1f)
-            val wash = hue?.takeUnless { posterPanel || opaque }?.let { Brush.radialGradient(
-                0f to lerp(surface, it, .27f), .56f to lerp(surface, it, .13f),
+            val radius = maxOf(size.width * (if (phone) .94f else .54f), size.height * .68f, 1f)
+            val wash = washTone?.let { Brush.radialGradient(
+                0f to lerp(surface, it, .25f), .56f to lerp(surface, it, .12f),
                 1f to surface.copy(alpha = 0f), center = origin, radius = radius) }
-            onDrawBehind { if (wash != null) drawCircle(wash, radius, origin) }
+            // Bring the poster tint behind the follow control, then match the paper at the tab rail.
+            val fade = if (phone && wash != null) Brush.verticalGradient(
+                .80f to surface.copy(alpha = 0f), 1f to surface) else null
+            onDrawBehind {
+                if (wash != null) drawCircle(wash, radius, origin, alpha = washAmount.value)
+                if (fade != null) drawRect(fade)
+            }
         })
         val poster: @Composable () -> Unit = {
-            Box(Modifier.width(posterWidth).aspectRatio(2f / 3f).mangaCoverCard(
+            Box(Modifier.width(posterWidth).aspectRatio(2f / 3f).sceneArrival(arrival, 0, 14.dp).mangaCoverCard(
                 if (posterPanel) 7.dp else 12.dp, shadowRadius = if (posterPanel) 5.dp else 8.dp)
                 .background(hue?.takeUnless { opaque }?.let { lerp(surface, it, .18f) } ?: colors.surfaceContainerLow),
                 contentAlignment = Alignment.Center) {
@@ -1459,22 +1499,25 @@ private fun AnimeDetailHero(
             // poster should not reserve a blank third of the viewport or push episodes below it.
             val hasCover = artwork.coverUrl.isNotBlank()
             val shortTitle = compact || density.fontScale > 1.2f
+            val titleStyle = animeWorkTitleStyle(large = true).copy(
+                fontSize = if (shortTitle) 20.sp else 23.sp, lineHeight = if (shortTitle) 25.sp else 29.sp)
+            val headingText = phoneAnimeHeading(subject.title.ifBlank { subject.originalTitle }, titleStyle,
+                if (hasCover) innerWidth - posterWidth - 14.dp else innerWidth)
             Row(Modifier.fillMaxWidth().padding(start = gutter, end = gutter,
                 top = contentTopPadding + if (compact) 4.dp else 10.dp, bottom = bottomGutter),
                 horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (hasCover) poster()
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(subject.title.ifBlank { subject.originalTitle }, Modifier.semantics { heading() },
-                        style = animeWorkTitleStyle(large = true).copy(
-                            fontSize = if (shortTitle) 20.sp else 23.sp, lineHeight = if (shortTitle) 25.sp else 29.sp),
-                        maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
-                    if (!shortTitle && alternateTitle != null) Text(alternateTitle,
+                    Text(headingText, Modifier.sceneArrival(arrival, 1).semantics { heading() },
+                        style = titleStyle, maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
+                    if (!shortTitle && alternateTitle != null) Text(alternateTitle, Modifier.sceneArrival(arrival, 2),
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    if (facts.isNotBlank()) Text(facts, Modifier.sceneArrival(arrival, 2),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     AnimeDetailRatingLinks(subject, metadata, scores, active,
-                        if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth())
+                        (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).sceneArrival(arrival, 2))
                     followAction()
                 }
             }
@@ -1482,16 +1525,18 @@ private fun AnimeDetailHero(
         }
         val information: @Composable (Modifier) -> Unit = { infoModifier ->
             Column(infoModifier, verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 6.dp)) {
-                Text(subject.title.ifBlank { subject.originalTitle }, Modifier.semantics { heading() },
+                Text(subject.title.ifBlank { subject.originalTitle }, Modifier.sceneArrival(arrival, 1).semantics { heading() },
                     style = animeWorkTitleStyle(large = true).copy(fontSize = if (posterPanel) 30.sp else if (compact) 20.sp else 25.sp,
                         lineHeight = if (posterPanel) 37.sp else if (compact) 25.sp else 31.sp),
                     maxLines = if (compact) 2 else 3, overflow = TextOverflow.Ellipsis)
-                if (alternateTitle != null && !compact) Text(alternateTitle, style = MaterialTheme.typography.bodySmall,
+                if (alternateTitle != null && !compact) Text(alternateTitle, Modifier.sceneArrival(arrival, 2),
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (facts.isNotBlank()) Text(facts, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                if (facts.isNotBlank()) Text(facts, Modifier.sceneArrival(arrival, 2),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 AnimeDetailRatingLinks(subject, metadata, scores, active,
-                    if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth())
+                    (if (scores.isEmpty()) Modifier else Modifier.fillMaxWidth()).sceneArrival(arrival, 2))
             }
         }
         Column(Modifier.fillMaxWidth().padding(start = gutter, end = gutter,
@@ -1506,6 +1551,48 @@ private fun AnimeDetailHero(
                 verticalAlignment = Alignment.CenterVertically) { poster(); information(Modifier.weight(1f)) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) { followAction() }
         }
+    }
+}
+
+/** A candidate can be a whole-season share, not a verified playback line for the current episode. */
+@Composable
+private fun AnimeDetailCloudAction(controller: AnimeController, subjectId: String, focus: AnimeEpisode?,
+    short: Boolean, active: Boolean, onOpen: () -> Unit) {
+    val projected by controller.driveResults.collectAsStateWithLifecycle()
+    val indexed by controller.indexResults.collectAsStateWithLifecycle()
+    val files = projected?.takeIf { it.first == subjectId }?.second
+    val index = indexed?.takeIf { it.first == subjectId }?.second
+    val fileCount = remember(files?.items, focus?.id) { files?.cloudMatchCount(focus) ?: 0 }
+    val shares = remember(index?.rows) { index?.cloudShareCount ?: 0 }
+    val count = fileCount + shares
+    val scanning = !files?.running.isNullOrEmpty()
+    val failed = !files?.failures.isNullOrEmpty()
+    val busy = index == null || index.busy || scanning
+    val progress = index?.takeIf { it.busy && it.total > 0 && it.searched in 1 until it.total }
+    val result = rememberSearchReceipt(subjectId to focus?.id, Unit.takeIf { count > 0 }, active)
+    val status = remember(index, fileCount, scanning, failed) {
+        index?.cloudStatus(fileCount, scanning, failed) ?: "查找中"
+    }
+    MotionTextButton(onOpen, enabled = active,
+        modifier = Modifier.heightIn(min = 48.dp).semantics { stateDescription = status },
+        contentPadding = PaddingValues(horizontal = if (short) 4.dp else 8.dp)) {
+        if (!short) {
+            Box(Modifier.size(17.dp).searchReceipt(result), contentAlignment = Alignment.Center) {
+                when {
+                    active && progress != null -> MotionBusyIndicator({ progress.searched.toFloat() / progress.total },
+                        Modifier.size(15.dp), strokeWidth = 1.5.dp)
+                    active && busy -> MotionBusyIndicator(Modifier.size(15.dp), strokeWidth = 1.5.dp)
+                    !busy && (index?.error != null || failed) && count == 0 ->
+                        Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
+                    else -> Icon(Icons.Outlined.Cloud, null)
+                }
+            }
+            Spacer(Modifier.width(5.dp))
+        }
+        Text("网盘", maxLines = 1, softWrap = false)
+        if (count > 0 && !short) Text(if (count > 99) "99+" else count.toString(),
+            Modifier.padding(start = 4.dp), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1, softWrap = false)
     }
 }
 
@@ -1527,7 +1614,7 @@ private fun AnimeDetailSourceRow(
     checked: Int,
     total: Int,
     onOpen: () -> Unit,
-    onCloud: (() -> Unit)?,
+    cloudAction: (@Composable (short: Boolean) -> Unit)?,
     onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1589,16 +1676,7 @@ private fun AnimeDetailSourceRow(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = colors.onSurfaceVariant)
             }
-            if (onCloud != null) {
-                if (shortCloud) DetailAction(Icons.Outlined.Cloud, "查看网盘来源", enabled = active,
-                    hitSize = 48.dp, onClick = onCloud)
-                else MotionTextButton(onCloud, enabled = active, modifier = Modifier.heightIn(min = if (phone) 48.dp else 44.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Icon(Icons.Outlined.Cloud, null, Modifier.size(17.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("网盘", maxLines = 1, softWrap = false)
-                }
-            }
+            cloudAction?.invoke(shortCloud)
             if (episode != null && !managementInDock)
                 DetailAction(Icons.Outlined.Link, "管理作品来源", enabled = active, onClick = onManage)
         }
@@ -1695,6 +1773,7 @@ private fun AnimeDetailFollow(
     libraryAvailable: Boolean,
     active: Boolean,
     native: Boolean,
+    modifier: Modifier,
     iconsOnly: Boolean,
     onFollow: () -> Unit,
     onStatus: (AnimeWatchStatus) -> Unit,
@@ -1714,10 +1793,11 @@ private fun AnimeDetailFollow(
     val motion = LocalMotionEnabled.current
     val touchExploration = LocalTouchExplorationEnabled.current
     val feedback = rememberFeelFeedback()
+    val statusReceipt = rememberSearchReceipt("watch-status", status, active)
     val fill = animateFloatAsState(if (followed) 1f else 0f,
         if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
         label = "anime-follow-bookmark")
-    Box {
+    Box(modifier) {
         LiquidGlassSurface(backdrop, cornerRadius = 22.dp, role = GlassSurfaceRole.ARTWORK,
             contentColor = MaterialTheme.colorScheme.onSurface, trackPointer = active && libraryAvailable,
             preferSource = true) {
@@ -1733,7 +1813,7 @@ private fun AnimeDetailFollow(
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)) {
-                    Box(Modifier.size(17.dp).graphicsLayer {
+                    Box(Modifier.size(17.dp).searchReceipt(statusReceipt).graphicsLayer {
                         val amount = fill.value.coerceIn(0f, 1f)
                         translationY = 2.dp.toPx() * 4f * amount * (1f - amount)
                     }) {
@@ -1751,42 +1831,106 @@ private fun AnimeDetailFollow(
                         val labelWidth = remember(measure, style, density) {
                             with(density) { measure.measure("已追番", style, maxLines = 1).size.width.toDp() }
                         }
-                        Text(if (followed) "已追番" else "追番", Modifier.widthIn(min = labelWidth), maxLines = 1)
+                        MotionSwap(followed, Modifier.widthIn(min = labelWidth), scaleContent = false) { saved ->
+                            Text(if (saved) "已追番" else "追番", maxLines = 1)
+                        }
                     }
                 }
-                MotionIconButton(
-                    onClick = { open = true }, enabled = libraryAvailable && active,
-                    modifier = Modifier.size(44.dp),
-                    tooltip = status?.let { "追番状态 · " + animeStatusLabel(it) } ?: "追番状态",
-                ) {
-                    Icon(Icons.Outlined.MoreHoriz, status?.let { "追番状态 · " + animeStatusLabel(it) } ?: "追番状态",
-                        Modifier.size(18.dp))
+                // Anchor the popup to its own trigger rather than the middle of the whole capsule.
+                Box {
+                    val label = status?.let { "追番状态 · " + animeStatusLabel(it) } ?: "追番状态"
+                    val showStatus = !iconsOnly && status != null && LocalDensity.current.fontScale <= 1.3f &&
+                        LocalMangaWindow.current.width >= 332.dp * LocalDensity.current.fontScale
+                    val triggerSize = if (showStatus) Modifier.size(56.dp, 48.dp)
+                        else Modifier.size(if (iconsOnly) 44.dp else 48.dp)
+                    MotionIconButton(onClick = { open = true }, enabled = libraryAvailable && active,
+                        modifier = triggerSize.semantics {
+                            contentDescription = label
+                            stateDescription = if (open) "已展开" else "已收起"
+                        }, tooltip = label.takeUnless { open }) {
+                        if (showStatus) Row(Modifier.clearAndSetSemantics { }, verticalAlignment = Alignment.CenterVertically) {
+                            MotionSwap(status, scaleContent = false) { choice ->
+                                Text(animeStatusLabel(choice), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                            MotionSwap(open) { expanded ->
+                                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(15.dp))
+                            }
+                        } else MotionSwap(open, Modifier.size(20.dp)) { expanded ->
+                            Icon(if (expanded) Icons.Outlined.Close else Icons.Outlined.MoreHoriz, null, Modifier.size(18.dp))
+                        }
+                    }
+                    WatchStatusPicker(open, status, native, backdrop,
+                        onDismiss = { open = false; trackingAfterStatus = false },
+                        onSelect = { option ->
+                            if (active && libraryAvailable && status != option) {
+                                if (motion && !touchExploration) feedback.perform(FeelEvent.Selection)
+                                onStatus(option)
+                            }
+                        },
+                        onTrack = { trackingAfterStatus = true },
+                        onPresence = { present ->
+                            onPresence(present)
+                            if (!present && trackingAfterStatus) {
+                                trackingAfterStatus = false
+                                if (active) onTracking()
+                            }
+                        })
                 }
             }
         }
-        AnchoredActionMenu(
-            open, if (!open) emptyList() else buildList {
-                AnimeWatchStatus.entries.forEach { option ->
-                    val icon = when (option) {
-                        AnimeWatchStatus.WISH -> Icons.Outlined.BookmarkBorder
-                        AnimeWatchStatus.WATCHING -> Icons.Outlined.PlayArrow
-                        AnimeWatchStatus.COMPLETED -> Icons.Outlined.DoneAll
-                        AnimeWatchStatus.ON_HOLD -> Icons.Outlined.Pause
-                        AnimeWatchStatus.DROPPED -> Icons.Outlined.Block
-                    }
-                    add(ActionMenuEntry(animeStatusLabel(option), icon = icon, selected = option == status) { onStatus(option) })
+    }
+}
+
+private fun watchStatusIcon(option: AnimeWatchStatus): ImageVector = when (option) {
+    AnimeWatchStatus.WISH -> Icons.Outlined.BookmarkBorder
+    AnimeWatchStatus.WATCHING -> Icons.Outlined.PlayArrow
+    AnimeWatchStatus.COMPLETED -> Icons.Outlined.DoneAll
+    AnimeWatchStatus.ON_HOLD -> Icons.Outlined.Pause
+    AnimeWatchStatus.DROPPED -> Icons.Outlined.Block
+}
+
+@Composable
+private fun WatchStatusPicker(open: Boolean, status: AnimeWatchStatus?, native: Boolean, backdrop: HazeState,
+    onDismiss: () -> Unit, onSelect: (AnimeWatchStatus) -> Unit, onTrack: () -> Unit, onPresence: (Boolean) -> Unit) {
+    // The popover leaves 48dp outside and 14dp inside. Keep one full touch target per choice.
+    val options = AnimeWatchStatus.entries
+    val strip = platformKind == PlatformKind.ANDROID && !LocalTouchExplorationEnabled.current &&
+        LocalDensity.current.fontScale <= 1.3f && LocalMangaWindow.current.width >= 62.dp + 48.dp * options.size
+    if (!strip) {
+        AnchoredActionMenu(open, if (!open) emptyList() else buildList {
+            options.forEach { option ->
+                add(ActionMenuEntry(animeStatusLabel(option), icon = watchStatusIcon(option),
+                    selected = option == status) { onSelect(option) })
+            }
+            if (!native) add(ActionMenuEntry("核对追番进度", icon = Icons.Outlined.Sync, onClick = onTrack))
+        }, onDismiss = onDismiss, backdrop = backdrop, onPresenceChange = onPresence)
+        return
+    }
+    CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = onPresence, maximumWidth = 292.dp) {
+        val colors = MaterialTheme.colorScheme
+        Row(Modifier.fillMaxWidth().selectableGroup().semantics { paneTitle = "追番状态" }) {
+            options.forEach { option ->
+                val interaction = remember { MutableInteractionSource() }
+                val current = status == option
+                val ink = if (current) colors.onPrimaryContainer else colors.onSurface
+                Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(14.dp))
+                    .then(if (current) Modifier.background(colors.primaryContainer) else Modifier)
+                    .selectable(current, interactionSource = interaction, indication = null, enabled = open,
+                        role = Role.RadioButton, onClick = { onDismiss(); onSelect(option) })
+                    .motionPress(interaction, enabled = open, pressedScale = .94f)
+                    .padding(vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
+                    Icon(watchStatusIcon(option), null, Modifier.size(18.dp), tint = ink)
+                    Text(animeStatusLabel(option), color = ink, style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal)
                 }
-                if (!native) add(ActionMenuEntry("核对追番进度", icon = Icons.Outlined.Sync) { trackingAfterStatus = true })
-            },
-            backdrop = backdrop, onDismiss = { open = false; trackingAfterStatus = false },
-            onPresenceChange = { present ->
-                onPresence(present)
-                if (!present && trackingAfterStatus) {
-                    trackingAfterStatus = false
-                    if (active) onTracking()
-                }
-            },
-        )
+            }
+        }
+        if (!native) CompactMenuAction(Icons.Outlined.Sync, "核对追番进度", enabled = open) {
+            onDismiss()
+            onTrack()
+        }
     }
 }
 

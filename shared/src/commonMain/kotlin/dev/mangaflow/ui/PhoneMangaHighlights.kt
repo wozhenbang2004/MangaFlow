@@ -53,6 +53,7 @@ import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.motionPress
@@ -68,17 +69,18 @@ internal fun PhoneMangaHighlights(
     window: MangaWindowSize, inset: Dp, chromeClearance: Dp,
     active: Boolean, visible: Boolean, history: List<ReadingProgress>,
     onSelect: (String) -> Unit, onOpen: (Manga) -> Unit, onRatings: (Manga) -> Unit,
-    onContinue: ((ReadingProgress) -> Unit)?,
+    onContinue: ((ReadingProgress) -> Unit)?, scene: State<Float>?,
 ) = PhoneDiscoveryPages(works, selected, repository, window, inset, chromeClearance, active, visible,
-    history, onSelect, onOpen, onRatings, onContinue)
+    history, onSelect, onOpen, onRatings, onContinue, scene)
 
 /** The private catalogue has its own source identity and no ordinary history or rating controls. */
 @Composable
 internal fun PhoneProfileHighlights(
     works: List<Manga>, selected: Manga?, repository: MangaRepository, window: MangaWindowSize, inset: Dp,
     active: Boolean, visible: Boolean, onSelect: (String) -> Unit, onOpen: (Manga) -> Unit,
+    scene: State<Float>?,
 ) = PhoneDiscoveryPages(works, selected, repository, window, inset, 0.dp, active, visible,
-    emptyList(), onSelect, onOpen, null, null)
+    emptyList(), onSelect, onOpen, null, null, scene)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -87,7 +89,7 @@ private fun PhoneDiscoveryPages(
     window: MangaWindowSize, inset: Dp, chromeClearance: Dp,
     active: Boolean, visible: Boolean, history: List<ReadingProgress>,
     onSelect: (String) -> Unit, onOpen: (Manga) -> Unit, onRatings: ((Manga) -> Unit)?,
-    onContinue: ((ReadingProgress) -> Unit)?,
+    onContinue: ((ReadingProgress) -> Unit)?, scene: State<Float>?,
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
@@ -163,6 +165,7 @@ private fun PhoneDiscoveryPages(
     var selecting by remember(pager) { mutableStateOf<Job?>(null) }
     DisposableEffect(pager, active) { onDispose { selecting?.cancel() } }
     val settled = works.getOrNull(pager.settledPage) ?: selected
+    val entryId = remember(scene) { settled.id }
     val eligible = active && visible
     val canAct = eligible && !pager.isScrollInProgress
     LaunchedEffect(settled.id, active) {
@@ -201,6 +204,7 @@ private fun PhoneDiscoveryPages(
                 key = { ids[it] }, userScrollEnabled = eligible && works.size > 1, pageSpacing = 16.dp) { index ->
                 val work = works[index]
                 val current = work.id == settled.id
+                val pageClock = scene?.takeIf { work.id == entryId && current && !pager.isScrollInProgress }
                 val record = remember(history, work.id, work.sourceId) {
                     history.latestDiscoveryReading(work)
                 }?.takeIf { onContinue != null }
@@ -214,7 +218,8 @@ private fun PhoneDiscoveryPages(
                     val intrinsic = picture.painter.intrinsicSize
                     val ratio = if (intrinsic.isSpecified && intrinsic.width.isFinite() && intrinsic.height.isFinite() &&
                         intrinsic.width > 0f && intrinsic.height > 0f) intrinsic.width / intrinsic.height else 2f / 3f
-                    Box(Modifier.size(posterWidth, posterHeight), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(posterWidth, posterHeight).sceneArrival(pageClock, 0, 8.dp),
+                        contentAlignment = Alignment.Center) {
                         Box(Modifier.size(minOf(posterWidth, posterHeight * ratio), minOf(posterHeight, posterWidth / ratio))
                             .mangaSharedCover(work.id, placement).mangaCoverCard(10.dp, shadowRadius = 8.dp)
                             .background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
@@ -227,8 +232,8 @@ private fun PhoneDiscoveryPages(
                 val caption: @Composable () -> Unit = {
                     Column(Modifier.width(captionWidth).heightIn(min = captionHeight),
                         verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 0, 6.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             MangaBrowseSource(work, Modifier.weight(1f), foreground = noteInk)
                             if (works.size > 1) Text(mangaNumberText("${index + 1} / ${works.size}"),
                                 style = mangaMetricValueStyle(12.sp, 16.sp), color = noteInk, maxLines = 1,
@@ -236,25 +241,25 @@ private fun PhoneDiscoveryPages(
                                     contentDescription = "推荐第 ${index + 1} 部，共 ${works.size} 部"
                                 })
                         }
-                        Text(work.title, Modifier.semantics { heading() }, style = browseTitleStyle(titleSize,
+                        Text(work.title, Modifier.sceneArrival(pageClock, 1).semantics { heading() }, style = browseTitleStyle(titleSize,
                             (titleSize.value * 1.23f).sp, FontWeight.Bold), color = colors.onSurface,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val author = work.authors.firstOrNull(String::isNotBlank)
                         val note = record?.phoneResumeLocation() ?: work.latestChapter.ifBlank {
                             work.tags.filter(String::isNotBlank).take(2).joinToString(" · ")
                         }
-                        if (author != null && (!short || note.isEmpty())) Text(author, color = noteInk,
+                        if (author != null && (!short || note.isEmpty())) Text(author, Modifier.sceneArrival(pageClock, 1), color = noteInk,
                             style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (note.isNotBlank()) Text(mangaNumberText(note),
+                        if (note.isNotBlank()) Text(mangaNumberText(note), Modifier.sceneArrival(pageClock, 1),
                             color = if (record == null || access.increaseContrast) noteInk else colors.primary,
                             style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         detailReadingFraction(record)?.let { fraction ->
-                            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp))
+                            Box(Modifier.fillMaxWidth().sceneArrival(pageClock, 1).height(3.dp).clip(RoundedCornerShape(2.dp))
                                 .background(colors.onSurface.copy(alpha = if (access.increaseContrast) .24f else .09f))) {
                                 Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(colors.primary))
                             }
                         }
-                        Row(Modifier.fillMaxWidth().padding(top = if (short) 0.dp else 3.dp),
+                        Row(Modifier.fillMaxWidth().sceneArrival(pageClock, 2).padding(top = if (short) 0.dp else 3.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             val label = if (record != null) {
                                 if (compactCaption) "续读" else "继续阅读"
@@ -303,7 +308,7 @@ private fun PhoneDiscoveryPages(
                                     animationSpec = tween(MangaMotion.Content, easing = MangaMotion.EnterEasing))
                                 else pager.scrollToPage(next)
                             }
-                        }, onOpen = open, desktopActions = { emptyList() }, onArtwork = false, gap = gap)
+                        }, onOpen = open, desktopActions = { emptyList() }, onArtwork = false, gap = gap, scene = scene)
                 }
             }
         }

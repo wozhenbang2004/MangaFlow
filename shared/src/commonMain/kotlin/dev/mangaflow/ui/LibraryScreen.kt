@@ -154,6 +154,8 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.sceneArrival
+import dev.mangaflow.ui.motion.rememberSceneArrival
 import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.motionPress
 import dev.chrisbanes.haze.HazeState
@@ -343,6 +345,17 @@ fun LibraryScreen(
         else browsePosition
     val historyPosition = if (finding && showHistory) key(terms, filter) { rememberLazyListState() }
         else readingPosition
+    // Keep filters, history switches and shared-cover returns on their existing transitions.
+    val initialShelf = remember(adultProfile) { scopeName }
+    val initialHistory = remember(adultProfile) { showHistory }
+    val freshShelf = remember(adultProfile) {
+        val atTop = if (showHistory) historyPosition.firstVisibleItemIndex == 0 && historyPosition.firstVisibleItemScrollOffset == 0
+            else favoritesPosition.firstVisibleItemIndex == 0 && favoritesPosition.firstVisibleItemScrollOffset == 0
+        atTop && !finding && coverRoute?.selected?.placement != coverPlacement
+    }
+    val scene = rememberSceneArrival(adultProfile, active && libraryReady && !finding && freshShelf &&
+        initialHistory == showHistory && initialShelf == scopeName)
+    val headerClock = if (remember(adultProfile) { libraryReady }) scene else null
     val selectedHistoryBook = rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var desktopHistoryBook by if (finding && showHistory) key(terms, filter) {
         rememberSaveable { mutableStateOf<String?>(null) }
@@ -542,7 +555,7 @@ fun LibraryScreen(
                 if (tab == 1 && splitHistory) {
                     DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
                         onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
-                            top = headerPadding + 8.dp, bottom = 16.dp + bottomInset), desktopHistoryBook,
+                            top = headerPadding + 8.dp, bottom = 16.dp + bottomInset).sceneArrival(scene, 1, 8.dp), desktopHistoryBook,
                         { desktopHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
                         header = if (copyNotice != null && importCopy != null) ({
                             CopyShelfImportHint(copyNotice, active && showHistory, importCopy)
@@ -550,6 +563,9 @@ fun LibraryScreen(
                 } else if (tab == 1) {
                     val today = localToday()
                     val dates = remember(visibleHistory) { readingHistoryByDay(visibleHistory) }
+                    val leadingRows = remember(scene, dates) {
+                        if (scene == null) emptyList() else dates.values.asSequence().flatten().take(9).map { it.manga.id }.toList()
+                    }
                     HistoryCoverWarmup(dates, repository, warmCovers && showHistory, historyPosition) { "history-${it.id}" }
                     LazyColumn(
                         state = historyPosition,
@@ -582,10 +598,10 @@ fun LibraryScreen(
                                     DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { chapterHistoryManga = progress.manga },
                                     DesktopMenuAction("移除阅读记录", icon = Icons.Outlined.DeleteOutline, destructive = true) { removeHistoryWithUndo(progress.manga.id) })
                                 DesktopContextMenuArea(historyActions, backdrop) {
-                                Box {
+                                Box(Modifier.mangaRowArrival(scene, leadingRows.indexOf(progress.manga.id), 1, 1)) {
                                 SwipeToRemove(enabled = !desktop, onRemove = { removeHistoryWithUndo(progress.manga.id) }, label = "删除阅读记录",
                                     modifier = Modifier.animateItem(
-                                        fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
+                                        fadeInSpec = if (motion && scene == null) tween(MangaMotion.Content) else null,
                                         placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                         fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)) {
                                     Box(Modifier.padding(end = if (desktop) 40.dp else 0.dp)) {
@@ -640,12 +656,12 @@ fun LibraryScreen(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
-                                if (androidManga) Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                                if (androidManga) Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
                                     PhoneResumeShelf(recent, repository, active && !showHistory,
                                         onAll = { onCancelOpen(); showHistory = true },
                                         onContinue = onContinue,
                                         onHistory = { onCancelOpen(); chapterHistoryManga = it })
-                                } else Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+                                } else Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text("继续阅读", Modifier.weight(1f).padding(bottom = if (desktop) 10.dp else 0.dp)
                                             .semantics { heading() }, style = if (desktop) browseTitleStyle(24.sp, 31.sp)
@@ -674,7 +690,7 @@ fun LibraryScreen(
                                     remember(visibleFavorites, progressById, preferredResumeTargets) {
                                         visibleFavorites.count(::canContinue)
                                     } else 0
-                                Row(Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                                Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).sceneArrival(scene, 2, 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
@@ -847,9 +863,12 @@ fun LibraryScreen(
                                 Column(Modifier.fillMaxWidth().then(if (desktop) Modifier
                                     .hoverable(interaction).onFocusChanged { cardFocused = it.hasFocus }.focusGroup()
                                     else Modifier).animateItem(
-                                    fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
+                                    fadeInSpec = if (motion && scene == null) tween(MangaMotion.Content) else null,
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
-                                    fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null).zIndex(if (dragged) 8f else 0f).then(settle)) {
+                                    fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
+                                    .mangaRowArrival(scene?.takeUnless { dragged || shifting || coverRoute?.selected == coverKey },
+                                        position, perShelf, 3)
+                                    .zIndex(if (dragged) 8f else 0f).then(settle)) {
                                     Box(Modifier.fillMaxWidth()) {
                                     SwipeToRemove(onRemove = { removeFavoriteWithUndo(manga) },
                                         label = "移出本机收藏", enabled = allowLocalRemoval && !dragged && !desktop) {
@@ -1038,7 +1057,7 @@ fun LibraryScreen(
                 }
             }
             DesktopManagementToolbar(if (showHistory) historyTitle else shelfTitle, Modifier.align(Alignment.TopCenter)
-                .onSizeChanged { headerHeightPx = it.height },
+                .onSizeChanged { headerHeightPx = it.height }.sceneArrival(headerClock, 0, 6.dp),
                 navigation = navigation, minimumToolsWidth = 728.dp) {
                 if (stackedTools) {
                     findButton()
@@ -1081,6 +1100,7 @@ fun LibraryScreen(
                 if (!stackedTools) readingStatsAction()
             }
         } else Column(Modifier.align(Alignment.TopCenter).onSizeChanged { headerHeightPx = it.height }
+            .sceneArrival(headerClock, 0, 6.dp)
             .windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
             .padding(horizontal = 8.dp, vertical = 2.dp)) {
             val hasLeading = showHistory || hasShelfTabs

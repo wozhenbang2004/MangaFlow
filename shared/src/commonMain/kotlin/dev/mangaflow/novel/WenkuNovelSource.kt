@@ -45,9 +45,8 @@ internal class WenkuNovelSource(websiteAccounts: NovelWebsiteAccounts? = null) :
             } else null
             if (bookId == null) return@mapNotNull null
             val title = link.attr("title").ifBlank { link.text() }.trim()
-            if (title.isEmpty()) return@mapNotNull null
             NovelBook(id, bookId, title, cover = novelCover(link.selectFirst("img"), origin), url = bookUrl(bookId).toString())
-        }.distinctBy { it.id }
+        }.mergeNovelArtwork()
         if (books.isEmpty() && !(allowEmpty && doc.hasNovelNoResults())) {
             val book = bookFromSearchLanding(doc)
             if (book != null) return NovelPage(listOf(book))

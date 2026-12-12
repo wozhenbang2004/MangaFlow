@@ -53,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -71,8 +72,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -121,6 +120,8 @@ import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.rememberMatchingChapters
@@ -178,6 +179,7 @@ internal fun NovelDetailPane(
     val book = detail.book
     val sourceName = sourceLabel(book.sourceId)
     val owner = remember(book.sourceId, book.id) { "novel:${book.sourceId}:${book.id}" }
+    val arrival = rememberSceneArrival(owner, canRestoreFocus && !sourceSheetOpen)
     val volumes = remember(detail.volumes) { detail.volumes.distinctBy(NovelVolume::id) }
     val activeVolume = detail.volumes.firstOrNull { it.id == openVolume }
     val checkpoint = resume?.takeIf { it.book.sourceId == book.sourceId && it.book.id == book.id }
@@ -356,7 +358,7 @@ internal fun NovelDetailPane(
         }
         val summary: @Composable () -> Unit = {
             NovelDetailHero(
-                book, sourceName, sourceCount, coverHeight, wideArtwork, short,
+                book, sourceName, sourceCount, coverHeight, wideArtwork, short, arrival,
                 stacked = split || maxWidth - inset * 2 < 218.dp * scale,
                 onSources = onOpenSources,
                 onIntroduction = { sheet = NovelDetailSheet.INTRODUCTION },
@@ -368,7 +370,7 @@ internal fun NovelDetailPane(
             PageTitleHeader(
                 title = book.title,
                 backdrop = backdrop,
-                modifier = Modifier.padding(horizontal = inset, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = inset, vertical = 6.dp).sceneArrival(arrival),
                 navigation = {
                     MotionIconButton(onBack, tooltip = "返回") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回", Modifier.size(20.dp))
@@ -425,7 +427,7 @@ internal fun NovelDetailPane(
                                 }
                             }
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                Modifier.fillMaxWidth().heightIn(min = 44.dp).sceneArrival(arrival, 3),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -452,7 +454,7 @@ internal fun NovelDetailPane(
                                 }
                                 if (!compactTools) catalogueActions()
                             }
-                            if (compactTools) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (compactTools) Row(Modifier.fillMaxWidth().sceneArrival(arrival, 3), verticalAlignment = Alignment.CenterVertically) {
                                 if (checkpoint != null && volumes.any { it.id == checkpoint.volumeId }) {
                                     MotionTextButton(onClick = { enterVolume(checkpoint.volumeId, checkpoint.chapter.id) },
                                         modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 2.dp)) {
@@ -487,12 +489,13 @@ internal fun NovelDetailPane(
                                 }
                             }
                         }
-                        items(visible, key = ::rowKey) { chapter ->
+                        itemsIndexed(visible, key = { _, chapter -> rowKey(chapter) }) { index, chapter ->
                             val isDownloaded = chapter.id in downloaded
                             val isDownloading = chapter.id in downloading
                             val error = downloadErrors[chapter.id]
                             NovelChapterRow(
                                 chapter, isDownloaded, isDownloading, error,
+                                modifier = Modifier.sceneArrival(if (index < 8) arrival else null, 4 + index / 3, 9.dp),
                                 isCurrent = checkpoint?.volumeId == openVolume && checkpoint?.chapter?.id == chapter.id,
                                 localEdition = localEdition,
                                 onRead = { openChapter(chapter, rowKey(chapter)) }, onDownload = { onDownload(chapter) },
@@ -574,6 +577,7 @@ private fun NovelDetailHero(
     coverHeight: Dp,
     wideArtwork: Boolean,
     short: Boolean,
+    arrival: State<Float>?,
     stacked: Boolean,
     onSources: (() -> Unit)?,
     onIntroduction: () -> Unit,
@@ -581,16 +585,13 @@ private fun NovelDetailHero(
     remoteFavoriteLoading: Boolean,
     onRemoteFavorite: (() -> Unit)?,
 ) {
-    val colors = MaterialTheme.colorScheme
     val cover: @Composable () -> Unit = {
         NovelCover(book, Modifier.size(width = coverHeight * (2f / 3f), height = coverHeight)
-            .mangaCoverCard(8.dp, shadowRadius = 6.dp), contentScale = ContentScale.Fit)
+            .sceneArrival(arrival, 1).mangaCoverCard(8.dp, shadowRadius = 6.dp), contentScale = ContentScale.Fit)
     }
-    val tonalField = if (wideArtwork) Modifier.background(Brush.horizontalGradient(listOf(
-        colors.background, lerp(colors.background, colors.surfaceVariant, .46f), colors.background,
-    ))).padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
+    val margin = if (wideArtwork) Modifier.padding(horizontal = 18.dp, vertical = 12.dp) else Modifier
     val copy: @Composable (Modifier) -> Unit = { placement ->
-        Column(placement, verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
+        Column(placement.sceneArrival(arrival, 2), verticalArrangement = Arrangement.spacedBy(if (short) 3.dp else 5.dp)) {
             Text(book.title, Modifier.semantics { heading() }, color = DetailForeground,
                 style = if (wideArtwork) browseTitleStyle(32.sp, 39.sp) else browseTitleStyle(22.sp, 28.sp),
                 maxLines = if (short) 2 else 3, overflow = TextOverflow.Ellipsis)
@@ -650,7 +651,7 @@ private fun NovelDetailHero(
         verticalArrangement = Arrangement.spacedBy(14.dp)) {
         cover()
         copy(Modifier.fillMaxWidth())
-    } else Row(Modifier.fillMaxWidth().then(tonalField),
+    } else Row(Modifier.fillMaxWidth().then(margin),
         horizontalArrangement = Arrangement.spacedBy(if (wideArtwork) 24.dp else 12.dp),
         verticalAlignment = if (wideArtwork) Alignment.CenterVertically else Alignment.Top) {
         if (!wideArtwork) cover()
@@ -734,6 +735,7 @@ private fun NovelChapterRow(
     onRead: () -> Unit,
     onDownload: () -> Unit,
     readingModifier: Modifier,
+    modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
@@ -748,7 +750,7 @@ private fun NovelChapterRow(
     }
     val highlight = if (isCurrent) Modifier.background(colors.primary.copy(alpha = .08f), RoundedCornerShape(9.dp))
         .padding(start = 8.dp) else Modifier
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).then(highlight),
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).then(highlight),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(9.dp)).then(readingModifier)
             .clickable(interaction, indication = null, enabled = readable, role = Role.Button,

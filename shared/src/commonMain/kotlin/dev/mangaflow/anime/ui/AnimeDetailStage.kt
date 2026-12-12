@@ -47,6 +47,7 @@ import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.platform.softwareBitmap
 
 /** The transfer follows the actual button as it passes behind the pinned back bar. */
@@ -116,7 +117,8 @@ internal fun AnimeDetailRatingLinks(subject: AnimeSubject, metadata: AnimeSubjec
 @Composable
 internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, summary: String, scores: List<AnimeSourceScore>,
     backdrop: HazeState, topInset: Dp, stageHeight: Dp, compact: Boolean, active: Boolean, collapsed: Boolean,
-    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, onSummary: () -> Unit) {
+    play: (@Composable (Modifier) -> Unit)?, follow: @Composable () -> Unit, arrival: State<Float>?,
+    onSummary: () -> Unit) {
     val artwork = metadata?.takeIf { subject.coverUrl.isBlank() && it.coverUrl.isNotBlank() } ?: subject
     val source = animePosterSourceId(artwork)
     val url = artwork.coverUrl
@@ -155,7 +157,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                     val artSlot = if (bleed) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd)
                         .fillMaxWidth(if (landscape && !opaque) .60f else 1f).fillMaxHeight()
                         .padding(top = topInset + 4.dp, end = if (compact) 16.dp else 28.dp, bottom = 14.dp)
-                    Box(artSlot, contentAlignment = Alignment.Center) {
+                    Box(artSlot.sceneArrival(arrival, 0, 10.dp), contentAlignment = Alignment.Center) {
                         if (image == null) Icon(Icons.Outlined.Tv, null, Modifier.size(28.dp), tint = colors.onSurfaceVariant)
                         Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize(),
                             alignment = if (bleed) BiasAlignment(0f, -.24f) else Alignment.Center,
@@ -181,13 +183,13 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
             .padding(start = if (compact) 22.dp else 30.dp, end = 14.dp,
                 top = topInset + if (compact) 8.dp else 22.dp, bottom = if (compact) 13.dp else 23.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 7.dp)) {
-            Text(subject.title.ifBlank { subject.originalTitle }, Modifier.semantics { heading() }, color = colors.onSurface,
+            Text(subject.title.ifBlank { subject.originalTitle }, Modifier.sceneArrival(arrival, 1).semantics { heading() }, color = colors.onSurface,
                 style = animeWorkTitleStyle(large = true).copy(fontSize = if (compact) 28.sp else 34.sp,
                     lineHeight = if (compact) 34.sp else 41.sp),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (!compact && alternate != null) Text(alternate, color = colors.onSurfaceVariant,
+            if (!compact && alternate != null) Text(alternate, Modifier.sceneArrival(arrival, 2), color = colors.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            Row(Modifier.fillMaxWidth().sceneArrival(arrival, 2), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (facts.isNotEmpty()) Text(facts, Modifier.weight(1f, fill = false), color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
@@ -202,7 +204,7 @@ internal fun AnimeDetailStage(subject: AnimeSubject, metadata: AnimeSubject?, su
                 follow()
             }
             if (!compact && summary.isNotBlank()) Text(summary,
-                Modifier.clickable(enabled = active && !collapsed, role = Role.Button,
+                Modifier.sceneArrival(arrival, 4).clickable(enabled = active && !collapsed, role = Role.Button,
                     onClickLabel = "查看完整简介", onClick = onSummary).padding(vertical = 4.dp),
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)

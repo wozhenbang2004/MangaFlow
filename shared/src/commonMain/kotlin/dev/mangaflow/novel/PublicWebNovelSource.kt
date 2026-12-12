@@ -53,7 +53,6 @@ internal class LinovelSource : NovelSource {
             val url = origin.resolve(anchor.attr("href"))?.takeIf { it.host == home.host } ?: return@mapNotNull null
             val bookId = bookPath.matchEntire(url.encodedPath)?.groupValues?.get(1) ?: return@mapNotNull null
             val title = novelLinkTitle(anchor)
-            if (title.isBlank()) return@mapNotNull null
             val author = anchor.selectFirst(".book-author, .book-extra, .desc p")?.text().orEmpty()
                 .removeSuffix("/ 著").trim()
             NovelBook(id, bookId, title, author = author, cover = novelCover(anchor.selectFirst("img"), origin),
@@ -182,7 +181,6 @@ internal class SfNovelSource : NovelSource {
                 else -> return@mapNotNull null
             }.matchEntire(link.encodedPath)?.groupValues?.get(1) ?: return@mapNotNull null
             val title = novelLinkTitle(anchor)
-            if (title.isBlank()) return@mapNotNull null
             NovelBook(id, bookId, title,
                 cover = novelCover(anchor.selectFirst("img"), base), url = bookUrl(bookId).toString())
         }
@@ -325,14 +323,38 @@ private fun novelLinkTitle(anchor: Element): String =
 
 internal fun novelCover(image: Element?, origin: HttpUrl): String {
     if (image == null) return ""
-    return sequenceOf("data-original", "data-src", "src")
-        .map(image::attr).filter(String::isNotBlank)
-        .firstNotNullOfOrNull { novelMediaUrl(it, origin.toString()) }.orEmpty()
+    val lazy = sequenceOf("data-original", "data-src", "data-lazy-src", "data-lazy", "data-url")
+        .map(image::attr)
+    val responsive = sequenceOf("data-srcset", "srcset").flatMap { name ->
+        image.attr(name).splitToSequence(',').map { it.trim().substringBefore(' ') }
+    }
+    return (lazy + responsive + sequenceOf(image.attr("src"))).firstNotNullOfOrNull { raw ->
+        val path = raw.trim()
+        if (path.isEmpty() || path == "#" || path.startsWith("data:", ignoreCase = true)) return@firstNotNullOfOrNull null
+        // Some legacy cards still emit an HTTP image URL. Try its public HTTPS counterpart only.
+        val secure = if (path.startsWith("http://", ignoreCase = true)) "https://" + path.drop(7) else path
+        novelMediaUrl(secure, origin.toString())
+    }.orEmpty()
+}
+
+/** A source may link a book once as bare artwork and again by name. Never join different editions by title. */
+internal fun List<NovelBook>.mergeNovelArtwork(): List<NovelBook> {
+    val artwork = mutableMapOf<NovelBookKey, String>()
+    val named = linkedMapOf<NovelBookKey, NovelBook>()
+    for (book in this) {
+        if (book.cover.isNotBlank()) artwork.getOrPut(book.key) { book.cover }
+        if (book.title.isNotBlank()) named.getOrPut(book.key) { book }
+    }
+    return named.values.map { book ->
+        val cover = artwork[book.key]
+        if (book.cover.isNotBlank() || cover == null) book else book.copy(cover = cover)
+    }
 }
 
 private fun checkPublicNovelList(books: List<NovelBook>, doc: Document, allowEmpty: Boolean, label: String): NovelPage {
-    check(books.isNotEmpty() || allowEmpty && doc.hasNovelNoResults()) { "$label 没有返回可识别的小说列表。" }
-    return NovelPage(books.distinctBy { it.id })
+    val merged = books.mergeNovelArtwork()
+    check(merged.isNotEmpty() || allowEmpty && doc.hasNovelNoResults()) { "$label 没有返回可识别的小说列表。" }
+    return NovelPage(merged)
 }
 
 internal fun restorePublicNovelImages(root: Element, selector: String, url: HttpUrl) {

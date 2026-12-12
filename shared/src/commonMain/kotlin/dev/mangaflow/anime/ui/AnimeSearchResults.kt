@@ -77,6 +77,8 @@ import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 
 internal val AnimeUnifiedSearchState.canPageSearch: Boolean
     get() = index.canLoadMore || sources.any { it.canLoadMoreSearch }
@@ -161,56 +163,80 @@ private fun AnimeSearchTerms(
 /** Shares can be opened even if no catalogue has matched. No automatic episode binding here. */
 @Composable
 private fun SearchShareResults(result: IndexState, active: Boolean, backdrop: HazeState, retry: () -> Unit) {
-    val rows = result.rows
+    val rows = remember(result.rows) { result.rows.filter { it.website != null } }
     var showing by remember { mutableStateOf(false) }
-    val status = when {
-        rows.isNotEmpty() -> "${rows.size} 个分享" + if (result.busy) " · 继续查找中" else ""
-        result.busy -> "查找中"
-        result.error != null -> "查找未完成"
-        else -> "暂无匹配"
-    }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) {
-            AnimePaneChoice("网盘资源", false, { if (active) showing = true }, Icons.Outlined.Cloud, detail = status)
-        }
-        if (result.busy) MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
-        else MotionIconButton(retry, enabled = active, modifier = Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
-            Icon(Icons.Outlined.Refresh, "重新查找网盘资源")
-        }
-    }
-    if (!showing) return
-    MotionBottomSheet(onDismissRequest = { showing = false }, backdrop = backdrop, desktopWidth = 700.dp) { dismiss ->
-        AnimeSearchSheetHeading("网盘资源", status, dismiss)
-        result.error?.let { error ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                AnimeQuietLabel(error, Modifier.weight(1f))
-                MotionTextButton(retry, enabled = active && !result.busy) { Text("重试") }
+    val status = remember(result) { result.cloudStatus() }
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                AnimePaneChoice("网盘资源", false, { if (active) showing = true }, Icons.Outlined.Cloud,
+                    count = if (rows.size > 1) "查看全部" else null, detail = status, enabled = active)
+            }
+            if (result.busy) Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                MotionBusyIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp)
+            } else MotionIconButton(retry, enabled = active, modifier = Modifier.size(44.dp), tooltip = "重新查找网盘资源") {
+                Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(18.dp))
             }
         }
+        // The top lead is actionable without a second tap, even if the catalogue found no work.
+        rows.firstOrNull()?.let { lead ->
+            key(lead.website?.identity) { SearchShareRow(lead, active) }
+        }
+        if (rows.size <= 1) result.error?.let { CloudSearchIssue(it, retry, enabled = false) }
+    }
+    if (!showing) return
+    MotionBottomSheet(onDismissRequest = { showing = false }, backdrop = backdrop, desktopWidth = 800.dp) { dismiss ->
+        val clock = rememberSceneArrival(Unit, active)
+        val resultsClock = rememberSceneArrival(Unit, active && rows.isNotEmpty())
         val list = androidx.compose.foundation.lazy.rememberLazyListState()
-        AnimeScrollableList(Modifier.fillMaxWidth().heightIn(max = 480.dp), state = list,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-            items(rows.size, key = { i -> dev.mangaflow.anime.sources.animeHash(rows[i].website?.identity ?: "share-$i") }) { index ->
-                SearchShareRow(rows[index], active)
+        val providers = remember(rows) { rows.mapNotNull { it.website?.provider }.distinct().sorted() }
+        var filter by remember { mutableStateOf<String?>(null) }
+        val provider = filter?.takeIf { it in providers }
+        val visible = remember(rows, provider) {
+            if (provider == null) rows else rows.filter { it.website?.provider == provider }
+        }
+        CloudResultHeading("网盘资源", status, clock, dismiss, refresh = retry, busy = result.busy, active = active)
+        if (providers.size > 1) AnimeChoiceStrip(listOf("全部") + providers,
+            provider?.let { providers.indexOf(it) + 1 } ?: 0, { index ->
+                filter = providers.getOrNull(index - 1)
+                list.requestScrollToItem(0)
+            }, Modifier.sceneArrival(resultsClock, 1).padding(horizontal = 12.dp, vertical = 4.dp), active = active)
+        AnimeScrollableList(Modifier.fillMaxWidth().heightIn(max = 540.dp), state = list,
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp)) {
+            result.error?.let { issue ->
+                item(key = "lookup-error") { CloudSearchIssue(issue, retry, enabled = active && !result.busy) }
+            }
+            if (visible.isEmpty() && result.error == null) item(key = "empty") {
+                AnimeQuietLabel(if (result.busy) "找到资源后会陆续显示" else "试试用原名或别名搜索",
+                    Modifier.padding(horizontal = 8.dp, vertical = 12.dp))
+            }
+            items(visible.size, key = { i ->
+                "share-" + dev.mangaflow.anime.sources.animeHash(visible[i].website?.identity ?: "share-$i")
+            }) { index ->
+                SearchShareRow(visible[index], active, Modifier.sceneArrival(resultsClock, 2 + index.coerceAtMost(3)),
+                    single = visible.size == 1)
             }
         }
     }
 }
 
 @Composable
-private fun SearchShareRow(hint: ShareHint, active: Boolean) {
+private fun SearchShareRow(hint: ShareHint, active: Boolean, modifier: Modifier = Modifier, single: Boolean = false) {
     val site = hint.website ?: return
     val context = LocalMangaContext.current
-    var message by remember(site) { mutableStateOf<String?>(null) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) {
-            AnimePaneChoice(hint.label.ifBlank { site.provider }, false, {
-                if (active && !openPlatformUrl(context, site.url)) message = "无法打开官方网盘"
-            }, Icons.Outlined.Cloud, detail = message ?: "${site.provider} · 在官方网盘打开")
+    var message by remember(site.identity, site.code) { mutableStateOf<String?>(null) }
+    Column(modifier.fillMaxWidth()) {
+        CloudShareRow(hint, site, fallback = "查看分享", action = "在官方网盘打开", active = active, external = true,
+            single = single, trailing = if (site.code.isNotEmpty()) ({
+                MotionTextButton({
+                    message = if (copyText(context, "网盘提取码", site.code)) "提取码已复制" else "未能复制提取码"
+                }, enabled = active, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("复制提取码") }
+            }) else null) {
+            message = if (openPlatformUrl(context, site.url)) null else "无法打开官方网盘"
         }
-        if (site.code.isNotEmpty()) MotionTextButton({
-            message = if (copyText(context, "网盘提取码", site.code)) "提取码已复制" else "未能复制提取码"
-        }, enabled = active) { Text("复制提取码") }
+        message?.let {
+            AnimeQuietLabel(it, Modifier.padding(horizontal = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
+        }
     }
 }
 

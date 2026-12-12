@@ -51,3 +51,18 @@ actual fun openPlatformUrl(context: PlatformContext, url: String): Boolean = run
 actual fun openDownloadedInstaller(context: PlatformContext, path: String): Boolean = false // The signed Android updater owns APK installation.
 actual fun releaseAssetSuffixes(): List<String> = listOf(".apk")
 actual fun platformUpdateChannel(context: PlatformContext): String? = null
+
+internal actual fun titleWordSegments(value: String): List<String> {
+    val words = android.icu.text.BreakIterator.getWordInstance(Locale.CHINESE)
+    words.setText(value)
+    return buildList {
+        var start = words.first()
+        var end = words.next()
+        while (end != android.icu.text.BreakIterator.DONE) {
+            val word = value.substring(start, end)
+            if (word.any(Char::isLetterOrDigit)) add(word)
+            start = end
+            end = words.next()
+        }
+    }
+}

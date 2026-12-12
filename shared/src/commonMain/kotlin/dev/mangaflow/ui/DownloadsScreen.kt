@@ -1,5 +1,7 @@
 package dev.mangaflow.ui
 
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.background.ApplicationOperations
 import dev.mangaflow.background.ApplicationOperationPhase
 import dev.mangaflow.background.UserOperationKeys
@@ -1104,6 +1106,7 @@ fun DownloadsScreen(
             Row(Modifier.fillMaxSize()) {
             Box(Modifier.then(if (desktopSplit) Modifier.width(directoryWidth).background(colors.surfaceContainerLow.copy(alpha = .70f))
                 else Modifier.weight(1f)).fillMaxSize()) {
+            val queueScene = rememberSceneArrival(Unit, active && !loading)
             MotionTabContent(filter.ordinal, Modifier.fillMaxSize()) { index ->
                 val pageFilter = DownloadFilter.entries[index]
                 val works = orderedBooks.getValue(pageFilter)
@@ -1130,7 +1133,9 @@ fun DownloadsScreen(
                     contentPadding = PaddingValues(start = if (desktopSplit) 16.dp else contentInset,
                         end = if (desktopSplit) 10.dp else contentInset, top = listTop, bottom = 32.dp + bottomInset),
                 ) {
-                    if (desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") { summary() }
+                    if (desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") {
+                        Box(Modifier.sceneArrival(queueScene, 0, 8.dp)) { summary() }
+                    }
                     if (showImport && importOperation != null) item(key = "local-import-operation") {
                         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1167,7 +1172,8 @@ fun DownloadsScreen(
                         }
                     } else if (works.isEmpty() && pending.isEmpty() && !showImport) {
                         item {
-                            Column(Modifier.fillMaxWidth().padding(top = 72.dp, bottom = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(Modifier.fillMaxWidth().sceneArrival(queueScene, 1)
+                                .padding(top = 72.dp, bottom = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Box(Modifier.size(64.dp).clip(RoundedCornerShape(22.dp)).background(colors.surfaceVariant),
                                     contentAlignment = Alignment.Center) {
                                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(30.dp), tint = secondary)
@@ -1205,7 +1211,9 @@ fun DownloadsScreen(
                             }
                         }
                     } else {
-                        if (!desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") { summary() }
+                        if (!desktop && showSummary) item(key = "queue-summary", contentType = "download-summary") {
+                            Box(Modifier.sceneArrival(queueScene, 0, 8.dp)) { summary() }
+                        }
                         if (!desktopSplit && !managing && !showSummary && works.isNotEmpty() && pageFilter == filter &&
                             currentEntries.isNotEmpty() && completedEntries.size == currentEntries.size &&
                             pageFilter.includes(DownloadStatus.COMPLETED)) item(key = "saved-works-heading") {
@@ -1224,7 +1232,9 @@ fun DownloadsScreen(
                                     color = colors.onSurfaceVariant)
                             }
                         }
+                        var arrivalOrder = 0
                         works.forEach { (mangaId, chapterIds) ->
+                            val order = ++arrivalOrder
                             val expanded = if (desktopSplit) mangaId == inspectedBook
                                 else mangaId in expandedBooks && chapterIds.size > 1
                             val finding = pageFilter == paneFilter && inlineBook == mangaId
@@ -1236,7 +1246,7 @@ fun DownloadsScreen(
                                     fadeInSpec = if (motion) tween(MangaMotion.Content) else null,
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                     fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
-                                Column(placement) {
+                                Column(if (order <= 6) placement.sceneArrival(queueScene, order) else placement) {
                                     val selectedCount = if (managing) chapters.count { it.id in selectedIds } else 0
                                     DownloadRemovalSwipe(chapters, pageFilter, downloadScope,
                                         enabled = active && pageFilter == filter && !managing && !desktop && !finding,

@@ -99,7 +99,7 @@ class UnifiedMangaRepository(
     private data class CachedSearch(val storedAt: Long, val generation: Long, val page: MangaPage)
     private class TitleQuery(text: String) {
         val key = normalizedBodySourceTitle(text)
-        val terms = bodySourceSearchTerms(text)
+        val terms = (bodySourceSearchTerms(text) + titleFragments(text).take(3)).distinct()
     }
     private fun Exception.stopsSourceSearch(): Boolean = this is DownloadRouteException ||
         this is SourceException && (retryAfterSeconds > 0L || httpStatus in setOf(209, 210, 401, 403, 429))
@@ -778,7 +778,11 @@ class UnifiedMangaRepository(
                     .distinctBy(::federatedMangaIdentity))
                 break
             }
-            if (chosen == null) chosen = term to result
+            // A split title can hit different catalogues. Preserve one real page cursor
+            // and fold in the other first pages without changing work identity.
+            val preferred = chosen
+            chosen = if (preferred == null) term to result else preferred.first to preferred.second.copy(
+                items = (preferred.second.items + result.items).distinctBy(::federatedMangaIdentity))
         }
         val match = chosen ?: run {
             empty?.let { return it }

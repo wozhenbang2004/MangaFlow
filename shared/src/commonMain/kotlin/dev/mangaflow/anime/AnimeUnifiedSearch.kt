@@ -1,5 +1,6 @@
 package dev.mangaflow.anime
 
+import dev.mangaflow.data.titleFragments
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
 import dev.mangaflow.anime.sources.DoubanAnimeRepository
 import dev.mangaflow.anime.sources.DOUBAN_PROVIDER
@@ -341,7 +342,10 @@ internal class AnimeUnifiedSearch(
                 }
                 val terms = if (lateRetry) newTerms else if (page > 1) listOf(term) else {
                     val index = mutableState.value.index.items
-                    withContext(Dispatchers.Default) { animeSearchTerms(term, exactIndexSubject(term, index)) }
+                    withContext(Dispatchers.Default) {
+                        // Keep discovery fragments out of the catalogue's verified alias set.
+                        (animeSearchTerms(term, exactIndexSubject(term, index)) + titleFragments(term).take(3)).distinct()
+                    }
                 }
                 val (matchedTerm, found) = searchAnimeVariants(terms.filterNot { it in attempted }, read = ::read)
                 if (!current()) return@launch

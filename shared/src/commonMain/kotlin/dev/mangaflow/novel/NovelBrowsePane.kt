@@ -1,5 +1,8 @@
 package dev.mangaflow.novel
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
@@ -34,14 +37,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Close
@@ -75,6 +78,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -86,6 +91,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -96,18 +102,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.rememberHazeState
-import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.experience.sourceNetwork
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.BrowseTabs
-import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DiscoveryCoverPlaceholder
 import dev.mangaflow.ui.DiscoveryLayoutControl
@@ -117,7 +123,6 @@ import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.PageTitleHeader
 import dev.mangaflow.ui.QuietLoading
-import dev.mangaflow.ui.SearchSourceSummary
 import dev.mangaflow.ui.browseTitleStyle
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
@@ -126,6 +131,10 @@ import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionSwap
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -152,15 +161,33 @@ internal fun NovelWorkspaceHeader(
     modifier: Modifier = Modifier,
     actions: (@Composable () -> Unit)? = null,
     backdrop: HazeState = rememberHazeState(),
+    arrival: State<Float>? = null,
 ) {
     Column(modifier.fillMaxWidth()) {
-        PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions)
-        BrowseTabs(
-            selected = tab.ordinal,
-            labels = NovelTab.entries.map { it.label },
-            backdrop = backdrop,
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        ) { onTab(NovelTab.entries[it]) }
+        val showTitle = LocalMangaWindow.current.width >= 320.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        PageTitleHeader("轻小说", backdrop, onNavigation, actions = actions, modifier = Modifier.sceneArrival(arrival),
+            summary = if (showTitle) ({
+                Text("轻小说", Modifier.semantics { heading() }, style = browseTitleStyle(18.sp, 24.sp),
+                    color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }) else null)
+        // Weighted tab cells need a finite rail, even when larger text requires horizontal scrolling.
+        BoxWithConstraints(Modifier.fillMaxWidth().sceneArrival(arrival, 1)) {
+            val labels = remember { NovelTab.entries.map { it.label } }
+            val density = LocalDensity.current
+            val width = maxOf(maxWidth, maxOf(48.dp, 36.dp * density.fontScale) * labels.size)
+            val scroll = rememberScrollState()
+            val motion = LocalMotionEnabled.current
+            val viewport = maxWidth
+            LaunchedEffect(width, viewport, density, tab) {
+                val offset = with(density) {
+                    ((width / labels.size * (tab.ordinal + .5f) - viewport / 2).coerceIn(0.dp, width - viewport)).roundToPx()
+                }
+                if (motion && scroll.value != offset) scroll.animateScrollTo(offset) else scroll.scrollTo(offset)
+            }
+            Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
+                BrowseTabs(tab.ordinal, labels, backdrop, modifier = Modifier.width(width)) { onTab(NovelTab.entries[it]) }
+            }
+        }
     }
 }
 
@@ -224,11 +251,7 @@ internal fun NovelBrowsePane(
     val activeSources = remember(sourceOptions, selectedSources) {
         sourceOptions.filter { it.available && (selectedSources.isEmpty() || it.id in selectedSources) }
     }
-    val marks = remember(activeSources, state.pending, state.errors) {
-        activeSources.associate { source ->
-            source.id to FederatedSearchSource(source.id, source.label, source.id in state.pending, state.errors[source.id])
-        }
-    }
+    val arrival = rememberSceneArrival(tab, active)
     val finishEditing: () -> Unit = {
         if (editing) {
             keyboard?.hide()
@@ -281,7 +304,7 @@ internal fun NovelBrowsePane(
                 tab = tab, onTab = {
                     finishEditing()
                     onTab(it)
-                }, onNavigation = onNavigation, backdrop = backdrop,
+                }, onNavigation = onNavigation, backdrop = backdrop, arrival = arrival,
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     .motionInputGate(active && chromeReady && !sourcesOpen),
                 actions = {
@@ -290,9 +313,6 @@ internal fun NovelBrowsePane(
                         onChange = { if (tab == NovelTab.LATEST) updatesLayout = it else discoveryLayout = it },
                         onPresenceChange = {},
                     )
-                    MotionIconButton({ sourcesOpen = true }, Modifier.size(44.dp), tooltip = "小说来源") {
-                        Icon(Icons.Outlined.Tune, "小说来源", Modifier.size(20.dp))
-                    }
                     MotionIconButton(onRefresh, Modifier.size(44.dp), tooltip = "刷新") {
                         Icon(Icons.Outlined.Refresh, "刷新轻小说", Modifier.size(20.dp))
                     }
@@ -310,19 +330,16 @@ internal fun NovelBrowsePane(
                     Icon(Icons.Outlined.Close, "清空搜索", Modifier.size(17.dp))
                 }
             }
-            if (marks.isNotEmpty()) SearchSourceSummary(
-                sources = marks,
-                onRetry = { sourcesOpen = true },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)
-                    .motionInputGate(active && chromeReady && !sourcesOpen),
-            )
+            NovelSourceStatus(activeSources, state, onOpen = { sourcesOpen = true }, onRetry = onRetry,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPadding)
+                    .sceneArrival(arrival, 2).motionInputGate(active && chromeReady && !sourcesOpen))
             Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding().motionInputGate(active && chromeReady && !sourcesOpen)) {
                 if (!editing || !searchActive) positions.SaveableStateProvider("main") {
                     key(tab, resultQuery.trim(), selectedSources) {
                         NovelBrowseResults(state, names, searchActive, tab == NovelTab.POPULAR, layout,
                             onOpen = openGroup, onResume = resumeResult, onLoadMore = onLoadMore, onSources = { sourcesOpen = true },
                             onRefresh = onRefresh, selectedUnavailable = selectedUnavailable,
-                            onResetSources = onResetSources,
+                            onResetSources = onResetSources, arrival = arrival,
                             discoveryStage = tab == NovelTab.DISCOVER && !editing && !searchActive &&
                                 resultQuery.isBlank() && (desktop || platformKind == PlatformKind.ANDROID),
                             focusRequest = resultFocusRequest.takeIf { chromeReady && it != handledResultFocus } ?: 0,
@@ -344,20 +361,11 @@ internal fun NovelBrowsePane(
             if (query.isNotBlank() && maxHeight > 0.dp) Column(
                 Modifier.fillMaxWidth().heightIn(max = maxHeight).motionInputGate(active),
             ) {
-                val sourceHeight = if (maxHeight >= 96.dp) 36.dp else 0.dp
-                if (sourceHeight > 0.dp) Row(
-                    Modifier.fillMaxWidth().height(sourceHeight).padding(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SearchSourceSummary(
-                        sources = marks, onRetry = { sourcesOpen = true },
-                        modifier = Modifier.weight(1f), showNames = false,
-                    )
-                    MotionIconButton({ sourcesOpen = true }, Modifier.size(36.dp), enabled = editorReady, tooltip = "小说来源") {
-                        Icon(Icons.Outlined.Tune, "选择搜索来源", Modifier.size(17.dp))
-                    }
-                }
+                val sourceHeight = if (maxHeight >= 110.dp) 48.dp else 0.dp
+                if (sourceHeight > 0.dp) NovelSourceStatus(activeSources, state,
+                    onOpen = { sourcesOpen = true }, onRetry = onRetry,
+                    modifier = Modifier.fillMaxWidth().height(sourceHeight).padding(horizontal = 12.dp)
+                        .motionInputGate(active && editorReady))
                 positions.SaveableStateProvider("search-editor") {
                     key(resultQuery.trim(), selectedSources) {
                         Box(Modifier.heightIn(max = (maxHeight - sourceHeight).coerceAtLeast(0.dp))) {
@@ -375,6 +383,53 @@ internal fun NovelBrowsePane(
     if (sourcesOpen) NovelSourceSheet(
         sourceOptions, selectedSources, state, backdrop, onSelectSource, onResetSources, onRetry,
     ) { sourcesOpen = false }
+}
+
+/** One control discloses the real source names. A failed site can retry while the others finish. */
+@Composable
+private fun NovelSourceStatus(
+    sources: List<NovelSourceOption>,
+    state: NovelBrowseState,
+    onOpen: () -> Unit,
+    onRetry: (String) -> Unit,
+    modifier: Modifier,
+) {
+    val waiting = sources.count { it.id in state.pending }
+    val failed = sources.filter { it.id !in state.pending && it.id in state.errors }
+    val completed = sources.size - waiting
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val progress = animateFloatAsState(completed.toFloat() / sources.size.coerceAtLeast(1),
+        if (LocalMotionEnabled.current) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+        label = "novel-source-progress")
+    val status = when {
+        sources.isEmpty() -> "选择可用来源"
+        waiting > 0 -> "已响应 $completed / ${sources.size} 个来源"
+        sources.size == 1 -> sources.first().label
+        else -> "${sources.size} 个来源"
+    }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 44.dp).clickable(
+            interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = "查看和选择小说来源", onClick = onOpen).motionPress(interaction, pressedScale = .985f),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            MotionSwap(waiting > 0) { busy ->
+                if (busy) MotionBusyIndicator(progress = { progress.value }, modifier = Modifier.size(16.dp),
+                    color = colors.primary, trackColor = colors.onSurface.copy(alpha = .14f), strokeWidth = 1.6.dp)
+                else Icon(Icons.Outlined.Tune, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            }
+            Text(status, style = MaterialTheme.typography.labelMedium, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
+        }
+        if (failed.isNotEmpty()) {
+            val label = failed.singleOrNull()?.let { "${it.label} · 重试" } ?: "${failed.size} 个失败 · 重试"
+            MotionTextButton({ failed.forEach { onRetry(it.id) } },
+                contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = colors.error,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
 }
 
 @Composable
@@ -395,6 +450,7 @@ private fun NovelBrowseResults(
     selectedUnavailable: Boolean = false,
     onResetSources: () -> Unit = onSources,
     discoveryStage: Boolean = false,
+    arrival: State<Float>? = null,
     returnFocus: String? = null,
     onReturnFocusHandled: () -> Unit = {},
 ) {
@@ -478,7 +534,7 @@ private fun NovelBrowseResults(
                 verticalArrangement = Arrangement.spacedBy(if (roomy) 14.dp else 8.dp),
             ) {
                 if (initialLoad) item { QuietLoading("正在查询小说来源") }
-                items(groups, key = { novelResultKey(it.first()) }) { group ->
+                itemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }) { index, group ->
                     val book = group.first()
                     val rowKey = novelResultKey(book)
                     val resume = positions[book.key]
@@ -494,6 +550,7 @@ private fun NovelBrowseResults(
                     } else Modifier
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 72.dp).then(targetModifier)
+                            .sceneArrival(if (index < 7) arrival else null, 3 + index / 2)
                             .background(if (focused) colors.primary.copy(alpha = .10f) else Color.Transparent,
                                 RoundedCornerShape(8.dp))
                             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
@@ -503,7 +560,7 @@ private fun NovelBrowseResults(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.45f).mangaCoverCard(7.dp, 4.dp),
-                            contentScale = ContentScale.Fit)
+                            contentScale = ContentScale.Fit, miniature = !roomy)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (roomy) 6.dp else 3.dp)) {
                             Text(book.title, style = if (roomy) browseTitleStyle(19.sp, 25.sp) else browseTitleStyle(16.sp, 22.sp),
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -572,15 +629,17 @@ private fun NovelBrowseResults(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (showStage) item(key = "novel-discover-artwork", span = { GridItemSpan(maxLineSpan) }) {
-                NovelDiscoverArtwork(stageGroups, stageArtHeight, names, compactStage, positions, onResume, onOpen = { selected ->
+                NovelDiscoverArtwork(stageGroups, stageArtHeight, names, compactStage, positions, arrival, onResume, onOpen = { selected ->
                     liveGroups.firstOrNull { novelResultKey(it.first()) == selected }?.let(onOpen)
                 })
             }
-            if (initialLoad) items(columns * 3) {
-                DiscoveryCoverPlaceholder(columns > 3, showMetrics = false, showSource = true, showChapter = true,
-                    desktopCatalogue = desktop)
+            if (initialLoad) items(columns * 3) { index ->
+                Box(Modifier.sceneArrival(arrival, 3 + index / columns, 8.dp)) {
+                    DiscoveryCoverPlaceholder(columns > 3, showMetrics = false, showSource = true, showChapter = true,
+                        desktopCatalogue = desktop)
+                }
             }
-            gridItems(groups, key = { novelResultKey(it.first()) }) { group ->
+            gridItemsIndexed(groups, key = { _, group -> novelResultKey(group.first()) }) { index, group ->
                 val book = group.first()
                 val interaction = remember { MutableInteractionSource() }
                 val focused = if (desktop) interaction.collectIsFocusedAsState().value else false
@@ -595,6 +654,7 @@ private fun NovelBrowseResults(
                 } else Modifier
                 Column(
                     Modifier.fillMaxWidth().then(targetModifier)
+                        .sceneArrival(if (index < columns * 3) arrival else null, (if (showStage) 5 else 3) + index / columns)
                         .background(if (focused) colors.primary.copy(alpha = .10f) else Color.Transparent,
                             RoundedCornerShape(8.dp))
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
@@ -606,8 +666,7 @@ private fun NovelBrowseResults(
                     Text(book.title, Modifier.padding(top = 3.dp), style = if (desktop) browseTitleStyle(16.sp, 22.sp)
                         else browseTitleStyle(14.sp, 19.sp, FontWeight.SemiBold),
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
-                    NovelCardNote(book, includeChapter = true)
-                    NovelSourceMarks(group, names)
+                    NovelSourceMarks(group, names, includeNote = true)
                     positions[book.key]?.let { point -> NovelResumeButton(point) { onResume(book) } }
                 }
             }
@@ -640,6 +699,7 @@ private fun NovelDiscoverArtwork(
     names: Map<String, String>,
     compact: Boolean,
     positions: Map<NovelBookKey, NovelCheckpoint>,
+    arrival: State<Float>?,
     onResume: (NovelBook) -> Unit,
     onOpen: (String) -> Unit,
 ) {
@@ -664,21 +724,25 @@ private fun NovelDiscoverArtwork(
             else rail.scrollToItem(selectedIndex)
         }
     }
-    Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(
-        listOf(colors.surface, colors.surfaceVariant.copy(alpha = .54f), colors.surface),
-    )).padding(horizontal = if (compact) 0.dp else 18.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    // Keep the page's own wallpaper and optical layer continuous around the artwork.
+    Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 0.dp else 18.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp)) {
         Row(Modifier.widthIn(max = 1040.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
             horizontalArrangement = Arrangement.spacedBy(if (compact) 14.dp else 26.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            NovelCover(book, Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
+            MotionSwap(book, Modifier.size(artworkHeight * (2f / 3f), artworkHeight)
+                .sceneArrival(arrival, 3, 16.dp)
                 .clickable(touch, indication = null, role = Role.Button, onClickLabel = "查看${book.title}详情") { onOpen(selectedKey) }
-                .motionPress(touch).mangaCoverCard(9.dp, 7.dp), contentScale = ContentScale.Fit)
-            Column(Modifier.weight(1f).heightIn(min = artworkHeight),
+                .motionPress(touch).mangaCoverCard(10.dp, 6.dp), scaleContent = false) { artwork ->
+                NovelCover(artwork, Modifier.fillMaxSize(), contentScale = ContentScale.Fit, containerColor = colors.surface)
+            }
+            Column(Modifier.weight(1f).heightIn(min = artworkHeight).sceneArrival(arrival, 4),
                 verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp, Alignment.CenterVertically)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("${selectedIndex + 1} / ${books.size}", style = mangaMetricValueStyle(), color = colors.primary)
+                    MotionSwap(selectedIndex + 1, scaleContent = false) { number ->
+                        Text("$number / ${books.size}", style = mangaMetricValueStyle(), color = colors.primary)
+                    }
                     Text(names[book.sourceId] ?: book.sourceId, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -695,7 +759,7 @@ private fun NovelDiscoverArtwork(
                         MotionButton(onClick = { if (point != null) onResume(book) else onOpen(selectedKey) },
                             modifier = Modifier.weight(1f, fill = false).heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = if (compact) 12.dp else 18.dp, vertical = 8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.onSurface, contentColor = colors.surface)) {
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)) {
                             Text(if (point == null) "查看详情" else if (compact) "续读" else "继续阅读", maxLines = 1)
                         }
                         if (point != null) MotionTextButton({ onOpen(selectedKey) },
@@ -704,12 +768,15 @@ private fun NovelDiscoverArtwork(
                 }
             }
         }
-        LazyRow(state = rail, modifier = Modifier.fillMaxWidth().focusGroup(),
+        LazyRow(state = rail, modifier = Modifier.fillMaxWidth().focusGroup().sceneArrival(arrival, 5, 9.dp),
             horizontalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 12.dp, Alignment.CenterHorizontally)) {
             items(books, key = ::novelResultKey) { candidate ->
                 val candidateKey = novelResultKey(candidate)
                 val chosen = candidateKey == selectedKey
                 val interaction = remember { MutableInteractionSource() }
+                val lift = animateFloatAsState(if (chosen) 1f else 0f,
+                    if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
+                    label = "novel-preview-selection")
                 Column(Modifier.width(if (compact) 48.dp else 58.dp)
                     .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                         onClickLabel = if (chosen) "查看详情" else "预览", onClick = {
@@ -721,10 +788,12 @@ private fun NovelDiscoverArtwork(
                     .motionPress(interaction)
                     .semantics { selected = chosen; contentDescription = candidate.title },
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    NovelCover(candidate, Modifier.fillMaxWidth().height(if (compact) 62.dp else 80.dp).clip(RoundedCornerShape(5.dp)),
-                        contentScale = ContentScale.Fit)
-                    Spacer(Modifier.padding(top = 4.dp).width(22.dp).height(3.dp)
-                        .background(if (chosen) colors.primary else Color.Transparent, RoundedCornerShape(2.dp)))
+                    NovelCover(candidate, Modifier.padding(top = 3.dp).width(if (compact) 41.dp else 54.dp)
+                        .aspectRatio(2f / 3f).graphicsLayer { translationY = -3.dp.toPx() * lift.value }
+                        .clip(RoundedCornerShape(5.dp)), miniature = true)
+                    Spacer(Modifier.padding(top = 2.dp).width(22.dp).height(2.dp)
+                        .graphicsLayer { alpha = lift.value; scaleX = .35f + .65f * lift.value }
+                        .background(colors.primary, RoundedCornerShape(2.dp)))
                 }
             }
         }
@@ -763,21 +832,14 @@ private fun NovelCardNote(book: NovelBook, includeChapter: Boolean) {
 }
 
 @Composable
-private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>) {
-    val sources = books.distinctBy { it.sourceId }
-    Row(
-        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
-        horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        sources.take(2).forEach { book ->
-            ChapterSourceLogo(book.sourceId, names[book.sourceId] ?: book.sourceId, Modifier.size(14.dp), muted = true)
-        }
-        if (sources.isNotEmpty()) Text(
-            if (sources.size == 1) names[sources.first().sourceId] ?: sources.first().sourceId else "${sources.size} 源",
-            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-    }
+private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>, includeNote: Boolean = false) {
+    val book = books.firstOrNull() ?: return
+    val count = books.distinctBy { it.sourceId }.size
+    val source = if (count == 1) names[book.sourceId] ?: book.sourceId else "$count 个来源"
+    val note = if (includeNote) book.latest.ifBlank { book.author } else ""
+    Text(if (note.isBlank()) source else "$source · $note",
+        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+        maxLines = if (includeNote) 2 else 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -793,13 +855,35 @@ internal fun NovelCover(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    miniature: Boolean = false,
 ) {
     val image = rememberNovelCoverRequest(book)
+    var needsArtwork by remember(book.key, image) { mutableStateOf(true) }
     Box(modifier.background(containerColor), contentAlignment = Alignment.Center) {
-        Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(22.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .4f))
+        // Missing artwork and slow networks keep the real edition legible, including in the thumbnail rail.
+        if (needsArtwork) {
+            val colors = MaterialTheme.colorScheme
+            val accent = when (book.title.hashCode() and 3) {
+                0 -> colors.primary
+                1 -> colors.secondary
+                2 -> colors.tertiary
+                else -> colors.onSurfaceVariant
+            }
+            val paper = remember(accent, colors.surface) {
+                Brush.linearGradient(listOf(lerp(colors.surface, accent, .19f), lerp(colors.surface, accent, .045f)))
+            }
+            Column(Modifier.fillMaxSize().clearAndSetSemantics { }.background(paper)
+                .padding(if (miniature) 4.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(if (miniature) 4.dp else 8.dp, Alignment.CenterVertically)) {
+                Spacer(Modifier.fillMaxWidth(.28f).height(2.dp).background(accent, RoundedCornerShape(1.dp)))
+                Text(book.title, color = colors.onSurface, fontWeight = FontWeight.SemiBold,
+                    style = if (miniature) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
+                    maxLines = if (miniature) 2 else 4, overflow = TextOverflow.Ellipsis)
+            }
+        }
         if (image != null) key(book.key, image) {
-            AsyncImage(image, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = contentScale)
+            AsyncImage(image, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = contentScale,
+                onState = { needsArtwork = it.painter == null })
         }
     }
 }
@@ -808,9 +892,22 @@ internal fun NovelCover(
 private fun rememberNovelCoverRequest(book: NovelBook, animate: Boolean = LocalMotionEnabled.current): ImageRequest? {
     val context = LocalMangaContext.current
     val url = remember(book.sourceId, book.cover) { novelCoverUrl(book) }
-    return remember(context, book.key, url, animate) {
-        url?.let { ImageRequest.Builder(imagePlatformContext(context)).data(it).sourceNetwork(novelRouteId(book.sourceId))
-            .memoryCacheKey("novel-cover:${novelResultKey(book)}:$url").crossfade(if (animate) MangaMotion.Quick else 0).build() }
+    return remember(context, book.key, book.url, url, animate) {
+        url?.let { address ->
+            val cacheKey = "novel-cover:${novelResultKey(book)}:$address"
+            ImageRequest.Builder(imagePlatformContext(context)).data(address).sourceNetwork(novelRouteId(book.sourceId))
+                .memoryCacheKey(cacheKey).placeholderMemoryCacheKey(cacheKey)
+                .apply {
+                    if (address.startsWith("https://")) {
+                        val origin = novelCoverOrigin(book)
+                        httpHeaders(NetworkHeaders.Builder().apply {
+                            set("Accept", "image/*")
+                            if (origin != null) set("Referer", origin)
+                        }.build())
+                    }
+                }
+                .crossfade(if (animate) MangaMotion.Quick else 0).build()
+        }
     }
 }
 
@@ -893,7 +990,6 @@ private fun NovelSourceLine(
             .motionPress(interaction, enabled = enabled).padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        ChapterSourceLogo(id, title, Modifier.size(22.dp), muted = !enabled)
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (supporting.isNotBlank()) Text(supporting, style = MaterialTheme.typography.bodySmall,

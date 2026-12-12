@@ -38,7 +38,7 @@ internal actual fun DocumentReader(
     key(url, reload, automatic) {
         AndroidView(
             factory = { context ->
-                DocumentWebView(context, DocumentOrigin(url), scan, automatic,
+                DocumentWebView(context, DocumentOrigin(url, automatic), scan, automatic,
                     { link(it) }, { snapshot(it) }, { busy, error -> status(busy, error) }, { finished() })
                     .also { if (isDocumentPage(url)) it.loadUrl(url) else it.fail("请检查金山文档分享地址") }
             },
@@ -147,7 +147,7 @@ private class DocumentWebView(
                 if (!origin.loaded(url)) {
                     // A successful sign-in redirect starts a new page and cancels this wait.
                     if (automatic) idle = scope.launch {
-                        delay(3_000)
+                        delay(10_000)
                         if (!origin.loaded(view.url.orEmpty())) fail("内嵌资源需要登录或访问权限")
                     }
                     return
@@ -233,6 +233,7 @@ private class DocumentWebView(
             }
             if (json != lastSnapshot) {
                 lastSnapshot = json
+                atEnd = 0
                 snapshot(json)
             }
             val moved = when (evaluate(documentAdvanceScript)) {
@@ -245,7 +246,7 @@ private class DocumentWebView(
                 finished()
                 return
             }
-            delay(if (moved) 500 else 1_400)
+            delay(if (moved) 300 else 1_400)
         }
     }
 

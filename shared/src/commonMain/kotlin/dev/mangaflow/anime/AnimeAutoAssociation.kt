@@ -1,5 +1,6 @@
 package dev.mangaflow.anime
 
+import dev.mangaflow.data.titleFragments
 import dev.mangaflow.anime.sources.SourceEpisodeMarker
 import dev.mangaflow.anime.sources.isLmm85Source
 import dev.mangaflow.anime.sources.sourceEpisodeIsRange
@@ -217,9 +218,11 @@ internal fun autoPlaySearchKeywords(subject: AnimeSubject): List<String> {
             val (base, number) = season
             add(if (base.any { it in '\u3400'..'\u9fff' }) "${base}第${number}季" else "$base Season $number")
         }
+        // Broaden the lookup only. Identity and episode checks still consume the full subject.
+        addAll(titleFragments(subject.title).take(2))
         names.take(2).forEach { addAll(bodySourceSearchTerms(it)) }
         addAll(names)
-    }.map(String::trim).filter { it.length in 1..500 }.distinct().take(6)
+    }.map(String::trim).filter { it.length in 1..500 }.distinct().take(8)
 }
 
 internal fun autoPlaySubjectMatches(subject: AnimeSubject, title: AnimeSourceTitle): Boolean =

@@ -262,18 +262,27 @@ internal class DriveDiscovery(
                 val driver = accounts.provider(id)
                 val hits = linkedSetOf<String>()
                 if (driver is CloudSearchProvider && CloudCapability.SEARCH in driver.capabilities) {
-                    val subject = search.detail.subject
-                    val queries = (listOf(subject.title, subject.originalTitle) + subject.aliases)
-                        .map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3)
+                    val queries = cloudSearchTerms(cloudDetailTitles(search.detail))
+                    // Account indexes are independent of public search. Keep successful
+                    // paths if a later name times out, and stay within the selected root.
+                    val slots = Semaphore(3)
+                    val paths = Array(queries.size) { emptyList<String>() }
                     withTimeoutOrNull(9_000L) {
-                        for (query in queries) {
-                            try {
-                                hits.addAll(driver.searchFolders(query).filter { it.within(owner.root) })
-                                if (hits.isNotEmpty()) break
-                            } catch (cancel: CancellationException) { throw cancel }
-                            catch (auth: DriveAuthRequired) { throw auth }
-                            catch (_: Exception) { break }
+                        queries.forEachIndexed { index, query ->
+                            launch {
+                                try {
+                                    paths[index] = slots.withPermit { driver.searchFolders(query) }
+                                        .filter { it.within(owner.root) }
+                                } catch (cancel: CancellationException) { throw cancel }
+                                catch (auth: DriveAuthRequired) { throw auth }
+                                catch (_: Exception) { /* Directory traversal below remains available. */ }
+                            }
                         }
+                    }
+                    // Interleave names so the broadest term cannot fill the whole directory budget.
+                    for (offset in 0 until (paths.maxOfOrNull { it.size } ?: 0)) {
+                        for (entries in paths) entries.getOrNull(offset)?.let { hits.add(it) }
+                        if (hits.size >= 48) break
                     }
                 }
                 hits.take(48).asReversed().forEach { offer(it, true) }

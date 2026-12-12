@@ -146,6 +146,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.destinationTabsWidth
 import dev.mangaflow.ui.motion.BackHandler
 import dev.mangaflow.ui.motion.motionInputGate
@@ -533,6 +535,7 @@ internal fun GalgameStage(
             }
         }
 
+        val stageScene = rememberSceneArrival(view, active)
         val scene = rememberHazeState()
         val liveGlass = hasStage && active && !accessibility.increaseContrast && !accessibility.reduceTransparency &&
             !MangaHazeRuntime.isLowRamDevice
@@ -615,7 +618,7 @@ internal fun GalgameStage(
                 onDownloads = onDownloads, onCalendar = onCalendar, onRankings = onRankings,
                 onOpenSearch = { searchOpen = true },
                 onCloseSearch = closeSearch,
-                modifier = Modifier.onFocusChanged {
+                modifier = Modifier.sceneArrival(stageScene, 0, (-8).dp).onFocusChanged {
                     if (it.hasFocus) {
                         focusedPrimary = false
                         focusedGameId = null
@@ -627,7 +630,8 @@ internal fun GalgameStage(
             if (current == null) {
                 GalStageEmpty(view, query, busy, loadingLibrary, emptyMessage, compactLandscape,
                     onImport, { onQuery("") }, { onView(GalView.LIBRARY) }, onRetryEmpty, onClearFilters, onExpandSearch,
-                    Modifier.weight(1f).fillMaxWidth().windowInsetsPadding(safeBottom).padding(horizontal = side))
+                    Modifier.weight(1f).fillMaxWidth().sceneArrival(stageScene, 2)
+                        .windowInsetsPadding(safeBottom).padding(horizontal = side))
                 return@Column
             }
 
@@ -668,7 +672,7 @@ internal fun GalgameStage(
                     onDetails = if (!discover && (dock || desktopLibrary || current.hasGalLaunchTarget() || current.browserPlayable ||
                         current.hidden && current.storedGalOnlineGame() != null)) ({ selectedAction(onDetails) }) else null,
                     onToggleFavorite = { selectedAction(onToggleFavorite) },
-                    modifier = frame,
+                    modifier = frame.sceneArrival(stageScene, 2),
                 )
             }
 
@@ -778,7 +782,8 @@ internal fun GalgameStage(
                 val latestShelf by rememberUpdatedState<@Composable (Modifier) -> Unit> { frame ->
                     GalCoverShelf(games, current.id, currentIndex, cardHeight, if (landscapeDock) 3.dp else side, short,
                         compactLandscape, landscapeDock, enabled, tileInput, selectGame, recordFocus,
-                        { draggingShelf = it }, stagePrimary, onDetails, frame)
+                        { draggingShelf = it }, stagePrimary, onDetails,
+                        frame.sceneArrival(stageScene.takeUnless { draggingShelf }, 4, 16.dp))
                 }
                 val placeShelf = remember { movableContentOf<Modifier> { frame -> latestShelf(frame) } }
                 Box(Modifier.weight(1f).fillMaxWidth().then(browseArrival).windowInsetsPadding(safeBottom),

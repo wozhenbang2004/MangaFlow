@@ -97,6 +97,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -668,6 +671,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     internal val driveResults = cloudResults.asStateFlow()
     private val shareResults = MutableStateFlow<Pair<String, IndexState>?>(null)
     internal val indexResults = shareResults.asStateFlow()
+    private val retryShareSearch = MutableSharedFlow<String>(extraBufferCapacity = 1)
     private data class DriveAttempt(val episode: AnimeEpisode, val item: MediaAsset?, val copyFirst: Boolean,
         val cache: Boolean, val transcode: Boolean, val allowAutomaticCopy: Boolean)
     private var lastDriveAttempt: DriveAttempt? = null
@@ -697,8 +701,15 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 val detail = state.value.detail
                 val id = detail?.subject?.id
                 if (shareResults.value?.first != id) shareResults.value = null
-                if (work != null && detail != null && detail.subject == work.first && detail.metadataSubject == work.second)
-                    media.index.watch(detail).collect { shareResults.value = detail.subject.id to it }
+                if (work != null && detail != null && detail.subject == work.first && detail.metadataSubject == work.second) {
+                    val subject = detail.subject.id
+                    retryShareSearch.filter { it == subject }.map { true }.onStart { emit(false) }
+                        .collectLatest { force ->
+                            media.index.watch(detail, refresh = force).collect { result ->
+                                if (state.value.detail?.subject?.id == subject) shareResults.value = subject to result
+                            }
+                        }
+                }
             }
         }
     }
@@ -708,7 +719,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         cloud?.discovery?.watch(detail, refresh = id == null, retryId = id)?.let {
             driveSearch.value = detail.subject.id to it
         }
-        if (id == null) cloud?.index?.watch(detail, refresh = true)
+        if (id == null) retryShareSearch.tryEmit(detail.subject.id)
     }
 
     private fun driveSelection(episode: AnimeEpisode, files: List<MediaAsset>): MediaAsset? {

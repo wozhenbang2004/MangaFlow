@@ -68,6 +68,13 @@ internal fun novelCoverUrl(book: NovelBook): String? =
     book.cover.takeIf { book.sourceId == "local_novel" && it.startsWith("file:///") }
         ?: novelMediaUrl(book.cover, "")
 
+/** Only the public origin is needed for a cover. Never forward a search term or reader URL to a CDN. */
+internal fun novelCoverOrigin(book: NovelBook): String? {
+    if (book.url.isBlank() || book.sourceId == "local_novel") return null
+    val origin = runCatching { publicPluginUrl(book.url) }.getOrNull() ?: return null
+    return if (origin.port == 443) "https://${origin.host}/" else "https://${origin.host}:${origin.port}/"
+}
+
 internal suspend fun novelImageBytes(image: NovelBlock.Image, sourceId: String): ByteArray {
     val url = publicPluginUrl(image.url)
     val route = DownloadRoutingStore.activeSourceSnapshot(novelRouteId(sourceId))

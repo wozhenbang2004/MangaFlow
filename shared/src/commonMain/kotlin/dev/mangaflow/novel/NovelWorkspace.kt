@@ -67,7 +67,6 @@ import dev.mangaflow.ui.ActionPrompt
 import dev.mangaflow.ui.ActionPromptDialog
 import dev.mangaflow.ui.BrowseTabs
 import dev.mangaflow.ui.CatalogueKeywordField
-import dev.mangaflow.ui.ChapterSourceLogo
 import dev.mangaflow.ui.EmptyMessage
 import dev.mangaflow.ui.MangaLayout
 import dev.mangaflow.ui.PageTitleHeader
@@ -78,6 +77,8 @@ import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
+import dev.mangaflow.ui.motion.rememberSceneArrival
+import dev.mangaflow.ui.motion.sceneArrival
 import dev.mangaflow.ui.platform.rememberOpenDocumentPicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -884,10 +885,11 @@ private fun NovelPersonalPane(
         else library.downloads.filter { term.isEmpty() || matches(it.book, it.chapter) }.groupBy { it.book.key }
     }
     val workKeys = remember(jobsByBook, savedByBook) { jobsByBook.keys + savedByBook.keys }
+    val arrival = rememberSceneArrival(tab, active)
     Column(Modifier.fillMaxSize().windowInsetsPadding(
         screenFitContentInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)).imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        NovelWorkspaceHeader(tab, onTab, navigation, backdrop = backdrop, actions = {
+        NovelWorkspaceHeader(tab, onTab, navigation, backdrop = backdrop, arrival = arrival, actions = {
             if (tab == NovelTab.SHELF) {
                 MotionIconButton(onClick = onImport, enabled = !importing, modifier = Modifier.size(44.dp), tooltip = "导入 EPUB 或 TXT") {
                     Icon(Icons.Outlined.FileOpen, "导入 EPUB 或 TXT")
@@ -922,11 +924,11 @@ private fun NovelPersonalPane(
         }
         if (tab == NovelTab.HISTORY && library.progress.isNotEmpty() && library.bookmarks.isNotEmpty()) {
             BrowseTabs(if (showBookmarks) 1 else 0, listOf("最近", "书签"), backdrop,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { bookmarkTab = it == 1 }
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { bookmarkTab = it == 1 }
         }
         if (tab == NovelTab.DOWNLOADS) {
             BrowseTabs(downloadFilter, listOf("全部", "未完成", "已下载"), backdrop,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { downloadFilter = it }
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).sceneArrival(arrival, 2)) { downloadFilter = it }
             if (failed.size > 1) MotionTextButton(onClick = { onRetryFailures(failed) }) {
                 Text("重试这 ${failed.size} 个失败章节")
             }
@@ -942,7 +944,7 @@ private fun NovelPersonalPane(
             else -> false
         }
         if (library.readUnavailable || importing || !populated) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize().sceneArrival(arrival, 3), contentAlignment = Alignment.Center) {
                 when {
                     library.readUnavailable -> EmptyMessage("小说记录读取失败", "本机保存的记录保留在原处。")
                     importing -> QuietLoading("正在导入轻小说")
@@ -957,7 +959,7 @@ private fun NovelPersonalPane(
             }
         } else LazyColumn(
             Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxSize().mangaHazeSource(backdrop)
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 16.dp).sceneArrival(arrival, 3),
             state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             when (tab) {
@@ -1063,12 +1065,13 @@ private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, 
             .padding(vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             NovelCover(book, Modifier.size(width = 44.dp, height = 62.dp).mangaCoverCard(6.dp, shadowRadius = 4.dp),
-                contentScale = ContentScale.Fit)
+                contentScale = ContentScale.Fit, miniature = true)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                ChapterSourceLogo(book.sourceId, source)
+                Text(source, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) { actions() }

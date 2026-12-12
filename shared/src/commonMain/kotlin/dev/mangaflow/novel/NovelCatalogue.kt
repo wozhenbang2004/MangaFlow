@@ -1,5 +1,6 @@
 package dev.mangaflow.novel
 
+import dev.mangaflow.data.titleFragments
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -22,7 +23,9 @@ internal class NovelCatalogue(
     private val feed: NovelFeed,
     val sources: List<NovelSource>,
 ) {
-    private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int, val loadedAt: Long)
+    private val searchFragments by lazy { titleFragments(query).take(3) }
+    private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
+        val loadedAt: Long, val term: String)
     private data class Failure(val page: Int, val message: String, val failedAt: Long)
     private data class Request(val owner: Any, val job: Job)
 
@@ -90,10 +93,20 @@ internal class NovelCatalogue(
             if (id in requests) return@mapNotNull null
             val owner = Any()
             val prior = if (page == 0) emptyList() else pages[id]?.rows.orEmpty()
+            val firstTerm = if (page == 0) query else pages[id]?.term ?: query
             val job = launch(start = CoroutineStart.LAZY) {
                 try {
-                    val result = withContext(Dispatchers.IO) {
-                        if (query.isNotBlank()) source.search(query, page) else source.feed(feed, page)
+                    val (term, result) = withContext(Dispatchers.IO) {
+                        var used = firstTerm
+                        var found = if (query.isNotBlank()) source.search(used, page) else source.feed(feed, page)
+                        if (page == 0 && query.isNotBlank() && found.books.isEmpty()) {
+                            for (fragment in searchFragments) {
+                                used = fragment
+                                found = source.search(fragment, page)
+                                if (found.books.isNotEmpty()) break
+                            }
+                        }
+                        used to found
                     }
                     val accepted = withContext(Dispatchers.Default) {
                         val existing = prior.mapTo(mutableSetOf()) { it.book.key }
@@ -103,7 +116,7 @@ internal class NovelCatalogue(
                             }?.let(::Candidate)
                         }
                         SourcePage(prior + appended, (page + 1).takeIf { result.hasMore && appended.isNotEmpty() },
-                            page, monotonicTimeMillis())
+                            page, monotonicTimeMillis(), term)
                     }
                     if (requests[id]?.owner === owner) {
                         pages[id] = accepted

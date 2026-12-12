@@ -90,8 +90,12 @@ internal fun ShareHint.resolveWebsite(): CloudShareWebsite? {
     val link = if (accessCode.isNotEmpty() && address.host in setOf("pan.baidu.com", "pan.quark.cn") &&
         address.queryParameter("pwd").isNullOrBlank()) address.newBuilder().setQueryParameter("pwd", accessCode).build()
         else address
-    val identity = if (address.encodedPath.startsWith("/s/"))
-        "$provider/${address.encodedPath.trimEnd('/')}"
-    else address.newBuilder().removeAllQueryParameters("pwd").fragment(null).build().toString()
+    val identity = when {
+        address.encodedPath.startsWith("/s/") -> "$provider/${address.encodedPath.trimEnd('/')}"
+        // In mobile-drive shareweb links the share identifier lives in the fragment.
+        address.host == "yun.139.com" && address.fragment?.startsWith("/w/i/") == true ->
+            "$provider/${address.fragment?.substringBefore('?')?.trimEnd('/')}"
+        else -> address.newBuilder().removeAllQueryParameters("pwd").fragment(null).build().toString()
+    }
     return CloudShareWebsite(provider, link.toString(), accessCode, identity)
 }
