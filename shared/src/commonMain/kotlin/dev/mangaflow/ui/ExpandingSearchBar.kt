@@ -22,6 +22,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -87,6 +88,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
@@ -98,9 +100,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.SearchTarget
+import dev.mangaflow.ui.glass.GlassFinish
+import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -141,7 +147,11 @@ internal fun ExpandingSearchBar(
     collapsedLabel: String? = null,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
-    val motion = LocalMotionEnabled.current
+    val access = LocalGlassAccessibilitySettings.current
+    val finish = LocalGlassFinish.current
+    val motion = LocalMotionEnabled.current && !access.reduceTransparency && !access.increaseContrast &&
+        finish != GlassFinish.SOLID
+    val mirrored = LocalLayoutDirection.current == LayoutDirection.Rtl
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val density = LocalDensity.current
@@ -154,6 +164,9 @@ internal fun ExpandingSearchBar(
     val back = remember { MotionBackState() }
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val searchInteraction = remember { MutableInteractionSource() }
+    val triggerInteraction = remember { MutableInteractionSource() }
+    val triggerHovered by triggerInteraction.collectIsHoveredAsState()
+    val fieldHovered by searchInteraction.collectIsHoveredAsState()
     var retainedQuery by remember { mutableStateOf(query) }
     var inputFocused by remember { mutableStateOf(false) }
     var inputPlaced by remember { mutableStateOf(false) }
@@ -166,6 +179,16 @@ internal fun ExpandingSearchBar(
     val hasScope = searchTarget != null
     val inputEndInset = if (hasScope) 88.dp else 44.dp
     val displayedQuery = if (expanded) query else retainedQuery
+    val fieldEmphasis = animateFloatAsState(
+        targetValue = when {
+            !expanded || !active || scopeExpanded -> 0f
+            inputFocused -> 1f
+            fieldHovered && motion -> .52f
+            else -> 0f
+        },
+        animationSpec = if (motion) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(),
+        label = "search-focus",
+    )
     val shell = updateTransition(expanded, label = "search-shell")
     val reveal = shell.animateFloat(
         transitionSpec = {
@@ -173,7 +196,9 @@ internal fun ExpandingSearchBar(
         }, label = "search-morph",
     ) { if (it) 1f else 0f }
     val present = expanded || shell.currentState || shell.targetState || shell.isRunning
-    val backRemaining = remember(back) { derivedStateOf { 1f - back.progress.value.coerceIn(0f, 1f) } }
+    val backRemaining = remember(back, motion) {
+        derivedStateOf { if (motion) 1f - back.progress.value.coerceIn(0f, 1f) else 1f }
+    }
     val progress = remember(reveal, backRemaining) {
         derivedStateOf { (reveal.value * backRemaining.value).coerceIn(0f, 1f) }
     }
@@ -212,7 +237,7 @@ internal fun ExpandingSearchBar(
     }
     // The IME owns its first back. The next back previews this shell, not the route beneath it.
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    MotionBackHandler(active && expanded && !imeVisible && !scopeExpanded, state = back, onBack = dismiss)
+    MotionBackHandler(active && expanded && !imeVisible && !scopeExpanded, state = back.takeIf { motion }, onBack = dismiss)
     MotionBackHandler(active && expanded && scopeExpanded, state = null, onBack = { scopeExpanded = false })
 
     // Only the overlay takes IME insets. The toolbar and browsing content keep their layout.
@@ -243,8 +268,12 @@ internal fun ExpandingSearchBar(
         // Measure the glass and its clipped foreground from the same live dimensions.
         val shellBounds = Modifier.layout { measurable, constraints ->
             val w = exposedWidth.value.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
-            val lowerEdge = searchRevealWindow(progress.value, .24f, 1f)
-            val h = (44.dp + (contentHeight.value - 44.dp) * lowerEdge).roundToPx()
+            val fraction = progress.value
+            val lowerEdge = searchRevealWindow(fraction, .24f, 1f)
+            // The trigger stays pinned. A shallow shoulder compresses as the results unfurl;
+            // the back gesture retraces this exact path without starting a second animation.
+            val shoulder = if (motion) 12.dp * fraction * (1f - fraction) * (1f - lowerEdge) else 0.dp
+            val h = (44.dp + (contentHeight.value - 44.dp) * lowerEdge + shoulder).roundToPx()
                 .coerceIn(constraints.minHeight, constraints.maxHeight)
             val child = measurable.measure(Constraints.fixed(w, h))
             layout(w, h) { child.place(0, 0) }
@@ -288,7 +317,33 @@ internal fun ExpandingSearchBar(
         val scopeInView by remember(exposedWidth, panelWidth) {
             derivedStateOf { exposedWidth.value >= minOf(88.dp, panelWidth) && panelWidth > 44.dp }
         }
+        val scheme = MaterialTheme.colorScheme
         Box(Modifier.align(Alignment.TopEnd).padding(end = endInset).then(shellBounds).clip(SearchShellShape)
+            .drawWithCache {
+                val rowHeight = 44.dp.toPx()
+                val line = if (access.increaseContrast) 2.dp.toPx() else 1.5.dp.toPx()
+                val inset = 18.dp.toPx()
+                val span = (size.width - 2f * inset).coerceAtLeast(0f)
+                val edge = Brush.horizontalGradient(listOf(scheme.primary, scheme.tertiary))
+                val wash = Brush.verticalGradient(listOf(scheme.primary.copy(alpha = .08f),
+                    scheme.primary.copy(alpha = 0f)), endY = rowHeight)
+                onDrawBehind {
+                    val t = progress.value
+                    val emphasis = fieldEmphasis.value * t
+                    if (motion && t > 0f) {
+                        drawRect(wash, size = Size(size.width, rowHeight),
+                            alpha = (4f * t * (1f - t) + .52f * emphasis).coerceIn(0f, 1f))
+                    }
+                    if (emphasis > 0f && span > 0f) {
+                        val extent = span * searchRevealWindow(t, .28f, .95f)
+                        val start = if (mirrored) inset else size.width - inset - extent
+                        val y = minOf(size.height, rowHeight) - line
+                        if (motion) drawRect(edge, Offset(start, y), Size(extent, line), alpha = emphasis * .84f)
+                        else drawRect(if (access.increaseContrast) scheme.onSurface else scheme.primary,
+                            Offset(start, y), Size(extent, line))
+                    }
+                }
+            }
             .then(if (expanded && active && !scopeExpanded) Modifier.pointerInput(Unit) {} else Modifier)) {
             // Keep the full results measured at their final width. A real end-aligned viewport
             // reveals the text, rows and scope together and clips their pointer bounds in RTL too.
@@ -373,7 +428,8 @@ internal fun ExpandingSearchBar(
                                 scaleY = scaleX
                             }.then(if (visible) Modifier else Modifier.clearAndSetSemantics { }),
                                 contentAlignment = Alignment.Center) {
-                                if (visible || amount.value > 0f) MotionIconButton({
+                                val showClear by remember(amount) { derivedStateOf { amount.value > 0f } }
+                                if (visible || showClear) MotionIconButton({
                                     if (visible) {
                                         onQuery("")
                                         if (requester.requestFocus()) keyboard?.show()
@@ -421,6 +477,7 @@ internal fun ExpandingSearchBar(
         MotionIconButton(
             onClick = { if (expanded) dismiss() else onExpandedChange(true) },
             enabled = active,
+            interactionSource = triggerInteraction,
             modifier = Modifier.align(Alignment.TopEnd).padding(end = 8.dp).size(44.dp)
                 .semantics {
                     contentDescription = if (expanded) "关闭搜索" else collapsedLabel
@@ -428,7 +485,8 @@ internal fun ExpandingSearchBar(
                     stateDescription = if (expanded) "已展开" else "已收起"
                 },
         ) {
-            SearchTriggerGlyph(progress)
+            val ink = if (active && motion && triggerHovered) scheme.primary else LocalContentColor.current
+            CompositionLocalProvider(LocalContentColor provides ink) { SearchTriggerGlyph(progress) }
         }
     }
 }

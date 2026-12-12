@@ -270,6 +270,8 @@ internal fun EnhancementSettingsContent(
     fun openModel(key: String) { modelKey = key; onPageChange(EnhancementPage.MODEL_DETAIL) }
     fun openEngine(id: String) { engineId = id; onPageChange(EnhancementPage.ENGINE_DETAIL) }
     val anime = content == EnhancementContent.ANIME
+    val modelArrival = rememberModelArrival(
+        draft.modelId ?: if (anime) draft.animePresetModels else draft.mangaPresetModels, content to activeKey)
     val signals = if (anime && sessionKey != null && animePlayback?.assetKey != null &&
         sessionKey == animeEnhancementSessionKey(animePlayback) &&
         (page == EnhancementPage.QUALITY || page == EnhancementPage.FRAME)) {
@@ -337,7 +339,7 @@ internal fun EnhancementSettingsContent(
                 }
                 if (anime && animePlayback != null && signals != null) {
                     EnhancementSignalValue("当前画质", signals.picture, signals.picture.label)
-                    if (signals.frames.enabled) EnhancementSignalValue("当前补帧", signals.frames, signals.frames.label)
+                    if (signals.frames.enabled) EnhancementSignalValue("当前补帧", signals.frames, signals.frames.label, frames = true)
                     val effect = animePlayback.videoEnhancement
                     val protection = animePlayback.currentEnhancementProtection()?.takeIf { it.picture }
                     val reason = when {
@@ -375,6 +377,7 @@ internal fun EnhancementSettingsContent(
                         "手动调整画质 · $mode")
                 }
                 if (mobileVideo == null || manualVideoSettings) EnhancementQuality(content, draft, inventory, ::change,
+                    modelArrival = modelArrival,
                     onOpenModels = { editingPreset = null; onPageChange(EnhancementPage.MODELS) },
                     onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
                     onEditPreset = {
@@ -441,7 +444,7 @@ internal fun EnhancementSettingsContent(
                             signals.frames.label
                         platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
                         else -> current.mobileMotionStatus(signals?.frames)
-                    })
+                    }, frames = true)
                     motion?.detail?.takeIf { detail ->
                         detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP ||
                             motion.phase != AnimeVideoEnhancementPhase.ACTIVE)
@@ -802,10 +805,10 @@ private fun ReaderQualityStatus(
 }
 
 @Composable
-private fun EnhancementSignalValue(name: String, signal: EnhancementSignal?, value: String) {
+private fun EnhancementSignalValue(name: String, signal: EnhancementSignal?, value: String, frames: Boolean = false) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (signal != null) EnhancementSignalMark(signal)
+        if (signal != null) EnhancementReceipt(signal, frames = frames)
         Box(Modifier.weight(1f)) { EnhancementValue(name, value) }
     }
 }

@@ -4,6 +4,7 @@ import dev.mangaflow.ui.mangaNumberText
 
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.snap
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.geometry.CornerRadius
@@ -366,21 +368,30 @@ internal fun ReaderDockGroups(desktop: Boolean, modifier: Modifier, progress: @C
     }
 }
 
+private data class RulerOriginals(
+    val ranges: List<IntRange> = emptyList(),
+    val visible: IntRange = IntRange.EMPTY,
+    val step: Int = 1,
+    val contiguous: Int = 0,
+) {
+    val edge: Int get() = if (step > 0) visible.last else visible.first
+}
+
 /** The tracker publishes sorted, freshness-checked observations. A request, decoded
  * preview or replacement from another source does not prove primary original availability. */
 @Composable
-private fun rememberReadyOriginals(): List<IntRange> {
-    val tracker = LocalReaderPreparationTracker.current ?: return emptyList()
+private fun rememberReadyOriginals(pageCount: Int): RulerOriginals {
+    val tracker = LocalReaderPreparationTracker.current ?: return RulerOriginals()
     val replacements = LocalReaderPageRepair.current?.state?.replacements?.keys.orEmpty()
-    return key(tracker, replacements) {
+    return key(tracker, replacements, pageCount) {
         val ranges = remember {
             tracker.state.map { state ->
-                buildList<IntRange> {
-                    if (!state.active) return@buildList
+                if (!state.active || state.pageCount != pageCount) return@map RulerOriginals()
+                val observed = buildList<IntRange> {
                     var start = -1
                     var last = -1
                     for (row in state.pages) {
-                        if (row.originalPresent != true || row.pageIndex in replacements) continue
+                        if (row.originalPresent != true || row.pageIndex in replacements || row.pageIndex !in 0 until pageCount) continue
                         if (start < 0 || row.pageIndex != last + 1) {
                             if (start >= 0) add(start..last)
                             start = row.pageIndex
@@ -389,9 +400,28 @@ private fun rememberReadyOriginals(): List<IntRange> {
                     }
                     if (start >= 0) add(start..last)
                 }
+                // The count in the prefetch badge can include islands. Only walk
+                // adjacent AHEAD rows outwards from the actual visible spread/strip.
+                val visible = state.firstVisible..state.lastVisible
+                val step = if (state.direction < 0) -1 else 1
+                val edge = if (step > 0) visible.last else visible.first
+                var contiguous = 0
+                if (!visible.isEmpty() && visible.first >= 0 && visible.last < pageCount) {
+                    val pages = state.pages
+                    var i = pages.binarySearchBy(edge + step) { it.pageIndex }
+                    while (i in pages.indices) {
+                        val row = pages[i]
+                        if (row.role != ReaderPreparationRole.AHEAD ||
+                            row.pageIndex != edge + step * (contiguous + 1) || row.originalPresent != true ||
+                            row.pageIndex in replacements || row.pageIndex !in 0 until pageCount) break
+                        contiguous++
+                        i += step
+                    }
+                }
+                RulerOriginals(observed, visible, step, contiguous)
             }.distinctUntilChanged()
         }
-        ranges.collectAsStateWithLifecycle(initialValue = emptyList()).value
+        ranges.collectAsStateWithLifecycle(initialValue = RulerOriginals()).value
     }
 }
 
@@ -410,6 +440,7 @@ internal fun ReaderSeekBar(
     valueLabel: ((Float) -> String)? = null,
     pageCount: Int? = null,
     currentPage: Int? = null,
+    collections: Set<PageSpread> = emptySet(),
 ) {
     val colors = MaterialTheme.colorScheme
     val pressed by interactions.collectIsPressedAsState()
@@ -441,12 +472,39 @@ internal fun ReaderSeekBar(
         if (motion) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(), label = "reader-ruler-preview")
     val foreground = if (enabled) colors.primary else colors.onSurface.copy(alpha = .30f)
     val previewValue = if (inspect) hoverIndex.toFloat().coerceIn(valueRange) else value.coerceIn(valueRange)
-    val readyOriginals = if (lastHoverIndex > 0) rememberReadyOriginals() else emptyList()
+    val originals = if (pageCount != null && pageCount > 1) rememberReadyOriginals(pageCount) else RulerOriginals()
+    val readyOriginals = originals.ranges
+    val target = originals.contiguous.toFloat()
+    val extension = remember(originals.edge, originals.step, motion) { Animatable(target) }
+    LaunchedEffect(extension, target) {
+        if (motion && target > extension.value) extension.animateTo(target,
+            tween(MangaMotion.Enter, easing = MangaMotion.EnterEasing))
+        else extension.snapTo(target)
+    }
+    // The real thumb always follows the pointer. Only a short trailing edge
+    // responds to speed. Dropping/cancelling a gesture never animates the value.
+    val trace = if (currentPage != null && motion && enabled) animateFloatAsState(fraction,
+        if (engaged) spring(dampingRatio = 1f, stiffness = 1150f) else snap(), label = "ruler-contact") else null
+    val landed = if (currentPage != null && motion && enabled) animateFloatAsState(currentPage.toFloat(),
+        spring(dampingRatio = 1f, stiffness = MangaMotion.GestureStiffness), label = "ruler-page") else null
+    val saved = remember(collections, lastHoverIndex) {
+        collections.filter { it.first in 0..lastHoverIndex && it.last in it.first..lastHoverIndex }
+            .sortedBy { it.first }
+    }
+    fun savedAt(index: Int): String? = when {
+        collections.isEmpty() -> null
+        PageSpread(index) in collections -> "已收藏"
+        (index > 0 && PageSpread(index - 1, index) in collections) ||
+            (index < lastHoverIndex && PageSpread(index, index + 1) in collections) -> "已收藏跨页"
+        else -> null
+    }
     val previewText = valueLabel?.invoke(previewValue) ?: pageCount?.let { count ->
         val index = if (inspect) hoverIndex else value.roundToInt().coerceIn(0, (count - 1).coerceAtLeast(0))
         val prefix = if (currentPage != null && (inspect || engaged) && index != currentPage) "预览 " else ""
         val position = "$prefix${index + 1} / $count"
-        if (readyOriginals.any { index in it }) "$position · 已备原图" else position
+        val original = if (readyOriginals.any { index in it }) " · 已备原图" else ""
+        val savedLabel = savedAt(index)?.let { " · $it" }.orEmpty()
+        position + original + savedLabel
     } ?: "${(fraction * 100f).roundToInt()}%"
     // Continuous reading/scrubbing is silent; the preview and release commit are the feedback.
     val density = LocalDensity.current
@@ -512,6 +570,19 @@ internal fun ReaderSeekBar(
     BoxWithConstraints(modifier.height(48.dp).then(readPointer)) {
         val bubbleWidth = minOf(76.dp * fontScale, maxWidth)
         val travel = (maxWidth - 24.dp).coerceAtLeast(0.dp)
+        val travelPx = with(density) { travel.toPx() }
+        // Bound work per frame by the physical rail, even with many saved pictures.
+        val marks = remember(saved, lastHoverIndex, travelPx, density) {
+            val separation = with(density) { 4.dp.toPx() }
+            var lastX = Float.NEGATIVE_INFINITY
+            saved.filter { picture ->
+                val x = picture.first * travelPx / lastHoverIndex.coerceAtLeast(1)
+                if (x - lastX < separation) false else {
+                    lastX = x
+                    true
+                }
+            }
+        }
         val bubbleLimit = (maxWidth - bubbleWidth).coerceAtLeast(0.dp)
         val thumbX = 12.dp + travel * bubbleFraction
         val bubbleX = (thumbX - bubbleWidth / 2f).coerceIn(0.dp, bubbleLimit)
@@ -560,15 +631,31 @@ internal fun ReaderSeekBar(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).align(Alignment.BottomCenter)
                 .semantics {
                     contentDescription = label
-                    valueLabel?.let { stateDescription = it(value.coerceIn(valueRange)) }
-                    if (readyOriginals.any { value.roundToInt() in it }) stateDescription = "已备原图"
+                    val index = value.roundToInt()
+                    val states = listOfNotNull(valueLabel?.invoke(value.coerceIn(valueRange)),
+                        "已备原图".takeIf { readyOriginals.any { run -> index in run } }, savedAt(index))
+                    if (states.isNotEmpty()) stateDescription = states.joinToString("，")
                 },
             thumb = {
                 Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                     Canvas(Modifier.size(24.dp)) {
-                        val width = (11f + 7f * engagement.value).dp.toPx()
-                        val height = (11f - engagement.value).dp.toPx()
+                        val sign = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
+                        val drag = if (engaged && trace != null)
+                            ((fraction - trace.value) * travelPx / 24.dp.toPx()).coerceIn(-1f, 1f) * sign else 0f
+                        val turn = if (!engaged && currentPage != null && landed != null && value.roundToInt() == currentPage)
+                            (currentPage - landed.value).coerceIn(-1f, 1f) * sign else 0f
+                        val width = (11f + 6f * engagement.value + 3f * kotlin.math.abs(drag)).dp.toPx()
+                        val height = (11f - engagement.value - 1.5f * kotlin.math.abs(drag)).dp.toPx()
                         if (focused) drawCircle(foreground.copy(alpha = .25f), radius = 11.dp.toPx())
+                        val accent = if (engaged) drag else turn
+                        if (kotlin.math.abs(accent) > .02f) {
+                            val amount = kotlin.math.abs(accent)
+                            val radius = (8f + 3f * amount).dp.toPx()
+                            drawArc(foreground.copy(alpha = .68f * amount),
+                                startAngle = if (accent > 0f) 115f else -65f, sweepAngle = 130f, useCenter = false,
+                                topLeft = center - Offset(radius, radius), size = Size(radius * 2f, radius * 2f),
+                                style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
+                        }
                         val inset = 1.5.dp.toPx()
                         drawRoundRect(colors.surface, Offset(center.x - width / 2f - inset, center.y - height / 2f - inset),
                             Size(width + 2 * inset, height + 2 * inset), CornerRadius(height / 2f + inset))
@@ -578,7 +665,7 @@ internal fun ReaderSeekBar(
                 }
             },
             track = {
-                Canvas(Modifier.fillMaxWidth().height(6.dp)) {
+                Canvas(Modifier.fillMaxWidth().height(if (currentPage == null) 6.dp else 18.dp)) {
                     val middle = size.height / 2f
                     val start = if (layoutDirection == LayoutDirection.Rtl) size.width else 0f
                     val end = if (layoutDirection == LayoutDirection.Rtl) 0f else size.width
@@ -610,6 +697,33 @@ internal fun ReaderSeekBar(
                     }
                     if (fraction > 0f) drawLine(foreground, Offset(start, middle),
                         Offset(start + (end - start) * fraction, middle), width, StrokeCap.Round)
+                    if (lastHoverIndex > 0 && currentPage != null) {
+                        val stepPx = (end - start) / lastHoverIndex
+                        if (target > 0f && currentPage in originals.visible && !engaged && value.roundToInt() == currentPage) {
+                            // Shrinking or expiring a range is immediate. A changing
+                            // observation can never draw past its last verified page.
+                            val extent = extension.value.coerceIn(0f, target)
+                            val leading = originals.edge + .5f * originals.step
+                            val ending = (leading + extent * originals.step).coerceIn(0f, lastHoverIndex.toFloat())
+                            val y = middle + 4.dp.toPx()
+                            val head = Offset(start + ending * stepPx, y)
+                            drawLine(foreground.copy(alpha = if (contrast) .94f else .75f),
+                                Offset(start + leading * stepPx, y), head, 1.5.dp.toPx(), StrokeCap.Round)
+                            drawCircle(foreground, 2.dp.toPx(), head)
+                            if (motion && extent < target) drawCircle(foreground.copy(alpha = .46f),
+                                4.dp.toPx(), head, style = Stroke(1.dp.toPx()))
+                        }
+                        // A bookmark is a point above the reading lane, never a
+                        // guessed prefetch range. Merge only visually coincident marks.
+                        for (picture in marks) {
+                            val x = start + picture.first * stepPx
+                            val y = middle - 6.dp.toPx()
+                            val ink = colors.tertiary
+                            if (picture.last == picture.first + 1) drawLine(ink, Offset(x, y),
+                                Offset(start + picture.last * stepPx, y), 1.5.dp.toPx(), StrokeCap.Round)
+                            drawCircle(ink, 2.dp.toPx(), Offset(x, y))
+                        }
+                    }
                     // Keep the visible page on the ruler as a reference until a scrub actually lands.
                     if (currentPage != null && lastHoverIndex > 0 && currentPage in 0..lastHoverIndex) {
                         val at = currentPage.toFloat() / lastHoverIndex

@@ -1,7 +1,11 @@
 package dev.mangaflow.anime.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +29,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
@@ -45,6 +50,8 @@ import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
 import dev.mangaflow.ui.glass.DesktopGradientPanel
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.rememberPlatformAccessibilityPreferences
 
 /** Only the Windows Direct3D player window supplies a sampleable live video layer. */
@@ -165,6 +172,7 @@ internal fun AnimePlaybackSurface(
     panel: Boolean = false,
     cornerRadius: Dp = 26.dp,
     throughWindow: Boolean = false,
+    interactionSource: MutableInteractionSource? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -251,11 +259,27 @@ internal fun AnimePlaybackSurface(
                             else -> GlassSurfaceRole.READING_DOCK
                         },
                         cornerRadius = cornerRadius, elevation = 0.dp, surfaceColor = base, contentColor = ink,
+                        trackPointer = compactVideo, interactionSource = interactionSource,
                         preferSource = true, softCard = false) { }
                 }
                 // Support the control ink without doubling the optical edge.
                 // The same footprint has a dark body when a sample is unavailable.
-                if (clearVideo || desktopVideo || source == null) Box(Modifier.matchParentSize().background(fallback))
+                if (clearVideo || desktopVideo || source == null) {
+                    // Native surfaces cannot always supply a Compose sample. In that case
+                    // only the existing material yields to pressure, never the video or ink.
+                    val pressure = if (source == null && compactVideo && interactionSource != null &&
+                        !solid && LocalMotionEnabled.current) {
+                        val down = interactionSource.collectIsPressedAsState().value
+                        val amount = animateFloatAsState(if (down) 1f else 0f,
+                            if (down) spring(1f, MangaMotion.PressAttackStiffness)
+                            else spring(MangaMotion.PressDamping, MangaMotion.PressStiffness), label = "anime-dock-pressure")
+                        Modifier.graphicsLayer {
+                            scaleX = 1f - .009f * amount.value
+                            scaleY = 1f - .055f * amount.value
+                        }.clip(shape)
+                    } else Modifier
+                    Box(Modifier.matchParentSize().then(pressure).background(fallback))
+                }
                 // Controls, focused items and scroll state survive the transition to the first native frame.
                 content()
             }

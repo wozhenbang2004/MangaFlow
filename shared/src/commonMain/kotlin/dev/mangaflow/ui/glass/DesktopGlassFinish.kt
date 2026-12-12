@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 
@@ -18,8 +19,8 @@ internal fun Modifier.desktopGlassBody(): Modifier = drawWithCache {
         0f to Color(0xFA08090B),
         .27f to Color(0xF3090B10),
         .55f to Color(0xCA10141D),
-        .79f to Color(0xA5151B26),
-        1f to Color(0x851A2230),
+        .79f to Color(0xB8151B26),
+        1f to Color(0xA31A2230),
         start = Offset(0f, height * .14f),
         end = Offset(.195f * height * height / width, height * .95f),
     )
@@ -37,13 +38,14 @@ internal fun Modifier.desktopGlassBody(): Modifier = drawWithCache {
 }
 
 /** A quiet glint along part of the existing edge, fading away before it reads as a frame. */
-internal fun Modifier.desktopGlassFinish(shape: Shape, compact: Boolean = false): Modifier = drawWithCache {
+internal fun Modifier.desktopGlassFinish(shape: Shape, compact: Boolean = false,
+    accent: Color = Color(0xFFBCD6FF)): Modifier = drawWithCache {
     val width = size.width
     val height = size.height
     val outline = shape.createOutline(size, layoutDirection, this)
     val glint = Brush.radialGradient(
-        0f to Color(0xFFD9E5FF).copy(alpha = if (compact) .21f else .17f),
-        .42f to Color(0xFFB7C7E3).copy(alpha = .095f),
+        0f to lerp(accent, Color.White, .45f).copy(alpha = if (compact) .21f else .17f),
+        .42f to accent.copy(alpha = .095f),
         1f to Color.Transparent,
         center = if (compact) Offset(width * .24f, -height * .10f) else Offset(width * .30f, height * 1.03f),
         radius = (if (compact) width * .70f else width * .45f).coerceAtLeast(1f),

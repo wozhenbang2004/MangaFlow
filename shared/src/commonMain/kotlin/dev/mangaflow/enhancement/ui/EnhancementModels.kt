@@ -524,14 +524,11 @@ internal fun ModelChoiceRow(
         colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface,
             containerColor = if (selected) colors.primary.copy(alpha = .07f) else Color.Transparent),
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)) {
-        Icon(when {
-            selected -> Icons.Outlined.RadioButtonChecked
-            selectable -> Icons.Outlined.RadioButtonUnchecked
+        if (selected || selectable) ModelSelectionRadio(selected) else Icon(when {
             failed -> Icons.Outlined.ErrorOutline
             detailsOnly -> Icons.Outlined.Info
             else -> Icons.Outlined.Download
         }, null, Modifier.size(19.dp), tint = when {
-            selected -> colors.primary
             failed -> colors.error
             else -> colors.onSurfaceVariant
         })

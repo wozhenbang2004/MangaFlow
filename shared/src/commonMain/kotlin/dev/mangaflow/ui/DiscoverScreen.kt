@@ -112,6 +112,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.getValue
@@ -172,6 +173,7 @@ import dev.mangaflow.data.RankAudience
 import dev.mangaflow.storage.ReadingProgress
 import androidx.compose.material.icons.outlined.History
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -367,6 +369,38 @@ private fun MangaQuickAction(icon: ImageVector, label: String, onClick: () -> Un
     }
 }
 
+/**
+ * A receipt belongs to the current query or work. The first snapshot (including
+ * a restored cache) is already visible. Coalesce bursts only in the drawing layer.
+ * A null receipt means the check is still open or produced no displayable data.
+ */
+@Composable
+internal fun rememberSearchReceipt(owner: Any, receipt: Any?, active: Boolean): State<Float> {
+    val enabled = active && LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
+    if (!enabled) return remember { mutableStateOf(1f) }
+    val phase = remember(owner) { Animatable(1f) }
+    var previous by remember(phase) { mutableStateOf(receipt) }
+    LaunchedEffect(phase, receipt) {
+        if (previous == receipt) return@LaunchedEffect
+        previous = receipt
+        phase.snapTo(1f)
+        if (receipt == null) return@LaunchedEffect
+        delay(MangaMotion.StateSwapExit.toLong())
+        phase.snapTo(0f)
+        phase.animateTo(1f, tween(MangaMotion.SelectionSettle, easing = LinearEasing))
+    }
+    return phase.asState()
+}
+
+internal fun Modifier.searchReceipt(phase: State<Float>): Modifier = graphicsLayer {
+    val t = phase.value
+    val ramp = if (t < .28f) t / .28f else (1f - t) / .72f
+    val lift = ramp * ramp * (3f - 2f * ramp)
+    translationY = -2.dp.toPx() * lift
+    scaleX = 1f + .035f * lift
+    scaleY = scaleX
+}
+
 /** Lives with the root search host, so dismissing the shell retains per-query positions. */
 @Composable
 internal fun DiscoverySearchResults(
@@ -528,6 +562,13 @@ internal fun DiscoverySearchResults(
         SideEffect { firstBatch = resultKeys.toSet() }
     }
     val animateMatches = desktopMotion && federated && firstBatch != null && !retainedResults.isScrollInProgress
+    // A failed refresh can leave a perfectly usable cached count on screen.
+    // Only a confirmed replacement (even at the same count) settles that number.
+    val countReceipt = rememberSearchReceipt(searchKey,
+        if (search.items.isNotEmpty() && !search.fromCache && search.error == null &&
+            !search.loading && !search.refreshing && !search.loadingMore &&
+            search.searchSources.values.none { it.loading }) search.updatedAt to search.items.size else null,
+        contentActive && showResults && !retainedResults.isScrollInProgress)
     val showCacheStatus = showResults && backdrop != null && !adultProfile
     val showSourceSummary = federated && search.searchSources.isNotEmpty() && sourceControls == null
     val showSummary = showSourceSummary ||
@@ -622,7 +663,7 @@ internal fun DiscoverySearchResults(
                         } else if (showResults && search.items.isNotEmpty()) Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.semantics(mergeDescendants = true) {
+                            modifier = Modifier.searchReceipt(countReceipt).semantics(mergeDescendants = true) {
                                 contentDescription = "已显示${search.items.size}本漫画" +
                                     if (search.hasMore) "，可继续加载" else ""
                             }) {

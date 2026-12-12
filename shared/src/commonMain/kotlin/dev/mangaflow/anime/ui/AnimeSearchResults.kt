@@ -1,5 +1,11 @@
 package dev.mangaflow.anime.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.filled.PlayArrow
@@ -58,6 +64,12 @@ import dev.mangaflow.platform.openPlatformUrl
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.DesktopMenuAction
+import dev.mangaflow.ui.rememberSearchReceipt
+import dev.mangaflow.ui.searchReceipt
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
+import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.rememberDelayedBusy
 import dev.mangaflow.ui.motion.BottomPullLoadIndicator
 import dev.mangaflow.ui.motion.BottomPullLoadState
 import dev.mangaflow.ui.motion.MotionBottomSheet
@@ -204,6 +216,24 @@ private fun SearchShareRow(hint: ShareHint, active: Boolean) {
     }
 }
 
+/** Keep the slot measured. While fading, draw the last reply count without stale semantics. */
+@Composable
+private fun AnimeSearchReceiptTrack(returned: Int, total: Int, failed: Int, tracking: Boolean, motion: Boolean) {
+    val range = if (tracking) Modifier.semantics {
+        contentDescription = "已完成 $returned 个来源，共 $total 个，其中 $failed 个需重试"
+        progressBarRangeInfo = ProgressBarRangeInfo(returned.toFloat(), 0f..total.toFloat())
+    } else Modifier
+    val fraction = returned.toFloat() / total
+    Box(Modifier.fillMaxWidth().height(3.dp)) {
+        if (motion) {
+            AnimatedVisibility(visible = tracking, enter = fadeIn(tween(MangaMotion.Quick)),
+                exit = fadeOut(tween(MangaMotion.Enter, easing = MangaMotion.ExitEasing))) {
+                AnimeProgressTrack(fraction, range)
+            }
+        } else if (tracking) AnimeProgressTrack(fraction, range)
+    }
+}
+
 internal fun LazyListScope.animeSearchResults(
     search: AnimeUnifiedSearchState, controller: AnimeController, matchingReference: Boolean, active: Boolean,
     onOpenGroup: (AnimeSearchGroup) -> Unit, onManage: (AnimeSubject) -> Unit,
@@ -226,7 +256,13 @@ internal fun LazyListScope.animeSearchResults(
     val waiting = returned < total
     item(key = "search-overview", contentType = "anime-search-overview") {
         val colors = MaterialTheme.colorScheme
+        val owner = Triple(search.query, search.catalogProvider, search.indexOnly)
+        val motion = active && LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
+        val showSpinner = key(owner) { rememberDelayedBusy(active && loading) }
+        val receipt = rememberSearchReceipt(owner,
+            if (!loading && !waiting) groups.size to failureCount else null, active)
         val label = when {
+            groups.isNotEmpty() && (loading || waiting || failureCount > 0) -> "已显示 ${groups.size} 部"
             groups.isNotEmpty() -> "找到 ${groups.size} 部"
             search.grouping && pending == 0 -> "正在整理结果"
             loading -> "正在找番"
@@ -237,14 +273,26 @@ internal fun LazyListScope.animeSearchResults(
             pending > 0 && search.searchLoadingMore -> "加载更多"
             pending > 0 -> "来源 $returned/$total"
             failureCount > 0 -> "$failureCount 个来源需重试"
+            waiting -> "来源 $returned/$total"
             else -> "搜索来源"
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (loading) MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
-                Text(label, Modifier.weight(1f).semantics { heading(); liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                // Keep the title anchored when the last source finishes or grouping takes over.
+                Box(Modifier.size(16.dp).searchReceipt(receipt), contentAlignment = Alignment.Center) {
+                    when {
+                        showSpinner -> MotionBusyIndicator(Modifier.size(14.dp), colors.onSurfaceVariant, 1.5.dp)
+                        loading || waiting -> Icon(Icons.Outlined.Search, null, Modifier.size(16.dp), colors.onSurfaceVariant)
+                        failureCount > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), colors.error)
+                        else -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.primary)
+                    }
+                }
+                Text(label, Modifier.weight(1f).wrapContentWidth(Alignment.Start).searchReceipt(receipt).semantics {
+                    heading()
+                    if (!loading) liveRegion = LiveRegionMode.Polite
+                }, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                     MotionTextButton(onClick = onShowSources, enabled = active,
                         modifier = Modifier.heightIn(min = 48.dp),
@@ -256,10 +304,9 @@ internal fun LazyListScope.animeSearchResults(
                     }
                 }
             }
-            if (pending > 0 && !search.searchLoadingMore) AnimeProgressTrack(returned.toFloat() / total, Modifier.semantics {
-                contentDescription = "已完成 $returned 个来源，共 $total 个，其中 $failureCount 个需重试"
-                progressBarRangeInfo = ProgressBarRangeInfo(returned.toFloat(), 0f..total.toFloat())
-            })
+            key(owner) {
+                AnimeSearchReceiptTrack(returned, total, failureCount, pending > 0 && !search.searchLoadingMore, motion)
+            }
         }
     }
     if (shares != null) item(key = "cloud-search") {

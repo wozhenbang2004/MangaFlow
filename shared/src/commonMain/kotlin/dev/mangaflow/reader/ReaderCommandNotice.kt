@@ -1,6 +1,8 @@
 package dev.mangaflow.reader
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,6 +13,7 @@ import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Source
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -37,13 +41,22 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
@@ -56,7 +69,41 @@ import kotlinx.coroutines.delay
 internal enum class ReaderCommandKind { POSITION, EDGE, SOURCE, COLLECTION, DOWNLOAD, REPAIR, ISSUE }
 
 /** Each completed user action owns its expiry, even when a repeated action reports the same text. */
-internal class ReaderCommandReceipt(val kind: ReaderCommandKind, val text: String)
+internal class ReaderCommandReceipt(val kind: ReaderCommandKind, val text: String, val collected: Boolean? = null)
+
+/** The library owns membership. Initial composition is already settled, so
+ * opening the page grid or scrolling past a saved image cannot replay a save. */
+@Composable
+internal fun ReaderCollectionMark(collected: Boolean, label: String?, diameter: Dp) {
+    val motion = LocalMotionEnabled.current
+    val colors = MaterialTheme.colorScheme
+    val fill = animateFloatAsState(if (collected) 1f else 0f,
+        if (motion) tween(MangaMotion.Enter, easing = MangaMotion.ListFadeEasing) else snap(),
+        label = "reader-picture-saved")
+    Box(Modifier.size(diameter).semantics { if (label != null) contentDescription = label }
+        .drawWithContent {
+            drawContent()
+            val fraction = fill.value
+            if (!motion || fraction <= 0f || fraction >= 1f) return@drawWithContent
+            val weight = 4f * fraction * (1f - fraction)
+            val radius = size.minDimension * (.59f + .18f * fraction)
+            val ink = if (collected) colors.tertiary else colors.onSurfaceVariant
+            drawArc(ink.copy(alpha = .84f * weight), startAngle = -90f, sweepAngle = 360f * fraction,
+                useCenter = false, topLeft = center - Offset(radius, radius),
+                size = Size(radius * 2f, radius * 2f), style = Stroke(1.5.dp.toPx(), cap = StrokeCap.Round))
+        }, contentAlignment = Alignment.Center) {
+        val picture = Modifier.size(diameter).graphicsLayer {
+            val amount = if (motion) 4f * fill.value * (1f - fill.value) else 0f
+            scaleX = 1f + (if (collected) .16f else -.13f) * amount
+            scaleY = scaleX
+        }
+        Icon(Icons.Rounded.FavoriteBorder, null, picture.graphicsLayer { alpha = 1f - fill.value },
+            tint = colors.onSurfaceVariant)
+        Icon(Icons.Rounded.Favorite, null, picture.drawWithContent {
+            if (fill.value > 0f) clipRect(top = size.height * (1f - fill.value)) { this@drawWithContent.drawContent() }
+        }, tint = colors.tertiary)
+    }
+}
 
 @Composable
 internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean, desktop: Boolean,
@@ -77,6 +124,7 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
         if (!active) { latestExpire(current); return@LaunchedEffect }
         if (hovered || focused) return@LaunchedEffect
         val timeout = when {
+            current.kind == ReaderCommandKind.COLLECTION -> 1800L
             !desktop || current.kind == ReaderCommandKind.ISSUE -> 4500L
             canReturn -> 4200L
             current.kind == ReaderCommandKind.EDGE -> 1700L
@@ -104,7 +152,9 @@ internal fun ReaderCommandNotice(receipt: ReaderCommandReceipt?, active: Boolean
             Row(Modifier.padding(start = 13.dp, end = if (showReturn) 3.dp else 13.dp,
                 top = if (showReturn) 2.dp else 10.dp, bottom = if (showReturn) 2.dp else 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (desktop) Icon(when (kind) {
+                if (kind == ReaderCommandKind.COLLECTION && displayed.collected != null) {
+                    ReaderCollectionMark(displayed.collected, null, 17.dp)
+                } else if (desktop) Icon(when (kind) {
                     ReaderCommandKind.POSITION -> Icons.Outlined.MyLocation
                     ReaderCommandKind.EDGE -> Icons.Outlined.Info
                     ReaderCommandKind.SOURCE -> Icons.Outlined.Source

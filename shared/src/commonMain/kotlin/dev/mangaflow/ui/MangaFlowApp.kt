@@ -219,6 +219,9 @@ import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.update.UpdatePhase
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
+import dev.mangaflow.ui.glass.LocalInterfaceGradient
+import dev.mangaflow.ui.glass.WashDepth
+import dev.mangaflow.ui.glass.interfaceWash
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -909,6 +912,9 @@ private fun MangaFlowContent(
     }
     val desktopGlass = LocalDesktopLiveGlass.current
     val hasWallpaper = configuredWallpaper && !desktopGlass
+    val hasWash = !hasWallpaper && !desktopGlass && LocalInterfaceGradient.current?.depth != WashDepth.FLAT &&
+        !LocalPlatformAccessibilityPreferences.current.increaseContrast &&
+        !LocalPlatformAccessibilityPreferences.current.reduceTransparency
     val metricState = remember(model) { MangaMetricState(model.metrics, model::retainMetrics, model::releaseMetrics) }
     val detail by model.detail.collectAsStateWithLifecycle()
     val authorWorks by model.authorWorks.collectAsStateWithLifecycle()
@@ -1840,7 +1846,8 @@ private fun MangaFlowContent(
     val forwardSign = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     CompositionLocalProvider(
         LocalMangaMetrics provides displayedMetrics,
-        LocalWallpaperActive provides (frame is Frame.Root && (hasWallpaper || desktopGlass) &&
+        LocalWallpaperActive provides (frame is Frame.Root && (hasWallpaper || desktopGlass ||
+            (hasWash && section != Section.GALGAME)) &&
             !(section == Section.ANIME && animeImmersive)),
         LocalMotionKeyboardFocus provides (platformKind == PlatformKind.ANDROID && frame !is Frame.Reader && !animeImmersive),
     ) {
@@ -1973,6 +1980,8 @@ private fun MangaFlowContent(
         wallpaper = {
             if (desktopRoot && hasWallpaper) AppWallpaper(wallpaperStore, Modifier.fillMaxSize(),
                 active = !recentReadingOpen && !tagSearchVisible, underCatalogue = section.usesCatalogueVeil)
+            else if (desktopRoot && !desktopGlass && section != Section.GALGAME && !(section == Section.ANIME && animeImmersive))
+                Box(Modifier.fillMaxSize().interfaceWash())
         }, navigation = { desktopNavigation(it, false) },
         exteriorNavigation = exteriorNavigation,
         localNavigation = localDesktopNavigation,
@@ -2663,6 +2672,8 @@ private fun MangaFlowContent(
                             if (!playerOwnsScreen && hasWallpaper && current.section != Section.GALGAME) {
                                 AppWallpaper(wallpaperStore, Modifier.fillMaxSize(), active = rootWallpaperActive,
                                     underCatalogue = current.section.usesCatalogueVeil)
+                            } else if (!playerOwnsScreen && !desktopGlass && current.section != Section.GALGAME) {
+                                Box(Modifier.fillMaxSize().interfaceWash())
                             }
                         }
                         val contentBounds = when {

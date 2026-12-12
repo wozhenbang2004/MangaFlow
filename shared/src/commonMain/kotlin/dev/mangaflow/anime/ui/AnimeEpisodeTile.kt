@@ -4,6 +4,7 @@ import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -30,6 +31,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.*
@@ -50,7 +52,24 @@ import dev.mangaflow.ui.DesktopMenuAction
 import dev.mangaflow.ui.mangaMetricValueStyle
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionBusyIndicator
+import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.motionPress
+
+/** A requested episode must not inherit the previous episode's play glyph. */
+internal enum class AnimeEpisodeDelivery(val label: String, val waiting: Boolean = false) {
+    REQUESTED("已点选", true),
+    SEARCHING("查找来源", true),
+    SWITCHING("切换来源", true),
+    OPENING("正在打开", true),
+    BUFFERING("缓冲中", true),
+    CONFIRM("等待确认"),
+    FAILED("播放未完成"),
+    AUDIO("仅音频"),
+    READY("播放器就绪"),
+    FRAME("画面已显示"),
+    ENDED("已结束"),
+}
 
 internal fun animeEpisodeGridColumns(available: Dp, fontScale: Float, wide: Boolean = false): Int {
     val gap = 8.dp
@@ -75,6 +94,7 @@ internal fun AnimeEpisodeTile(
     titleFirst: Boolean = false,
     mobileDirectory: Boolean = false,
     numberGrid: Boolean = false,
+    delivery: AnimeEpisodeDelivery? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val interaction = remember(episode.id) { MutableInteractionSource() }
@@ -134,13 +154,25 @@ internal fun AnimeEpisodeTile(
     val shape = RoundedCornerShape(12.dp)
     val surface = if (listRow) Color.Transparent else lerp(colors.surface, colors.onSurface, if (mobileDirectory) .055f else .035f)
     val selectedSurface = if (desktopRow) lerp(colors.surface, colors.primary, .105f) else colors.primaryContainer
+    val markInk = when {
+        delivery == AnimeEpisodeDelivery.FAILED -> colors.error
+        desktopRow -> colors.primary
+        else -> colors.onPrimaryContainer
+    }
     val playMark: @Composable (Dp) -> Unit = { side ->
-        if (showPlayMark) Icon(Icons.Filled.PlayArrow, null, Modifier.size(side).graphicsLayer {
+        if (showPlayMark) MotionSwap(delivery, Modifier.size(if (listRow) 17.dp else side).graphicsLayer {
             val amount = selection.value.coerceIn(0f, 1f)
             alpha = amount
             scaleX = .72f + .28f * amount
             scaleY = scaleX
-        }, tint = colors.onPrimaryContainer)
+        }.clearAndSetSemantics { }) { stage ->
+            when {
+                stage?.waiting == true -> MotionBusyIndicator(Modifier.fillMaxSize(), markInk, 1.5.dp)
+                stage == AnimeEpisodeDelivery.FAILED -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.fillMaxSize(), tint = markInk)
+                stage == AnimeEpisodeDelivery.CONFIRM -> Icon(Icons.Outlined.Schedule, null, Modifier.fillMaxSize(), tint = markInk)
+                else -> Icon(Icons.Filled.PlayArrow, null, Modifier.fillMaxSize(), tint = markInk)
+            }
+        }
     }
     val sourcesLabel = "选择本集来源"
     Box(modifier) {
@@ -157,6 +189,11 @@ internal fun AnimeEpisodeTile(
                         drawRoundRect(selectedSurface,
                             topLeft = Offset(if (layoutDirection == LayoutDirection.Ltr) size.width - width else 0f, 0f),
                             size = Size(width, size.height), cornerRadius = CornerRadius(12.dp.toPx()), alpha = amount)
+                        if (delivery != null) {
+                            val border = if (delivery.waiting || delivery == AnimeEpisodeDelivery.FAILED) 2.dp else 1.dp
+                            drawRoundRect(markInk, cornerRadius = CornerRadius(12.dp.toPx()),
+                                alpha = amount * if (delivery.waiting) .64f else .33f, style = Stroke(border.toPx() * 2f))
+                        }
                     }
                 }
                 .combinedClickable(interactionSource = interaction, indication = null, enabled = enabled,
@@ -189,7 +226,7 @@ internal fun AnimeEpisodeTile(
                             if (listRow && hasProgress) AnimeWatchProgressMark(progress, watched,
                                 Modifier.clearAndSetSemantics { }, size = 12.dp)
                         }
-                        if (caption != null || !listRow && hasProgress) Row(Modifier.fillMaxWidth(),
+                        if (caption != null || !listRow && (hasProgress || delivery != null)) Row(Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (caption != null) Text(caption, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
                                 color = if (selectedEpisode && !desktopRow) colors.onPrimaryContainer else colors.onSurfaceVariant,

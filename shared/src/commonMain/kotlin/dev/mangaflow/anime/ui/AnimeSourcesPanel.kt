@@ -1,6 +1,9 @@
 package dev.mangaflow.anime.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -25,6 +28,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -38,8 +43,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
+import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
@@ -54,7 +61,7 @@ private fun episodeRangeLabel(localNumber: Int, endpoint: AnimeController.Episod
 
 private enum class AnimeSourceTools { CANDIDATES, SEARCH, DIAGNOSTICS }
 
-private enum class AnimeBoundSourceMark { CURRENT, AUTOMATIC, LOADING, ISSUE }
+private enum class AnimeBoundSourceMark { CURRENT, READY, AUTOMATIC, LOADING, ISSUE }
 
 private fun AnimeSourceTitle.referenceKey(): String = "$sourceId:${id.length}:$id:$url"
 
@@ -173,7 +180,28 @@ internal fun AnimeSourcesPanel(
         episodeLines.singleOrNull { controller.samePlaybackLine(it, requested) }
     }
     val openingSourceId = if (state.resolving && playbackTarget?.error == null)
-        playbackTarget?.sourceId ?: manualLine?.sourceId else null
+        playbackTarget?.sourceId ?: manualLine?.sourceId ?: playbackTarget?.requestedSourceId else null
+    // A selection is published before the native player opens. Observe only changes
+    // to its verified output, never the moving playhead or the download counters.
+    val output = if (overVideo && presenting && !recovering && activeLine != null && focusEpisode != null) {
+        val observations = controller.player.state.collectAsStateWithLifecycle()
+        val signal by remember(observations, activeLine, focusEpisode.subjectId, focusEpisode.id) {
+            derivedStateOf(structuralEqualityPolicy()) {
+                val live = observations.value
+                when {
+                    live.episodeId != focusEpisode.id || live.assetKey == null -> null
+                    live.error != null || live.phase == AnimePlayerPhase.ERROR -> AnimeBoundSourceMark.ISSUE
+                    live.phase == AnimePlayerPhase.OPENING -> AnimeBoundSourceMark.LOADING
+                    live.phase != AnimePlayerPhase.READY || live.playbackSuppressed || live.hasVideoTracks == false -> null
+                    live.isBuffering || live.firstFrameRendered == false -> AnimeBoundSourceMark.LOADING
+                    !controller.isPlayingVideoFromSource(focusEpisode.subjectId, focusEpisode.id, activeLine.sourceId) -> null
+                    live.firstFrameRendered == true -> AnimeBoundSourceMark.CURRENT
+                    else -> AnimeBoundSourceMark.READY
+                }
+            }
+        }
+        signal
+    } else null
     val linesBySource = remember(rankedLines, episodeLines) {
         (rankedLines + episodeLines).distinctBy(controller::optionKey).groupBy { it.sourceId }
     }
@@ -636,7 +664,8 @@ internal fun AnimeSourcesPanel(
                             val extension = state.sourceExtensions.firstOrNull { it.id == sourceId }
                             val sourceDisabled = extension != null && (!extension.installed || !extension.enabled)
                             val opening = openingSourceId == sourceId && !sourceDisabled
-                            val showCurrent = current != null && !recovering && !sourceDisabled
+                            val currentMark = output.takeIf { current != null && !sourceDisabled }
+                            val showCurrent = currentMark == AnimeBoundSourceMark.CURRENT || currentMark == AnimeBoundSourceMark.READY
                             val line = manual?.takeIf { opening && it in attemptable } ?: current?.takeIf { showCurrent }
                                 ?: available.firstOrNull() ?: lines.firstOrNull { it in attemptable }
                             val reading = association?.phase?.checking == true
@@ -646,6 +675,10 @@ internal fun AnimeSourcesPanel(
                                 extension != null && !extension.installed -> "来源已移除"
                                 sourceDisabled -> "来源已停用"
                                 opening -> "正在打开此来源"
+                                currentMark == AnimeBoundSourceMark.LOADING -> "正在准备本集"
+                                currentMark == AnimeBoundSourceMark.CURRENT -> "当前来源 · 画面已显示"
+                                currentMark == AnimeBoundSourceMark.READY -> "当前来源 · 播放器就绪"
+                                currentMark == AnimeBoundSourceMark.ISSUE -> "本集播放未完成 · 可重试"
                                 lines.isNotEmpty() && attemptable.isEmpty() -> "本集暂不可播"
                                 lines.isNotEmpty() && available.isEmpty() -> "最近播放失败 · 可重试"
                                 current != null && recovering -> "上次使用"
@@ -667,7 +700,7 @@ internal fun AnimeSourcesPanel(
                             }
                             val mark = when {
                                 opening -> AnimeBoundSourceMark.LOADING
-                                showCurrent -> AnimeBoundSourceMark.CURRENT
+                                currentMark != null -> currentMark
                                 issue -> AnimeBoundSourceMark.ISSUE
                                 recommendation != null -> AnimeBoundSourceMark.AUTOMATIC
                                 reading && line == null -> AnimeBoundSourceMark.LOADING
@@ -786,7 +819,12 @@ internal fun AnimeSourcesPanel(
                                                                 action, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                                         }
                                                     }) else null, showMark = false,
-                                                    signal = AnimeBoundSourceMark.AUTOMATIC.takeIf { option == recommendation && !showCurrent })
+                                                    signal = when {
+                                                        opening && option == manual -> AnimeBoundSourceMark.LOADING
+                                                        option == current && currentMark != null -> currentMark
+                                                        option == recommendation && !showCurrent -> AnimeBoundSourceMark.AUTOMATIC
+                                                        else -> null
+                                                    })
                                                 if (showDetails) {
                                                     AnimeSourceMetricsDetails(optionMeasurements, modifier = Modifier.padding(start = 8.dp),
                                                         routeLabel = routeLabel, progress = lineProgress)
@@ -1189,6 +1227,19 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
     val interaction = remember(sourceId) { MutableInteractionSource() }
     val window = LocalMangaWindow.current
     val detailLabel = if (expanded) "收起${title}详情" else "查看${title}的线路与目录"
+    val motion = LocalMotionEnabled.current
+    val current = signal == AnimeBoundSourceMark.CURRENT || signal == AnimeBoundSourceMark.READY
+    val accent = animateFloatAsState(
+        when {
+            current -> 1f
+            signal == AnimeBoundSourceMark.LOADING -> .55f
+            expanded -> .35f
+            else -> 0f
+        }, if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else snap(),
+        label = "anime-source-state")
+    val disclosure = animateFloatAsState(if (expanded) 1f else 0f,
+        if (motion) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(),
+        label = "anime-source-disclosure")
     val identity: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1205,6 +1256,7 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
         val roomForAction = maxWidth >= 254.dp * window.fontScale
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).heightIn(min = 52.dp).clip(RoundedCornerShape(10.dp))
+                .drawBehind { drawRect(colors.primary, alpha = accent.value * .095f) }
                 .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                     onClickLabel = if (onSelect == null) detailLabel else selectLabel, onClick = onSelect ?: onExpand)
                 .motionPress(interaction, pressedScale = .99f)
@@ -1212,7 +1264,10 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
                     stateDescription = if (expanded) "已展开" else "已收起"
                 } else Modifier)
                 .padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(34.dp).background(colors.surfaceContainerLow, RoundedCornerShape(10.dp)),
+                Box(Modifier.size(34.dp).graphicsLayer {
+                    scaleX = 1f + .08f * accent.value
+                    scaleY = scaleX
+                }.background(colors.surfaceContainerLow, RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center) { AnimeSourceMark(sourceId, title, size = 18.dp) }
                 val content = Modifier.weight(1f).padding(start = 11.dp, top = 6.dp, bottom = 6.dp)
                 if (inlineMetrics) Row(content, verticalAlignment = Alignment.CenterVertically,
@@ -1223,21 +1278,24 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
                     identity()
                     metrics()
                 }
-                if (onSelect != null && roomForAction && signal != AnimeBoundSourceMark.CURRENT && signal != AnimeBoundSourceMark.LOADING) {
+                if (onSelect != null && roomForAction && !current && signal != AnimeBoundSourceMark.LOADING) {
                     Text(if (signal == AnimeBoundSourceMark.ISSUE) "重试" else "播放",
                         Modifier.padding(start = 6.dp).clearAndSetSemantics { },
                         style = MaterialTheme.typography.labelMedium, color = colors.primary, maxLines = 1)
                 }
                 if (onSelect == null) Box(Modifier.width(44.dp), contentAlignment = Alignment.Center) {
-                    Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null,
-                        Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    Icon(Icons.Outlined.ExpandMore, null, Modifier.size(18.dp).graphicsLayer {
+                        rotationZ = 180f * disclosure.value
+                    }, tint = colors.onSurfaceVariant)
                 }
             }
             if (onSelect != null) MotionIconButton(onClick = onExpand, modifier = Modifier.size(
                 if (platformKind == PlatformKind.ANDROID) 48.dp else 44.dp)
                 .semantics { stateDescription = if (expanded) "已展开" else "已收起" }, tooltip = detailLabel) {
-                Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.MoreHoriz, detailLabel,
-                    Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+                MotionSwap(expanded, Modifier.size(19.dp).clearAndSetSemantics { contentDescription = detailLabel }) { open ->
+                    Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.MoreHoriz, null,
+                        Modifier.fillMaxSize(), tint = colors.onSurfaceVariant)
+                }
             }
         }
     }
@@ -1247,12 +1305,21 @@ private fun AnimeBoundSourceRow(sourceId: String, title: String, detail: String?
 private fun AnimeSourceSignal(signal: AnimeBoundSourceMark) {
     val palette = mangaStatusColors()
     val primary = MaterialTheme.colorScheme.primary
-    when (signal) {
-        AnimeBoundSourceMark.CURRENT -> Icon(Icons.Outlined.Check, "当前来源", Modifier.size(14.dp), tint = primary)
-        AnimeBoundSourceMark.AUTOMATIC -> Icon(Icons.Outlined.AutoAwesome, "自动首选", Modifier.size(14.dp), tint = primary)
-        AnimeBoundSourceMark.ISSUE -> Icon(Icons.Outlined.ErrorOutline, "来源或线路暂不可用", Modifier.size(14.dp), tint = palette.waiting)
-        AnimeBoundSourceMark.LOADING -> MotionBusyIndicator(Modifier.size(12.dp).semantics { contentDescription = "正在准备来源" },
-            color = palette.activity, strokeWidth = 1.5.dp)
+    val label = when (signal) {
+        AnimeBoundSourceMark.CURRENT -> "当前来源，画面已显示"
+        AnimeBoundSourceMark.READY -> "当前来源，播放器就绪"
+        AnimeBoundSourceMark.AUTOMATIC -> "自动首选"
+        AnimeBoundSourceMark.ISSUE -> "来源或线路暂不可用"
+        AnimeBoundSourceMark.LOADING -> "正在准备来源"
+    }
+    MotionSwap(signal, Modifier.size(16.dp).clearAndSetSemantics { contentDescription = label }) { mark ->
+        when (mark) {
+            AnimeBoundSourceMark.CURRENT -> Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = primary)
+            AnimeBoundSourceMark.READY -> Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp), tint = primary)
+            AnimeBoundSourceMark.AUTOMATIC -> Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(14.dp), tint = primary)
+            AnimeBoundSourceMark.ISSUE -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = palette.waiting)
+            AnimeBoundSourceMark.LOADING -> MotionBusyIndicator(Modifier.size(14.dp), color = palette.activity, strokeWidth = 1.5.dp)
+        }
     }
 }
 

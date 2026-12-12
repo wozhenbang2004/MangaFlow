@@ -112,10 +112,13 @@ import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.CommunityPanel
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DesktopSectionTabs
+import dev.mangaflow.ui.desktopTabContentWidth
+import dev.mangaflow.ui.rememberSearchReceipt
 import dev.mangaflow.ui.DetailAction
 import dev.mangaflow.ui.DetailTag
 import dev.mangaflow.ui.screenFitContentInsets
 import dev.mangaflow.data.ReviewPage
+import dev.mangaflow.data.ReviewStatus
 import dev.mangaflow.ui.GlassSurfaceRole
 import dev.mangaflow.ui.LiquidGlassSurface
 import dev.mangaflow.ui.glass.mangaHazeSource
@@ -625,17 +628,35 @@ internal fun AnimeDetailPane(
                     onClick = { discussionFilter = !discussionFilter })
             }
         }
+        // Observe availability outside the tab content. Re-opening a tab, appending
+        // comments or picking a different recommendation source is not a new arrival.
+        val showReceipts = active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null
+        val synopsisArrival = rememberSearchReceipt(subject.id,
+            Unit.takeIf { synopsis.isNotBlank() }, showReceipts)
+        val commentArrival = rememberSearchReceipt(subject.id,
+            observedWork?.referenceId?.takeIf {
+                currentDiscussion.sources.any { source ->
+                    source.status == ReviewStatus.READY && source.hasWorkReviews && source.reviews.isNotEmpty()
+                }
+            }, showReceipts)
+        val relatedArrival = rememberSearchReceipt(subject.id, Unit.takeIf {
+            canonicalInfo != null && state.related.referenceId == canonicalInfo.id && state.related.items.isNotEmpty() ||
+                relatedRequests.any { request -> !relatedSourceResults[request]?.items.isNullOrEmpty() }
+        }, showReceipts)
         val sectionPane: @Composable (Modifier) -> Unit = { paneModifier ->
             Column(paneModifier) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = 4.dp).heightIn(min = 48.dp)
                     .motionInputGate(active && !statusPresent && !discussionChecksPresent && episodeMenuOwner == null),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
+                        val minimum = if (desktop && wide) desktopTabContentWidth(detailTabs) else 0.dp
+                        val arrivals = Modifier.detailTabArrivals(synopsisArrival, commentArrival, relatedArrival,
+                            minimum, MaterialTheme.colorScheme.primary)
                         if (desktop && wide) DesktopSectionTabs(detailTab, detailTabs, ::selectDetailTab,
-                            Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth())
+                            Modifier.widthIn(max = 340.dp * fontScale).fillMaxWidth().then(arrivals), minimumWidth = minimum)
                         else LiquidGlassSurface(backdrop, Modifier.widthIn(max = 320.dp * fontScale.coerceAtMost(1.4f)).fillMaxWidth(),
                             cornerRadius = 24.dp, role = GlassSurfaceRole.NAVIGATION, elevation = 1.dp) {
-                            MotionTabs(detailTab, detailTabs, ::selectDetailTab, controlHeight = 48.dp,
+                            MotionTabs(detailTab, detailTabs, ::selectDetailTab, modifier = arrivals, controlHeight = 48.dp,
                                 fontSize = 13.sp, fullWidthIndicator = true)
                         }
                     }
@@ -1188,6 +1209,26 @@ internal fun AnimeDetailPane(
             }
         }
     }
+}
+
+/** A short stroke at the tab edge. Never guess a cell in a scrolled desktop rail. */
+private fun Modifier.detailTabArrivals(synopsis: State<Float>, comments: State<Float>, related: State<Float>,
+    minimum: Dp, tint: Color): Modifier = drawWithContent {
+    drawContent()
+    if (size.width < minimum.toPx() || size.width < 160.dp.toPx()) return@drawWithContent
+    val cell = size.width / 4f
+    fun mark(index: Int, phase: Float) {
+        if (phase <= 0f || phase >= 1f) return
+        val slot = if (layoutDirection == LayoutDirection.Rtl) 3 - index else index
+        val width = minOf(cell * .44f, 28.dp.toPx()) * MangaMotion.EnterEasing.transform(phase)
+        val stroke = 2.dp.toPx()
+        val strength = minOf(phase / .20f, (1f - phase) / .80f)
+        drawRoundRect(tint, Offset((slot + .5f) * cell - width / 2f, size.height - 2f * stroke),
+            Size(width, stroke), cornerRadius = CornerRadius(stroke / 2f), alpha = strength)
+    }
+    mark(1, synopsis.value)
+    mark(2, comments.value)
+    mark(3, related.value)
 }
 
 /** Keep a failed refresh beside the last real rows, with one read revision per catalogue. */

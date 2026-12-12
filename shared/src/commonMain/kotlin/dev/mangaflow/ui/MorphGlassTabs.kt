@@ -46,23 +46,30 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import dev.mangaflow.ui.glass.GlassFinish
+import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.FeelEvent
 import dev.mangaflow.ui.motion.rememberFeelFeedback
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -100,7 +107,8 @@ private fun GlassTabLabel(choice: GlassTabChoice, modifier: Modifier = Modifier,
     menuSelection: Boolean? = null, expansion: () -> Float = { 0f }) {
     Row(modifier.height(morphGlassTabHeight()).padding(start = 11.dp, end = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        Icon(choice.icon, null, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.onSurface)
+        Icon(choice.icon, null, Modifier.size(19.dp), tint = if (menuSelection == true)
+            MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
         Text(choice.label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1, overflow = TextOverflow.Ellipsis, style = glassTabLabelStyle())
         Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
@@ -130,7 +138,9 @@ internal fun BoxScope.MorphGlassTabSelector(
     maximumHeight: Dp = Dp.Unspecified,
     onSelect: (Int) -> Unit,
 ) {
-    val motion = LocalMotionEnabled.current
+    val access = LocalGlassAccessibilitySettings.current
+    val opaque = access.reduceTransparency || access.increaseContrast || LocalGlassFinish.current == GlassFinish.SOLID
+    val motion = LocalMotionEnabled.current && !opaque
     val haptic = rememberFeelFeedback()
     val interaction = remember { MutableInteractionSource() }
     val presence = remember { MutableTransitionState(false) }
@@ -142,7 +152,7 @@ internal fun BoxScope.MorphGlassTabSelector(
     }, label = "header-tab-expansion") { if (it) 1f else 0f }
     BackHandler(enabled && expanded) { onDismiss() }
     val present = presence.currentState || presence.targetState || !presence.isIdle
-    val progress = animation.value.coerceIn(0f, 1f)
+    val progress = { animation.value.coerceIn(0f, 1f) }
     if (expanded) {
         Box(Modifier.fillMaxSize().zIndex(40f).clickable(
             interactionSource = remember { MutableInteractionSource() }, indication = null,
@@ -159,17 +169,30 @@ internal fun BoxScope.MorphGlassTabSelector(
     val bottomInset = with(LocalDensity.current) { WindowInsets.safeDrawing.getBottom(this).toDp() }
     val extendedHeight = (rowHeight * choices.size + 4.dp)
         .coerceAtMost((availableHeight - topInset - bottomInset - 6.dp).coerceAtLeast(1.dp))
-    val width = collapsedWidth + (extendedWidth - collapsedWidth) * progress
-    val height = rowHeight + (extendedHeight - rowHeight) * progress
+    val colors = MaterialTheme.colorScheme
+    val selectionTint = if (opaque) lerp(colors.surface, colors.primary, if (access.increaseContrast) .23f else .15f)
+        else colors.primary.copy(alpha = .15f)
+    // The same measured shell stretches out of its anchor. Read the transition in measure
+    // and draw, keeping the menu and its hover/focus targets stable during a reversal.
+    val morph = Modifier.layout { measurable, constraints ->
+        val t = progress()
+        val reach = t * (2f - t)
+        val width = (collapsedWidth + (extendedWidth - collapsedWidth) * reach)
+            .roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+        val height = (rowHeight + (extendedHeight - rowHeight) * t)
+            .roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+        val child = measurable.measure(Constraints.fixed(width, height))
+        layout(width, height) { child.place(0, 0) }
+    }
     LiquidGlassSurface(backdrop,
         modifier = Modifier.align(Alignment.TopStart).zIndex(41f)
-            .padding(start = 62.dp, top = topInset + 2.dp).width(width).height(height),
-        cornerRadius = 22.dp - 4.dp * progress, role = GlassSurfaceRole.NAVIGATION,
-        interactionSource = interaction, trackPointer = false, materialExpansion = { progress }) {
+            .padding(start = 62.dp, top = topInset + 2.dp).then(morph),
+        cornerRadius = 22.dp, role = GlassSurfaceRole.NAVIGATION,
+        interactionSource = interaction, trackPointer = false, materialExpansion = progress) {
         // Lay out menu labels once at their final size; only the surface clips/reveals them.
         if (present) Column(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true)
             .size(width = extendedWidth, height = extendedHeight).verticalScroll(rememberScrollState()).graphicsLayer {
-            alpha = ((progress - .25f) / .65f).coerceIn(0f, 1f)
+            alpha = ((progress() - .25f) / .65f).coerceIn(0f, 1f)
         }.then(if (enabled && expanded) Modifier else Modifier.clearAndSetSemantics { }
             .focusProperties { canFocus = false })
             .padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -181,8 +204,8 @@ internal fun BoxScope.MorphGlassTabSelector(
                 key(index) {
                     val interaction = remember { MutableInteractionSource() }
                     val active = selected == index
-                    val selectionTint = MaterialTheme.colorScheme.onSurface.copy(alpha = .075f)
                     Box(Modifier.fillMaxWidth().height(rowHeight)
+                        .semantics { this.selected = active }
                         .then(if (enabled && expanded) Modifier.clickable(
                             interactionSource = interaction, indication = null,
                             role = Role.Tab, onClickLabel = "显示" + choice.label,
@@ -191,7 +214,7 @@ internal fun BoxScope.MorphGlassTabSelector(
                                 onSelect(index)
                             }) else Modifier)) {
                         Box(Modifier.matchParentSize().padding(4.dp)
-                            .motionPress(interaction, enabled && expanded, .985f)
+                            .motionPress(interaction, enabled && expanded, if (motion) .985f else 1f)
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (active) selectionTint else Color.Transparent))
                         GlassTabLabel(choice, Modifier.fillMaxWidth(), menuSelection = active)
@@ -203,12 +226,12 @@ internal fun BoxScope.MorphGlassTabSelector(
         // Remove its pointer node while hidden so it cannot cover the menu's first row.
         val labelInteractive = enabled && !expanded
         GlassTabLabel(choices[selected], Modifier.width(collapsedWidth).graphicsLayer {
-            alpha = (1f - progress * 2.4f).coerceIn(0f, 1f)
+            alpha = (1f - progress() * 2.4f).coerceIn(0f, 1f)
         }.then(if (labelInteractive) Modifier.clickable(interactionSource = interaction,
             indication = null, role = Role.Button, onClickLabel = "展开分类", onClick = onToggle)
             .semantics {
                 contentDescription = "切换分类，当前" + choices[selected].label
                 stateDescription = "已收起"
-            } else Modifier.clearAndSetSemantics { }), expansion = { progress })
+            } else Modifier.clearAndSetSemantics { }), expansion = progress)
     }
 }

@@ -1,0 +1,145 @@
+package dev.mangaflow.ui.glass
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.chrisbanes.haze.rememberHazeState
+import dev.mangaflow.ui.motion.MotionTabTreatment
+import dev.mangaflow.ui.motion.MotionTabs
+import dev.mangaflow.ui.SettingsDisclosure
+import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.MangaMotion
+import dev.mangaflow.ui.motion.MotionTextButton
+import dev.mangaflow.ui.motion.motionPress
+
+@Composable
+internal fun InterfaceGradientSettings(expanded: Boolean, onToggle: () -> Unit, wallpaper: Boolean,
+    header: Modifier = Modifier) {
+    val preference = LocalInterfaceGradient.current ?: return
+    val tone = preference.tone
+    val depth = preference.depth
+    val changed = tone != InterfaceTone.MIST || depth != WashDepth.LOW
+    val colors = MaterialTheme.colorScheme
+    SettingsDisclosure("渐变配色", "${tone.label} · ${depth.label}", Icons.Outlined.Palette, expanded,
+        onToggle, headerModifier = header, modified = changed) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val columns = when {
+                maxWidth >= 600.dp * scale -> 8
+                maxWidth >= 228.dp * scale -> 4
+                else -> 2
+            }
+            Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InterfaceTone.entries.chunked(columns).forEach { row ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { choice ->
+                            ToneChoice(choice, choice == tone, Modifier.weight(1f)) { preference.select(choice) }
+                        }
+                    }
+                }
+            }
+        }
+        val solid = LocalGlassFinish.current == GlassFinish.SOLID
+        if (!solid) {
+            // This sample uses the same light sources as the workspace. It stays visible
+            // when the user's photo or video overrides the background.
+            val sample = rememberHazeState()
+            val glass = LocalDesktopLiveGlass.current
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))) {
+                // Capture the swatch itself below the moving lens. Text and hit areas are siblings.
+                Box(Modifier.matchParentSize().mangaHazeSource(sample)
+                    .background(if (glass) colors.surface else colors.background)
+                    .interfaceWash(glass = glass, preview = true))
+                Column(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(start = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("渐变浓度", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                            color = colors.onSurface)
+                        MotionTextButton({ preference.select(InterfaceTone.MIST, WashDepth.LOW) }, enabled = changed) {
+                            Text("恢复默认")
+                        }
+                    }
+                    MotionTabs(selected = depth.ordinal, labels = WashDepth.entries.map { it.label },
+                        onSelect = { preference.select(nextDepth = WashDepth.entries[it]) },
+                        modifier = Modifier.fillMaxWidth(), selectionBackdrop = sample,
+                        foreground = colors.onSurface, muted = colors.onSurfaceVariant,
+                        track = colors.onSurface.copy(alpha = .055f), indicator = colors.surface,
+                        role = Role.RadioButton, controlHeight = 48.dp, fullWidthIndicator = true,
+                        treatment = MotionTabTreatment.Capsule, selectedFontWeight = FontWeight.SemiBold,
+                        unselectedFontWeight = FontWeight.Normal)
+                }
+            }
+        } else if (changed) {
+            MotionTextButton({ preference.select(InterfaceTone.MIST, WashDepth.LOW) }) { Text("恢复默认") }
+        }
+        val note = when {
+            solid -> "系统已减少透明效果或启用高对比，保留配色选择。"
+            wallpaper -> "壁纸优先显示。选中的颜色仍用于按钮和页签。"
+            else -> null
+        }
+        if (note != null) Text(note, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ToneChoice(item: InterfaceTone, selected: Boolean, modifier: Modifier, choose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val source = remember(item) { MutableInteractionSource() }
+    val brush = remember(item) { Brush.linearGradient(listOf(item.start, item.end)) }
+    val fraction = animateFloatAsState(if (selected) 1f else 0f,
+        if (LocalMotionEnabled.current) spring(MangaMotion.SwitchDamping, MangaMotion.SwitchStiffness)
+        else snap(), label = "tone-selection")
+    Column(modifier.clip(RoundedCornerShape(12.dp)).selectable(selected = selected,
+        interactionSource = source, indication = null, role = Role.RadioButton, onClick = choose)
+        .motionPress(source, pressedScale = .95f).padding(3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.fillMaxWidth().height(36.dp).graphicsLayer {
+            scaleX = .93f + .07f * fraction.value
+            scaleY = .89f + .11f * fraction.value
+        }.background(brush, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(21.dp).graphicsLayer {
+                alpha = fraction.value.coerceIn(0f, 1f)
+                scaleX = .6f + .4f * fraction.value
+                scaleY = scaleX
+                rotationZ = (fraction.value - 1f) * 24f
+            }.background(item.lightInk, CircleShape), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Check, null, Modifier.size(14.dp), tint = Color.White)
+            }
+        }
+        Text(item.label, color = if (selected) colors.primary else colors.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+    }
+}

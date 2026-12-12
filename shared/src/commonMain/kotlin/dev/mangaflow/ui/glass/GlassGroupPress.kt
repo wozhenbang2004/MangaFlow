@@ -7,16 +7,22 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 
 /** Publish a shared SDK interaction from actual member bounds; never consume input. */
 @Composable
 internal fun Modifier.glassGroupPress(source: MutableInteractionSource): Modifier {
-    if (!LocalMotionEnabled.current) return this
+    val access = LocalGlassAccessibilitySettings.current
+    if (!LocalMotionEnabled.current || LocalGlassFinish.current == GlassFinish.SOLID ||
+        access.reduceTransparency || access.increaseContrast) return this
     return pointerInput(source) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
             val press = PressInteraction.Press(down.position)
             var active = source.tryEmit(press)
             var released = false

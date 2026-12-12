@@ -26,15 +26,7 @@ import dev.mangaflow.ui.motion.MotionIconButton
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
-internal data class AnimeEnhancementSignals(val picture: EnhancementSignal, val frames: EnhancementSignal) {
-    val combined: EnhancementSignal get() = when {
-        !frames.enabled -> picture
-        !picture.enabled -> frames
-        picture.showing && frames.showing -> EnhancementSignal.OUTPUT
-        picture.showing || frames.showing -> EnhancementSignal.SOME_OUTPUT
-        else -> EnhancementSignal.WAITING
-    }
-}
+internal data class AnimeEnhancementSignals(val picture: EnhancementSignal, val frames: EnhancementSignal)
 
 // Desktop publishes native statistics once a second. Android reports RIFE progress every
 // 600 ms of media; allow more than one sample at reduced playback speed.
@@ -107,11 +99,15 @@ internal fun animeEnhancementSignals(
             if (framesOn) EnhancementSignal.WAITING else EnhancementSignal.OFF)
     }
     if (!pictureOn && !framesOn) return initial
-    var signals by remember(observations, sessionKey, initial) { mutableStateOf(initial) }
-    LaunchedEffect(observations, sessionKey, initial) {
+    // Changing one switch must not clear the other stream's receipt or restart its pulse.
+    val requested by rememberUpdatedState(initial)
+    var signals by remember(observations, sessionKey) { mutableStateOf(initial) }
+    LaunchedEffect(observations, sessionKey) {
         var preceding: AnimeSignalSample? = null
         var releasedUntil = 0L
-        snapshotFlow { observations.value.signalSample(sessionKey, pictureOn, framesOn) }.collectLatest { sample ->
+        snapshotFlow {
+            observations.value.signalSample(sessionKey, requested.picture.enabled, requested.frames.enabled)
+        }.collectLatest { sample ->
             // Android's counter is cumulative. Opening the controls, seeking, resuming or
             // rebuilding a graph must not resurrect old output or count generated-only frames.
             val count = sample.interpolatedOutputs
@@ -136,7 +132,10 @@ internal fun animeEnhancementSignals(
             }
         }
     }
-    return signals
+    return AnimeEnhancementSignals(
+        if (signals.picture.enabled == pictureOn) signals.picture else initial.picture,
+        if (signals.frames.enabled == framesOn) signals.frames else initial.frames,
+    )
 }
 
 @Composable
@@ -158,6 +157,8 @@ internal fun AndroidAnimeEnhancementButton(
         MotionIconButton(onClick = onClick, modifier = Modifier.size(44.dp), tooltip = label) {
             AnimeGlassIcon(Icons.Outlined.AutoAwesome, label, Modifier.size(20.dp))
         }
-        EnhancementSignalMark(signals.combined, Modifier.align(Alignment.TopEnd).padding(4.dp))
+        // A submitted image and released interpolation frames are separate observations.
+        EnhancementReceipt(signals.picture, Modifier.align(Alignment.TopEnd).padding(2.dp))
+        EnhancementReceipt(signals.frames, Modifier.align(Alignment.BottomEnd).padding(2.dp), frames = true)
     }
 }

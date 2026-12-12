@@ -2,6 +2,7 @@ package dev.mangaflow.ui
 
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -53,6 +54,9 @@ import dev.chrisbanes.haze.glass.material3.material3
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.DesktopGlassMaterial
+import dev.mangaflow.ui.glass.GlassFinish
+import dev.mangaflow.ui.glass.LocalGlassFinish
+import dev.mangaflow.ui.glass.glassEdgeLight
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.glass.softSurfaceShadow
 import dev.mangaflow.ui.glass.discoveryGlassShadow
@@ -68,6 +72,9 @@ internal enum class GlassSurfaceRole {
 private val navigationBlur = OpticalSizeValue.Responsive(
     OpticalSizePoint(44.dp, 4.dp), OpticalSizePoint(84.dp, 10.dp), OpticalSizePoint(144.dp, 17.dp),
 )
+private val softToolbarBlur = OpticalSizeValue.Responsive(
+    OpticalSizePoint(44.dp, 12.dp), OpticalSizePoint(84.dp, 16.dp), OpticalSizePoint(144.dp, 20.dp),
+)
 private val readingDockBlur = OpticalSizeValue.Responsive(
     OpticalSizePoint(44.dp, 8.dp), OpticalSizePoint(84.dp, 12.dp), OpticalSizePoint(144.dp, 17.dp),
 )
@@ -79,7 +86,7 @@ private val toolbarDepth = OpticalSizeValue.Responsive(
 )
 private val glassPressIn = spring<Float>(dampingRatio = 1f, stiffness = MangaMotion.PressAttackStiffness)
 private val glassPressOut = spring<Float>(dampingRatio = MangaMotion.PressDamping, stiffness = MangaMotion.PressStiffness)
-private val glassSettle = spring<Float>(dampingRatio = MangaMotion.SwitchDamping, stiffness = MangaMotion.NavigationStiffness)
+private val glassSettle = spring<Float>(dampingRatio = .64f, stiffness = MangaMotion.SwitchStiffness)
 private const val MaxTabLensOpacity = .76f
 
 /** The ink inside equal hit cells. Label bounds come from the same type size and weights as the tabs. */
@@ -133,15 +140,19 @@ internal fun LiquidGlassSurface(
         role == GlassSurfaceRole.THUMB || tabLens || role == GlassSurfaceRole.VIDEO_DOCK || desktopVideoPanel
     val motion = LocalMotionEnabled.current
     val accessibility = LocalGlassAccessibilitySettings.current
-    if (tabLens && (!motion || accessibility.reduceTransparency || accessibility.increaseContrast)) {
+    val finish = LocalGlassFinish.current
+    val solid = finish == GlassFinish.SOLID || accessibility.reduceTransparency || accessibility.increaseContrast
+    val soft = finish == GlassFinish.SOFT
+    if (tabLens && (!motion || solid)) {
         Box(modifier, content = content)
         return
     }
-    // Declaring hover/press installs Haze's non-consuming, node-local pointer observer.
-    // External sources add focus/keyboard/ancestor presses; raw touch needs no second detector.
-    val interactive = liquid && motion && !tabLens && (trackPointer || interactionSource != null)
-    val pointerLens = platformKind == PlatformKind.DESKTOP && (toolbar || clear) &&
-        !accessibility.increaseContrast && !accessibility.reduceTransparency
+    // Keep Haze in charge of the material transform and the real backdrop. A shared source can
+    // supply keyboard or ancestor presses, but never move the light of an adjacent glass member.
+    val interactive = liquid && !solid && motion && !tabLens && (trackPointer || interactionSource != null)
+    val pointerLens = platformKind == PlatformKind.DESKTOP && (toolbar || clear) && !solid
+    val edgeLight = !solid && (toolbar || role == GlassSurfaceRole.CONTROL ||
+        role == GlassSurfaceRole.THUMB || role == GlassSurfaceRole.ARTWORK)
     val expansion = rememberUpdatedState(materialExpansion)
     val lensDirection = if (tabLens) rememberUpdatedState(lensTravel) else null
     // Popups/dialogs, artwork-specific samples and nested glass controls need the
@@ -154,9 +165,12 @@ internal fun LiquidGlassSurface(
             HazeInput.Backdrop(sources)
         else sources
     }
-    val material = if (liquid) {
-        val themedGlass = (if (clear) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
-        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk, compactHeader, pointerLens, desktopReadingDock, frosted) {
+    val material = if (solid) {
+        // Avoid backdrop capture, group refraction, highlights and blur entirely for an opaque surface.
+        Modifier.background(tintColor.copy(alpha = 1f))
+    } else if (liquid) {
+        val themedGlass = (if (clear && (!soft || tabLens)) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
+        val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk, compactHeader, pointerLens, desktopReadingDock, frosted, soft) {
             themedGlass.then {
                 shape(shape)
                 val progress = expansion.value().coerceIn(0f, 1f)
@@ -164,8 +178,9 @@ internal fun LiquidGlassSurface(
                 // The exterior shadow gives the surface lift. Keep only directional light on the glass itself.
                 edgeShadow(Color.Transparent)
                 if (role != GlassSurfaceRole.DETAIL_HERO) {
-                    lightPosition(Alignment.TopStart)
-                    edgeSoftness(1.dp)
+                    if (edgeLight) lightPosition(BiasAlignment(if (toolbar) -.62f else -.72f, -.96f))
+                    else lightPosition(Alignment.TopStart)
+                    edgeSoftness(if (edgeLight) .85.dp else 1.dp)
                 }
                 when (role) {
                     GlassSurfaceRole.CONTROL, GlassSurfaceRole.THUMB -> {
@@ -177,7 +192,8 @@ internal fun LiquidGlassSurface(
                             refractionDetailIntensity = .12f) }
                         tint(tintColor.copy(alpha = if (light) .13f else .17f))
                         whitePoint(if (light) .08f else -.12f)
-                        specularIntensity(if (thumb) .28f else .22f)
+                        specularIntensity(if (thumb) .36f else .32f)
+                        specularExponent(36f)
                         ambientResponse(.08f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.08f)
@@ -187,7 +203,7 @@ internal fun LiquidGlassSurface(
                         // the glint on a short curved segment as the boundary turns toward the light.
                         optics { copy(refractionStrength = .66f, refractionHeightFraction = .19f,
                             refractionDisplacement = 8.dp, refractionProfile = RefractionProfile.Edge(3.5.dp),
-                            depth = OpticalSizeValue.Fixed(.52f), blurRadius = OpticalSizeValue.Fixed(2.5.dp),
+                            depth = OpticalSizeValue.Fixed(.52f), blurRadius = OpticalSizeValue.Fixed(if (soft) 8.dp else 2.5.dp),
                             refractionDetailIntensity = 0f) }
                         tint(tintColor.copy(alpha = if (light) .23f else .37f))
                         whitePoint(0f)
@@ -202,13 +218,13 @@ internal fun LiquidGlassSurface(
                         optics { copy(refractionStrength = .58f, refractionHeightFraction = .22f,
                             refractionDisplacement = 9.dp + 2.dp * progress,
                             refractionProfile = RefractionProfile.Edge(4.dp + 1.dp * progress),
-                            blurRadius = navigationBlur, depth = toolbarDepth) }
+                            blurRadius = if (soft) softToolbarBlur else navigationBlur, depth = toolbarDepth) }
                         val bodyTint = navigationTint + (if (light) .20f else .18f) * progress
                         tint(tintColor.copy(alpha = bodyTint))
                         whitePoint(if (light) .015f else -.03f)
                         contrast(0f)
-                        specularIntensity(if (light) .28f else .22f)
-                        specularExponent(32f)
+                        specularIntensity(if (light) .38f else .31f)
+                        specularExponent(39f)
                         ambientResponse(.055f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.045f)
@@ -237,7 +253,8 @@ internal fun LiquidGlassSurface(
                             refractionHeightFraction = .20f,
                             refractionDisplacement = 6.dp + 2.dp * progress,
                             refractionProfile = RefractionProfile.Edge(4.dp + 1.dp * progress),
-                            blurRadius = if (desktopReadingDock) desktopReadingDockBlur else readingDockBlur, depth = toolbarDepth) }
+                            blurRadius = if (soft) softToolbarBlur else if (desktopReadingDock) desktopReadingDockBlur else readingDockBlur,
+                            depth = toolbarDepth) }
                         val bodyTint = when {
                             desktopReadingDock -> if (light) .36f else .46f
                             light -> .60f
@@ -245,7 +262,8 @@ internal fun LiquidGlassSurface(
                         }
                         tint(tintColor.copy(alpha = bodyTint + .025f * progress))
                         whitePoint(if (desktopReadingDock) 0f else if (light) .045f else -.08f)
-                        specularIntensity(if (light) .18f else .15f)
+                        specularIntensity(if (light) .28f else .22f)
+                        specularExponent(36f)
                         ambientResponse(.06f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.045f)
@@ -285,7 +303,7 @@ internal fun LiquidGlassSurface(
                             refractionProfile = RefractionProfile.Edge(if (desktopVideo) 6.dp else 4.dp),
                             refractionHeightFraction = .20f,
                             depth = OpticalSizeValue.Fixed(if (desktopVideo) .61f else .46f),
-                            blurRadius = OpticalSizeValue.Fixed(diffusion),
+                            blurRadius = OpticalSizeValue.Fixed(if (soft) maxOf(10.dp, diffusion) else diffusion),
                             refractionDetailIntensity = 0f) }
                         if (desktopVideo) edgeSoftness(1.5.dp)
                         specularIntensity(if (desktopVideo && frosted) .115f else .24f)
@@ -303,7 +321,7 @@ internal fun LiquidGlassSurface(
                     // whitening the action into another opaque button over the artwork.
                     optics { copy(refractionStrength = .42f, refractionHeightFraction = .24f,
                         refractionDisplacement = 7.dp, depth = OpticalSizeValue.Fixed(.50f),
-                        blurRadius = OpticalSizeValue.Fixed(2.5.dp), refractionProfile = RefractionProfile.Edge(4.dp),
+                        blurRadius = OpticalSizeValue.Fixed(if (soft) 8.dp else 2.5.dp), refractionProfile = RefractionProfile.Edge(4.dp),
                         refractionDetailIntensity = .12f) }
                     val artworkTint = if (protectArtworkInk) {
                         if (light) .54f else .56f
@@ -326,38 +344,52 @@ internal fun LiquidGlassSurface(
                     ambientResponse(.055f)
                     chromaMultiplier(1.025f)
                 }
+                if (soft && !tabLens) {
+                    // Preserve the optical profile and the large artwork's progressive diffusion.
+                    val opacity = when {
+                        protectArtworkInk || desktopVideoPanel -> .84f
+                        role == GlassSurfaceRole.GALLERY || role == GlassSurfaceRole.DETAIL_HERO -> .38f
+                        toolbar -> (if (light) .68f else .76f) + .08f * progress
+                        else -> if (light) .56f else .66f
+                    }
+                    tint(tintColor.copy(alpha = opacity))
+                    if (edgeLight || role == GlassSurfaceRole.VIDEO_DOCK) {
+                        specularIntensity(if (light) .21f else .17f)
+                    }
+                }
                 if (interactive) {
-                    val touchLens = (role == GlassSurfaceRole.NAVIGATION || role == GlassSurfaceRole.SEARCH || role == GlassSurfaceRole.CONTROL) &&
-                        !accessibility.reduceTransparency && !accessibility.increaseContrast
+                    val touchLens = edgeLight
                     interactionLightRadiusFraction(when {
-                        pointerLens && toolbar -> .34f
-                        pointerLens -> .56f
-                        touchLens -> .98f
+                        pointerLens && toolbar -> .41f
+                        pointerLens -> .65f
+                        touchLens && toolbar -> .78f
+                        touchLens -> .90f
                         clear -> .76f
                         else -> .66f
                     })
                     hovered {
                         animate(tween(MangaMotion.Quick), tween(MangaMotion.Content)) {
-                            lightingIntensity(if (pointerLens) .36f else .28f)
+                            lightingIntensity(if (pointerLens) .48f else .30f)
                             if (pointerLens) refractionMultiplier(if (clear) 1.09f else 1.06f)
                         }
                     }
-                    focused { animate(tween(MangaMotion.Quick), tween(MangaMotion.Content)) { lightingIntensity(.36f) } }
+                    focused { animate(tween(MangaMotion.Quick), tween(MangaMotion.Content)) { lightingIntensity(.42f) } }
                     pressed {
                         if (pointerLens) {
                             // Keep long mouse-driven toolbars anchored. The material catches the
                             // pointer and recovers its depth; the text and hit targets stay still.
                             animate(glassPressIn, tween(MangaMotion.Quick)) {
-                                lightingIntensity(if (light) .60f else .50f)
+                                lightingIntensity(if (light) .76f else .66f)
                             }
                             animate(glassPressIn, glassSettle) {
-                                refractionMultiplier(if (clear) 1.34f else 1.24f)
-                                scale(scaleX = if (toolbar) 1f else .989f, scaleY = if (toolbar) .982f else .962f)
+                                refractionMultiplier(if (clear) 1.48f else 1.36f)
+                                scale(scaleX = if (toolbar) 1f else .975f,
+                                    scaleY = if (toolbar) .963f + .026f * progress else .942f)
                             }
                         } else if (touchLens) {
                             // The contact light fades first; the refracted edge and material then settle.
                             animate(glassPressIn, tween(MangaMotion.Quick)) {
-                                lightingIntensity(if (light) .82f else .70f)
+                                lightingIntensity(if (light) .89f else .78f)
                                 whitePointDelta(if (light) .025f else .015f)
                             }
                             animate(glassPressIn, glassSettle) {
@@ -373,9 +405,6 @@ internal fun LiquidGlassSurface(
                         }
                     }
                 }
-                if (accessibility.reduceTransparency || accessibility.increaseContrast) {
-                    tint(tintColor.copy(alpha = if (accessibility.reduceTransparency) 1f else .84f))
-                }
             }
         }
         Modifier.hazeGlass(
@@ -390,7 +419,7 @@ internal fun LiquidGlassSurface(
     } else {
         val preset = if (role == GlassSurfaceRole.PANEL) HazeMaterials.regular(tintColor) else HazeMaterials.thin(tintColor)
         val material3Blur = HazeBlurStyle.Material3(tintColor)
-        val blurStyle = remember(material3Blur, preset, role, tintColor, accessibility) {
+        val blurStyle = remember(material3Blur, preset, role, tintColor, soft) {
             material3Blur.then(preset).then {
                 blurRadius(when (role) {
                     GlassSurfaceRole.POPOVER -> 18.dp
@@ -398,9 +427,8 @@ internal fun LiquidGlassSurface(
                     else -> 27.dp
                 })
                 noiseFactor(0f)
-                if (accessibility.reduceTransparency || accessibility.increaseContrast) {
-                    colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha =
-                        if (accessibility.reduceTransparency) 1f else .93f))))
+                if (soft) {
+                    colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha = if (light) .89f else .92f))))
                 } else if (role == GlassSurfaceRole.POPOVER) {
                     colorEffects(listOf(HazeColorEffect.tint(tintColor.copy(alpha = if (light) .74f else .79f))))
                 } else {
@@ -412,8 +440,7 @@ internal fun LiquidGlassSurface(
                     colorEffects(listOf(HazeColorEffect.tint(Brush.verticalGradient(listOf(
                         tintColor.copy(alpha = top + density), tintColor.copy(alpha = base + density))))))
                 }
-                fallbackColorEffect(HazeColorEffect.tint(tintColor.copy(alpha =
-                    if (accessibility.reduceTransparency || accessibility.increaseContrast) 1f else .94f)))
+                fallbackColorEffect(HazeColorEffect.tint(tintColor.copy(alpha = if (soft) .98f else .94f)))
             }
         }
         Modifier.hazeBlur(input = input, style = blurStyle)
@@ -428,8 +455,7 @@ internal fun LiquidGlassSurface(
         ambientColor = Color.Black.copy(alpha = .04f), spotColor = Color.Black.copy(alpha = .065f))
     // Blend with the material pixels before drawing the labels. The soft floor/ceiling responds
     // to passing artwork in the same frame, without reading a bitmap or switching glyph colours.
-    val inkContrast = if (role == GlassSurfaceRole.SEARCH &&
-        !accessibility.reduceTransparency && !accessibility.increaseContrast) {
+    val inkContrast = if (role == GlassSurfaceRole.SEARCH && !solid) {
         Modifier.drawWithCache {
             val inputHeight = 44.dp.toPx()
             val paper = Brush.verticalGradient(listOf(tintColor.copy(alpha = 0f),
@@ -437,8 +463,7 @@ internal fun LiquidGlassSurface(
                 startY = inputHeight * .72f, endY = inputHeight * 1.55f)
             onDrawBehind { if (size.height > inputHeight) drawRect(paper) }
         }
-    } else if ((role == GlassSurfaceRole.NAVIGATION || tabLens || desktopReadingDock) &&
-        !accessibility.reduceTransparency && !accessibility.increaseContrast) {
+    } else if ((role == GlassSurfaceRole.NAVIGATION || tabLens || desktopReadingDock) && !solid) {
         val darkInk = foreground.luminance() < .5f
         val tone = if (darkInk) Color(0xFFA0A0A0) else Color(0xFF56565A)
         val blend = if (darkInk) BlendMode.Lighten else BlendMode.Darken
@@ -460,9 +485,12 @@ internal fun LiquidGlassSurface(
     // An outer header container draws its members below all its children. Keep this moving lens
     // in its own paint order, above the rail and below the stationary tab labels.
     val lensContainer = if (tabLens) Modifier.hazeGlassContainer(mergeDistance = 0.dp) else Modifier
+    val reflection = if (edgeLight) Modifier.glassEdgeLight(colors.primary, light, soft,
+        interactive, interactionSource, search = role == GlassSurfaceRole.SEARCH) else Modifier
     CompositionLocalProvider(LocalContentColor provides foreground) {
-        // Haze draws the material below its content and transforms only that material.
-        Box(modifier.then(shadow).clip(shape).then(lensContainer).then(material).then(inkContrast), content = content)
+        // Keep both reflected colour and contact light below the ink guard and the actual glyphs.
+        Box(modifier.then(shadow).clip(shape).then(lensContainer).then(material)
+            .then(reflection).then(inkContrast), content = content)
     }
 }
 

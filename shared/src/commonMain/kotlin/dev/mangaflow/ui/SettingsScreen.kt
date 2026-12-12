@@ -130,6 +130,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import dev.mangaflow.platform.LocalMangaContext as LocalContext
 import dev.mangaflow.ui.glass.DesktopGlassMaterialSettings
+import dev.mangaflow.ui.glass.InterfaceGradientSettings
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.platform.*
 import dev.mangaflow.platform.storage.applicationContext
@@ -296,7 +297,7 @@ fun SettingsScreen(
     val foundHeaderFocus = remember { FocusRequester() }
     val inputMode = LocalInputModeManager.current
     val focusableSearchHeaders = remember {
-        setOf("mode", "page-turn", "paper", "fonts", "wallpaper", "backup")
+        setOf("mode", "page-turn", "paper", "gradient", "fonts", "wallpaper", "backup")
     }
     var foundSetting by remember { mutableStateOf<String?>(null) }
     var findRequest by remember { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -561,6 +562,9 @@ fun SettingsScreen(
                     DetailAppearanceSettings(searchTarget("cover-tone"), if (foundSetting == "cover-tone") findRequest else 0,
                         manga = appearanceManga, repository = sourceRepository)
                     SettingsGroup("界面个性化", startsNewGroup = true)
+                    InterfaceGradientSettings(expandedSetting == "gradient", { toggleSetting("gradient") },
+                        wallpaper = !hasGlassChoice && wallpaper.mediaPath != null && wallpaper.strength > 0f,
+                        header = searchTarget("gradient"))
                     if (hasGlassChoice) DesktopGlassMaterialSettings(searchTarget("glass-material"))
                     SettingsDisclosure("字体", if (desktop) interfaceFontSettingValue() else "", Icons.Outlined.TextFields,
                         expandedSetting == "fonts", { toggleSetting("fonts") }, headerModifier = searchTarget("fonts")) {
@@ -765,6 +769,9 @@ fun SettingsScreen(
             add(DesktopSettingsLink(0, "阅读时保持亮屏", "屏幕 常亮 熄屏") { openSetting("awake") })
             add(DesktopSettingsLink(0, "图片之间留白", "页面 间距 空隙") { openSetting("page-gap") })
             add(DesktopSettingsLink(1, "封面氛围", "详情 模糊 亮度 背景") { openSetting("cover-tone") })
+            add(DesktopSettingsLink(1, "渐变配色", "主题 背景 颜色 纯色 雾蓝 海盐 青松 紫藤 樱霞 琥珀 极光 石墨", Icons.Outlined.Palette) {
+                openSetting("gradient")
+            })
             if (hasGlassChoice) add(DesktopSettingsLink(1, "玻璃材质", "透光 清透 磨砂 毛玻璃") { openSetting("glass-material") })
             add(DesktopSettingsLink(1, "字体", "字形 排版 导入") { openSetting("fonts") })
             add(DesktopSettingsLink(1, "壁纸", "图片 桌面 轮换 背景", Icons.Outlined.Image) { openSetting("wallpaper") })

@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -321,7 +322,8 @@ internal fun ReaderExperienceStatus(
                                         preparation.pauseReason, expandedWork == ReaderWork.AHEAD, bodyEnabled) { toggle(ReaderWork.AHEAD) }
                                     if (aheadPages.isNotEmpty()) {
                                         val sequence = if (preparingBackwards) aheadPages.asReversed() else aheadPages
-                                        StatusExplanation(nextOriginalSummary(sequence))
+                                        StatusExplanation(nextOriginalSummary(sequence, nextIndex,
+                                            if (preparingBackwards) -1 else 1, preparation.pageCount))
                                     }
                                     StatusReveal(expandedWork == ReaderWork.AHEAD) {
                                         PreparationPages(aheadPages, ReaderWork.ORIGINAL)
@@ -531,8 +533,19 @@ private enum class ReaderStatusSection(val title: String) {
 }
 
 /** Page counts in the popup and the toolbar refer to verified encoded originals only. */
-private fun nextOriginalSummary(ordered: List<ReaderPreparationPage>): String {
-    val gap = ordered.indexOfFirst { it.originalPresent != true }
+private fun nextOriginalSummary(ordered: List<ReaderPreparationPage>, first: Int, step: Int, pageCount: Int): String {
+    var expected = first
+    var gap = -1
+    for ((index, page) in ordered.withIndex()) {
+        if (expected !in 0 until pageCount || page.pageIndex != expected) {
+            return if (index > 0) "连续 $index 页原图已备好，之后的页码尚未核实" else "相邻页的原图尚未核实"
+        }
+        if (page.originalPresent != true) {
+            gap = index
+            break
+        }
+        expected += step
+    }
     if (gap < 0) return "接下来的 ${ordered.size} 页原图已备好"
     val page = ordered[gap]
     val step = listOf(page.resolve, page.original).firstOrNull {
@@ -552,13 +565,14 @@ private fun nextOriginalSummary(ordered: List<ReaderPreparationPage>): String {
 }
 
 private data class ButtonReadiness(val value: String, val mark: ReaderStatusMark, val reason: String?,
-    val hasPages: Boolean, val backwards: Boolean, val fraction: Float)
+    val hasPages: Boolean, val backwards: Boolean, val fraction: Float, val window: Long)
 
 private fun ReaderPreparationState.buttonReadiness(): ButtonReadiness {
     val ahead = pages.filter { it.role == ReaderPreparationRole.AHEAD }
     return ButtonReadiness(originalReadinessValue(ahead), originalReadinessMark(ahead, pauseReason),
         pauseReason.takeUnless { ahead.isNotEmpty() && ahead.all { it.originalPresent == true } },
-        ahead.isNotEmpty(), direction < 0, ahead.count { it.originalPresent == true }.toFloat() / ahead.size.coerceAtLeast(1))
+        ahead.isNotEmpty(), direction < 0,
+        ahead.count { it.originalPresent == true }.toFloat() / ahead.size.coerceAtLeast(1), windowRevision)
 }
 
 @Composable
@@ -576,7 +590,9 @@ internal fun ReaderPrefetchButton(preparation: StateFlow<ReaderPreparationState>
         }, contentPadding = PaddingValues(horizontal = 2.dp)) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (reading.hasPages || reading.reason != null) OriginalReadinessRing(reading)
+                if (reading.hasPages || reading.reason != null) key(preparation, reading.window) {
+                    OriginalReadinessRing(reading)
+                }
                 Text(if (reading.backwards) "回看" else "预读", style = MaterialTheme.typography.labelMedium)
             }
             if (reading.hasPages || reading.reason != null) Row(
@@ -590,22 +606,39 @@ internal fun ReaderPrefetchButton(preparation: StateFlow<ReaderPreparationState>
 
 @Composable
 private fun OriginalReadinessRing(reading: ButtonReadiness) {
-    if (reading.mark == ReaderStatusMark.PAUSED || reading.mark == ReaderStatusMark.ERROR ||
-        reading.mark == ReaderStatusMark.READY) {
-        val mark = if (reading.mark == ReaderStatusMark.READY) Icons.Outlined.CheckCircle else
-            if (reading.mark == ReaderStatusMark.ERROR) Icons.Outlined.ErrorOutline else Icons.Outlined.Pause
-        Icon(mark, null, Modifier.size(13.dp), tint = statusTone(reading.mark))
+    if (reading.mark == ReaderStatusMark.PAUSED || reading.mark == ReaderStatusMark.ERROR) {
+        val mark = if (reading.mark == ReaderStatusMark.ERROR) Icons.Outlined.ErrorOutline else Icons.Outlined.Pause
+        Icon(mark, null, Modifier.size(16.dp), tint = statusTone(reading.mark))
         return
     }
+    val motion = LocalMotionEnabled.current
+    val complete = reading.mark == ReaderStatusMark.READY
     val fraction = animateFloatAsState(reading.fraction,
-        if (LocalMotionEnabled.current) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing) else snap(),
+        if (motion) tween(MangaMotion.Content, easing = MangaMotion.EnterEasing) else snap(),
         label = "original-ready")
+    val seal = animateFloatAsState(if (complete) 1f else 0f,
+        if (motion && complete) tween(MangaMotion.Enter, delayMillis = MangaMotion.Quick) else snap(),
+        label = "original-window-complete")
     val ink = statusTone(reading.mark)
-    Canvas(Modifier.size(12.dp).padding(1.dp)) {
-        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
-        drawCircle(ink.copy(alpha = .26f), style = stroke)
-        if (fraction.value > 0f) drawArc(ink, -90f, 360f * fraction.value, useCenter = false, style = stroke)
-        if (reading.mark == ReaderStatusMark.ACTIVE) drawCircle(ink, radius = 1.4.dp.toPx())
+    Canvas(Modifier.size(16.dp).padding(1.dp)) {
+        val pen = 1.5.dp.toPx()
+        val stroke = Stroke(width = pen, cap = StrokeCap.Round)
+        val amount = if (motion) fraction.value.coerceIn(0f, reading.fraction) else reading.fraction
+        val direction = if (reading.backwards) -1f else 1f
+        drawCircle(ink.copy(alpha = .24f), style = stroke)
+        if (amount > 0f) drawArc(ink, -90f, direction * 360f * amount, useCenter = false, style = stroke)
+        if (complete) {
+            val p = if (motion) seal.value else 1f
+            val start = Offset(size.width * .24f, size.height * .51f)
+            val joint = Offset(size.width * .43f, size.height * .70f)
+            val end = Offset(size.width * .77f, size.height * .32f)
+            if (p > 0f) drawLine(ink, start, start + (joint - start) * (p / .38f).coerceAtMost(1f), pen, StrokeCap.Round)
+            if (p > .38f) drawLine(ink, joint, joint + (end - joint) * ((p - .38f) / .62f), pen, StrokeCap.Round)
+        } else if (reading.mark == ReaderStatusMark.ACTIVE) {
+            val angle = direction * amount * 2f * kotlin.math.PI.toFloat()
+            val tip = center + Offset(kotlin.math.sin(angle), -kotlin.math.cos(angle)) * (size.minDimension / 2f)
+            drawCircle(ink, radius = 2.dp.toPx(), center = tip)
+        }
     }
 }
 

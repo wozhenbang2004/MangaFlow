@@ -124,6 +124,7 @@ internal fun AnimeEnhancementNavigation(icon: ImageVector, title: String, value:
 @Composable
 internal fun EnhancementQuality(content: EnhancementContent, policy: EnhancementPolicy, inventory: EngineInventory,
     onChange: (EnhancementPolicy) -> Unit, onOpenModels: () -> Unit, onOpenOptions: () -> Unit,
+    modelArrival: Modifier = Modifier,
     onEditPreset: (QualityTier) -> Unit) {
     val anime = content == EnhancementContent.ANIME
     val model = inventory.models.firstOrNull { it.id == policy.modelId }
@@ -145,8 +146,10 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
         }
     }
     if (custom) {
-        AnimeEnhancementNavigation(Icons.Outlined.Memory, "当前模型",
-            selectedTitle ?: "所选模型不可用 · 点此检查", onClick = onOpenModels)
+        Box(modelArrival) {
+            AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型",
+                selectedTitle ?: "所选模型不可用 · 点此检查", onClick = onOpenModels)
+        }
         EnhancementQuiet("按固定模型处理兼容的内容，倍率在下方调整。")
         SettingsToggle(if (anime) "播放时画质增强" else "阅读时画质增强",
             policy.tier != QualityTier.ORIGINAL && (!anime || policy.realtimeEnhancementEnabled),
@@ -204,7 +207,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 usesPresetModel -> presetTitle ?: presetId.orEmpty()
                 else -> "所选模型暂不可用 · 备用方案 ${preset.algorithm}"
             }
-            PresetModelRow(policy, currentModel, preset.detail.takeUnless { usesPresetModel },
+            PresetModelRow(policy, currentModel, preset.detail.takeUnless { usesPresetModel }, modifier = modelArrival,
                 showReason = preset.unavailable || (platformKind == PlatformKind.ANDROID &&
                     (policy.tier == QualityTier.FINE || policy.tier == QualityTier.ULTRA)),
                 onEdit = onEditPreset)
@@ -215,7 +218,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 policy.style == ImageStyle.AUTO && preset.algorithm.length > 36 -> "整本自动匹配 · 按类型选模型"
                 else -> preset.algorithm
             }
-            PresetModelRow(policy, summary, preset.detail, algorithm = preset.algorithm.takeUnless { it == summary },
+            PresetModelRow(policy, summary, preset.detail, modifier = modelArrival, algorithm = preset.algorithm.takeUnless { it == summary },
                 showReason = preset.unavailable || '\n' in preset.detail, onEdit = onEditPreset)
         } else EnhancementQuiet(preset.detail)
         if (preset.unavailable && !usesPresetModel) {
@@ -250,9 +253,9 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
 
 @Composable
 private fun PresetModelRow(policy: EnhancementPolicy, summary: String, detail: String?,
-    algorithm: String? = null, showReason: Boolean, onEdit: (QualityTier) -> Unit) {
+    algorithm: String? = null, modifier: Modifier = Modifier, showReason: Boolean, onEdit: (QualityTier) -> Unit) {
     var expanded by remember(policy.tier, policy.modelId, policy.style) { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             AnimeEnhancementNavigation(Icons.Outlined.Memory, "${policy.tier.label}档模型", summary,
                 onClick = { onEdit(policy.tier) })

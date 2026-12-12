@@ -22,6 +22,14 @@ import androidx.compose.ui.unit.TextUnit
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.DesktopGlassColors
+import dev.mangaflow.ui.glass.DesktopGlassMaterial
+import dev.mangaflow.ui.glass.GlassFinish
+import dev.mangaflow.ui.glass.InterfaceGradient
+import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
+import dev.mangaflow.ui.glass.LocalGlassFinish
+import dev.mangaflow.ui.glass.LocalInterfaceGradient
+import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 
@@ -150,15 +158,27 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
         val typography = remember(family) { readerTypography(family) }
         val desktopGlass = platformKind == PlatformKind.DESKTOP && LocalDesktopLiveGlass.current
         val dark = desktopGlass || isSystemInDarkTheme()
-        val highContrast = LocalPlatformAccessibilityPreferences.current.increaseContrast
-        val colors = remember(dark, highContrast, desktopGlass) {
+        // Desktop chrome and the nested content theme must observe one choice.
+        val context = LocalMangaContext.current
+        val appearance = LocalInterfaceGradient.current ?: remember(context) {
+            InterfaceGradient(preferences(context, "interface-appearance"))
+        }
+        val tone = appearance.tone
+        val access = LocalPlatformAccessibilityPreferences.current
+        val highContrast = access.increaseContrast
+        val finish = when {
+            highContrast || access.reduceTransparency -> GlassFinish.SOLID
+            LocalDesktopGlassAppearance.current?.material == DesktopGlassMaterial.FROSTED -> GlassFinish.SOFT
+            else -> GlassFinish.CLEAR
+        }
+        val colors = remember(dark, highContrast, desktopGlass, tone) {
             val base = when {
                 desktopGlass -> DesktopGlassColors.copy(background = Color.Transparent)
                 dark -> MangaDarkColorScheme
                 platformKind == PlatformKind.DESKTOP -> desktopLightColors
                 else -> MangaLightColorScheme
             }
-            if (!highContrast) base else base.copy(
+            if (!highContrast) tone.accent(base, dark) else base.copy(
                 onBackground = if (dark) Color.White else Color(0xFF101820),
                 onSurface = if (dark) Color.White else Color(0xFF101820),
                 primary = if (dark) Color(0xFFC9E5FF) else Color(0xFF1B466F),
@@ -167,9 +187,11 @@ fun MangaFlowTheme(content: @Composable () -> Unit) {
                 outline = if (dark) Color(0xFFB6C4C1) else Color(0xFF526166),
             )
         }
-        MaterialTheme(colorScheme = colors, typography = typography) {
-            if (desktopGlass) CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
-            else content()
+        CompositionLocalProvider(LocalInterfaceGradient provides appearance, LocalGlassFinish provides finish) {
+            MaterialTheme(colorScheme = colors, typography = typography) {
+                if (desktopGlass) CompositionLocalProvider(LocalContentColor provides colors.onSurface, content = content)
+                else content()
+            }
         }
     }
 }

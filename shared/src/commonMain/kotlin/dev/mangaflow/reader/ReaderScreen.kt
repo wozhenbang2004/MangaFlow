@@ -220,6 +220,7 @@ import dev.mangaflow.platform.storage.StorageFile
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -1006,8 +1007,12 @@ fun ReaderScreen(
             val existed = libraryStore.pageCollections.value.any { it.key == collection.key }
             libraryStore.togglePageCollection(collection)
             val collected = libraryStore.pageCollections.value.any { it.key == collection.key }
-            if (collected != existed) actionReceipt = ReaderCommandReceipt(ReaderCommandKind.COLLECTION,
-                if (!collected) "已取消画面收藏" else if (collection.spread) "已收藏跨页画面" else "已收藏画面")
+            if (collected != existed) {
+                val page = if (collection.spread) "第 ${collection.firstPage + 1}–${collection.lastPage + 1} 页"
+                    else "第 ${collection.firstPage + 1} 页"
+                actionReceipt = ReaderCommandReceipt(ReaderCommandKind.COLLECTION,
+                    if (collected) "已收藏$page" else "已取消收藏$page", collected = collected)
+            }
         }
     }
 
@@ -1888,9 +1893,11 @@ fun ReaderScreen(
                     ReaderDockGroups(desktop, Modifier, progress = {
                         if (pages.isNotEmpty()) key(manga.id, sourceIdentity, pages.size) {
                             val canSeek = readerToolsVisible && readerForeground && !leavingReader &&
+                                (!desktop || LocalWindowInfo.current.isWindowFocused) &&
                                 !chapterChangeRequested && !sourcePickerBlocking && !sourceLoading && chapterId == chapter.id
                             ReaderProgressSlider(
                                 pageIndex = pageIndex, pages = pages, pendingPage = targetPage, currentSpread = currentSpread,
+                                collections = collectedPictures,
                                 showSpreadRange = preferences.panelEngine == PanelEngine.OFF &&
                                     preferences.doublePage && preferences.mode != ReadingMode.VERTICAL,
                                 enabled = canSeek,
@@ -2063,9 +2070,17 @@ fun ReaderScreen(
                                     enabled = canGoNext, interactive = readerToolsVisible, buttonSize = ReaderDockActionSize,
                                     onClick = { openNextChapter?.invoke() })
                                 Spacer(Modifier.weight(1f))
-                                if (inlinePicture) ReaderIcon(
-                                    pictureIcon, pictureLabel, enabled = currentSpread != null,
-                                    interactive = readerToolsVisible, buttonSize = ReaderDockActionSize, onClick = toggleCurrentPicture)
+                                if (inlinePicture) {
+                                    val finished = LocalReaderActionFinished.current
+                                    MotionIconButton(onClick = { toggleCurrentPicture(); finished() },
+                                        enabled = currentSpread != null && readerToolsVisible,
+                                        modifier = Modifier.size(ReaderDockActionSize), tooltip = pictureLabel) {
+                                        // Page changes replace the glyph, never the button/focus owner.
+                                        key(sourceIdentity, currentSpread) {
+                                            ReaderCollectionMark(currentPictureCollected, pictureLabel, 21.dp)
+                                        }
+                                    }
+                                }
                                 if (inlineComments) Box(discussionButton.modifier) {
                                     ReaderIcon(Icons.Outlined.Forum, commentsLabel, enabled = pages.isNotEmpty() && commentsAvailable,
                                         interactive = readerToolsVisible, buttonSize = ReaderDockActionSize,
@@ -5187,9 +5202,8 @@ private fun ReaderPageNavigatorDialog(
                                             modifier = Modifier.align(Alignment.TopEnd).size(44.dp)) {
                                             Box(Modifier.size(25.dp).background(colors.surface, CircleShape),
                                                 contentAlignment = Alignment.Center) {
-                                                Icon(if (page.index in collectedPages) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                                    if (page.index in collectedPages) "取消这一页的收藏" else "单独收藏这一页",
-                                                    Modifier.size(14.dp), tint = colors.onSurface)
+                                                ReaderCollectionMark(page.index in collectedPages,
+                                                    if (page.index in collectedPages) "取消这一页的收藏" else "单独收藏这一页", 15.dp)
                                             }
                                         }
                                     }
@@ -5516,6 +5530,7 @@ private fun ReaderProgressSlider(
     pages: List<Page>,
     pendingPage: Int?,
     currentSpread: PageSpread?,
+    collections: Set<PageSpread>,
     showSpreadRange: Boolean,
     enabled: Boolean,
     onSeek: (Int) -> Unit,
@@ -5525,7 +5540,8 @@ private fun ReaderProgressSlider(
     sourceContent: (@Composable () -> Unit)? = null,
     statusContent: (@Composable () -> Unit)? = null,
 ) = BoxWithConstraints(Modifier.fillMaxWidth()) {
-    val interactions = remember { MutableInteractionSource() }
+    var cancelRevision by remember { mutableIntStateOf(0) }
+    val interactions = remember(cancelRevision) { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
     val dragged by interactions.collectIsDraggedAsState()
     val interactionChanged by rememberUpdatedState(onInteractionChanged)
@@ -5573,6 +5589,12 @@ private fun ReaderProgressSlider(
     } + "，共 $pageCount 页"
 
     val engaged = enabled && (pressed || dragged)
+    // Back/Escape during a scrub cancels this preview before leaving the reader.
+    // Replacing the input owner also retires an outstanding mouse release.
+    BackHandler(engaged) {
+        preview = null
+        cancelRevision++
+    }
     DisposableEffect(engaged) {
         if (engaged) interactionChanged(true)
         onDispose { if (engaged) interactionChanged(false) }
@@ -5614,9 +5636,9 @@ private fun ReaderProgressSlider(
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (desktop) pageControls(counter) else sourceContent?.invoke()
-        ReaderSeekBar(
+        key(cancelRevision) { ReaderSeekBar(
             value = shown,
-            onValueChange = { preview = it },
+            onValueChange = { if (enabled) preview = it },
             onValueChangeFinished = {
                 preview?.let {
                     val destination = it.roundToInt().coerceIn(0, lastPage)
@@ -5635,8 +5657,9 @@ private fun ReaderProgressSlider(
             interactions = interactions,
             pageCount = pageCount,
             currentPage = pageIndex,
+            collections = collections,
             label = "阅读进度，$position",
-        )
+        ) }
         if (desktop) sourceContent?.invoke() else counter()
         statusContent?.invoke()
     }

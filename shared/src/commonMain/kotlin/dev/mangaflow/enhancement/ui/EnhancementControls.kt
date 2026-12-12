@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -26,6 +27,9 @@ import androidx.compose.ui.unit.dp
 import dev.mangaflow.enhancement.engine.*
 import dev.mangaflow.enhancement.EnhancementTask
 import dev.mangaflow.enhancement.EnhancementTaskPhase
+import dev.mangaflow.enhancement.FrameMode
+import dev.mangaflow.enhancement.FrameQuality
+import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.platform.formatDecimal
 import dev.mangaflow.ui.motion.*
 import dev.mangaflow.ui.LocalMangaWindow
@@ -67,6 +71,7 @@ internal fun <T> EnhancementChoices(
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth().semantics { contentDescription = description }) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val tiers = selected is QualityTier || selected is FrameQuality || selected is FrameMode
         val availableColumns = ((maxWidth - 8.dp) / (84.dp * scale)).toInt().coerceIn(1, columns)
         val cellCount = when {
             values.size == 4 && availableColumns == 3 -> 2
@@ -78,10 +83,17 @@ internal fun <T> EnhancementChoices(
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
             values.chunked(cellCount).forEach { row ->
                 val index = row.indexOf(selected)
+                val content: (@Composable (Int, Boolean, Color) -> Unit)? = if (tiers) {
+                    { position, picked, color ->
+                        EnhancementChoiceLabel(row[position], label(row[position]), picked, color)
+                    }
+                } else null
                 MotionTabs(index.coerceAtLeast(0), row.map(label), onSelect = { onSelect(row[it]) },
-                    modifier = Modifier.fillMaxWidth(row.size.toFloat() / cellCount), controlHeight = maxOf(46.dp, 30.dp * scale),
+                    modifier = Modifier.fillMaxWidth(row.size.toFloat() / cellCount),
+                    controlHeight = if (tiers) maxOf(52.dp, 18.dp + 32.dp * scale) else maxOf(46.dp, 30.dp * scale),
                     treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
                     selectionVisible = index >= 0, role = Role.RadioButton,
+                    itemContent = content,
                     selectedFontWeight = FontWeight.SemiBold, unselectedFontWeight = FontWeight.Normal)
             }
         }

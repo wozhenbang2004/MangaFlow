@@ -17,6 +17,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
@@ -69,6 +70,7 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -143,6 +145,8 @@ private data class AnimePlaybackChrome(
 
     fun owns(playback: AnimePlayerState): Boolean = sameMedia(playback) && timelineGeneration == playback.timelineGeneration
 }
+
+private data class AnimeOpenedMedia(val subjectId: String?, val session: Long, val assetKey: String?, val episodeId: String?)
 
 /** A non-inline restart scope keeps the subscription's fast reads out of the player layout. */
 @Composable
@@ -326,9 +330,48 @@ internal fun AnimePlayerPane(
     var settingsPresent by remember { mutableStateOf(false) }
     var hadBrowseVisit by remember { mutableStateOf(false) }
     val panelPresent = settingsPresent || watchPanelPresent
+    val subject = detail?.subject
+    // Only acknowledge the selected session. A same-episode switch deliberately keeps
+    // the previous film visible, so its first frame cannot complete the pending request.
+    val delivery = when {
+        !state.resolving && (target?.error != null || target?.failure != null) -> AnimeEpisodeDelivery.FAILED
+        state.pendingPlayback != null -> AnimeEpisodeDelivery.CONFIRM
+        state.resolving || target != null -> when {
+            keepingCurrentVideo || recoveryRequested -> AnimeEpisodeDelivery.SWITCHING
+            state.autoMatching -> AnimeEpisodeDelivery.SEARCHING
+            else -> AnimeEpisodeDelivery.OPENING
+        }
+        failure != null -> AnimeEpisodeDelivery.FAILED
+        !showingCurrentPlayback || episode == null || episode.subjectId != subject?.id ||
+            episode.id != playback.episodeId -> null
+        playback.ended -> AnimeEpisodeDelivery.ENDED
+        playback.phase == AnimePlayerPhase.OPENING || awaitingVideo -> AnimeEpisodeDelivery.OPENING
+        playback.phase != AnimePlayerPhase.READY -> null
+        playback.hasVideoTracks == false -> AnimeEpisodeDelivery.AUDIO
+        playback.isBuffering -> AnimeEpisodeDelivery.BUFFERING
+        playback.playbackSuppressed -> null
+        !player.state.value.let { playback.owns(it) && controller.ownsVideoReadout(episode.subjectId, it, includePaused = true) } -> null
+        playback.firstFrameRendered == true -> AnimeEpisodeDelivery.FRAME
+        else -> AnimeEpisodeDelivery.READY
+    }
+    val ready = delivery == AnimeEpisodeDelivery.FRAME || delivery == AnimeEpisodeDelivery.READY
+    val media = AnimeOpenedMedia(subject?.id, playback.sessionGeneration, playback.assetKey, playback.episodeId)
+    // Remember the last accepted media across a lookup. Cancellation, buffering and
+    // ordinary seeks can all return to that same open session without a second receipt.
+    var acknowledged by remember(player) { mutableStateOf<AnimeOpenedMedia?>(if (ready) media else null) }
+    val showingArrival = remember(player, media) { mutableStateOf(false) }
+    val showArrivalHere = active && videoAttached && !obscured && !locked && !playback.inPictureInPicture
+    LaunchedEffect(player, media, ready, showArrivalHere) {
+        if (!ready || acknowledged == media) return@LaunchedEffect
+        acknowledged = media
+        if (!showArrivalHere) return@LaunchedEffect
+        showingArrival.value = true
+        try { delay(1_650L) } finally { showingArrival.value = false }
+    }
     val essentialControls = blockingResolution || failure != null || awaitingVideo ||
         playback.phase != AnimePlayerPhase.READY || obscured || panelPresent || touchExploration
-    val requiredControls = essentialControls || !desktop && (!playback.playWhenReady || state.notice != null)
+    val requiredControls = essentialControls || keepingCurrentVideo || showingArrival.value ||
+        !desktop && (!playback.playWhenReady || state.notice != null)
     val chromeHasFocus = headerFocused || transportFocused || centerFocused || readingsFocused
     val latestChromeFocus by rememberUpdatedState(chromeHasFocus)
     val focusKeepsControls = chromeHasFocus && (!desktop || LocalDesktopKeyboardFocus.current?.value == true)
@@ -369,7 +412,6 @@ internal fun AnimePlayerPane(
     val timelineInteractive = canControl && hoverEnabled && showChrome && windowInfo.isWindowFocused
     val seekPreview = remember(player, playback.sessionGeneration, playback.timelineGeneration, playback.assetKey,
         playback.episodeId, fullscreen, timelineInteractive) { mutableStateOf<AnimeSeekPreview?>(null) }
-    val subject = detail?.subject
     if (desktop && active) LocalWindowFullscreen.current?.onPlaybackTitleChange?.let { update ->
         val windowTitle = remember(showingCurrentPlayback, subject?.id, subject?.title, playback.episodeId, activeEpisode) {
             if (showingCurrentPlayback && subject != null && activeEpisode != null &&
@@ -998,6 +1040,7 @@ internal fun AnimePlayerPane(
                     }
                 }
                 if (centralTransport && canControl && chromeMounted) {
+                    val centerInteractions = remember { MutableInteractionSource() }
                     Box(Modifier.fillMaxSize().padding(top = statusTop, bottom = statusBottom), contentAlignment = Alignment.Center) {
                         AnimePlaybackSurface(controlBackdrop, Modifier.graphicsLayer {
                             val amount = chromeOpacity()
@@ -1005,13 +1048,13 @@ internal fun AnimePlayerPane(
                             scaleX = .92f + .08f * amount
                             scaleY = scaleX
                         }
-                            .playerChromeContact(hoverEnabled && showChrome, onChromeContact)
+                            .playerChromeContact(hoverEnabled && showChrome, onChromeContact, centerInteractions)
                             // This group lives inside the bare video's gesture detector. Its gaps
                             // can consume an unclaimed tap after the actual buttons have seen it.
                             .pointerInput(Unit) { detectTapGestures { } }
                             .onFocusChanged { centerFocused = it.hasFocus }.focusGroup()
                             .motionInputGate(active && showChrome && !obscured && !settingsPresent && !watchPanelPresent),
-                            cornerRadius = 32.dp) {
+                            cornerRadius = 32.dp, interactionSource = centerInteractions) {
                             Row(Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
                                 horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (previous != null) MotionIconButton(onClick = { chooseAdjacent(previous) },
@@ -1055,10 +1098,11 @@ internal fun AnimePlayerPane(
                     .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                     .padding(horizontal = 8.dp, vertical = 5.dp)
                 Row(headerShell, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    val titleInteractions = remember { MutableInteractionSource() }
                     AnimePlaybackSurface(headerBackdrop, Modifier.weight(1f, fill = false).widthIn(max = 440.dp)
-                        .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
+                        .playerChromeContact(chromeInputActive && headerInteractive, onChromeContact, titleInteractions),
                         overVideo = headerOverVideo, cornerRadius = if (desktop) 18.dp else 26.dp,
-                        throughWindow = headerOverWindow) {
+                        throughWindow = headerOverWindow, interactionSource = titleInteractions) {
                         Row(Modifier.heightIn(min = 46.dp).padding(start = 2.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             val backLabel = when {
@@ -1077,10 +1121,8 @@ internal fun AnimePlayerPane(
                                 AnimeGlassLabel(subject?.title ?: "播放", style = MaterialTheme.typography.titleMedium.copy(
                                     fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE), fontWeight = FontWeight.SemiBold),
                                     modifier = Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                val caption = listOfNotNull(episode?.let(::animeEpisodeLabel),
-                                    episode?.let(::animeEpisodeSubtitle)).joinToString(" · ")
-                                if (caption.isNotBlank()) AnimeGlassLabel(caption, style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (episode != null) AnimePlaybackCaption(episode, delivery, showingArrival,
+                                    if (target != null) target.sourceName ?: target.manualOption?.sourceName else playbackSource)
                             }
                         }
                     }
@@ -1090,9 +1132,10 @@ internal fun AnimePlayerPane(
                     val hasHeaderActions = showMiniAction || !desktop || fullscreen && canControl && !touchExploration ||
                         !fillVideo && widePlayer && detail != null
                     if (hasHeaderActions) {
+                        val actionInteractions = remember { MutableInteractionSource() }
                         AnimePlaybackSurface(headerBackdrop,
-                            Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact),
-                            overVideo = headerOverVideo, throughWindow = headerOverWindow) {
+                            Modifier.playerChromeContact(chromeInputActive && headerInteractive, onChromeContact, actionInteractions),
+                            overVideo = headerOverVideo, throughWindow = headerOverWindow, interactionSource = actionInteractions) {
                             Row(Modifier.padding(horizontal = 2.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (showMiniAction) {
                                     val label = "小窗继续播放"
@@ -1155,6 +1198,7 @@ internal fun AnimePlayerPane(
             }
 
             if (chromeMounted) {
+                val dockInteractions = remember { MutableInteractionSource() }
                 val transportPlacement = if (fillVideo) Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     else Modifier.align(Alignment.BottomStart).offset(y = controlsTop - maxHeight).width(videoWidth)
                 Box(transportPlacement
@@ -1185,8 +1229,10 @@ internal fun AnimePlayerPane(
                         else -> 18.dp + 44.dp * (1 + (if (canOpenSources) 1 else 0) + (if (canOpenWatching) 1 else 0))
                     }
                     AnimePlaybackSurface(controlBackdrop,
-                        Modifier.widthIn(max = dockWidth).fillMaxWidth().playerChromeContact(chromeInputActive && showChrome, onChromeContact),
-                        cornerRadius = if (desktop) 19.dp else 23.dp, throughWindow = footerOverWindow) {
+                        Modifier.widthIn(max = dockWidth).fillMaxWidth()
+                            .playerChromeContact(chromeInputActive && showChrome, onChromeContact, dockInteractions),
+                        cornerRadius = if (desktop) 19.dp else 23.dp, throughWindow = footerOverWindow,
+                        interactionSource = dockInteractions) {
                         AnimePlayerControls(player, playback, observations,
                             previous, next, { chooseAdjacent(it) }, onToggle = { toggle() },
                             onSeekTo = { current, position ->
@@ -1243,7 +1289,7 @@ internal fun AnimePlayerPane(
                     DesktopGradientPanel(Modifier.fillMaxSize().windowInsetsPadding(safeInsets.only(WindowInsetsSides.Top))
                         .padding(start = 6.dp, end = 10.dp, top = 8.dp, bottom = 9.dp), cornerRadius = 19.dp,
                         inWorkspace = windowGlass) {
-                        AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab,
+                        AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab,
                             { watchingTab = it }, episodeListState, onEpisode, { onSources(it) },
                             active && inlineWatching && !obscured && !settingsPresent, true, Modifier.fillMaxSize())
                     }
@@ -1255,10 +1301,10 @@ internal fun AnimePlayerPane(
                     .height((maxHeight - controlsTop - bottomInset).coerceAtLeast(0.dp))
                 if (desktop) DesktopGradientPanel(episodePanel.padding(horizontal = 9.dp, vertical = 5.dp), cornerRadius = 19.dp,
                     inWorkspace = windowGlass) {
-                    AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
+                    AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
                         episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
                         sideBySide, Modifier.fillMaxSize())
-                } else AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
+                } else AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it },
                     episodeListState, onEpisode, { onSources(it) }, active && !obscured && !settingsPresent,
                     false, episodePanel.background(colors.surface))
             }
@@ -1296,12 +1342,13 @@ internal fun AnimePlayerPane(
                     else if (wasPresent) interact()
                 }
             }, maximumWidth = 456.dp, onWindowBack = { watchPanelOpen = false; interact() }, inlineDesktop = desktop) {
-            AnimeWatchingPane(state, episode, playbackSource, controller, backdrop, watchingTab, { watchingTab = it }, episodeListState,
+            AnimeWatchingPane(state, episode, delivery, playbackSource, controller, backdrop, watchingTab, { watchingTab = it }, episodeListState,
                 onEpisode = { queuedEpisode = it; watchPanelOpen = false },
                 onSources = { queuedLine = it; watchPanelOpen = false },
                 active = active && watchPanelOpen && !obscured, rail = desktop,
                 modifier = Modifier.fillMaxWidth().height(LocalMangaWindow.current.height)
-                    .semantics { paneTitle = "选集与本集评论" },
+                    .semantics { paneTitle = "选集、本集评论与简介" },
+                queuedEpisode = queuedEpisode,
                 onClose = { watchPanelOpen = false; interact() })
         }
     }
@@ -1338,10 +1385,12 @@ private fun Modifier.revealOnMouseActivity(enabled: Boolean, videoBounds: State<
 
 // The whole visible control owns its hit area, including labels and padding. Observe contact
 // before children handle it so holding a stationary thumb also suspends auto-hide.
-private fun Modifier.playerChromeContact(enabled: Boolean, onContact: (Boolean) -> Unit): Modifier =
-    if (!enabled) this else pointerInput(onContact) {
+private fun Modifier.playerChromeContact(enabled: Boolean, onContact: (Boolean) -> Unit,
+    glass: MutableInteractionSource? = null): Modifier =
+    if (!enabled) this else pointerInput(onContact, glass) {
         val pointers = mutableSetOf<PointerId>()
         var held = false
+        var lens: PressInteraction.Press? = null
         try {
             awaitPointerEventScope {
                 while (true) {
@@ -1353,21 +1402,58 @@ private fun Modifier.playerChromeContact(enabled: Boolean, onContact: (Boolean) 
                     val down = pointers.isNotEmpty()
                     if (held != down) {
                         held = down
+                        if (glass != null) {
+                            if (down) {
+                                val hit = event.changes.firstOrNull { it.id in pointers }
+                                if (hit != null) lens = PressInteraction.Press(hit.position).also { glass.tryEmit(it) }
+                            } else {
+                                lens?.let { glass.tryEmit(PressInteraction.Release(it)) }
+                                lens = null
+                            }
+                        }
                         onContact(down)
                     }
                 }
             }
         } finally {
+            lens?.let { glass?.tryEmit(PressInteraction.Cancel(it)) }
             if (held) onContact(false)
         }
     }
 
 @Composable
+private fun AnimePlaybackCaption(episode: AnimeEpisode, delivery: AnimeEpisodeDelivery?,
+    arrival: State<Boolean>, source: String?) {
+    val stage = when (delivery) {
+        AnimeEpisodeDelivery.READY, AnimeEpisodeDelivery.FRAME -> delivery.takeIf { arrival.value }
+        AnimeEpisodeDelivery.ENDED -> null
+        else -> delivery
+    }
+    val line = listOfNotNull(stage?.label, animeEpisodeLabel(episode),
+        if (stage == null) animeEpisodeSubtitle(episode) else source).joinToString(" · ")
+    if (line.isBlank()) return
+    val ink = MaterialTheme.colorScheme.onSurfaceVariant
+    MotionSwap(stage to line, Modifier.clearAndSetSemantics {
+        contentDescription = line
+        if (stage != null && stage != AnimeEpisodeDelivery.BUFFERING) liveRegion = LiveRegionMode.Polite
+    }, scaleContent = false) { (status, text) ->
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (status?.waiting == true) MotionBusyIndicator(Modifier.size(12.dp), ink, 1.5.dp)
+            else if (status == AnimeEpisodeDelivery.FRAME) AnimeGlassIcon(Icons.Outlined.Check, null, Modifier.size(15.dp))
+            else if (status == AnimeEpisodeDelivery.READY) AnimeGlassIcon(Icons.Outlined.PlayArrow, null, Modifier.size(15.dp))
+            AnimeGlassLabel(text, style = MaterialTheme.typography.labelSmall, color = ink,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
 private fun AnimeWatchingPane(
-    state: AnimeScreenState, episode: AnimeEpisode?, sourceName: String?, controller: AnimeController, backdrop: HazeState,
+    state: AnimeScreenState, episode: AnimeEpisode?, delivery: AnimeEpisodeDelivery?,
+    sourceName: String?, controller: AnimeController, backdrop: HazeState,
     tab: Int, onTabChange: (Int) -> Unit, episodeListState: SaveableStateHolder,
     onEpisode: (AnimeEpisode) -> Unit, onSources: (AnimeEpisode) -> Unit, active: Boolean,
-    rail: Boolean, modifier: Modifier = Modifier, onClose: (() -> Unit)? = null,
+    rail: Boolean, modifier: Modifier = Modifier, queuedEpisode: AnimeEpisode? = null, onClose: (() -> Unit)? = null,
 ) {
     val detail = state.detail
     val entry = remember(detail?.subject?.id, state.library) {
@@ -1417,7 +1503,9 @@ private fun AnimeWatchingPane(
         MotionTabContent(tab, Modifier.weight(1f).fillMaxWidth(), soft = true) { item ->
             episodeListState.SaveableStateProvider(item) {
                 val paneActive = active && item == tab
-                if (item == 0) AnimePlayerEpisodes(detail?.episodes.orEmpty(), episode?.id,
+                val queued = queuedEpisode?.takeIf { it.subjectId == detail?.subject?.id }
+                if (item == 0) AnimePlayerEpisodes(detail?.episodes.orEmpty(), queued?.id ?: episode?.id,
+                    if (queued != null) AnimeEpisodeDelivery.REQUESTED else delivery,
                     entry?.completedEpisodeIds.orEmpty(), onEpisode, episodeProgress = state.episodeProgress,
                     episodeAvailability = { controller.episodeAvailability(it, state) },
                     onSources = onSources, active = paneActive, desktopRail = rail, modifier = Modifier.fillMaxSize())
@@ -1894,8 +1982,10 @@ private fun AnimePlayerControls(player: AnimePlayer, state: AnimePlaybackChrome,
                 val fullscreenLabel = if (fullscreen) "退出全屏" else "全屏播放"
                 MotionIconButton(onClick = onFullscreen, modifier = Modifier.size(44.dp),
                     tooltip = if (desktop) "$fullscreenLabel · F" else fullscreenLabel) {
-                    AnimeGlassIcon(if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                        fullscreenLabel, Modifier.size(24.dp))
+                    MotionSwap(fullscreen, Modifier.size(24.dp).clearAndSetSemantics { contentDescription = fullscreenLabel }) { expanded ->
+                        AnimeGlassIcon(if (expanded) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                            null, Modifier.fillMaxSize())
+                    }
                 }
             }
             if (separateTools || effectsKey != null && !effectsInline) {
@@ -2052,7 +2142,7 @@ internal fun animeBytes(bytes: Long): String = when {
 
 @Composable
 private fun AnimePlayerEpisodes(
-    episodes: List<AnimeEpisode>, currentId: String?, completed: Set<String>,
+    episodes: List<AnimeEpisode>, currentId: String?, delivery: AnimeEpisodeDelivery?, completed: Set<String>,
     onEpisode: (AnimeEpisode) -> Unit, episodeProgress: Map<String, AnimeWatchProgress>,
     episodeAvailability: (String) -> AnimeEpisodeAvailability,
     onSources: (AnimeEpisode) -> Unit,
@@ -2207,7 +2297,8 @@ private fun AnimePlayerEpisodes(
                 items(shown, key = { it.id }, contentType = { "episode" }) { episode ->
                     AnimeEpisodeTile(episode, availability = episodeAvailability(episode.id),
                         progress = episodeProgress[episode.id]?.takeIf { it.subjectId == episode.subjectId },
-                        watched = episode.id in completed, selectionLabel = "当前集".takeIf { episode.id == currentId },
+                        watched = episode.id in completed, selectionLabel = (delivery?.label ?: "当前集").takeIf { episode.id == currentId },
+                        delivery = delivery.takeIf { episode.id == currentId },
                         enabled = active, listRow = listRows, titleFirst = term.isNotBlank(),
                         mobileDirectory = listRows && !desktopRail,
                         onPlay = { if (searchVisible) dismissSearch(); onEpisode(episode) },

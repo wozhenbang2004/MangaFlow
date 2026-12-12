@@ -164,7 +164,7 @@ internal fun AnimeEnhancementDock(
         }
         Spacer(Modifier.width(3.dp))
         DockEffectControl(
-            label = "补帧", on = framesOn, signal = signals.frames,
+            label = "补帧", on = framesOn, signal = signals.frames, frames = true,
             status = if (framesOn) frameStatus else "已关闭",
             enabled = interactive && !pending, settingsEnabled = interactive, expanded = expanded == DockEffect.FRAMES,
             backdrop = backdrop, onPopupShortcut = { !editingFps && onPopupShortcut(it) }, onToggle = {
@@ -204,6 +204,7 @@ private fun PlaybackUsageMeter(active: Boolean, modifier: Modifier = Modifier) {
 @Composable
 private fun DockEffectControl(
     label: String, on: Boolean, signal: EnhancementSignal, status: String, enabled: Boolean,
+    frames: Boolean = false,
     settingsEnabled: Boolean, expanded: Boolean, backdrop: HazeState, onToggle: () -> Unit,
     onExpand: () -> Unit, onDismiss: () -> Unit, onPopupShortcut: (KeyEvent) -> Boolean,
     options: @Composable ColumnScope.() -> Unit,
@@ -227,7 +228,7 @@ private fun DockEffectControl(
                     modifier = Modifier.width(32.dp).height(42.dp)) {
                     AnimeGlassIcon(Icons.Outlined.ExpandMore, description, Modifier.size(17.dp))
                 }
-                EnhancementSignalMark(signal, Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp))
+                EnhancementReceipt(signal, Modifier.align(Alignment.TopEnd).padding(top = 1.dp, end = 1.dp), frames)
             }
         }
         CompactGlassPopover(visible = expanded && settingsEnabled, backdrop = backdrop,
@@ -243,6 +244,7 @@ private fun DockPictureOptions(
 ) {
     var choosingModel by remember { mutableStateOf(false) }
     val selectedModel = policy.forAnimePlayback(inventory).modelId
+    val modelArrival = rememberModelArrival(policy.modelId ?: policy.animePresetModels)
     val selected = inventory.models.firstOrNull { it.id == selectedModel }?.title
         ?: inventory.engines.firstOrNull { it.id == selectedModel }?.title
         ?: if (selectedModel == null) policy.tier.label else "所选模型不可用"
@@ -259,7 +261,9 @@ private fun DockPictureOptions(
                 Text("画质增强", style = MaterialTheme.typography.titleSmall)
                 EnhancementQuiet("所选模型按这部番剧保存")
                 EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, scale?.let { "实测 $it×" }).joinToString(" · "))
-                AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", selected, enabled = !pending) { choosingModel = true }
+                Box(modelArrival) {
+                    AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", selected, enabled = !pending) { choosingModel = true }
+                }
                 val center = EnhancementCenter.get(LocalMangaContext.current)
                 val progress by center.engineProgress.collectAsStateWithLifecycle()
                 DesktopCombination(policy, inventory, progress, !pending, { center.installEngine(it) }) { choice ->
@@ -305,6 +309,7 @@ private fun DockFrameOptions(
     var requestedFps by remember(policy.customFps) { mutableStateOf(policy.customFps.toString()) }
     val models = FrameQuality.entries.filter { inventory.realtimePlaybackFrameModel(it) != null }
     val currentModel = inventory.realtimePlaybackFrameModel(policy.frameQuality)
+    val modelArrival = rememberModelArrival(policy.frameQuality)
     DockModelPage(choosingModel) { showModels ->
         Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -327,8 +332,10 @@ private fun DockFrameOptions(
             } else {
                 Text("补帧", style = MaterialTheme.typography.titleSmall)
                 EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, fps?.let { "$it FPS" }).joinToString(" · "))
-                AnimeEnhancementNavigation(Icons.Outlined.Memory, "模型", currentModel?.title ?: "实时补帧模型未就绪",
-                    enabled = models.isNotEmpty() && !pending) { choosingModel = true }
+                Box(modelArrival) {
+                    AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", currentModel?.title ?: "实时补帧模型未就绪",
+                        enabled = models.isNotEmpty() && !pending) { choosingModel = true }
+                }
                 Text("目标帧率", style = MaterialTheme.typography.labelMedium)
                 EnhancementChoices(FrameMode.entries, policy.frameMode, label = { it.label }, onSelect = { mode ->
                     change { saved -> saved.copy(

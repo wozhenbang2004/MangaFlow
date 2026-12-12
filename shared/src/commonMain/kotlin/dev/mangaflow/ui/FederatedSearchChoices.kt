@@ -35,6 +35,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +59,7 @@ import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.motion.MotionBottomSheet
 import dev.mangaflow.ui.motion.MotionBusyIndicator
 import dev.mangaflow.ui.motion.LocalMotionEnabled
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionSwap
@@ -260,8 +263,11 @@ internal fun SearchSourceProgress(
 ) {
     val sources = search.searchSources.values
     val finished = sources.count { !it.loading }
-    val failed = sources.count { it.error != null }
+    val failed = sources.count { !it.loading && it.error != null }
     val busy = search.loading || search.refreshing || search.loadingMore
+    // The caller already scopes this control to the complete query key.
+    val statusReceipt = rememberSearchReceipt(sources.size,
+        if (busy || finished < sources.size || search.fromCache || search.error != null) null else finished to failed, active)
     val colors = MaterialTheme.colorScheme
     var expanded by remember(active) { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
@@ -270,6 +276,7 @@ internal fun SearchSourceProgress(
         busy -> "已返回 $finished/${sources.size}"
         failed == sources.size -> "来源暂不可用"
         failed > 0 -> "$failed 个来源失败"
+        finished < sources.size || search.error != null -> "查询未完成"
         else -> "${sources.size} 个来源"
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -282,15 +289,26 @@ internal fun SearchSourceProgress(
                     contentDescription = "共 ${sources.size} 个来源，已结束 $finished 个，失败 $failed 个"
                 }.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                when {
-                    busy && finished < sources.size -> MotionBusyIndicator(
-                        progress = { finished.toFloat() / sources.size }, modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.5.dp, trackColor = colors.onSurface.copy(alpha = .12f))
-                    busy -> MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
-                    failed > 0 -> Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(15.dp), tint = colors.error)
-                    else -> Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                Box(Modifier.size(16.dp).searchReceipt(statusReceipt), contentAlignment = Alignment.Center) {
+                    when {
+                        busy && finished < sources.size -> key(sources.size) {
+                            val motion = active && LocalMotionEnabled.current && !LocalTouchExplorationEnabled.current
+                            val amount = animateFloatAsState(finished.toFloat() / sources.size,
+                                if (motion && finished > 0) tween(MangaMotion.Quick, easing = MangaMotion.EnterEasing)
+                                else snap(), label = "search-source-responses")
+                            MotionBusyIndicator(progress = { amount.value },
+                                modifier = Modifier.size(14.dp).clearAndSetSemantics {
+                                    progressBarRangeInfo = ProgressBarRangeInfo(finished.toFloat(), 0f..sources.size.toFloat())
+                                }, strokeWidth = 1.5.dp, trackColor = colors.onSurface.copy(alpha = .12f))
+                        }
+                        busy -> MotionBusyIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
+                        failed > 0 || finished < sources.size || search.error != null ->
+                            Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(15.dp), tint = colors.error)
+                        else -> Icon(Icons.Outlined.Check, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                    }
                 }
-                Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum"),
                     color = if (!busy && failed > 0) colors.error else colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
