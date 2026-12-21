@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -152,7 +153,8 @@ internal fun ChapterHistorySheet(manga: Manga, library: LibraryStore,
 @Composable
 internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
     onContinue: (ReadingProgress) -> Unit, onBack: (() -> Unit)? = null, embedded: Boolean = false,
-    onClose: (() -> Unit)? = null, lead: (@Composable () -> Unit)? = null) {
+    onClose: (() -> Unit)? = null, preserveScrollWhileLoading: Boolean = false,
+    lead: (@Composable () -> Unit)? = null) {
     val context = LocalContext.current.applicationContext
     val revision by library.chapterHistoryRevision.collectAsStateWithLifecycle()
     var records by remember(manga.id) { mutableStateOf<List<ChapterHistoryRow>?>(null) }
@@ -226,7 +228,10 @@ internal fun ChapterHistoryContent(manga: Manga, library: LibraryStore,
     }
     Column(Modifier.fillMaxWidth()) {
         if (lead == null) header()
-        val list = androidx.compose.runtime.key(manga.id) { rememberLazyListState() }
+        val rememberedList = androidx.compose.runtime.key(manga.id) { rememberLazyListState() }
+        // Measuring a single status row must not clamp the saved chapter position.
+        val list = if (preserveScrollWhileLoading && records == null) remember(manga.id) { LazyListState() }
+            else rememberedList
         BoxWithConstraints(Modifier.fillMaxWidth()) {
         val table = fitsDesktopIndex(maxWidth, 530.dp)
         LazyColumn(Modifier.fillMaxWidth().then(if (embedded) Modifier else Modifier.heightIn(max = 480.dp).navigationBarsPadding()),

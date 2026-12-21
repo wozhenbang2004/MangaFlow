@@ -349,23 +349,35 @@ internal class AndroidLiveRifeProgram(
                 } else {
                     val nanos = System.nanoTime()
                     try {
-                        model.render(owner, previousSlot,
-                            (nextStamp - previousPts).toFloat() / (currentPts - previousPts))
-                        stageProbe.output(successful = true)
-                        val elapsed = System.nanoTime() - nanos
-                        lastInferenceNanos = elapsed
-                        pairWorkNanos += elapsed
-                        if (pairWorkNanos > MAX_PAIR_WORK_NANOS) {
-                            fallback("补帧推理超过实时预算，已恢复源帧率")
+                        // A half-microsecond cannot be represented in the Media3 PTS.
+                        // Keep the model at the exact midpoint; fixed-rate ticks retain their own phase.
+                        val fraction = if (target == null || doubleRate) 0.5f
+                            else (nextStamp - previousPts).toFloat() / pairDuration
+                        model.render(owner, previousSlot, fraction)
+                        // A seek can revoke this pair while Vulkan is rendering. No texture was
+                        // handed downstream yet, so retire the pair as on a stale output release.
+                        if (inputGeneration == seekGeneration()) {
+                            stageProbe.output(successful = true)
+                            val elapsed = System.nanoTime() - nanos
+                            lastInferenceNanos = elapsed
+                            pairWorkNanos += elapsed
+                            if (pairWorkNanos > MAX_PAIR_WORK_NANOS) {
+                                fallback("补帧推理超过实时预算，已恢复源帧率")
+                                return
+                            }
+                            emit(nextStamp, true)
                             return
                         }
-                        emit(nextStamp, true)
                     } catch (_: Exception) {
                         val glLate = stageProbe.output(successful = false)
                         fallback(if (glLate) "等待 OpenGL 输出交接超时，已恢复源帧率" else "本机 Vulkan 补帧中断，已恢复源帧率")
+                        return
                     } catch (_: LinkageError) {
                         fallback("Vulkan 补帧组件加载失败，已恢复源帧率")
+                        return
                     }
+                    pairPending = false
+                    drain()
                 }
                 return
             }
@@ -425,6 +437,8 @@ internal class AndroidLiveRifeProgram(
             sampleWallTime = now
         }
         if (interpolated) {
+            // A generated frame breaks the empty run even when this pair ends on a source tick.
+            emptyIntervals = 0
             synthesized++
             onSynthesizedFrame(inputGeneration, pts)
         }

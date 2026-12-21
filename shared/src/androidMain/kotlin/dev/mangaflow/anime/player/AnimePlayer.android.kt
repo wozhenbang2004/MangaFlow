@@ -1821,7 +1821,8 @@ internal class AndroidAnimePlayer(
             mutableState.value = state.value.copy(preparedVideoRetainedBytes = 0L)
         }
         val now = SystemClock.elapsedRealtime()
-        val position = exo.currentPosition.takeIf { it >= 0L } ?: state.value.positionMs
+        val nativePosition = exo.currentPosition.takeIf { it >= 0L }
+        val position = nativePosition ?: state.value.positionMs
         val outputFrames = outputFrameReleases.get()
         val watchDelta = if (sampleWatchTime) observeVisibleWatchTime(exo, now, position, outputFrames) else 0L
         val snapshot = state.value
@@ -1872,6 +1873,9 @@ internal class AndroidAnimePlayer(
                 phase = phase,
                 playWhenReady = if (ended) false else exo.playWhenReady,
                 positionMs = position,
+                completedReplayTimeline = if (exo.playbackState == Player.STATE_READY && nativePosition != null)
+                    confirmEndReplay(generation, nativePosition) ?: previous.completedReplayTimeline
+                else previous.completedReplayTimeline,
                 durationMs = exo.duration.takeIf { it != C.TIME_UNSET && it >= 0 } ?: -1L,
                 bufferedMs = exo.bufferedPosition.takeIf { it != C.TIME_UNSET && it >= 0 } ?: -1L,
                 bufferMetrics = loadControls[exo]?.metrics(wallTimeMillis(), exo.isLoading, exo.playbackParameters.speed),
@@ -2038,14 +2042,15 @@ internal class AndroidAnimePlayer(
         ) }
         recovery?.cancel()
         recovery = playerScope.launch(Dispatchers.Main.immediate) {
-            // A paused user intent is retained during the wait and read again before prepare.
             delay(750L * attempt.coerceAtMost(4))
             if (!isCurrent(generation) || engine.value !== exo) return@launch
             try {
-                val position = state.value.positionMs
-                val playing = state.value.playWhenReady
-                exo.seekTo(position)
-                exo.playWhenReady = playing
+                val snapshot = state.value
+                val keepNativeIntent = reportingEngine === exo &&
+                    (foreground || snapshot.inPictureInPicture || options.backgroundAudio)
+                exo.seekTo(snapshot.positionMs)
+                // During errors the snapshot can lag behind system Play/Pause on this same player.
+                if (!keepNativeIntent) exo.playWhenReady = snapshot.playWhenReady
                 exo.prepare()
             } catch (failure: Throwable) {
                 if (failure is kotlinx.coroutines.CancellationException) throw failure

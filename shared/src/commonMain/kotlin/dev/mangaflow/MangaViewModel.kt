@@ -135,6 +135,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import dev.mangaflow.platform.ConcurrentSet
 import dev.mangaflow.platform.PlatformContext
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.applicationContext
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.preferences
@@ -167,6 +169,8 @@ data class BrowseState(
     val sourceScope: String = "",
     /** Already confirmed readable versions of TAG hits. Only sourceMatches contains actual search hits. */
     val alignedTagSources: Map<String, List<Manga>> = emptyMap(),
+    /** Presentation only: the existing typing debounce will recheck a cached zero. */
+    val emptySearchRecheckPending: Boolean = false,
 ) {
     val isSearch: Boolean get() = searchTarget != SearchTarget.TITLE || query.isNotBlank() || selectedTags.isNotEmpty()
     // An empty author/group field and the TAG directory filter are not source queries.
@@ -938,7 +942,19 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val requestId = ++browseRequestId
         val generation = browseCache.generation
         val configured = selection.copy(sourceScope = repository.sourceConfigurationKey(adult = false),
-            alignedTagSources = emptyMap()).withSearchTagDirectory().withCurrentTagBindings()
+            alignedTagSources = emptyMap(), emptySearchRecheckPending = false)
+            .withSearchTagDirectory().withCurrentTagBindings()
+        fun BrowseSnapshot.canReuseSearch() = configured.isSearch && isFreshSearch(updatedAt) &&
+            searchSources.values.none { it.error != null }
+
+        fun BrowseSnapshot.restoreForSelection(selection: BrowseState, reusable: Boolean): BrowseState {
+            val restored = restore(selection)
+            return if (debounce && platformKind == PlatformKind.ANDROID && selection.isFederatedSearch &&
+                !reusable && items.isEmpty() && !hasMore && restored.error == null) {
+                // Do not mark a request as running or disable explicit refresh during the typing delay.
+                restored.copy(emptySearchRecheckPending = true)
+            } else restored
+        }
         // Carry confirmation through this one selection only; live typing/search-mode changes retire it.
         confirmedCopyGroupKey = configured.cacheKey.takeIf { confirmCopyGroupTerm }
         typingDelay = null
@@ -948,7 +964,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             awaitingInput -> configured.copy(loading = false, refreshing = false, loadingMore = false,
                 items = emptyList(), sourceMatches = emptyMap(), sourceChoiceIds = emptySet(),
                 searchSources = emptyMap(), sourceNextPages = emptyMap(), hasMore = false, error = null, failedPage = null)
-            memory != null -> memory.restore(configured)
+            memory != null -> memory.restoreForSelection(configured, memory.canReuseSearch())
             else -> configured
         }
         if (configured.searchTarget == SearchTarget.TAG) loadSearchTagDirectories()
@@ -960,6 +976,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             val snapshot = memory ?: browseCache.read(configured.cacheKey, generation)
             if (requestId != browseRequestId) return@launch
             if (snapshot != null) {
+                val reusable = snapshot.canReuseSearch()
                 _browse.update { current ->
                     if (requestId != browseRequestId) current else {
                         // TAG text filters the already available directory, not this
@@ -967,14 +984,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         val selectionWithCurrentFilter = if (configured.searchTarget == SearchTarget.TAG &&
                             current.cacheKey == configured.cacheKey) configured.copy(query = current.query)
                         else configured
-                        snapshot.restore(selectionWithCurrentFilter).copy(
+                        snapshot.restoreForSelection(selectionWithCurrentFilter, reusable).copy(
                             tagsLoading = current.tagsLoading, tagsError = current.tagsError,
                         ).withSearchTagDirectory()
                     }
                 }
                 if (confirmCopyGroupTerm) rememberConfirmedCopyGroupResult(configured, snapshot.items.any { it.sourceId == "copy" })
-                if (configured.isSearch && isFreshSearch(snapshot.updatedAt) &&
-                    snapshot.searchSources.values.none { it.error != null }) {
+                if (reusable) {
                     typingDelay = null
                     return@launch
                 }
@@ -988,7 +1004,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             }
             if (requestId != browseRequestId) return@launch
             typingDelay = null
-            _browse.update { it.copy(loading = snapshot == null, refreshing = snapshot != null) }
+            _browse.update { it.copy(loading = snapshot == null, refreshing = snapshot != null,
+                emptySearchRecheckPending = false) }
             loadBrowse(_browse.value, 0, requestId, generation)
         }
     }
@@ -1055,7 +1072,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val state = _browse.value
         val generation = browseCache.generation
         _browse.value = state.copy(loading = state.items.isEmpty(), refreshing = state.items.isNotEmpty(),
-            error = null, failedPage = null, loadingMore = false)
+            error = null, failedPage = null, loadingMore = false, emptySearchRecheckPending = false)
         browseJob = viewModelScope.launch { loadBrowse(state, 0, requestId, generation, forceRefresh = true) }
     }
 
@@ -1355,7 +1372,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         typingDelay = null
         invalidateCopySearchDirectory()
         _browse.update { it.copy(loading = false, refreshing = false, loadingMore = false,
-            error = null, failedPage = null, updatedAt = 0) }
+            error = null, failedPage = null, updatedAt = 0, emptySearchRecheckPending = false) }
         browseCache.clear()
         siteRankings.clearCache()
     }
@@ -1817,6 +1834,36 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     fun openManga(manga: Manga, continueChapterId: String? = null, forceRefresh: Boolean = false) =
         openManga(manga, continueChapterId, forceRefresh,
             _detail.value?.takeIf { it.manga.id == manga.id }?.rankedSourceWork)
+
+    /** A directory action must not start the first chapter of a local import. */
+    fun openMangaDirectory(manga: Manga) {
+        if (manga.sourceUrl != LOCAL_SOURCE_URL) {
+            openManga(manga)
+            return
+        }
+        cancelLibraryReading()
+        closeDetail()
+        val requestId = detailRequestId
+        val loading = downloads.loading.value
+        _detail.value = localMangaDirectory(manga, loading)
+        if (!loading) return
+        detailJob = viewModelScope.launch {
+            downloads.awaitReady()
+            // Fill the directory already on screen, never reopen a dismissed work.
+            _detail.update { current ->
+                if (requestId == detailRequestId && current?.manga?.id == manga.id)
+                    localMangaDirectory(manga)
+                else current
+            }
+        }
+    }
+
+    private fun localMangaDirectory(manga: Manga, loading: Boolean = false) = DetailState(
+        manga,
+        detail = if (loading) null else MangaDetail(manga, downloadedChapters(manga.id)),
+        loading = loading,
+        reviewsLoading = false,
+    )
 
     private fun openManga(manga: Manga, continueChapterId: String?, forceRefresh: Boolean, rankedFrom: SiteRankedWork?) {
         rankedWorkRequest++
@@ -2861,8 +2908,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     work.sourceUrl != LOCAL_SOURCE_URL && !repository.isCatalogFresh(work.id)
                 _chapterSourceOperation.value = ChapterSourceOperation()
                 failedSourcePage = null
+                // Preparing a saved page isn't a jump. Let the reader restore that edition's full cursor.
                 beginReading(ReadingSession(work, projected, selected.id,
-                    chaptersLoading = needsCatalog, initialPageIndex = targetPageIndex))
+                    chaptersLoading = needsCatalog, initialPageIndex = initialPage))
                 if (needsCatalog) loadReadingCatalog()
                 if (automaticKey != null) automaticSourceSwitches[automaticKey] = monotonicTimeMillis()
                 if (!undoing && session != null && originalVariant != null && originalPages != null &&
@@ -2902,9 +2950,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
-    fun retryDetail() {
+    fun retryDetail(keepLocalDirectory: Boolean = false) {
         _detail.value?.rankedWork?.let { searchRankedSources(it.key, it.manga.title.take(120)); return }
         val work = _detail.value?.manga ?: return
+        if (keepLocalDirectory && work.sourceUrl == LOCAL_SOURCE_URL) {
+            openMangaDirectory(work)
+            return
+        }
         openManga(work, forceRefresh = true)
         viewModelScope.launch {
             try { repository.refreshLinked(work.id); refreshUnifiedProjection() }
@@ -3767,11 +3819,14 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         closeReader()
         if (_detail.value?.manga?.id == session.manga.id) return
         if (session.manga.sourceUrl == LOCAL_SOURCE_URL) {
+            if (platformKind == PlatformKind.DESKTOP && downloads.loading.value) {
+                // A cold resume can read one chapter before the local directory is restored.
+                openMangaDirectory(session.manga)
+                return
+            }
             // openManga intentionally starts local reading; return must only show its directory.
             closeDetail()
-            _detail.value = DetailState(session.manga,
-                detail = MangaDetail(session.manga, downloadedChapters(session.manga.id)),
-                loading = false, reviewsLoading = false)
+            _detail.value = localMangaDirectory(session.manga)
         } else {
             openManga(session.manga)
         }

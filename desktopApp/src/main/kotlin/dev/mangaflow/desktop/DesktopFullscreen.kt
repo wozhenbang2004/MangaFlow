@@ -23,10 +23,12 @@ internal class DesktopFullscreen {
     private var owner: Owner? = null
     var animePlaybackVisible by mutableStateOf(false)
         private set
+    var normalAnimeExit by mutableStateOf(false)
+        private set
 
     fun setActive(enabled: Boolean, inReader: Boolean) {
         if (restoring || active == enabled) return
-        if (enabled) enter(inReader) else exit()
+        if (enabled) enter(inReader) else exit(requested = true)
     }
 
     fun onReaderClosed() {
@@ -56,6 +58,7 @@ internal class DesktopFullscreen {
                 animePlaybackVisible -> Owner.ANIME
                 else -> null
             }
+            normalAnimeExit = false
             active = true
             val bounds = monitor.rcMonitor
             check(user32.SetWindowLong(handle, GWL_STYLE,
@@ -68,11 +71,11 @@ internal class DesktopFullscreen {
         }
     }
 
-    fun exit() {
+    fun exit(requested: Boolean = false) {
         val previous = windowed ?: return
         if (restoring) return
         restoring = true
-        runCatching {
+        val restored = runCatching {
             val user32 = User32.INSTANCE
             check(user32.SetWindowLong(previous.handle, GWL_STYLE, previous.style and WS_MAXIMIZE.inv()) != 0)
             val positioned = user32.SetWindowPlacement(previous.handle, previous.placement).booleanValue()
@@ -80,6 +83,8 @@ internal class DesktopFullscreen {
                 SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_NOOWNERZORDER or SWP_FRAMECHANGED)
             check(positioned && framed)
         }.onFailure { System.err.println("${APP_DISPLAY_NAME} 无法恢复窗口：${it.message}") }
+        // Playback can also have started after entering fullscreen with F11.
+        normalAnimeExit = requested && animePlaybackVisible && restored.isSuccess
         windowed = null
         owner = null
         active = false

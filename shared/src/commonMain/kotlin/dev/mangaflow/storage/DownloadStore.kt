@@ -14,6 +14,7 @@ import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.platform.sha256
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.synchronized
 import kotlin.concurrent.Volatile
 import okio.IOException
@@ -92,17 +93,29 @@ data class DownloadEntry(
 
 /** One immutable publication. Only a page sample may reuse the previous directory.
  * Rows and their index always come from the same publication, even across a delete/retry. */
-internal class DownloadQueueSnapshot(
-    private val rows: List<DownloadEntry> = emptyList(),
-    private val positions: Map<String, Int> = buildMap {
-        rows.forEachIndexed { index, entry -> put(entry.id, index) }
-    },
-    val directory: List<DownloadEntry> = rows,
+internal class DownloadQueueSnapshot private constructor(
+    private val rows: List<DownloadEntry>,
+    private val positions: Map<String, Int>,
+    val directory: List<DownloadEntry>,
+    private val mangaPositions: MangaPositions,
 ) : AbstractList<DownloadEntry>(), RandomAccess {
+    constructor(rows: List<DownloadEntry> = emptyList()) : this(rows, buildMap {
+        rows.forEachIndexed { index, entry -> put(entry.id, index) }
+    }, rows, MangaPositions())
+
     override val size: Int get() = rows.size
     override fun get(index: Int): DownloadEntry = rows[index]
 
     fun find(id: String): DownloadEntry? = positions[id]?.let(rows::get)
+
+    // Cold initial UI uses its existing scan; the observer prepares the reusable index off Main.
+    fun mangaEntries(mangaId: String): List<DownloadEntry> {
+        val indexed = mangaPositions.current() ?: return rows.filter { it.manga.id == mangaId }
+        return indexed[mangaId].orEmpty().map(rows::get)
+    }
+
+    suspend fun observedMangaEntries(mangaId: String): List<DownloadEntry> =
+        mangaPositions.prepare(rows)[mangaId].orEmpty().map(rows::get)
 
     fun progressFor(captured: DownloadEntry): DownloadEntry {
         val index = positions[captured.id] ?: return captured
@@ -113,7 +126,28 @@ internal class DownloadQueueSnapshot(
         val index = positions[entry.id] ?: return null
         val next = rows.toMutableList()
         next[index] = entry
-        return DownloadQueueSnapshot(next, positions, if (progressOnly) directory else next)
+        // Only the row positions are shared. Progress always comes from the reader's own rows.
+        val scoped = if (rows[index].manga.id == entry.manga.id) mangaPositions else MangaPositions()
+        return DownloadQueueSnapshot(next, positions, if (progressOnly) directory else next, scoped)
+    }
+
+    private class MangaPositions {
+        private val indexed = atomic<Map<String, List<Int>>?>(null)
+
+        fun current(): Map<String, List<Int>>? = indexed.value
+
+        suspend fun prepare(rows: List<DownloadEntry>): Map<String, List<Int>> {
+            indexed.value?.let { return it }
+            return withContext(Dispatchers.Default) {
+                indexed.value?.let { return@withContext it }
+                val offsets = rows.indices.groupBy { index ->
+                    if (index % 256 == 0) ensureActive()
+                    rows[index].manga.id
+                }
+                ensureActive()
+                if (indexed.compareAndSet(null, offsets)) offsets else checkNotNull(indexed.value)
+            }
+        }
     }
 }
 
@@ -199,8 +233,10 @@ class DownloadStore private constructor(context: Context) {
 
     internal suspend fun awaitReady() = initialized.await()
 
-    fun observeManga(mangaId: String): Flow<List<DownloadEntry>> = entries
-        .map { all -> all.filter { it.manga.id == mangaId } }.distinctUntilChanged()
+    internal fun mangaEntries(mangaId: String): List<DownloadEntry> = queue.value.mangaEntries(mangaId)
+
+    fun observeManga(mangaId: String): Flow<List<DownloadEntry>> = queue
+        .map { it.observedMangaEntries(mangaId) }.distinctUntilChanged()
 
     fun observeChapter(mangaId: String, chapterId: String): Flow<DownloadEntry?> {
         val id = chapterKey(mangaId, chapterId)
@@ -743,6 +779,28 @@ class DownloadStore private constructor(context: Context) {
         if (record.pages.indices.any { !pageFile(id, it).isFile || pageFile(id, it).length() == 0L }) return@synchronized null
         record.pages.mapIndexed { index, page -> page.copy(url = pageFile(id, index).toURI().toString()) }
     }
+
+    /** Resolve one imported picture without touching download progress or source requests. */
+    internal suspend fun localImportPreviewUri(mangaId: String, chapterId: String, index: Int): String? =
+        withContext(Dispatchers.IO) {
+            // Startup already owns manifest restoration. A thumbnail must not start a second scan.
+            awaitReady()
+            val id = chapterKey(mangaId, chapterId)
+            val snapshot = synchronized(lock) {
+                records[id]?.takeIf { record ->
+                    record.entry.manga.id == mangaId && record.entry.chapter.id == chapterId &&
+                        record.entry.manga.sourceUrl == LOCAL_SOURCE_URL
+                }
+            } ?: return@withContext null
+            val page = snapshot.pages.getOrNull(index) ?: return@withContext null
+            if (page.index != index || page.url != "$LOCAL_PAGE_SCHEME$id/$index") return@withContext null
+            val file = pageFile(id, index)
+            val metadata = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
+            // The thumbnail loader decodes the image; don't decode it a second time here.
+            if (metadata?.isRegularFile != true || (metadata.size ?: 0L) <= 0L) return@withContext null
+            val current = synchronized(lock) { records[id]?.generation == snapshot.generation }
+            if (current) file.toURI() else null
+        }
 
     /** Keep the original page order and remote URLs, even when only some images are saved. */
     suspend fun storedPages(mangaId: String, chapterId: String): List<Page>? = withContext(Dispatchers.IO) {
@@ -1570,7 +1628,7 @@ class DownloadStore private constructor(context: Context) {
         const val DOWNLOAD_TAG = "mangaflow-chapter-download"
         const val LOCAL_SOURCE_URL = "local://import"
         const val LOCAL_SOURCE_UUID = "local-import"
-        private const val LOCAL_PAGE_SCHEME = "local-import://"
+        internal const val LOCAL_PAGE_SCHEME = "local-import://"
         private const val IMPORT_DIRECTORY_PREFIX = ".import-"
         private const val MAX_IMPORT_PAGES = 5_000
         private const val MAX_VERIFIED_PAGES = 1_024

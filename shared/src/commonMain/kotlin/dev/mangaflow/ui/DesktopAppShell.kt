@@ -1018,7 +1018,11 @@ internal fun DesktopSearchOverlay(
         workspaceAlignment = Alignment.TopCenter, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val focus = remember { DesktopSearchFocus() }
         var closingKey by remember(visible) { mutableStateOf<Key?>(null) }
-        CompositionLocalProvider(LocalDesktopSearchFocus provides focus) {
+        // The dialog lives outside the route's shared-element layout hierarchy.
+        CompositionLocalProvider(
+            LocalDesktopSearchFocus provides focus,
+            LocalMangaCoverTransition provides null,
+        ) {
             DesktopFloatingSurface(Modifier.padding(horizontal = 12.dp, vertical = 16.dp)
                 .fillMaxWidth().heightIn(max = 620.dp).semantics { paneTitle = "搜索漫画" }
                 .onKeyEvent { event ->

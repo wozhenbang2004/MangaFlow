@@ -935,7 +935,10 @@ fun ReaderScreen(
     RecordReaderActivity(manga, readingEligible, libraryStore, chapterId) { owner, confirmedChapter ->
         if (owner == manga.id && confirmedChapter == chapterId && readingEligible) {
             recentConfirmed = true
-            libraryStore.saveProgress(manga, chapter, pageIndex, chapterPageCount, cursor.scrollOffset,
+            val savedPage = if (preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
+                preferences.panelEngine == PanelEngine.OFF) cursor.spreadResume?.retainedPage() ?: pageIndex else pageIndex
+            libraryStore.saveProgress(manga, chapter, savedPage, chapterPageCount, cursor.scrollOffset,
+                scrollViewportWidth = cursor.viewportWidth,
                 panelIndex = if (preferences.panelEngine != PanelEngine.OFF) cursor.panelIndex else -1,
                 panelLayout = if (preferences.panelEngine != PanelEngine.OFF) preferences.panelLayoutKey else "")
         }
@@ -1091,8 +1094,12 @@ fun ReaderScreen(
             },
             onToggleCollection = { togglePicture(it) },
             backdrop = readerBackdrop,
-            onSelect = { destination ->
-                if (destination != pageIndex && currentSpread?.contains(destination) != true) {
+            onSelect = { destination, explicitJump ->
+                // An explicit "Go" can mean the top of the current long image. The
+                // selected thumbnail, by contrast, should leave the live position alone.
+                val jumpWithinPage = explicitJump && destination == pageIndex && cursor.scrollOffset > 0 &&
+                    preferences.mode == ReadingMode.VERTICAL && preferences.panelEngine == PanelEngine.OFF
+                if (jumpWithinPage || destination != pageIndex && currentSpread?.contains(destination) != true) {
                     returnLocation = cursor.location(pageIndex)
                     targetLocation = ReaderReturnLocation(destination, 0)
                 }
@@ -1184,6 +1191,7 @@ fun ReaderScreen(
             val collection = initialCollection?.takeIf { collectionPresentation && !collectionPositionApplied && it.chapter.id == chapterId }
             pageIndex = (sourcePage ?: collection?.firstPage ?: saved?.pageIndex ?: 0).coerceIn(0, loaded.lastIndex)
             cursor.scrollOffset = if (sourcePage != null || collection != null) 0 else saved?.scrollOffset ?: 0
+            cursor.viewportWidth = if (cursor.scrollOffset > 0) saved?.scrollViewportWidth ?: 0 else 0
             cursor.panelIndex = if (sourcePage == null && collection == null && saved?.panelLayout == preferences.panelLayoutKey)
                 saved.panelIndex.coerceAtLeast(0) else 0
             if (collection != null) collectionPositionApplied = true
@@ -1198,6 +1206,9 @@ fun ReaderScreen(
             currentCoroutineContext().ensureActive()
             if (chapterId != requestedChapterId || latestChapterLoadAttempt !== requestedAttempt ||
                 !requestedAttempt.acceptsResult) return@LaunchedEffect
+            cursor.spreadResume = saved?.takeIf { initialCollection == null && it.pageCount > 0 && it.scrollOffset == 0 &&
+                it.pageIndex in loaded.indices && preferences.mode != ReadingMode.VERTICAL && preferences.doublePage &&
+                preferences.panelEngine == PanelEngine.OFF }?.let { ReaderSpreadResume(it.pageIndex) }
             pages = loaded
             if (sourcePage != null) sourcePagePending = false
             restartPending = false
@@ -1474,6 +1485,7 @@ fun ReaderScreen(
                 )
                 pages.isNotEmpty() -> key(chapterId, sourceIdentity, isolatedPanelLayout,
                     manualSingles.takeIf { preferences.panelEngine != PanelEngine.OFF }) {
+                    if (preferences.panelEngine != PanelEngine.OFF) SideEffect { cursor.spreadResume?.retire() }
                     preparationViewport = if (preferences.panelEngine != PanelEngine.OFF) GuidedPanelReader(
                         pages = pages, headers = headers, resolvePage = resolvePage, retryPage = retryPage,
                         observePageTransfer = observePageTransfer,
@@ -1545,7 +1557,10 @@ fun ReaderScreen(
                         },
                         preferences = preferences,
                         manualSingles = manualSingles,
-                        initialPage = pageIndex,
+                        initialPage = if (preferences.mode != ReadingMode.VERTICAL && !preferences.doublePage &&
+                            targetLocation == null) cursor.spreadResume?.singlePageFrom(pageIndex) ?: pageIndex else pageIndex,
+                        spreadResume = cursor.spreadResume,
+                        initialViewportWidth = cursor.viewportWidth,
                         initialOffset = cursor.scrollOffset,
                         target = targetLocation,
                         keyboardRequests = if (keyboardTurnOwned) keyboardRequests else emptyList(),
@@ -1578,7 +1593,8 @@ fun ReaderScreen(
                             cursor.viewportWidth = it.viewportWidth
                             pageIndex = it.pageIndex
                         },
-                        onSave = { index, offset -> libraryStore.saveProgress(manga, chapter, index, chapterPageCount, offset,
+                        onSave = { at -> libraryStore.saveProgress(manga, chapter, at.pageIndex, chapterPageCount, at.scrollOffset,
+                            scrollViewportWidth = at.viewportWidth,
                             clearLegacyLongImagePosition = preferences.mode == ReadingMode.VERTICAL,
                             updateRecent = recentConfirmed && chapterId == chapter.id && active && !leavingReader) },
                         onReadingNavigation = {
@@ -2322,7 +2338,7 @@ fun ReaderScreen(
     val sourceDownloads = if (sourcePickerBlocking) {
         val flow = remember(downloadStore, manga.id) { downloadStore.observeManga(manga.id) }
         val initial = remember(downloadStore, manga.id) {
-            downloadStore.entries.value.filter { it.manga.id == manga.id }
+            downloadStore.mangaEntries(manga.id)
         }
         val entries by flow.collectAsStateWithLifecycle(initialValue = initial)
         remember(entries) { entries.associateBy { it.chapter.id } }
@@ -2430,7 +2446,9 @@ private fun ChapterPages(
     preferences: ReaderPreferences,
     manualSingles: Set<Int>,
     initialPage: Int,
+    spreadResume: ReaderSpreadResume?,
     initialOffset: Int,
+    initialViewportWidth: Int,
     target: ReaderReturnLocation?,
     keyboardRequests: List<ReaderKeyboardRequest>,
     onKeyboardConsumed: (firstSerial: Int, count: Int) -> Unit,
@@ -2440,7 +2458,7 @@ private fun ChapterPages(
     onBlockedEnd: (failedIndex: Int?) -> Unit,
     onTargetConsumed: () -> Unit,
     onLocation: (ReaderReturnLocation) -> Unit,
-    onSave: (Int, Int) -> Unit,
+    onSave: (ReaderReturnLocation) -> Unit,
     onReadingNavigation: () -> Unit,
     longImagePosition: (Int) -> Float?,
     onVisibleImageChanged: (Boolean) -> Unit,
@@ -2477,7 +2495,7 @@ private fun ChapterPages(
     val composedPages = remember(pages, headers, sourceId, layoutKey) { mutableStateMapOf<Int, Boolean>() }
     val pageDimensions = remember(pages, headers, sourceId) { mutableStateMapOf<String, IntSize>() }
     val startPage = remember(layoutKey) { initialPage.coerceIn(0, pages.lastIndex) }
-    val startOffset = remember(layoutKey) { initialOffset.coerceAtLeast(0) }
+    val startLocation = remember(layoutKey) { ReaderReturnLocation(startPage, initialOffset, initialViewportWidth) }
     val endRevealPx = with(LocalDensity.current) { 24.dp.roundToPx() }
     val previewHeightPx = with(LocalDensity.current) { LocalMangaWindow.current.height.roundToPx() }
     var contentWidthPx by remember { mutableIntStateOf(0) }
@@ -2486,6 +2504,7 @@ private fun ChapterPages(
     var prefetchViewport: ReaderPrefetchViewport? = null
     key(layoutKey) {
     if (vertical) {
+        SideEffect { spreadResume?.retire() }
         val list = rememberLazyListState(initialFirstVisibleItemIndex = startPage)
         val pageLayoutReady = remember(pages, headers, sourceId) { mutableStateMapOf<Int, Boolean>() }
         val endLayoutReady = {
@@ -2494,7 +2513,7 @@ private fun ChapterPages(
             }
         }
         val legacyLongPosition = remember { longImagePosition(startPage)?.takeIf { it > 0f } }
-        var restoring by remember { mutableStateOf(startOffset > 0 || legacyLongPosition != null) }
+        var restoring by remember { mutableStateOf(startLocation.scrollOffset > 0 || legacyLongPosition != null) }
         var targetHeight by remember { mutableIntStateOf(0) }
         var verticalDirection by remember { mutableIntStateOf(1) }
         var verticalIntentAnchor by remember { mutableIntStateOf(startPage) }
@@ -2592,7 +2611,8 @@ private fun ChapterPages(
             if (restoring && targetHeight > 0) {
                 withFrameNanos { }
                 // Old vertical reading kept long-image pan separately from the list offset.
-                val offset = (startOffset + (legacyLongPosition ?: 0f) * targetHeight).roundToInt()
+                val width = list.layoutInfo.viewportSize.width
+                val offset = (startLocation.offsetAtWidth(width) + (legacyLongPosition ?: 0f) * targetHeight).roundToInt()
                 withoutScrollDirection { list.scrollToItem(startPage, offset.coerceIn(0, targetHeight - 1)) }
                 restoring = false
             }
@@ -2643,17 +2663,20 @@ private fun ChapterPages(
                 }
             }
         }
-        LaunchedEffect(list) {
-            snapshotFlow {
-                if (restoring) null else ReaderReturnLocation(list.firstVisibleItemIndex.coerceAtMost(pages.lastIndex),
-                    if (list.firstVisibleItemIndex <= pages.lastIndex) list.firstVisibleItemScrollOffset else 0,
-                    list.layoutInfo.viewportSize.width)
-            }.distinctUntilChanged().collect { if (it != null) location(it) }
+        fun currentLocation(forPersistence: Boolean = false): ReaderReturnLocation {
+            val first = list.firstVisibleItemIndex
+            val offset = if (first <= pages.lastIndex) list.firstVisibleItemScrollOffset else 0
+            // Width only affects a saved within-page offset, never the top of a page.
+            val width = if (forPersistence && offset <= 0) 0 else list.layoutInfo.viewportSize.width
+            return ReaderReturnLocation(first.coerceAtMost(pages.lastIndex), offset, width)
         }
         LaunchedEffect(list) {
-            snapshotFlow { Triple(list.firstVisibleItemIndex.coerceAtMost(pages.lastIndex),
-                if (list.firstVisibleItemIndex <= pages.lastIndex) list.firstVisibleItemScrollOffset else 0, restoring) }
-                .debounce(450).distinctUntilChanged().collect { (index, offset, restoringNow) -> if (!restoringNow) save(index, offset) }
+            snapshotFlow { if (restoring) null else currentLocation() }
+                .distinctUntilChanged().collect { if (it != null) location(it) }
+        }
+        LaunchedEffect(list) {
+            snapshotFlow { if (restoring) null else currentLocation(forPersistence = true) }
+                .debounce(450).distinctUntilChanged().collect { if (it != null) save(it) }
         }
         LaunchedEffect(target) {
             val requested = target ?: return@LaunchedEffect
@@ -2740,8 +2763,7 @@ private fun ChapterPages(
         DisposableEffect(list) {
             onDispose {
                 visibleImageChanged(false)
-                if (!restoring) save(list.firstVisibleItemIndex.coerceAtMost(pages.lastIndex),
-                    if (list.firstVisibleItemIndex <= pages.lastIndex) list.firstVisibleItemScrollOffset else 0)
+                if (!restoring) save(currentLocation(forPersistence = true))
             }
         }
         prefetchViewport = ReaderPrefetchViewport(
@@ -2966,9 +2988,15 @@ private fun ChapterPages(
             snapshotFlow { pagerItems.itemAt(pager.currentPage, groups)?.first }
                 .distinctUntilChanged().collect { index -> if (index != null) location(ReaderReturnLocation(index, 0)) }
         }
-        LaunchedEffect(pager, groups) {
-            snapshotFlow { pagerItems.itemAt(pager.settledPage, groups)?.first }
-                .distinctUntilChanged().collect { index -> if (index != null) save(index, 0) }
+        val initialSpread = groups.getOrNull(startingGroup)
+        LaunchedEffect(pager, groups, spreadResume) {
+            val settled = { pagerItems.itemAt(pager.settledPage, groups) }
+            snapshotFlow(settled).distinctUntilChanged().collect { spread ->
+                if (spread != null) {
+                    spreadResume?.settled(initialSpread, spread, preferences.doublePage)
+                    save(ReaderReturnLocation(spreadResume?.savedPage(initialSpread, spread) ?: spread.first, 0))
+                }
+            }
         }
         LaunchedEffect(pager, groups, pages, headers, sourceId, active, nextChapterPages) {
             snapshotFlow {
@@ -2997,10 +3025,13 @@ private fun ChapterPages(
                 }
             } finally { onTargetConsumed() }
         }
-        DisposableEffect(pager, groups) {
+        DisposableEffect(pager, groups, spreadResume) {
+            if (preferences.doublePage) spreadResume?.bind(initialSpread) { pagerItems.itemAt(pager.settledPage, groups) }
             onDispose {
                 visibleImageChanged(false)
-                pagerItems.itemAt(pager.settledPage, groups)?.let { save(it.first, 0) }
+                pagerItems.itemAt(pager.settledPage, groups)?.let {
+                    save(ReaderReturnLocation(spreadResume?.savedPage(initialSpread, it) ?: it.first, 0))
+                }
             }
         }
         prefetchViewport = ReaderPrefetchViewport(groups = groups,
@@ -3034,9 +3065,10 @@ private fun ChapterPages(
                 key(sourceId, headers, firstPage, secondPage,
                     replacements?.get(group.first), group.second?.let { replacements?.get(it) }) {
                     val second = group.second
-                    val spreadZoom = rememberZoomableState()
-                    var spreadViewport by remember { mutableStateOf(IntSize.Zero) }
                     val rtl = preferences.mode == ReadingMode.RIGHT_TO_LEFT
+                    // A camera aimed at one half is not valid once the two originals trade sides.
+                    val spreadZoom = key(second != null && rtl) { rememberZoomableState() }
+                    var spreadViewport by remember { mutableStateOf(IntSize.Zero) }
                     val leftPage = if (rtl && second != null) second else group.first
                     val rightPage = if (rtl) group.first else second ?: group.first
                     val leftImage = if (rtl) secondPage ?: firstPage else firstPage
@@ -3218,7 +3250,47 @@ private data class ReaderSourceIdentity(val logicalId: String, val chapterId: St
     val sourceId: String, val sourceMangaId: String)
 
 private class ReaderCursor(var scrollOffset: Int = 0, var panelIndex: Int = 0, var viewportWidth: Int = 0) {
+    var spreadResume: ReaderSpreadResume? = null
     fun location(pageIndex: Int) = ReaderReturnLocation(pageIndex, scrollOffset, viewportWidth)
+}
+
+/** The left/right drawing anchor is not a new reading position before the first settled turn. */
+private class ReaderSpreadResume(private val page: Int) {
+    private var retired = false
+    private var mounted: PageSpread? = null
+    private var settledPage: (() -> PageSpread?)? = null
+
+    fun retainedPage(): Int? = page.takeIf { !retired && mounted != null && settledPage?.invoke() == mounted }
+
+    fun singlePageFrom(drawingPage: Int): Int? = retainedPage()?.takeIf { mounted?.contains(drawingPage) == true }
+
+    fun bind(initial: PageSpread?, readSettled: () -> PageSpread?) {
+        if (!retired && initial?.second == page && (mounted == null || mounted == initial)) {
+            mounted = initial
+            settledPage = readSettled
+        }
+    }
+
+    fun settled(initial: PageSpread?, current: PageSpread, doublePage: Boolean) {
+        if (retired) return
+        if (doublePage && current == initial && current.second == page && (mounted == null || mounted == current)) {
+            return
+        } else if (!doublePage && current.first == page) {
+            // A layout handoff onto the same page is not a turn, but the old pager no longer owns dwell.
+            mounted = null
+            settledPage = null
+        } else retire()
+    }
+
+    fun savedPage(initial: PageSpread?, current: PageSpread): Int =
+        if (!retired && current == initial && current.second == page && (mounted == null || mounted == current)) page
+        else current.first
+
+    fun retire() {
+        retired = true
+        mounted = null
+        settledPage = null
+    }
 }
 
 // A byte-progress update does not change which store can supply an original.
@@ -4377,6 +4449,7 @@ private fun ReaderPage(
                 replacement?.variant?.sourceName ?: sourceName, pageCount, foreground,
                 sourceAlternatives, readySourceVariants, prefetchFailure.takeIf { replacement == null },
                 onQuickSwitch, onMoreSources, onRepairPage, externalRetrySerial,
+                allowManualCacheRefresh = replacement == null,
                 onLoadChanged = { ready ->
                     if (ready) {
                         repair?.onRescue?.invoke(page.index, false)
@@ -4448,6 +4521,7 @@ private fun ReaderPageImage(
     onMoreSources: (Rect?) -> Unit = {},
     onRepairPage: () -> Unit = {},
     externalRetrySerial: Int = 0,
+    allowManualCacheRefresh: Boolean,
     onLoadChanged: (Boolean) -> Unit,
     onHeightMeasured: (Int) -> Unit = {},
     onComposed: (Boolean) -> Unit = {},
@@ -4504,6 +4578,7 @@ private fun ReaderPageImage(
     var observedDimensions by remember(originalCacheIdentity) { mutableStateOf<IntSize?>(null) }
     var measuredHeight by remember { mutableIntStateOf(0) }
     var reload by remember(originalCacheIdentity) { mutableIntStateOf(0) }
+    var manualCacheRefreshReload by remember(originalCacheIdentity) { mutableIntStateOf(-1) }
     LaunchedEffect(enhancementPresentation?.controller, logicalPageIndex, reload) {
         if (reload > 0) enhancementPresentation?.controller?.invalidate(logicalPageIndex)
     }
@@ -4794,6 +4869,11 @@ private fun ReaderPageImage(
                 val previousPixels = { loadedImage?.resizedPlaceholder(attempt, requested, previewSize) }
                 val rejected = bypassPrefetchCache != null && requested.url.startsWith("https:") &&
                     readerPageCacheKey(requested, headers, sourceId) == bypassPrefetchCache
+                // A direct original can still resolve to the same URL after a user retry. Keep
+                // that request's identity and route, but do not decode the same cached bytes again.
+                val manualCacheRefresh = allowManualCacheRefresh && reload == manualCacheRefreshReload &&
+                    requested.url == page.url && (requested.url.startsWith("https:") || requested.url.startsWith("http:")) &&
+                    requested.hasInspectableReaderOriginal(sourceId)
                 readerImageRequest(context, requested, headers, sourceId)
                 .readerTransferProgress(transferObserver)
                 .readerPreparationWork(preparationWork)
@@ -4804,7 +4884,7 @@ private fun ReaderPageImage(
                         placeholder { previousPixels() }
                         error { previousPixels() }
                     }
-                    if (rejected && !prefetchCacheRecovery.recovered) {
+                    if (manualCacheRefresh || (rejected && !prefetchCacheRecovery.recovered)) {
                         diskCachePolicy(CachePolicy.WRITE_ONLY)
                         memoryCachePolicy(CachePolicy.DISABLED)
                     }
@@ -4830,8 +4910,10 @@ private fun ReaderPageImage(
                                 result.image.takeIf { platformKind == PlatformKind.DESKTOP })
                         }
                         loading = false
-                        if (width > 0 && height > 0 && rejected &&
-                            result.dataSource == coil3.decode.DataSource.NETWORK) prefetchCacheRecovery.recovered = true
+                        if (width > 0 && height > 0 && result.dataSource == coil3.decode.DataSource.NETWORK) {
+                            if (rejected) prefetchCacheRecovery.recovered = true
+                            if (manualCacheRefresh) manualCacheRefreshReload = -1
+                        }
                         loadChanged(true)
                     } },
                     onError = failed@{ _, result -> if (attempt.acceptsResult && currentPreviewSize == previewSize) {
@@ -5070,7 +5152,13 @@ private fun ReaderPageImage(
                     modifier = feedbackPosition.onSizeChanged { feedbackHeight = it.height },
                     alternatives = sourceAlternatives,
                     readySourceVariants = readySourceVariants,
-                    onRetry = { retryPending = false; automaticRetries = 0; attempt.stopped = true; reload++ },
+                    onRetry = {
+                        retryPending = false
+                        automaticRetries = 0
+                        attempt.stopped = true
+                        manualCacheRefreshReload = reload + 1
+                        reload++
+                    },
                     onSwitch = onQuickSwitch, onMore = onMoreSources,
                     onRepairPage = onRepairPage,
                     onControls = onShowControls,
@@ -5124,7 +5212,7 @@ private fun ReaderPageNavigatorDialog(
     collectedPages: Set<Int>,
     onToggleCollection: (Int) -> Unit,
     backdrop: HazeState,
-    onSelect: (Int) -> Unit,
+    onSelect: (destination: Int, explicitJump: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -5161,7 +5249,7 @@ private fun ReaderPageNavigatorDialog(
                 val jumpControl: @Composable () -> Unit = {
                     if (pages.isNotEmpty()) ReaderPageJump(visible, desktop, focusRequest, currentIndex, pages.size,
                         onJump = { destination ->
-                            onSelect(destination)
+                            onSelect(destination, true)
                             if (embedded) grid.requestScrollToItem(destination)
                         }, onLocateCurrent = { grid.requestScrollToItem(currentIndex) })
                 }
@@ -5192,7 +5280,7 @@ private fun ReaderPageNavigatorDialog(
                                     else -> Modifier
                                 })
                                 .selectable(selected, enabled = visible, role = Role.RadioButton, interactionSource = pointer,
-                                    indication = null, onClick = { onSelect(page.index) })
+                                    indication = null, onClick = { onSelect(page.index, false) })
                                 .motionPress(pointer, enabled = visible, pressedScale = .98f)
                                 .padding(3.dp)) {
                                 Box(Modifier.fillMaxWidth().aspectRatio(.7f)
@@ -5817,7 +5905,7 @@ private fun ReaderChaptersDialog(
         val visibleCount = remember(chapters, group) { chapters.count { it.group == group } }
         val downloadFlow = remember(downloadStore, manga.id) { downloadStore.observeManga(manga.id) }
         val initialDownloads = remember(downloadStore, manga.id) {
-            downloadStore.entries.value.filter { it.manga.id == manga.id }
+            downloadStore.mangaEntries(manga.id)
         }
         val downloads by downloadFlow.collectAsStateWithLifecycle(initialValue = initialDownloads)
         val saved = remember(downloads) { downloads.associateBy { it.chapter.id } }

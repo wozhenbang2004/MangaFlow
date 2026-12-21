@@ -411,7 +411,7 @@ internal fun Modifier.mangaRowArrival(clock: State<Float>?, slot: Int, columns: 
     return sceneArrival(clock, (first + row + lane).coerceAtMost(6), if (columns == 1) 10.dp else 14.dp)
 }
 
-/** Lives with the root search host, so dismissing the shell retains per-query positions. */
+/** Search results keep a bounded position history by query and source. */
 @Composable
 internal fun DiscoverySearchResults(
     state: BrowseState,
@@ -440,6 +440,7 @@ internal fun DiscoverySearchResults(
     onRefresh: (() -> Unit)? = null,
     history: List<ReadingProgress> = emptyList(),
     onContinue: ((ReadingProgress) -> Unit)? = null,
+    searchPositions: LinkedHashMap<String, LazyGridState>? = null,
 ) {
     val adultProfile = sourceControls != null
     val historyByWork = remember(history, adultProfile) {
@@ -494,7 +495,7 @@ internal fun DiscoverySearchResults(
             else if (matches.isNotEmpty()) sourceChoices = matches
         }
     }
-    val positions = rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
+    val positions = searchPositions ?: rememberBrowsePositions()
     if (maxHeight <= 0.dp) return
     val returningToResults = remember(searchKey) { searchKey in positions }
     val retainedResults = remember(searchKey) {
@@ -564,7 +565,7 @@ internal fun DiscoverySearchResults(
         returnResultId = null
     }
     val initialSearchWait = showResults && search.items.isEmpty() &&
-        (search.loading || search.refreshing || search.loadingMore)
+        (search.loading || search.refreshing || search.loadingMore || phoneSearch && search.emptySearchRecheckPending)
     val slowSearch = (desktopSearch || phoneSearch) && rememberDelayedBusy(initialSearchWait && contentActive)
     val desktopMotion = desktopSearch && contentActive && LocalMotionEnabled.current
     // Only the waiting or empty state uses this fade. Real results have their own row sequence.
@@ -2709,6 +2710,10 @@ internal fun recentReadingLocation(progress: ReadingProgress): String =
 
 private fun browseUpdatedAt(timestamp: Long): String =
     "列表生成 / 保存于 " + formatInstantMillis(timestamp, "HH:mm")
+
+@Composable
+internal fun rememberBrowsePositions(): LinkedHashMap<String, LazyGridState> =
+    rememberSaveable(saver = BrowsePositionsSaver) { LinkedHashMap() }
 
 private val BrowsePositionsSaver = listSaver<LinkedHashMap<String, LazyGridState>, Any>(
     save = { positions -> positions.entries.flatMap { (key, state) ->

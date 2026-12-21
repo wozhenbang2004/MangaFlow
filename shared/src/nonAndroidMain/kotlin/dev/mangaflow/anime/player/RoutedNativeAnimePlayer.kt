@@ -458,7 +458,9 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
             native.currentPositionMillis.collect {
                 if (native.state.value.mediaStatus != MediaStatus.Ready || state.value.ended) return@collect
                 val position = playbackPosition() ?: return@collect
-                publish(generation) { it.copy(positionMs = position) }
+                publish(generation) { it.copy(positionMs = position,
+                    completedReplayTimeline = confirmEndReplay(generation, position, routed = true)
+                        ?: it.completedReplayTimeline) }
             }
         }
         if (transport != null) watchOnlineRebuffer(child, native, request, generation)
@@ -735,8 +737,12 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
                 val landing = native.events.first { it is PlaybackEvent.SeekCompleted } as PlaybackEvent.SeekCompleted
                 if (landing.positionMillis >= 0L && isCurrent(generation) && engine.value === native &&
                     native.mediaData.value != null && state.value.timelineGeneration == timeline &&
-                    state.value.phase != AnimePlayerPhase.ERROR)
+                    state.value.phase != AnimePlayerPhase.ERROR) {
+                    // A rejected seek may report a landing without advancing playback.
+                    if (native.state.value.mediaStatus == MediaStatus.Ready)
+                        noteRoutedReplayLanding(generation, landing.positionMillis)
                     publish(generation) { it.copy(positionMs = landing.positionMillis) }
+                }
             }
             else -> null
         }

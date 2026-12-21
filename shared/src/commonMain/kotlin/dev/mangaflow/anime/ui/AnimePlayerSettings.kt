@@ -49,7 +49,7 @@ import dev.mangaflow.ui.motion.*
 import kotlin.math.roundToInt
 
 internal enum class AnimePlayerPanel {
-    GENERAL, ADVANCED, VIDEO, VIDEO_SOURCE, VIDEO_PREFERENCE, AUDIO, SUBTITLES, SPEED, SLEEP, SKIP, PREPARATION, BUFFER, NEXT_PREPARATION, DOWNLOADS,
+    GENERAL, ADVANCED, VIDEO, VIDEO_SOURCE, VIDEO_PREFERENCE, AUDIO, SUBTITLES, SPEED, SLEEP, SKIP, SEEK_STEP, PREPARATION, BUFFER, NEXT_PREPARATION, DOWNLOADS,
     DANMAKU, DANMAKU_SEARCH, DANMAKU_DISPLAY, DANMAKU_ACCESS,
 }
 
@@ -103,6 +103,7 @@ internal fun AnimePlayerSettings(
     var minutesDraft by remember { mutableStateOf("") }
     var openingDraft by remember { mutableStateOf("") }
     var endingDraft by remember { mutableStateOf("") }
+    var seekStepDraft by remember { mutableStateOf("") }
     var minimumDraft by remember { mutableStateOf("") }
     var maximumDraft by remember { mutableStateOf("") }
     var startDraft by remember { mutableStateOf("") }
@@ -130,6 +131,7 @@ internal fun AnimePlayerSettings(
             enhancementNavigation.reset(initialEnhancementPage)
             speedDraft = playback.speed.toString(); holdDraft = state.settings.longPressSpeed.toString()
             openingDraft = state.settings.skipOpeningSeconds.toString(); endingDraft = state.settings.skipEndingSeconds.toString()
+            seekStepDraft = state.settings.seekStepSeconds.toString()
             minimumDraft = bufferSeconds(state.settings.bufferMinMs); maximumDraft = bufferSeconds(state.settings.bufferMaxMs)
             startDraft = bufferSeconds(state.settings.bufferStartMs); rebufferDraft = bufferSeconds(state.settings.bufferRebufferMs)
             retryDraft = state.settings.automaticRecoveryAttempts.toString(); minutesDraft = ""
@@ -160,6 +162,7 @@ internal fun AnimePlayerSettings(
     val scrollKey = if (section == AnimePlayerPanel.VIDEO) "video:${enhancementPage.name}" else section.name
     val sectionScroll = remember(scrollKey) { sectionScrolls.getOrPut(scrollKey) { LazyListState() } }
     fun show(next: AnimePlayerPanel) {
+        if (next == AnimePlayerPanel.SEEK_STEP) seekStepDraft = state.settings.seekStepSeconds.toString()
         if (next == AnimePlayerPanel.VIDEO_SOURCE && section != AnimePlayerPanel.VIDEO_PREFERENCE)
             sourceReturnSection = if (section == AnimePlayerPanel.VIDEO) AnimePlayerPanel.VIDEO else AnimePlayerPanel.GENERAL
         if (next == AnimePlayerPanel.VIDEO && section != AnimePlayerPanel.VIDEO_SOURCE) {
@@ -187,7 +190,8 @@ internal fun AnimePlayerSettings(
         section == AnimePlayerPanel.VIDEO && enhancementParent != null -> "返回${enhancementParent.titleFor(enhancementSessionKey != null)}"
         section == AnimePlayerPanel.VIDEO && videoReturnSection == AnimePlayerPanel.PREPARATION -> "返回播放准备"
         (section == AnimePlayerPanel.VIDEO && videoReturnSection == AnimePlayerPanel.ADVANCED) ||
-            section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.DOWNLOADS, AnimePlayerPanel.PREPARATION) -> "返回更多播放设置"
+            section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.SEEK_STEP,
+                AnimePlayerPanel.DOWNLOADS, AnimePlayerPanel.PREPARATION) -> "返回更多播放设置"
         section in setOf(AnimePlayerPanel.DANMAKU_SEARCH, AnimePlayerPanel.DANMAKU_DISPLAY,
             AnimePlayerPanel.DANMAKU_ACCESS) -> "返回弹幕设置"
         else -> "返回播放设置"
@@ -200,8 +204,8 @@ internal fun AnimePlayerSettings(
             section == AnimePlayerPanel.VIDEO && enhancementParent != null -> { enhancementNavigation.back(); error = null }
             atEnhancementRoot -> onDismiss()
             section == AnimePlayerPanel.VIDEO -> show(videoReturnSection)
-            section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.DOWNLOADS,
-                AnimePlayerPanel.PREPARATION) -> show(AnimePlayerPanel.ADVANCED)
+            section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.SEEK_STEP,
+                AnimePlayerPanel.DOWNLOADS, AnimePlayerPanel.PREPARATION) -> show(AnimePlayerPanel.ADVANCED)
             section in setOf(AnimePlayerPanel.DANMAKU_SEARCH, AnimePlayerPanel.DANMAKU_DISPLAY,
                 AnimePlayerPanel.DANMAKU_ACCESS) -> show(AnimePlayerPanel.DANMAKU)
             else -> show(AnimePlayerPanel.GENERAL)
@@ -259,6 +263,7 @@ internal fun AnimePlayerSettings(
                         AnimePlayerPanel.SPEED -> "播放速度"
                         AnimePlayerPanel.SLEEP -> "睡眠计时"
                         AnimePlayerPanel.SKIP -> "片头与片尾"
+                        AnimePlayerPanel.SEEK_STEP -> "快进／快退步长"
                         AnimePlayerPanel.BUFFER -> "缓冲与恢复"
                         AnimePlayerPanel.PREPARATION -> "播放准备"
                         AnimePlayerPanel.NEXT_PREPARATION -> "下一集准备"
@@ -397,6 +402,8 @@ internal fun AnimePlayerSettings(
                             }) { show(AnimePlayerPanel.SLEEP) } }
                             item { AnimePlayerSettingLink(Icons.Outlined.SkipNext, "片头与片尾",
                                 state.settings.skipOpeningSeconds.toString() + " / " + state.settings.skipEndingSeconds + " 秒") { show(AnimePlayerPanel.SKIP) } }
+                            item { AnimePlayerSettingLink(Icons.Outlined.FastForward, "快进／快退步长",
+                                state.settings.seekStepSeconds.toString() + " 秒") { show(AnimePlayerPanel.SEEK_STEP) } }
                             item { AnimePlayerSettingsSection("连续播放") }
                             item { SettingsToggle("自动播放下一集", state.settings.autoPlayNext, Icons.Outlined.PlayCircleOutline,
                                 onCheckedChange = { enabled -> controller.updatePlaybackSettings { it.copy(autoPlayNext = enabled) } }) }
@@ -620,6 +627,30 @@ internal fun AnimePlayerSettings(
                                     skipEndingSeconds = ending) }; error = null }
                             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("应用跳过设置") } }
                         }
+                        AnimePlayerPanel.SEEK_STEP -> {
+                            val savedSeconds = state.settings.seekStepSeconds
+                            fun saveStep(seconds: Int) {
+                                seekStepDraft = seconds.toString()
+                                controller.setSeekStepSeconds(seconds)
+                                error = null
+                            }
+                            item {
+                                AnimeSectionTitle("单次跳转", "$savedSeconds 秒")
+                                AnimeQuietLabel(if (desktop) "用于播放器内的左右方向键。"
+                                    else "用于双击画面左右两侧，也适用于实体键盘的左右方向键。")
+                            }
+                            item {
+                                val presets = listOf(5, 10, 15, 30)
+                                AnimeChoiceStrip(presets.map { "$it 秒" }, presets.indexOf(savedSeconds),
+                                    onSelect = { saveStep(presets[it]) }, active = visible)
+                            }
+                            item { AnimeTextField(seekStepDraft, { seekStepDraft = it; error = null }, "自定义秒数") }
+                            item { MotionButton(onClick = {
+                                val seconds = seekStepDraft.trim().toIntOrNull()
+                                if (seconds == null || seconds <= 0) error = "请输入大于零的整数秒数。"
+                                else saveStep(seconds)
+                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("应用步长") } }
+                        }
                         AnimePlayerPanel.PREPARATION -> {
                             item { AnimePlayerSettingLink(Icons.Outlined.DataUsage, "当前缓冲与恢复",
                                 currentMedia?.bufferedAheadMs?.takeIf { it >= 0L }?.let { "已缓冲 ${animeTime(it)}" }
@@ -782,8 +813,8 @@ private val AnimePlayerPanel.desktopDestination: AnimePlayerPanel
         AnimePlayerPanel.SPEED -> AnimePlayerPanel.GENERAL
         AnimePlayerPanel.VIDEO_PREFERENCE -> AnimePlayerPanel.VIDEO_SOURCE
         AnimePlayerPanel.DANMAKU_SEARCH, AnimePlayerPanel.DANMAKU_ACCESS, AnimePlayerPanel.DANMAKU_DISPLAY -> AnimePlayerPanel.DANMAKU
-        AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.BUFFER, AnimePlayerPanel.PREPARATION,
-        AnimePlayerPanel.NEXT_PREPARATION, AnimePlayerPanel.DOWNLOADS -> AnimePlayerPanel.ADVANCED
+        AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.SEEK_STEP, AnimePlayerPanel.BUFFER,
+        AnimePlayerPanel.PREPARATION, AnimePlayerPanel.NEXT_PREPARATION, AnimePlayerPanel.DOWNLOADS -> AnimePlayerPanel.ADVANCED
         else -> this
     }
 

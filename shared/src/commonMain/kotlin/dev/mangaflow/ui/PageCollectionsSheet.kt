@@ -90,6 +90,7 @@ import dev.mangaflow.data.plugins.materializeScriptPage
 import dev.mangaflow.storage.DownloadStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_PAGE_SCHEME
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.PageCollection
 import dev.mangaflow.storage.ReadingMode
@@ -407,7 +408,26 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
     Row(modifier, horizontalArrangement = Arrangement.Absolute.Left, verticalAlignment = Alignment.CenterVertically) {
         order.forEach { slot ->
             val resolved = scriptPreviews?.getOrNull(slot)
-            val url = if (script) resolved?.url else collection.previewUrls.getOrNull(slot)?.takeIf(String::isNotBlank)
+            val savedUrl = collection.previewUrls.getOrNull(slot)?.takeIf(String::isNotBlank)
+            val localImport = collection.manga.sourceUrl == LOCAL_SOURCE_URL &&
+                savedUrl?.startsWith(LOCAL_PAGE_SCHEME) == true &&
+                (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP)
+            val url = when {
+                script -> resolved?.url
+                localImport -> {
+                    // A missing page must not hide the other half of an imported spread.
+                    var localUrl by remember(context, collection.key, slot) { mutableStateOf<String?>(null) }
+                    LaunchedEffect(context, collection.key, slot) {
+                        localUrl = try {
+                            DownloadStore.get(context).localImportPreviewUri(
+                                collection.manga.id, collection.chapter.id, collection.firstPage + slot)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { null }
+                    }
+                    localUrl
+                }
+                else -> savedUrl
+            }
             val pageNumber = collection.firstPage + slot + 1
             val request = remember(context, url, headers, resolved?.headers) {
                 url?.let {

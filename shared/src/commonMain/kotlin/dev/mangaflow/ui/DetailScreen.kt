@@ -174,6 +174,7 @@ import dev.mangaflow.data.MangaReview
 import dev.mangaflow.data.ReviewPage
 import dev.mangaflow.data.ReviewSource
 import dev.mangaflow.storage.DownloadEntry
+import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.DetailAppearanceStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.storage.DownloadStatus
@@ -280,7 +281,7 @@ fun DetailScreen(
     // Layout parity is independent of provider capability; restricted metadata actions
     // still use the same explicit profile gates as the catalogue and introduction.
     val artworkFirst = platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP
-    var batchChapterIds by remember(current.id) { mutableStateOf<Set<String>?>(null) }
+    var batchChapterScope by remember(current.id) { mutableStateOf<Map<String, String>?>(null) }
     var pendingDownload by remember(current.id) { mutableStateOf<Chapter?>(null) }
     var pendingDownloadAnchor by remember(current.id) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     // The store keys a download by both the work and chapter, including unqualified local IDs.
@@ -293,7 +294,7 @@ fun DetailScreen(
     LaunchedEffect(active, current.id) {
         if (!active) {
             pendingDownload = null
-            batchChapterIds = null
+            batchChapterScope = null
         }
     }
     val chapters = remember(detail, downloaded) {
@@ -453,6 +454,7 @@ fun DetailScreen(
                 onToggleDownload = { chapterDownloadMode = !chapterDownloadMode },
                 sourceId = current.sourceId,
                 sourceName = current.sourceName.ifBlank { sourceDisplayName(current.sourceId) },
+                localImport = current.sourceUrl == LOCAL_SOURCE_URL,
                 sourceCount = sourceCount, sourceLoading = sourceLoading,
                 sourcesChecking = sourcesChecking, pendingSourceCount = pendingSourceCount,
                 onManageSources = onManageSources,
@@ -494,7 +496,7 @@ fun DetailScreen(
                             desktopFindRequest = handledFindRequest,
                             onOpenMobileSearch = openMobileSearch,
                             onBatchDownload = if (onBatchDownload == null && platformKind != PlatformKind.DESKTOP) null else { scoped ->
-                                if (active) batchChapterIds = scoped.mapTo(linkedSetOf(), Chapter::id)
+                                if (active) batchChapterScope = scoped.associate { it.id to it.logicalId.ifBlank { it.id } }
                             },
                         )
                         else -> Box(Modifier.fillMaxSize().commentEntrance(commentOrigin, fromBottom = false,
@@ -999,17 +1001,17 @@ fun DetailScreen(
         })
     if (!adultProfile && fullRatings && !fullIntroduction)
         DetailRatingSheet(current, backdrop = readingBackdrop) { fullRatings = false }
-    batchChapterIds?.takeIf { active }?.let { ids ->
-        val scoped = remember(chapters, ids) { chapters.filter { it.id in ids }.distinctBy(Chapter::id) }
+    batchChapterScope?.takeIf { active }?.let { scope ->
+        val scoped = remember(chapters, scope) { chapterBatchRows(chapters, scope) }
         ChapterBatchDownloadSheet(current, scoped, downloaded, preparingSources, readingBackdrop,
             onSubmit = { targets, route ->
-                if (active && batchChapterIds == ids) {
+                if (active && batchChapterScope == scope) {
                     if (onBatchDownload != null) onBatchDownload(targets, route)
                     else targets.forEach { (chapter, variant) ->
                         if (chapter.variants.isEmpty()) onDownload(chapter, route) else onDownloadVariant(chapter, variant, route)
                     }
                 }
-            }, onDismiss = { batchChapterIds = null })
+            }, onDismiss = { batchChapterScope = null })
     }
     pendingDownload?.takeIf { active }?.let { pending ->
         key(current.id, pending.logicalId, pending.id) {
@@ -1746,7 +1748,7 @@ private fun DetailSections(
     modifier: Modifier, selected: Int, chapterCount: Int, commentCount: String?, onSelect: (Int) -> Unit, active: Boolean,
     filterOpen: Boolean, filterChanged: Boolean, onToggleFilter: () -> Unit,
     downloadMode: Boolean, onToggleDownload: () -> Unit,
-    sourceId: String, sourceName: String, sourceCount: Int,
+    sourceId: String, sourceName: String, sourceCount: Int, localImport: Boolean,
     sourceLoading: Boolean, sourcesChecking: Boolean, pendingSourceCount: Int,
     onManageSources: () -> Unit,
     commentsAvailable: Boolean,
@@ -1763,6 +1765,7 @@ private fun DetailSections(
         val scale = density.fontScale.coerceAtLeast(1f)
         val desktopLabels = platformKind == PlatformKind.DESKTOP && availableWidth >= 425.dp * scale
         val sourceLabel = when {
+            localImport -> "本地导入"
             pendingSourceCount > 0 -> "待确认 $pendingSourceCount"
             sourceCount == 0 -> "来源"
             desktopLabels || mobile && availableWidth >= 294.dp * scale -> "来源 $sourceCount"
@@ -1772,7 +1775,7 @@ private fun DetailSections(
             measurer.measure(sourceLabel, countStyle, maxLines = 1).size.width.toDp()
         }
         val comments = commentsAvailable && selected == 1
-        val sourceWidth = (sourceLabelWidth + 46.dp).coerceAtLeast(48.dp)
+        val sourceWidth = (sourceLabelWidth + if (localImport) 29.dp else 46.dp).coerceAtLeast(48.dp)
             .coerceAtMost((availableWidth - 120.dp).coerceAtLeast(48.dp))
         // Keep action width and the tab track continuous while the whole
         // section rail travels with the shrinking artwork above it.
@@ -1818,9 +1821,19 @@ private fun DetailSections(
                 Row(Modifier.fillMaxWidth().motionInputGate(active && showingComments == comments),
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically) {
-                    if (!showingComments) DetailSourceAction(
-                        sourceId, sourceName, sourceCount, pendingSourceCount, sourceLabel,
-                        sourceLoading, sourcesChecking, sourceWidth, touchSize, active, onManageSources)
+                    if (!showingComments) {
+                        if (localImport) Row(
+                            Modifier.width(sourceWidth).height(touchSize).padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(17.dp), tint = DetailSecondary)
+                            Text(sourceLabel, Modifier.weight(1f), color = DetailSecondary, style = countStyle,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        } else DetailSourceAction(
+                            sourceId, sourceName, sourceCount, pendingSourceCount, sourceLabel,
+                            sourceLoading, sourcesChecking, sourceWidth, touchSize, active, onManageSources)
+                    }
                     if (!showingComments || !sourceComments) {
                         val icon = if (showingComments) Icons.Outlined.FilterList
                             else if (downloadMode) Icons.Outlined.Check else Icons.Outlined.Download

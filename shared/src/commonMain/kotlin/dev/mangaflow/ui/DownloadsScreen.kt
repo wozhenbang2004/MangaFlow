@@ -106,6 +106,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.withFrameNanos
@@ -249,6 +250,13 @@ private data class DownloadDirectoryEntry(
     val id: String, val mangaId: String, val group: String, val chapterIndex: Int, val status: DownloadStatus,
 )
 
+private data class DownloadChapterSearch(val mangaId: String, val sourceId: String, val query: String = "")
+
+private val downloadChapterSearchSaver = listSaver<DownloadChapterSearch?, String>(
+    save = { search -> search?.let { listOf(it.mangaId, it.sourceId, it.query) }.orEmpty() },
+    restore = { fields -> fields.takeIf { it.size == 3 }?.let { DownloadChapterSearch(it[0], it[1], it[2]) } },
+)
+
 private val downloadTermBreak = Regex("""\s+""")
 
 @Composable
@@ -308,6 +316,8 @@ private fun DownloadWorkSearch(
 ) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(focusRequest) {
+        // Recreating an Android results page is not a new request to edit the query.
+        if (platformKind == PlatformKind.ANDROID && focusRequest == 0) return@LaunchedEffect
         withFrameNanos { }
         if (enabled) focus.requestFocus()
     }
@@ -406,8 +416,17 @@ fun DownloadsScreen(
     var chapterFieldFocused by remember(downloadScope) { mutableStateOf(false) }
     var workFieldFocused by remember(downloadScope) { mutableStateOf(false) }
     var workFocusRequest by remember(downloadScope) { mutableIntStateOf(0) }
-    var workSearchOpen by remember(store, adultProfile, includedSourceIds, excludedSourceIds) { mutableStateOf(false) }
-    var workQuery by remember(store, adultProfile, includedSourceIds, excludedSourceIds) { mutableStateOf("") }
+    val android = platformKind == PlatformKind.ANDROID
+    // The root saves this download screen per profile. Also separate changes to its source scope.
+    val (workSearchVisibility, workSearchKeyword) = key(store, adultProfile, includedSourceIds, excludedSourceIds) {
+        if (android) {
+            rememberSaveable { mutableStateOf(false) } to rememberSaveable { mutableStateOf("") }
+        } else {
+            remember { mutableStateOf(false) } to remember { mutableStateOf("") }
+        }
+    }
+    var workSearchOpen by workSearchVisibility
+    var workQuery by workSearchKeyword
     val currentDownloadScope by rememberUpdatedState(downloadScope)
     var inspection by remember(downloadScope) { mutableStateOf<DownloadInspection?>(null) }
     var qualityReturn by remember(downloadScope) { mutableStateOf<DownloadInspection?>(null) }
@@ -422,9 +441,23 @@ fun DownloadsScreen(
         mutableStateOf<Map<String, DownloadEntry>>(emptyMap())
     }
     var expandedBooks by rememberSaveable { mutableStateOf(listOf<String>()) }
-    var inlineSearchWork by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
-    var inlineQuery by remember(downloadScope, filter, inlineSearchWork) { mutableStateOf("") }
+    val inlineSearchState = if (android) key(store, adultProfile, includedSourceIds, excludedSourceIds, filter) {
+        rememberSaveable(stateSaver = downloadChapterSearchSaver) { mutableStateOf<DownloadChapterSearch?>(null) }
+    } else remember(downloadScope, filter) { mutableStateOf<DownloadChapterSearch?>(null) }
+    var inlineSearch by inlineSearchState
+    val inlineSearchWork = inlineSearch?.mangaId
+    val inlineQuery = inlineSearch?.query.orEmpty()
     var inlineFocusRequest by rememberSaveable { mutableIntStateOf(0) }
+    // The counter stays unique across returns, but only an explicit edit in this visit may focus the field.
+    var androidInlineFocusRequest by remember(downloadScope, filter) { mutableIntStateOf(0) }
+    fun requestInlineFocus() {
+        inlineFocusRequest++
+        if (android) androidInlineFocusRequest = inlineFocusRequest
+    }
+    fun clearInlineSearch() {
+        inlineSearch = null
+        androidInlineFocusRequest = 0
+    }
     var desktopFindRequest by rememberSaveable { mutableIntStateOf(0) }
     var desktopFindTarget by remember(downloadScope, filter) { mutableStateOf<String?>(null) }
     val chapterPositions = key(store, adultProfile, includedSourceIds, excludedSourceIds) { rememberSaveableStateHolder() }
@@ -563,7 +596,7 @@ fun DownloadsScreen(
         clearInspection()
         selectedTasks = emptyMap()
         pendingDeletion = null
-        inlineSearchWork = null
+        clearInlineSearch()
         workQuery = value
     }
 
@@ -580,6 +613,7 @@ fun DownloadsScreen(
         // Bulk actions belong to the visible filter, regardless of which UI opened it.
         selectedTasks = emptyMap()
         pendingDeletion = null
+        if (android) clearInlineSearch()
         filter = next
     }
 
@@ -909,8 +943,9 @@ fun DownloadsScreen(
                                 onClick = {
                                     if (workSearchOpen) closeWorkSearch() else {
                                         clearInspection()
-                                        inlineSearchWork = null
+                                        clearInlineSearch()
                                         workSearchOpen = true
+                                        if (android) workFocusRequest++
                                     }
                                 }) {
                                 Icon(if (workSearchOpen) Icons.Outlined.Close else Icons.Outlined.Search,
@@ -1068,7 +1103,7 @@ fun DownloadsScreen(
             handledFind = findRequest
             if (!canUseChapters || managing || currentDownloadScope !== downloadScope) return@LaunchedEffect
             when {
-                inlineSearchWork != null && !desktopSplit -> inlineFocusRequest++
+                inlineSearchWork != null && !desktopSplit -> requestInlineFocus()
                 desktopFindAvailable && !workFieldFocused -> requestDesktopFind()
                 showWorkSearch -> {
                     workSearchOpen = true
@@ -1076,17 +1111,22 @@ fun DownloadsScreen(
                 }
             }
         }
-        val inlineBook = inlineSearchWork?.takeIf { it in expandedBooks && !desktopSplit && !managing && it in paneWorks }
+        val inlineBook = inlineSearch?.takeIf { search ->
+            search.mangaId in expandedBooks && !desktopSplit && !managing && search.mangaId in paneWorks &&
+                (!android || paneWorks[search.mangaId]?.firstOrNull()?.let(entriesById::get)?.manga?.sourceId == search.sourceId)
+        }?.mangaId
         val inlineChapters = remember(inlineBook, paneWorks, entriesById) {
             inlineBook?.let { paneWorks[it]?.mapNotNull(entriesById::get) }.orEmpty()
         }
         val inlineMatches = matchingDownloadChapters(inlineChapters, inlineQuery)
         val closeInlineSearch: () -> Unit = {
             keyboard?.hide()
-            inlineSearchWork = null
+            clearInlineSearch()
         }
-        LaunchedEffect(inlineBook) {
-            if (inlineBook == null && inlineSearchWork != null) closeInlineSearch()
+        // A restored search with no rendered rows is not necessarily looking at the loaded directory yet.
+        val canClearMissingInlineBook = !android || active && !loading && entries === store.queue.value.directory
+        LaunchedEffect(inlineBook, canClearMissingInlineBook) {
+            if (canClearMissingInlineBook && inlineBook == null && inlineSearchWork != null) closeInlineSearch()
         }
         val imeVisible = WindowInsets.ime.getBottom(density) > 0
         BackHandler(enabled = canUseChapters && workSearchOpen && !managing && inlineBook == null && !imeVisible,
@@ -1286,8 +1326,8 @@ fun DownloadsScreen(
                                             onFind = if (!desktopSplit && expanded && chapters.size >= 6 && !managing && !finding) {
                                                 {
                                                     if (canUseChapters && pageFilter == filter && currentDownloadScope === downloadScope) {
-                                                        inlineSearchWork = mangaId
-                                                        inlineFocusRequest++
+                                                        inlineSearch = DownloadChapterSearch(mangaId, chapters.first().manga.sourceId)
+                                                        requestInlineFocus()
                                                     }
                                                 }
                                             } else null)
@@ -1301,7 +1341,9 @@ fun DownloadsScreen(
                                         DisposableEffect(mangaId) { onDispose { chapterFieldFocused = false } }
                                         Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 4.dp, bottom = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically) {
-                                            ChapterSearchField(inlineQuery, { inlineQuery = it }, inlineFocusRequest,
+                                            ChapterSearchField(inlineQuery, { query ->
+                                                inlineSearch?.takeIf { it.mangaId == mangaId }?.let { inlineSearch = it.copy(query = query) }
+                                            }, if (android) androidInlineFocusRequest else inlineFocusRequest,
                                                 active = canUseChapters, modifier = Modifier.weight(1f)
                                                     .onFocusChanged { chapterFieldFocused = it.hasFocus }.focusGroup(),
                                                 showKeyboardOnOpen = !desktop,

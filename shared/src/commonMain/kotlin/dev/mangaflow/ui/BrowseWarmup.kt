@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyGridLayoutInfo
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -159,9 +160,13 @@ internal fun Modifier.browseIntentWarmup(
 private data class BrowseViewport(val first: Int, val last: Int, val backwards: Boolean)
 
 @Composable
-private fun rememberBrowseIndexes(items: List<Manga>, itemKey: (Manga) -> String) = remember(items, itemKey) {
-    buildMap(items.size) { items.forEachIndexed { index, manga -> put(itemKey(manga), index) } }
-}
+private fun rememberBrowseIndexes(items: List<Manga>, itemKey: (Manga) -> String): State<Map<String, Int>> =
+    remember(items, itemKey) {
+        // The settled viewport is only observed while browse warmup is allowed.
+        derivedStateOf {
+            buildMap(items.size) { items.forEachIndexed { index, manga -> put(itemKey(manga), index) } }
+        }
+    }
 
 private inline fun <T> coverViewport(
     visible: List<T>, indexes: Map<String, Int>, backwards: Boolean, key: (T) -> Any,
@@ -185,7 +190,7 @@ internal fun BrowseCoverWarmup(
     val indexes = rememberBrowseIndexes(items, itemKey)
     BrowseCoverWarmup(items, repository, grid, columns) {
         if (grid.isScrollInProgress) null
-        else coverViewport(grid.layoutInfo.visibleItemsInfo, indexes, grid.lastScrolledBackward) { it.key }
+        else coverViewport(grid.layoutInfo.visibleItemsInfo, indexes.value, grid.lastScrolledBackward) { it.key }
     }
 }
 
@@ -198,7 +203,7 @@ internal fun BrowseCoverWarmup(
     val indexes = rememberBrowseIndexes(items, itemKey)
     BrowseCoverWarmup(items, repository, list, 2) {
         if (list.isScrollInProgress) null
-        else coverViewport(list.layoutInfo.visibleItemsInfo, indexes, list.lastScrolledBackward) { it.key }
+        else coverViewport(list.layoutInfo.visibleItemsInfo, indexes.value, list.lastScrolledBackward) { it.key }
     }
 }
 

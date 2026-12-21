@@ -324,6 +324,8 @@ data class AnimePlayerState(
     val enhancementProtection: AnimeEnhancementProtection? = null,
     val enhancementIntent: Long = 0L,
     val videoDecoder: AnimeVideoDecoderEvidence? = null,
+    /** The last explicit replay from EOF whose native playhead left the end, within this media session. */
+    val completedReplayTimeline: Long? = null,
 ) {
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
     val isPlaying: Boolean get() = phase == AnimePlayerPhase.READY && playWhenReady && !isBuffering
@@ -386,6 +388,9 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     protected var request: AnimePlayerRequest? = null
         private set
     private var opening: Job? = null
+    private data class EndReplay(val generation: Long, val timeline: Long, val endPosition: Long, val duration: Long,
+        var routedLanding: Long? = null)
+    private var endReplay: EndReplay? = null
     private var closed = false
     /** Native attempts may be replaced without changing the controller's media-session identity. */
     protected var nativeGeneration = 0L
@@ -429,6 +434,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     private fun openNow(next: AnimePlayerRequest, sameSession: Boolean = false) {
         val previous = mutableState.value
         val generation = ++nativeGeneration
+        endReplay = null
         opening?.cancel()
         onPlaybackEnding(next)
         releaseNative()
@@ -454,6 +460,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
                 if (options.videoEnhancement == AnimeVideoEnhancementMode.OFF) AnimeVideoEnhancementPhase.OFF
                 else AnimeVideoEnhancementPhase.WAITING),
             visibleWatchMillis = previous.visibleWatchMillis.takeIf { sameSession },
+            completedReplayTimeline = previous.completedReplayTimeline.takeIf { sameSession },
         )
         opening = playerScope.launch(Dispatchers.Main.immediate) {
             try {
@@ -500,6 +507,10 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         if (current.phase == AnimePlayerPhase.ERROR) {
             request?.let { openNow(it.copy(positionMs = current.positionMs, playWhenReady = true), sameSession = true) }
         } else if (current.phase == AnimePlayerPhase.ENDED) {
+            endReplay = EndReplay(nativeGeneration, current.timelineGeneration + 1,
+                current.positionMs, current.durationMs).takeIf {
+                isNearAnimeEpisodeEnd(current.positionMs, current.durationMs, request?.catalogueDurationMs)
+            }
             beginPlaybackSeek(0L, playWhenReady = true)
             seekNative(0L)
             setPlayingNative(true)
@@ -507,6 +518,23 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
             mutableState.value = current.copy(playWhenReady = true)
             setPlayingNative(true)
         }
+    }
+
+    private fun endReplayBeforeTail(generation: Long, positionMs: Long): EndReplay? = endReplay?.takeIf {
+        it.generation == generation && it.timeline == state.value.timelineGeneration &&
+            positionMs in 0L until it.endPosition && !isNearAnimeEpisodeEnd(positionMs, it.duration, null)
+    }
+
+    protected fun noteRoutedReplayLanding(generation: Long, positionMs: Long) {
+        endReplayBeforeTail(generation, positionMs)?.routedLanding = positionMs
+    }
+
+    /** Called only with a position from the current ready native backend, never the optimistic seek target. */
+    protected fun confirmEndReplay(generation: Long, positionMs: Long, routed: Boolean = false): Long? {
+        val replay = endReplayBeforeTail(generation, positionMs) ?: return null
+        if (positionMs <= 0L || routed && positionMs <= (replay.routedLanding ?: return null)) return null
+        endReplay = null
+        return replay.timeline
     }
 
     final override fun pause() = command {

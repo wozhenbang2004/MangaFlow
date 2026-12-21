@@ -619,7 +619,7 @@ internal fun AnimePlayerPane(
             if (!repeated || now - lastArrowStep >= (if (seekArrow) 240L else 95L)) {
                 heldArrow = event.key
                 lastArrowStep = now
-                if (seekArrow) seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L, keyRepeat = repeated)
+                if (seekArrow) seek(controller.playbackSeekDelta(forward = event.key == Key.DirectionRight), keyRepeat = repeated)
                 else {
                     val level = player.state.value.volume + if (event.key == Key.DirectionUp) .05f else -.05f
                     if (changeVolume(level, showReceipt = true, fromPopup = fromPopup)) interact()
@@ -727,7 +727,7 @@ internal fun AnimePlayerPane(
                     Key.DirectionLeft, Key.DirectionRight -> {
                         if (playback.hasTimeline) {
                             if (event.type == KeyEventType.KeyUp)
-                                seek(if (event.key == Key.DirectionRight) 10_000L else -10_000L)
+                                seek(controller.playbackSeekDelta(forward = event.key == Key.DirectionRight))
                             return@onPreviewKeyEvent true
                         }
                     }
@@ -878,7 +878,7 @@ internal fun AnimePlayerPane(
                             val current = player.state.value
                             if (canControl && pointerMedia.sameMedia(current) && latestChrome.owns(current) &&
                                 (current.phase == AnimePlayerPhase.READY || current.ended)) {
-                                val delta = if (point.x < size.width / 2f) -10_000L else 10_000L
+                                val delta = controller.playbackSeekDelta(forward = point.x >= size.width / 2f)
                                 jump(current, delta, Offset(point.x / size.width.coerceAtLeast(1),
                                     point.y / size.height.coerceAtLeast(1)))
                             }

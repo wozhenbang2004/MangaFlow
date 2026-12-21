@@ -71,6 +71,13 @@ class CopyExploreController(
     private var directoryAttemptedAt = 0L
     private var topicSelection = CopyExploreState(section = CopyExploreSection.TOPICS)
     private var catalogSelection = CopyExploreState()
+    private var generalNavigation: NavigationSelections? = null
+
+    private data class NavigationSelections(
+        val current: CopyExploreState,
+        val catalog: CopyExploreState,
+        val topics: CopyExploreState,
+    )
 
     fun start() {
         updateRoute()
@@ -152,8 +159,24 @@ class CopyExploreController(
     }
     fun resetFilters() = changeCatalog { CopyCatalogSelection() }
 
-    fun openOriginal(original: MangaTag) {
+    fun openGeneral() {
+        val saved = generalNavigation ?: return
+        generalNavigation = null
+        if (_state.value.contentKey != saved.current.contentKey) show(saved.current)
+        // Restore tab choices after show(), which can invalidate the catalogue on a route change.
+        catalogSelection = saved.catalog
+        topicSelection = saved.topics
+    }
+
+    fun openOriginal(original: MangaTag, preserveGeneralNavigation: Boolean = false) {
         if (original.path.isBlank()) return
+        if (preserveGeneralNavigation && generalNavigation == null) {
+            val current = _state.value
+            // Keep the Discover entry's choices, not an extra copy of its results or requests.
+            generalNavigation = NavigationSelections(
+                CopyExploreState(section = current.section, selection = current.selection, topic = current.topic),
+                catalogSelection, topicSelection)
+        }
         show(CopyExploreState(selection = CopyCatalogSelection(original = original)))
     }
 

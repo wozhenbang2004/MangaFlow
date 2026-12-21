@@ -40,18 +40,20 @@ internal fun rememberChapterPositions(
     library: LibraryStore,
     active: Boolean = true,
 ): Map<String, ReadingProgress>? {
-    val revision by library.chapterHistoryRevision.collectAsStateWithLifecycle()
     var positions by remember(manga.id, library) {
         mutableStateOf<Map<String, ReadingProgress>?>(null)
     }
-    LaunchedEffect(manga.id, library, revision, active) {
-        if (!active) return@LaunchedEffect
-        try {
-            positions = library.chapterHistoryFor(manga).associateBy(ReadingProgress::chapterId)
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) {
-            // Unknown is distinct from an empty, successfully loaded history.
-            positions = null
+    // Keep the last snapshot for exit motion without observing saves behind a closed panel.
+    if (active) {
+        val revision by library.chapterHistoryRevision.collectAsStateWithLifecycle()
+        LaunchedEffect(manga.id, library, revision) {
+            try {
+                positions = library.chapterHistoryFor(manga).associateBy(ReadingProgress::chapterId)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                // Unknown is distinct from an empty, successfully loaded history.
+                positions = null
+            }
         }
     }
     return positions

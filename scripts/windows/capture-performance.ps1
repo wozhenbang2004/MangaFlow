@@ -6,7 +6,11 @@ Launch a bounded MangaFlow capture, optionally with an existing PresentMon conso
 .\scripts\windows\capture-performance.ps1 -Executable 'C:\MangaFlow\MangaFlow.exe' -Renderer Auto -Seconds 60 -Label shelf
 .EXAMPLE
 .\scripts\windows\capture-performance.ps1 -Executable 'C:\MangaFlow\MangaFlow.exe' -Renderer Direct3D -Seconds 60 -Label shelf -PresentMon 'C:\Tools\PresentMon.exe'
+.EXAMPLE
+.\scripts\windows\capture-performance.ps1 -Executable 'C:\MangaFlow\MangaFlow.exe' -Label rife-60 -DiagnosticsRoot 'D:\Data\MangaFlow\diagnostics'
 .NOTES
+DiagnosticsRoot must point to the existing diagnostics subfolder in the application's configured data directory.
+If omitted, uses %LOCALAPPDATA%\MangaFlow\diagnostics as before. This option does not change the application's data directory.
 Does not change installed configuration, elevate, download tools, or close application sessions.
 PresentMon starts after the new application's first diagnostic sample identifies its real PID;
 this is an interaction capture, not a trace of process startup or synchronized GPU/CPU clocks.
@@ -18,7 +22,8 @@ param(
     [ValidateSet('Auto', 'Direct3D', 'OpenGL', 'Software')][string]$Renderer = 'Auto',
     [int]$Seconds = 120,
     [Parameter(Mandatory = $true)][ValidateNotNullOrEmpty()][string]$Label,
-    [string]$PresentMon
+    [string]$PresentMon,
+    [string]$DiagnosticsRoot
 )
 
 Set-StrictMode -Version 2
@@ -102,7 +107,8 @@ function Convert-SampleTimestamp($Value) {
 
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'This launcher requires Windows.' }
-    if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is unavailable; the application diagnostics directory cannot be located.' }
+    $diagnosticsSpecified = $PSBoundParameters.ContainsKey('DiagnosticsRoot')
+    if (-not $diagnosticsSpecified -and -not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is unavailable; the application diagnostics directory cannot be located.' }
     $applicationPath = Resolve-Executable $Executable
     $monitorPath = if ($PresentMon) { Resolve-Executable $PresentMon } else { $null }
     $captureSeconds = [Math]::Min(600, [Math]::Max(10, $Seconds))
@@ -111,8 +117,17 @@ try {
     if (-not $safeLabel) { $safeLabel = 'capture' }
     if ($safeLabel.Length -gt 32) { $safeLabel = $safeLabel.Substring(0, 32) }
     $captureId = $safeLabel + '-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
-    $diagnostics = Join-Path $env:LOCALAPPDATA 'MangaFlow\diagnostics'
-    $null = New-Item -ItemType Directory -Path $diagnostics -Force
+    if ($diagnosticsSpecified) {
+        if ([string]::IsNullOrWhiteSpace($DiagnosticsRoot)) { throw 'DiagnosticsRoot must not be empty or whitespace.' }
+        $diagnosticsFolder = Get-Item -LiteralPath $DiagnosticsRoot -Force -ErrorAction Stop
+        if ($diagnosticsFolder -isnot [IO.DirectoryInfo]) {
+            throw 'DiagnosticsRoot must be an existing filesystem directory.'
+        }
+        $diagnostics = $diagnosticsFolder.FullName
+    } else {
+        $diagnostics = Join-Path $env:LOCALAPPDATA 'MangaFlow\diagnostics'
+        $null = New-Item -ItemType Directory -Path $diagnostics -Force
+    }
     $manifestPath = Join-Path $diagnostics ($captureId + '-launch.json')
     $rendererOverride = switch ($Renderer) {
         'Direct3D' { 'DIRECT3D' }

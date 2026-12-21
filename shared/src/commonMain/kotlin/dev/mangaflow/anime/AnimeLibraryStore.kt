@@ -599,6 +599,7 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
     private fun encodeSettings(value: AnimePlaybackSettings) = JSONObject()
         .put("autoPlayNext", value.autoPlayNext).put("prepareNextEpisode", value.prepareNextEpisode)
         .put("skipOpeningSeconds", value.skipOpeningSeconds).put("skipEndingSeconds", value.skipEndingSeconds)
+        .put("seekStepSeconds", value.seekStepSeconds)
         .put("longPressSpeed", value.longPressSpeed.toDouble()).put("backgroundAudio", value.backgroundAudio)
         .put("automaticSourceRecovery", value.automaticSourceRecovery)
         .put("bufferMinMs", value.bufferMinMs).put("bufferMaxMs", value.bufferMaxMs)
@@ -621,6 +622,8 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
             prepareNextEpisode = json.optBoolean("prepareNextEpisode", defaults.prepareNextEpisode),
             skipOpeningSeconds = json.optInt("skipOpeningSeconds", defaults.skipOpeningSeconds),
             skipEndingSeconds = json.optInt("skipEndingSeconds", defaults.skipEndingSeconds),
+            seekStepSeconds = json.optString("seekStepSeconds").toIntOrNull()
+                ?.takeIf { it > 0 } ?: defaults.seekStepSeconds,
             longPressSpeed = json.optDouble("longPressSpeed", defaults.longPressSpeed.toDouble()).toFloat(),
             backgroundAudio = json.optBoolean("backgroundAudio", defaults.backgroundAudio),
             automaticSourceRecovery = json.optBoolean("automaticSourceRecovery", defaults.automaticSourceRecovery),

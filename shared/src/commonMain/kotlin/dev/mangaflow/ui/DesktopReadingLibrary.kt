@@ -395,7 +395,8 @@ internal fun DesktopReadingHistory(
                     else {
                         ReadingShelfLead(selectedRecord, repository, active, onContinue, onDetails)
                         Spacer(Modifier.height(15.dp))
-                        ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading, embedded = true)
+                        ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading, embedded = true,
+                            preserveScrollWhileLoading = onDetails != null)
                     }
                 }
             }

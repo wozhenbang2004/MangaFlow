@@ -174,7 +174,7 @@ internal fun PhoneHistoryDate(label: String, count: Int) {
     }
 }
 
-/** The latest record remains the first page. Older records are reachable without leaving the shelf. */
+/** Opens on the latest record, then keeps the selected work across updates to the recent list. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PhoneResumeShelf(
@@ -183,7 +183,9 @@ internal fun PhoneResumeShelf(
 ) {
     if (recent.isEmpty()) return
     val records = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
-    val pager = key(records) { rememberPagerState { recent.size } }
+    // Keep the pager so its stable page keys can carry the visible work across list updates.
+    val pager = rememberPagerState { recent.size }
+    // Cancel pending next-page animations when their target index belongs to the old list.
     val scope = key(records) { rememberCoroutineScope() }
     val motion = LocalMotionEnabled.current
     val accent = MaterialTheme.colorScheme.primary

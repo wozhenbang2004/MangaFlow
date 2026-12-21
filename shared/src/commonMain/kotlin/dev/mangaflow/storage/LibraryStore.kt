@@ -70,6 +70,8 @@ data class ChapterProgress(
     val panelIndex: Int = -1,
     val panelLayout: String = "",
     val legacyLongImageFraction: Float? = null,
+    // Width of the local rendered strip when scrollOffset was sampled (0 for legacy/imported records).
+    val scrollViewportWidth: Int = 0,
 )
 
 enum class ShelfState { NORMAL, FOLLOWING, HOARDING, PAUSED }
@@ -872,7 +874,9 @@ class LibraryStore(context: Context) {
                 changes.forEach { (id, work) ->
                     val manga = live[id]?.manga ?: work.manga
                     work.chapters.forEach { (chapterId, position) ->
-                        if (live[id]?.chapters?.get(chapterId) != position) {
+                        // Comparison with the wire record must not erase local width metadata in an unchanged chapter.
+                        val local = live[id]?.chapters?.get(chapterId)
+                        if (local?.copy(scrollViewportWidth = position.scrollViewportWidth) != position) {
                             val key = chapterProgressKey(id, chapterId)
                             pendingChapterPositions[key] = position
                             write.chapters[key] = position
@@ -956,6 +960,7 @@ class LibraryStore(context: Context) {
                 pageIndex = json.getInt("pageIndex").coerceAtLeast(0),
                 pageCount = json.getInt("pageCount").coerceAtLeast(0),
                 scrollOffset = json.optInt("scrollOffset").coerceAtLeast(0),
+                scrollViewportWidth = json.optInt("scrollViewportWidth").coerceAtLeast(0),
                 chapterTitle = json.optString("chapterTitle").take(160),
                 updatedAt = json.optLong("updatedAt").coerceAtLeast(0L),
                 panelIndex = json.optInt("panelIndex", -1).coerceIn(-1, 127),
@@ -1037,11 +1042,12 @@ class LibraryStore(context: Context) {
         updateRecent: Boolean = true,
         panelIndex: Int = -1,
         panelLayout: String = "",
+        scrollViewportWidth: Int = 0,
     ) {
         if (pageCount <= 0) return
         synchronized(lock) {
             if (deferUntilReady { saveProgress(manga, chapter, pageIndex, pageCount, scrollOffset,
-                clearLegacyLongImagePosition, updateRecent, panelIndex, panelLayout) }) return@synchronized
+                clearLegacyLongImagePosition, updateRecent, panelIndex, panelLayout, scrollViewportWidth) }) return@synchronized
             val progress = ReadingProgress(
                 manga = manga,
                 chapterId = chapter.id,
@@ -1070,7 +1076,7 @@ class LibraryStore(context: Context) {
                 }
             }
             val key = chapterProgressKey(manga.id, chapter.id)
-            val position = progress.chapterProgress()
+            val position = progress.chapterProgress(scrollViewportWidth)
             pendingChapterPositions[key] = position
             write.chapters[key] = position
             if (consumeLegacy) {
@@ -1543,13 +1549,15 @@ class LibraryStore(context: Context) {
     }
 }
 
-private fun ReadingProgress.chapterProgress() = ChapterProgress(pageIndex, pageCount, scrollOffset,
-    chapterTitle.take(160), updatedAt, panelIndex, panelLayout)
+private fun ReadingProgress.chapterProgress(scrollViewportWidth: Int = 0) = ChapterProgress(pageIndex, pageCount, scrollOffset,
+    chapterTitle.take(160), updatedAt, panelIndex, panelLayout,
+    scrollViewportWidth = if (scrollOffset > 0) scrollViewportWidth.coerceAtLeast(0) else 0)
 
 private fun ChapterProgress.toJson(): JSONObject = JSONObject().apply {
     put("pageIndex", pageIndex)
     put("pageCount", pageCount)
     put("scrollOffset", scrollOffset)
+    if (scrollViewportWidth > 0) put("scrollViewportWidth", scrollViewportWidth)
     if (chapterTitle.isNotBlank()) put("chapterTitle", chapterTitle.take(160))
     if (updatedAt > 0L) put("updatedAt", updatedAt)
     if (panelIndex >= 0) { put("panelIndex", panelIndex); put("panelLayout", panelLayout) }

@@ -199,16 +199,48 @@ internal fun chapterDownloadLabel(entry: DownloadEntry?, preparation: ChapterPre
         }
     }
 
-private class ChapterDownloadChoice(val chapter: Chapter, val variants: List<ChapterVariant>) {
+internal data class ChapterBatchRow(val chapter: Chapter, val openedId: String) {
+    val replacedDefault: Boolean get() = chapter.id != openedId
+}
+
+internal fun chapterBatchRows(chapters: List<Chapter>, opened: Map<String, String>): List<ChapterBatchRow> {
+    val exact = chapters.filter { it.id in opened }.distinctBy(Chapter::id)
+    if (platformKind != PlatformKind.ANDROID || exact.size == opened.size)
+        return exact.map { ChapterBatchRow(it, it.id) }
+
+    fun Chapter.rowIdentity() = logicalId.ifBlank { id }
+    val exactIds = exact.mapTo(mutableSetOf(), Chapter::id)
+    val unmatched = opened.entries.filterNot { it.key in exactIds }.groupBy({ it.value }, { it.key })
+    val replacementCounts = chapters.asSequence().filter { it.id !in exactIds && it.rowIdentity() in unmatched }
+        .groupingBy { it.rowIdentity() }.eachCount()
+    // Keep exact rows first by identity (not by display position). A merged or split row
+    // must not move a selection already owned by another exact row.
+    return chapters.mapNotNull { chapter ->
+        val openedId = if (chapter.id in exactIds) chapter.id else {
+            val logical = chapter.rowIdentity()
+            unmatched[logical]?.singleOrNull()?.takeIf { replacementCounts[logical] == 1 }
+        }
+        openedId?.let { ChapterBatchRow(chapter, it) }
+    }.distinctBy(ChapterBatchRow::openedId)
+}
+
+private class ChapterDownloadChoice(val row: ChapterBatchRow, val variants: List<ChapterVariant>) {
+    val chapter get() = row.chapter
+    val openedId get() = row.openedId
+    val replacedDefault get() = row.replacedDefault
     // Some storage keys encode both native IDs. Build them once, not for every queue progress event.
     val byId = variants.associateBy { it.storageId }
     private val defaultId = chapter.id.takeIf { it in byId } ?: byId.keys.singleOrNull()
-    fun currentId(chosen: Map<String, String>): String? = chosen[chapter.id]?.takeIf { it in byId } ?: defaultId
+    fun currentId(chosen: Map<String, String>, selected: Map<String, String>): String? {
+        val explicit = chosen[openedId]
+        return if (replacedDefault) (explicit ?: selected[openedId] ?: openedId).takeIf { it in byId }
+        else explicit?.takeIf { it in byId } ?: defaultId
+    }
 }
 
 @Composable
 internal fun ChapterBatchDownloadSheet(
-    manga: Manga, chapters: List<Chapter>, entries: Map<String, DownloadEntry>, preparations: Map<String, ChapterPreparationState>,
+    manga: Manga, rows: List<ChapterBatchRow>, entries: Map<String, DownloadEntry>, preparations: Map<String, ChapterPreparationState>,
     backdrop: HazeState, onSubmit: (List<Pair<Chapter, ChapterVariant>>, DownloadRouteMode?) -> Unit, onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -219,19 +251,17 @@ internal fun ChapterBatchDownloadSheet(
     val list = rememberLazyListState()
     val desktop = platformKind == PlatformKind.DESKTOP
     val actionSize = if (desktop) 36.dp else 48.dp
-    var options by remember(manga.id, manga.sourceName, chapters) {
+    var options by remember(manga.id, manga.sourceName, rows) {
         mutableStateOf<List<ChapterDownloadChoice>?>(null)
     }
-    LaunchedEffect(manga.id, manga.sourceName, chapters) {
+    LaunchedEffect(manga.id, manga.sourceName, rows) {
         options = withContext(Dispatchers.Default) {
-            chapters.map { ChapterDownloadChoice(it, downloadSourceVariants(manga, it)) }
+            rows.map { ChapterDownloadChoice(it, downloadSourceVariants(manga, it.chapter)) }
         }
     }
-    val choices = options.orEmpty()
-    val showGroups = remember(chapters) {
-        val firstGroup = chapters.firstOrNull()?.group
-        chapters.any { it.group != firstGroup }
-    }
+    val candidates = options.orEmpty()
+    val hasReplacements = remember(candidates) { candidates.any { it.replacedDefault } }
+    val retainedSelections = if (hasReplacements) selected else emptyMap()
     // Page counts can change many times while the sheet is open. They update visible progress
     // labels without rebuilding the whole selectable catalogue for every downloaded page.
     val unavailable = remember(entries, preparations) {
@@ -240,21 +270,35 @@ internal fun ChapterBatchDownloadSheet(
             for ((id, state) in preparations) if (!chapterDownloadAvailable(null, state)) add(id)
         }
     }
-    val eligible = remember(choices, chosenVariants, unavailable) {
+    val choices = remember(candidates, chosenVariants, retainedSelections, unavailable) {
+        if (!hasReplacements) candidates else {
+            val exactVariants = candidates.asSequence().filterNot { it.replacedDefault }
+                .mapNotNull { it.currentId(chosenVariants, retainedSelections) }.toSet()
+            candidates.filter { choice ->
+                !choice.replacedDefault || choice.currentId(chosenVariants, retainedSelections)
+                    ?.let { it !in unavailable && it !in exactVariants } == true
+            }
+        }
+    }
+    val showGroups = remember(choices) {
+        val firstGroup = choices.firstOrNull()?.chapter?.group
+        choices.any { it.chapter.group != firstGroup }
+    }
+    val eligible = remember(choices, chosenVariants, retainedSelections, unavailable) {
         val seen = mutableSetOf<String>()
         val byChapter = mutableMapOf<String, String>()
         for (row in choices) {
-            val id = row.currentId(chosenVariants) ?: continue
+            val id = row.currentId(chosenVariants, retainedSelections) ?: continue
             if (id !in unavailable && seen.add(id)) {
-                byChapter[row.chapter.id] = id
+                byChapter[row.openedId] = id
             }
         }
         byChapter
     }
     val picked = remember(choices, eligible, selected) {
         choices.mapNotNull { row ->
-            val id = selected[row.chapter.id] ?: return@mapNotNull null
-            if (eligible[row.chapter.id] != id) return@mapNotNull null
+            val id = selected[row.openedId] ?: return@mapNotNull null
+            if (eligible[row.openedId] != id) return@mapNotNull null
             row.byId[id]?.let { row.chapter to it }
         }
     }
@@ -298,13 +342,13 @@ internal fun ChapterBatchDownloadSheet(
                             }
                         }
                     }
-                    items(choices, key = { it.chapter.id }) { row ->
-                        val chapterId = row.chapter.id
-                        val id = row.currentId(chosenVariants)
+                    items(choices, key = { it.openedId }) { row ->
+                        val chapterId = row.openedId
+                        val id = row.currentId(chosenVariants, retainedSelections)
                         val variant = id?.let { row.byId[it] }
                         val checked = id != null && selected[chapterId] == id && eligible[chapterId] == id
                         val available = !submitted && id != null && eligible[chapterId] == id
-                        val interaction = remember(row.chapter.id) { MutableInteractionSource() }
+                        val interaction = remember(row.openedId) { MutableInteractionSource() }
                         val source = variant?.let { it.sourceName.ifBlank { sourceDisplayName(it.sourceId) } }
                         val edition = variant?.let { item -> chapterVariantDistinction(item, row.variants.filter { it.sourceId == item.sourceId }) }
                         val status = if (id == null) "" else chapterDownloadLabel(entries[id], preparations[id])
@@ -330,7 +374,7 @@ internal fun ChapterBatchDownloadSheet(
                                 }
                             }
                             if (row.variants.size > 1) {
-                                var open by remember(row.chapter.id) { mutableStateOf(false) }
+                                var open by remember(row.openedId) { mutableStateOf(false) }
                                 val actions = if (!open) emptyList() else row.byId.map { (other, candidate) ->
                                     val qualified = chapterVariantDistinction(candidate, row.variants.filter { it.sourceId == candidate.sourceId })
                                     val info = chapterDownloadLabel(entries[other], preparations[other])

@@ -5,7 +5,9 @@ import dev.mangaflow.APP_DISPLAY_NAME
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -365,6 +367,13 @@ private class DesktopAnimePlayer(
         reopenForRendererChange()
     }
 
+    fun returnVulkanSurfaceToWindow(surface: WindowsVulkanVideoSurface) = command(fatal = false) {
+        val direct = engine.value as? WindowsVulkanMpvPlayer ?: return@command
+        if (direct.surface !== surface || context.fullscreenVideoOutput) return@command
+        rememberRendererTracks(direct.impl as MPVHandle)
+        reopenForRendererChange()
+    }
+
     private fun rememberRendererTracks(handle: MPVHandle) {
         val session = state.value.sessionGeneration
         val previous = rendererTracks?.takeIf { it.session == session }
@@ -505,7 +514,8 @@ private class DesktopAnimePlayer(
                         Triple(fps, statistics, buffers) to frame
                     }.getOrNull()
                 }
-                if (!isCurrent(generation) || engine.value?.impl !== handle) break
+                val backend = engine.value
+                if (!isCurrent(generation) || backend?.impl !== handle) break
                 if (state.value.timelineGeneration != timeline || statisticsRevision != revision) {
                     if (videoRenderingActive.value) delay(1_000L)
                     continue
@@ -541,6 +551,9 @@ private class DesktopAnimePlayer(
                         if (event.isEnabled) {
                             event.mediaPositionMs = playback.positionMs
                             event.timelineGeneration = timeline
+                            event.nativeGeneration = generation
+                            event.statisticsRevision = revision
+                            event.outputBackend = if (backend is WindowsVulkanMpvPlayer) "windows-native-vulkan" else "mediamp-embedded"
                             event.publishedFrames = if (frame != null) publishedFrameCount else -1
                             event.decoderDrops = drops.decoderDroppedFrames ?: -1
                             event.outputDrops = drops.outputDroppedFrames ?: -1
@@ -741,6 +754,10 @@ internal fun AnimePlayer.usesWindowsVulkanPresentation(): Boolean =
 private class AnimeVideoSample : Event() {
     @JvmField var mediaPositionMs = 0L
     @JvmField var timelineGeneration = 0L
+    // Application observation boundaries, not native swapchain or screen presentation IDs.
+    @JvmField var nativeGeneration = 0L
+    @JvmField var statisticsRevision = 0L
+    @JvmField var outputBackend: String? = null
     @JvmField var publishedFrames = -1L
     @JvmField var decoderDrops = -1L
     @JvmField var outputDrops = -1L
@@ -755,6 +772,8 @@ private class AnimeVideoSample : Event() {
     @JvmField var picture: String? = null
 }
 
+val LocalWindowsNormalAnimeExit = compositionLocalOf { false }
+
 @Composable
 actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val desktop = player as? DesktopAnimePlayer ?: return
@@ -763,13 +782,21 @@ actual fun AnimePlayerSurface(player: AnimePlayer, modifier: Modifier) {
     val backend by desktop.engine.collectAsState()
     val bounded = modifier.onSizeChanged { desktop.updateViewport(owner, it) }
     val direct = backend as? WindowsVulkanMpvPlayer
+    val videoWindow = LocalWindowsVideoOwner.current
+    val mountedFullscreen = remember(direct, videoWindow) { booleanArrayOf(false) }
     when {
         direct == null -> NativeAnimeSurface(desktop, bounded)
-        LocalWindowFullscreen.current?.active == true -> direct.surface.Display(bounded)
+        LocalWindowFullscreen.current?.active == true -> {
+            SideEffect { mountedFullscreen[0] = videoWindow != null && videoWindow.background.alpha < 255 }
+            direct.surface.Display(bounded)
+        }
         else -> {
-            // Detach the underlay immediately. The existing renderer handoff restores
-            // the episode, clock, audio and subtitle selections on the embedded engine.
-            LaunchedEffect(direct) { desktop.rejectVulkanSurface(direct.surface) }
+            // Only the same main-window surface can leave fullscreen without rejecting the session.
+            val normalExit = LocalWindowsNormalAnimeExit.current && mountedFullscreen[0]
+            LaunchedEffect(direct) {
+                if (normalExit) desktop.returnVulkanSurfaceToWindow(direct.surface)
+                else desktop.rejectVulkanSurface(direct.surface)
+            }
             androidx.compose.foundation.layout.Box(bounded)
         }
     }

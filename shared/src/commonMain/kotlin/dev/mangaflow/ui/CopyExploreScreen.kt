@@ -108,6 +108,7 @@ internal fun CopyExploreScreen(
     onToggleFavorite: (Manga) -> Unit,
     modifier: Modifier = Modifier,
     active: Boolean = true,
+    visitActive: Boolean = active,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val backdrop = rememberHazeState()
@@ -127,8 +128,11 @@ internal fun CopyExploreScreen(
             if (state.topic != null) controller.closeTopic() else onBack()
         }
     }
+    LaunchedEffect(controller, visitActive) {
+        if (visitActive) controller.start()
+    }
     LaunchedEffect(controller, active) {
-        if (active) controller.start() else {
+        if (!active) {
             directoryOpen = false
             actionsId = null
             releaseInput()

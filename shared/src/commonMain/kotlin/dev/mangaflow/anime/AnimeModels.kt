@@ -350,8 +350,10 @@ data class AnimePlaybackSettings(
     val predecodeNextEpisode: Boolean = true,
     val onlinePreparationSeconds: Int? = null,
     val bufferRefillNearTarget: Boolean = true,
+    val seekStepSeconds: Int = 10,
 ) {
     fun validate(): AnimePlaybackSettings {
+        require(seekStepSeconds > 0) { "快进／快退步长必须大于零。" }
         require(skipOpeningSeconds >= 0 && skipEndingSeconds >= 0) { "跳过时长不能小于零。" }
         require(longPressSpeed.isFinite() && longPressSpeed > 0f) { "长按速度必须大于零。" }
         require(bufferMinMs >= 0 && bufferMaxMs > 0 && bufferMaxMs >= bufferMinMs && bufferStartMs >= 0 &&

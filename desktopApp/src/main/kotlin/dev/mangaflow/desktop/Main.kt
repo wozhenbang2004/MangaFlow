@@ -50,6 +50,7 @@ import dev.mangaflow.initializeMangaFlow
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
+import dev.mangaflow.anime.player.LocalWindowsNormalAnimeExit
 import dev.mangaflow.anime.player.LocalWindowsVideoOwner
 import dev.mangaflow.platform.WindowFullscreen
 import dev.mangaflow.update.DesktopUpdateExit
@@ -147,6 +148,8 @@ fun main(args: Array<String>) {
                     windowPreferences.capture(windowState.desktopSnapshot())
                 }
                 fullscreen.setActive(enabled, inReader = model?.reading?.value != null)
+                // Report explicit toggles before the video surface can request a renderer handoff.
+                context.fullscreenVideoOutput = liveGlass && fullscreen.active
             }
             val reportPlaybackVisibility = remember(fullscreen) { fullscreen::onAnimePlaybackVisibilityChanged }
             LaunchedEffect(model, fullscreen) {
@@ -214,7 +217,7 @@ fun main(args: Array<String>) {
                     // Playback's inline panels can consume Escape before this window fallback.
                     if (event.key != Key.Escape || !fullscreen.active || !fullscreen.animePlaybackVisible) false
                     else {
-                        if (event.type == KeyEventType.KeyUp) fullscreen.exit()
+                        if (event.type == KeyEventType.KeyUp) requestFullscreen(false)
                         true
                     }
                 },
@@ -250,6 +253,7 @@ fun main(args: Array<String>) {
                 CompositionLocalProvider(
                     LocalMangaContext provides context,
                     LocalWindowsVideoOwner provides window,
+                    LocalWindowsNormalAnimeExit provides fullscreen.normalAnimeExit,
                     LocalDesktopGameHost provides gameHost,
                     LocalDesktopStorageLocation provides storageLocation,
                     LocalDesktopGlassAppearance provides glassAppearance.takeIf { liveGlass },

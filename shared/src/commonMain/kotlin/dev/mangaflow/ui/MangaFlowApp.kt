@@ -1916,8 +1916,12 @@ private fun MangaFlowContent(
     val animeOwnsBack = section == Section.ANIME && (animeNestedBack || animeImmersive)
     val novelOwnsBack = section == Section.NOVEL && novelNestedBack
     val galOwnsBack = section == Section.GALGAME && galNestedBack
-    val desktopSearchOpen = desktop && frame is Frame.Root && searchExpanded &&
-        !animeMode && !galMode && section != Section.NOVEL
+    val desktopSearchExpanded = desktop && searchExpanded && !animeMode && !galMode && section != Section.NOVEL
+    val desktopSearchOpen = desktopSearchExpanded && frame is Frame.Root
+    // Keep only search positions when the dialog leaves composition for details or reading.
+    val desktopSearchPositions = if (desktopSearchExpanded) {
+        key(profileKey) { rememberBrowsePositions() }
+    } else null
     val canReturnDesktop = reading != null || detail != null || copyExploreOpen || animeOwnsBack || novelOwnsBack ||
         galOwnsBack || desktopSearchOpen || previousSection != null
     val canAdvanceDesktop = frame is Frame.Root && !animeOwnsBack && !novelOwnsBack && !galOwnsBack &&
@@ -2397,9 +2401,13 @@ private fun MangaFlowContent(
                         }
                 } else when (current) {
                     Frame.CopyExplore -> savedState.SaveableStateProvider(current.key) {
+                        val visibleVisit = current.key == frame.key
+                        val interactive = visibleVisit && !currentBack.gesturing && !currentBack.completed
                         CopyExploreScreen(
                             controller = model.copyExplore, repository = model.repository,
-                            active = current.key == frame.key && !currentBack.gesturing && !currentBack.completed,
+                            active = interactive,
+                            // An Android back preview blocks input but does not open a new visit when cancelled.
+                            visitActive = if (platformKind == PlatformKind.ANDROID) visibleVisit else interactive,
                             onBack = closeCopyExplore,
                             onOpen = { model.openManga(it) },
                             isFavorite = { manga -> manga.id in favoriteIds },
@@ -2509,7 +2517,7 @@ private fun MangaFlowContent(
                             model.downloads.observeManga(current.state.manga.id)
                         }
                         val initialDownloads = remember(model, current.state.manga.id) {
-                            model.downloads.entries.value.filter { it.manga.id == current.state.manga.id }
+                            model.downloads.mangaEntries(current.state.manga.id)
                         }
                         val downloads by downloadFlow.collectAsStateWithLifecycle(initialValue = initialDownloads)
                         val chapterPositions = rememberChapterPositions(current.state.manga, model.library,
@@ -2572,7 +2580,8 @@ private fun MangaFlowContent(
                                 downloadPreparations = chapterPreparations,
                                 loadVolumeCover = { chapter, refresh -> model.volumeCover(current.state.manga.id, chapter, refresh) },
                                 volumeImageHeaders = { chapter -> model.repository.imageHeaders(chapterSourceMangaId(current.state.manga.id, chapter), chapter.id) },
-                                onBack = model::closeDetail, onRetry = model::retryDetail,
+                                onBack = model::closeDetail,
+                                onRetry = { model.retryDetail(keepLocalDirectory = desktop) },
                                 onToggleFavorite = { model.toggleFavorite(current.state.manga) },
                                 onFavoriteResult = { changed -> model.toggleFavorite(current.state.manga, changed) },
                                 onRead = model::readChapter, onAuthor = { _, name ->
@@ -2591,7 +2600,8 @@ private fun MangaFlowContent(
                                 onOriginal = { original ->
                                     if (!restrictedMode && original.path.isNotBlank()) {
                                         if (!copyExploreOpen) copyExploreReturnManga = current.state.manga
-                                        model.copyExplore.openOriginal(original)
+                                        model.copyExplore.openOriginal(original,
+                                            preserveGeneralNavigation = platformKind == PlatformKind.ANDROID)
                                         copyExploreOpen = true
                                         selectedCover = null
                                         model.closeDetail()
@@ -2858,6 +2868,7 @@ private fun MangaFlowContent(
                                                 {
                                                     selectedCover = null
                                                     copyExploreReturnManga = null
+                                                    if (platformKind == PlatformKind.ANDROID) model.copyExplore.openGeneral()
                                                     copyExploreOpen = true
                                                     searchExpanded = false
                                                 }
@@ -2998,7 +3009,10 @@ private fun MangaFlowContent(
                                         repository = model.repository, opening = libraryOpening, active = rootActive && !shellOverlayOpen,
                                         backdrop = searchBackdrop, navigation = navigation, toolbar = toolbar,
                                         backgroundInParent = true,
-                                        onOpen = model::readFromLibrary, onDetails = { model.openManga(it) },
+                                        onOpen = model::readFromLibrary,
+                                        onDetails = { manga ->
+                                            if (desktop) model.openMangaDirectory(manga) else model.openManga(manga)
+                                        },
                                         onContinue = model::continueReading,
                                         onRemoveFavorite = model::removeFavorite,
                                         onRemoveHistory = model::removeHistory,
@@ -3261,6 +3275,11 @@ private fun MangaFlowContent(
                                     )
                                 },
                             ) { maxHeight ->
+                                val openDesktopResult: (Manga) -> Unit = { manga ->
+                                    selectedCover = null
+                                    if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
+                                    model.openManga(manga)
+                                }
                                 DiscoverySearchResults(
                                     state = browse, expanded = searchVisible, active = discoveryInputActive && searchVisible,
                                     sourceControls = if (restrictedMode) { { onPresence -> SourceCapabilityBrowseControls(scopedBrowse,
@@ -3274,15 +3293,16 @@ private fun MangaFlowContent(
                                     onCopyGroupTerm = if (copyGroupEnabled) model::chooseRecentCopyGroupTerm else null,
                                     onClearCopyGroupTerms = if (copyGroupEnabled) model::clearRecentCopyGroupTerms else null,
                                     desktopMainContent = true, onEditQuery = { desktopSearchRequest++ },
+                                    searchPositions = desktopSearchPositions,
                                     onRefresh = browseActions::refresh, history = ordinaryHistory,
                                     onContinue = { record ->
+                                        selectedCover = null
                                         focus.clearFocus(force = true)
                                         model.continueReading(record)
                                     },
                                     desktopActions = { manga -> listOf(
                                         DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = {
-                                            if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
-                                            model.openManga(manga)
+                                            openDesktopResult(manga)
                                         }),
                                         desktopShelfAction(manga.id in favoriteIds) { model.toggleFavorite(manga) },
                                     ) },
@@ -3290,10 +3310,9 @@ private fun MangaFlowContent(
                                     onTarget = browseActions::setSearchTarget, onTag = browseActions::toggleSearchTag,
                                     onRetryTags = browseActions::retrySearchTags,
                                     onOpen = { manga ->
-                                        if (copyGroupEnabled) model.noteCopyGroupResultOpened(manga)
                                         keyboard?.hide()
                                         focus.clearFocus(force = true)
-                                        model.openManga(manga)
+                                        openDesktopResult(manga)
                                     },
                                 )
                             }
