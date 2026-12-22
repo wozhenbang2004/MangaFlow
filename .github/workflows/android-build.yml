@@ -28,6 +28,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          ref: ${{ github.ref == 'refs/heads/fix/0.1.632-common-compile-check' && '68b16eead473a8d74e1d6f5967bdca7d2c7302bd' || github.sha }}
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -51,9 +52,20 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal --target aarch64-linux-android --target armv7-linux-androideabi --target i686-linux-android --target x86_64-linux-android
+      - name: Verify fixed source and compile common Android Kotlin only
+        if: github.ref == 'refs/heads/fix/0.1.632-common-compile-check'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = '68b16eead473a8d74e1d6f5967bdca7d2c7302bd'
+          free -m
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain --no-parallel --max-workers=1 --no-build-cache -Pkotlin.daemon.jvmargs=-Xmx5g :shared:compileAndroidMain
+
       - name: Android Lint (release)
         id: lint
-        if: github.event_name == 'workflow_dispatch' && inputs.full_lint == true
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check' && github.event_name == 'workflow_dispatch' && inputs.full_lint == true
         shell: bash
         run: |
           set -euo pipefail
@@ -68,7 +80,7 @@ jobs:
           PY
 
       - name: Preserve Lint reports
-        if: always() && steps.lint.outcome != 'skipped'
+        if: always() && github.ref != 'refs/heads/fix/0.1.632-common-compile-check' && steps.lint.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mangaflow-lint-build-${{ github.run_number }}-${{ github.run_attempt }}
@@ -79,13 +91,16 @@ jobs:
           retention-days: 14
 
       - name: Compile and package
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:assembleDebug :app:assembleRelease :app:stageInferenceAars
       - name: Build optional Steam component
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         run: python3 scripts/build_steam.py --platform android
       - name: Build optional Vulkan enhancement component
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         run: python3 scripts/build_cugan.py
       - name: Preserve resolved Steam dependencies and licenses
-        if: always()
+        if: always() && github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mangaflow-steam-android-${{ github.run_number }}-${{ github.run_attempt }}
@@ -95,6 +110,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Package optional inference components (unsigned)
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         run: |
           python3 scripts/package_runtimes.py \
             --aar-dir app/build/outputs/inference-aars \
@@ -102,6 +118,7 @@ jobs:
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --apk app/build/outputs/apk/release/app-release-unsigned.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.ref != 'refs/heads/fix/0.1.632-common-compile-check'
         with:
           name: mangaflow-build-${{ github.run_number }}
           path: |
