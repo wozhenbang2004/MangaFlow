@@ -6086,6 +6086,7 @@ private fun ReaderProgressSlider(
         (with(LocalDensity.current) { pagePixels.toDp() } + 12.dp)
             .coerceIn(48.dp, (maxWidth * .42f).coerceAtLeast(48.dp))
     } else fullWidth.coerceAtLeast(48.dp)
+    val showWindowsAux = windowsAuxAfterCounter?.let { maxWidth >= labelWidth + it } == true
     val position = when {
         preview != null -> "预览第 $pageLabel 页"
         pendingPage != null -> "正在定位第 $pageLabel 页"
@@ -6169,7 +6170,7 @@ private fun ReaderProgressSlider(
                 label = "阅读进度，$position",
             ) }
             if (desktop || compactDock) sourceContent?.invoke() else counter()
-            statusContent?.invoke(windowsAuxAfterCounter?.let { maxWidth >= labelWidth + it } == true)
+            statusContent?.invoke(showWindowsAux)
         }
         if (compactDock) AndroidCopyReaderDockDivider()
     }

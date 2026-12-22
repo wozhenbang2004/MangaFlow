@@ -88,6 +88,7 @@ import dev.mangaflow.enhancement.readyOfflineMangaPin
 import dev.mangaflow.enhancement.ui.EnhancementChoices
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteMode
+import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.randomUuid

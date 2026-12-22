@@ -223,13 +223,14 @@ internal fun EnhancementSettingsContent(
     val videoState = videoPreparation?.state?.collectAsStateWithLifecycle()?.value
     val telemetry by center.telemetry.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var editSession by (readerEditSession ?: rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) })
+    val editSession: MutableState<Boolean> =
+        readerEditSession ?: rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) }
     var animeStatusScope by rememberSaveable(content, sessionKey) { mutableIntStateOf(0) }
     var modelKey by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     var editingPreset by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     var presetStyleName by rememberSaveable(content, sessionKey) { mutableStateOf(ImageStyle.MONOCHROME.name) }
     var engineId by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
-    val activeKey = sessionKey.takeIf { editSession }
+    val activeKey = sessionKey.takeIf { editSession.value }
     var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
     var revision by remember(content, activeKey) { mutableLongStateOf(0L) }
     var manualVideoSettings by rememberSaveable(content, activeKey) { mutableStateOf(false) }
@@ -336,8 +337,8 @@ internal fun EnhancementSettingsContent(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!readerScopePinned && sessionKey != null &&
             (page.supportsScopeSelection || (compactPlayback || windowsPlaybackOverview) && page == EnhancementPage.STATUS))
-            EnhancementScope(content, editSession, compactPlayer = compactPlayback || windowsPlaybackOverview, readerEditor = readerEditSession != null) {
-                editSession = it; notice = null
+            EnhancementScope(content, editSession.value, compactPlayer = compactPlayback || windowsPlaybackOverview, readerEditor = readerEditSession != null) {
+                editSession.value = it; notice = null
             }
         else if (page in setOf(EnhancementPage.QUALITY_OPTIONS, EnhancementPage.FRAME_OPTIONS,
                 EnhancementPage.MODELS, EnhancementPage.MODEL_DETAIL))
@@ -354,7 +355,7 @@ internal fun EnhancementSettingsContent(
         }
         when (page) {
             EnhancementPage.QUALITY -> {
-                if (sessionKey != null && !editSession && sessions[sessionKey]?.content == content) {
+                if (sessionKey != null && !editSession.value && sessions[sessionKey]?.content == content) {
                     EnhancementQuiet(if (anime) "这部番剧有单独设置，更改默认值不会改变当前播放。"
                         else "整本漫画有单独设置，更改默认值不会改变当前画面。")
                 }
@@ -362,7 +363,7 @@ internal fun EnhancementSettingsContent(
                     val actual = center.settings.policy(content, sessionKey)
                     ReaderQualityStatus(actual, readerState, readerDisplays, inventory, onCompare, onRetryTask,
                         onChanged = { notice = "当前任务已变化，请查看最新进度。" })
-                    if (actual.tier != QualityTier.ORIGINAL && editSession &&
+                    if (actual.tier != QualityTier.ORIGINAL && editSession.value &&
                         PreparationMode.IMMEDIATE !in actual.preparation && PreparationMode.SMART !in actual.preparation) {
                         MotionTextButton(onClick = {
                             change(draft.copy(preparation = draft.preparation + PreparationMode.SMART))
@@ -438,7 +439,7 @@ internal fun EnhancementSettingsContent(
                     if (combinedExpanded) combined(mobileVideo)
                 }
                 qualityFooter?.invoke()
-                if (editSession && sessionKey != null && sessions[sessionKey]?.content == content)
+                if (editSession.value && sessionKey != null && sessions[sessionKey]?.content == content)
                     AnimeEnhancementNavigation(Icons.Outlined.RestartAlt, "恢复跟随默认设置", onClick = {
                         beforeCombined = null
                         val currentRevision = ++revision
@@ -527,7 +528,7 @@ internal fun EnhancementSettingsContent(
                     })
                 } else AnimeEnhancementNavigation(Icons.Outlined.Download, "新下载完成后自动增强",
                     if (saved.getValue(content).enhanceAfterDownload) "已开启 · 点此调整默认设置" else "已关闭 · 点此调整默认设置",
-                    onClick = { editSession = false; notice = null })
+                    onClick = { editSession.value = false; notice = null })
                 if (showContentRecords) {
                     EnhancementDivider()
                     AnimeEnhancementNavigation(Icons.Outlined.Layers, "增强任务",

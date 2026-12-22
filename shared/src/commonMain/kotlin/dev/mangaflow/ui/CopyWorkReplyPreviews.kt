@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 
 /** Same reply ID may be returned under several queries. A tap belongs to this occurrence. */
 internal class CopyReplyOccurrence(val id: String, val parent: CopyReplyOccurrence?) {
-    private val pathHash = 31 * (parent?.pathHash ?: 1) + id.hashCode()
+    private val pathHash: Int = 31 * (parent?.pathHash ?: 1) + id.hashCode()
 
     override fun hashCode(): Int = pathHash
 
