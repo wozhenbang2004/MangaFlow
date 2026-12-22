@@ -86,6 +86,10 @@ import dev.mangaflow.data.MangaTagKind
 import dev.mangaflow.data.combineOrdinarySearchTags
 import dev.mangaflow.data.federatedMangaIdentity
 import dev.mangaflow.data.sources.KomiicBodySource
+import dev.mangaflow.enhancement.DownloadedMangaReadChoice
+import dev.mangaflow.enhancement.DownloadedMangaReadTarget
+import dev.mangaflow.storage.ChapterDownloadPostAction
+import dev.mangaflow.storage.ChapterDownloadSelectionOwner
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadCommandResult
 import dev.mangaflow.storage.DownloadStatus
@@ -276,12 +280,14 @@ data class ReadingSession(
     val collection: PageCollection? = null,
     val startAtBeginning: Boolean = false,
     val initialPageIndex: Int? = null,
+    val downloadedRead: DownloadedMangaReadTarget? = null,
 )
 
 data class LibraryOpenState(
     val manga: Manga,
     val loading: Boolean = true,
     val error: String? = null,
+    internal val copyShelfFirstChapterAttempt: Long? = null,
 )
 
 data class AccountUiState(
@@ -3027,6 +3033,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         openSavedChapter(entry.manga, entry.chapter.id, entry.chapter.title, entry.chapter)
     }
 
+    internal fun openDownloadWithChoice(entry: DownloadEntry, choice: DownloadedMangaReadChoice) {
+        val target = DownloadedMangaReadTarget(entry, choice)
+        if (downloads.entries.value.none(target::matches)) {
+            viewModelScope.launch { messages.send("下载原图已变化，请重新选择这一章。") }
+            return
+        }
+        openSavedChapter(entry.manga, entry.chapter.id, entry.chapter.title, entry.chapter, downloadedRead = target)
+    }
+
     fun continueReading(progress: ReadingProgress) {
         openSavedChapter(progress.manga, progress.chapterId, progress.chapterTitle, restoreHistorySource = true)
     }
@@ -3036,7 +3051,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             fallback = collection.chapter, collection = collection)
     }
 
-    fun readFromLibrary(manga: Manga) {
+    fun readFromLibrary(manga: Manga) = readFromLibrary(manga, fromCopyShelf = false)
+
+    internal fun readFirstChapterFromCopyShelf(manga: Manga) = readFromLibrary(manga, fromCopyShelf = true)
+
+    private fun readFromLibrary(manga: Manga, fromCopyShelf: Boolean) {
         if (_libraryOpening.value?.let { it.manga.id == manga.id && it.loading } == true) return
         cancelLibraryReading()
         if (library.ready.value && continuePreferredResume(manga)) return
@@ -3045,7 +3064,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
             return
         }
         val requestId = libraryOpenRequestId
-        _libraryOpening.value = LibraryOpenState(manga)
+        val opening = LibraryOpenState(manga, copyShelfFirstChapterAttempt =
+            requestId.takeIf { fromCopyShelf && manga.sourceId == "copy" && manga.sourceUrl != LOCAL_SOURCE_URL })
+        _libraryOpening.value = opening
         val request = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 library.awaitReady()
@@ -3094,7 +3115,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 throw cancel
             } catch (failure: Exception) {
                 if (requestId == libraryOpenRequestId) {
-                    _libraryOpening.value = LibraryOpenState(manga, loading = false,
+                    _libraryOpening.value = opening.copy(loading = false,
                         error = failure.message ?: "暂时无法打开这本漫画，请重试。")
                 }
             }
@@ -3105,7 +3126,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
 
     fun retryLibraryReading() {
         val opening = _libraryOpening.value?.takeUnless { it.loading } ?: return
-        libraryOpenRetry?.invoke() ?: readFromLibrary(opening.manga)
+        libraryOpenRetry?.invoke() ?: readFromLibrary(opening.manga, opening.copyShelfFirstChapterAttempt != null)
+    }
+
+    internal fun retryCopyShelfFirstChapter(expected: LibraryOpenState) {
+        if (_libraryOpening.value === expected && expected.copyShelfFirstChapterAttempt == libraryOpenRequestId)
+            retryLibraryReading()
+    }
+
+    internal fun dismissCopyShelfFirstChapter(expected: LibraryOpenState) {
+        if (_libraryOpening.value === expected && expected.copyShelfFirstChapterAttempt == libraryOpenRequestId)
+            cancelLibraryReading()
     }
 
     fun cancelLibraryReading() {
@@ -3158,6 +3189,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         manga: Manga, chapterId: String, chapterTitle: String, fallback: Chapter? = null,
         collection: PageCollection? = null, adoptedCopyTarget: SavedResumeTarget? = null,
         restoreHistorySource: Boolean = false,
+        downloadedRead: DownloadedMangaReadTarget? = null,
     ) {
         cancelLibraryReading()
         val requestId = libraryOpenRequestId
@@ -3165,7 +3197,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val accountVersion = accountRepository.sessionVersion
         _libraryOpening.value = LibraryOpenState(manga)
         libraryOpenRetry = {
-            openSavedChapter(manga, chapterId, chapterTitle, fallback, collection, adoptedCopyTarget, restoreHistorySource)
+            openSavedChapter(manga, chapterId, chapterTitle, fallback, collection, adoptedCopyTarget, restoreHistorySource, downloadedRead)
         }
         val request = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -3237,7 +3269,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         sourceId = ref.sourceId, sourceMangaId = ref.mangaId, sourceChapterId = ref.chapterId)
                 }
                 val catalogChapter = cached?.chapters?.let { findSourceChapter(it, chapterId) }
-                val chapter = adoptedChapter ?: catalogChapter
+                if (downloadedRead != null && downloads.entries.value.none(downloadedRead::matches))
+                    error("下载原图已变化，请重新选择这一章。")
+                val chapter = downloadedRead?.entry?.chapter ?: adoptedChapter ?: catalogChapter
                     ?: offlineChapter
                     ?: fallback
                     ?: recoveredCopy?.let { variant ->
@@ -3253,8 +3287,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 _libraryOpening.value = null
                 closeDetail()
                 // Full catalogue and download-store restoration stay independent of the first image request.
-                beginReading(ReadingSession(cached?.manga ?: manga, chapters, chapter.id,
-                    chaptersLoading = needsCatalog, collection = collection))
+                beginReading(ReadingSession(downloadedRead?.entry?.manga ?: cached?.manga ?: manga, chapters, chapter.id,
+                    chaptersLoading = needsCatalog, collection = collection, downloadedRead = downloadedRead))
                 if (needsCatalog) loadReadingCatalog()
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -3908,6 +3942,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     fun returnToMangaDetail() {
         val session = _reading.value ?: return
         closeReader()
+        if (session.downloadedRead != null) return // These explicit choices were opened from 下载.
         if (_detail.value?.manga?.id == session.manga.id) return
         if (session.manga.sourceUrl == LOCAL_SOURCE_URL) {
             if (platformKind == PlatformKind.DESKTOP && downloads.loading.value) {
@@ -4461,6 +4496,22 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     fun downloadChapterVariant(manga: Manga, chapter: Chapter, variant: ChapterVariant, route: DownloadRouteMode? = null) {
         if (chapter.variants.none { it == variant }) return
         enqueueChapterDownload(manga, resolveChapter(chapter, variant), route)
+    }
+
+    internal fun downloadConfiguredChapter(manga: Manga, chapter: Chapter, variant: ChapterVariant, route: DownloadRouteMode?,
+        action: ChapterDownloadPostAction, owner: ChapterDownloadSelectionOwner) {
+        if (_detail.value?.manga?.id != manga.id ||
+            (if (chapter.variants.isEmpty()) variant.storageId != chapter.id else variant !in chapter.variants)) {
+            messages.trySend("所选章节或来源已变化，请重新选择")
+            return
+        }
+        val exact = if (chapter.variants.isEmpty()) chapter else resolveChapter(chapter, variant)
+        val response = CompletableDeferred<DownloadCommandResult>()
+        services.preparations.enqueue(manga, exact, route, receipt = response, postAction = action, selection = owner)
+        viewModelScope.launch {
+            if (response.await() == DownloadCommandResult.CHANGED)
+                messages.trySend("这份下载已变化，未覆盖任务；请重新选择")
+        }
     }
 
     fun downloadChapterBatch(manga: Manga, targets: List<Pair<Chapter, ChapterVariant>>, route: DownloadRouteMode?) {

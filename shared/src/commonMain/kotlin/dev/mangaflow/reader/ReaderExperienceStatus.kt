@@ -6,6 +6,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +31,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
@@ -574,19 +577,22 @@ private fun ReaderPreparationState.buttonReadiness(): ButtonReadiness {
         ahead.count { it.originalPresent == true }.toFloat() / ahead.size.coerceAtLeast(1), windowRevision)
 }
 
+internal enum class ReaderPrefetchTreatment { STANDARD, COPY_TOUCH, WINDOWS_DOCK }
+
 @Composable
 internal fun ReaderPrefetchButton(preparation: StateFlow<ReaderPreparationState>, enabled: Boolean, modifier: Modifier,
-    onClick: () -> Unit) {
+    treatment: ReaderPrefetchTreatment = ReaderPrefetchTreatment.STANDARD, onClick: () -> Unit) {
     val reading by key(preparation) {
         val changes = remember { preparation.map { it.buttonReadiness() }.distinctUntilChanged() }
         changes.collectAsStateWithLifecycle(initialValue = remember { preparation.value.buttonReadiness() })
     }
-    MotionTextButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp)
+    val bounds = modifier.heightIn(min = 48.dp)
         .semantics(mergeDescendants = true) {
             contentDescription = "原图预读"
             val label = if (reading.backwards) "往回预读原图" else "前方原图"
             stateDescription = "$label ${reading.value}，${reading.reason ?: reading.mark.description}"
-        }, contentPadding = PaddingValues(horizontal = 2.dp)) {
+        }
+    val content: @Composable () -> Unit = {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (reading.hasPages || reading.reason != null) key(preparation, reading.window) {
@@ -601,6 +607,18 @@ internal fun ReaderPrefetchButton(preparation: StateFlow<ReaderPreparationState>
             }
         }
     }
+    if (treatment == ReaderPrefetchTreatment.COPY_TOUCH) {
+        val interaction = remember { MutableInteractionSource() }
+        val colors = MaterialTheme.colorScheme
+        Box(bounds.androidCopyDockPress(interaction, enabled, fill = colors.onSurface.copy(alpha = .04f))
+            .clickable(enabled = enabled, interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 2.dp), contentAlignment = Alignment.Center) {
+            CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides
+                (if (enabled) colors.primary else colors.onSurfaceVariant)) { content() }
+        }
+    } else MotionTextButton(onClick = onClick, enabled = enabled, modifier = if (treatment == ReaderPrefetchTreatment.WINDOWS_DOCK)
+        bounds.background(MaterialTheme.colorScheme.onSurface.copy(alpha = .04f), RoundedCornerShape(8.dp)) else bounds,
+        contentPadding = PaddingValues(horizontal = 2.dp)) { content() }
 }
 
 @Composable

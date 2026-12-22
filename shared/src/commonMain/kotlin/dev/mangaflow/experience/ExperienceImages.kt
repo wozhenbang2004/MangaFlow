@@ -283,15 +283,17 @@ internal fun readerPageCacheKey(page: Page, headers: Map<String, String>, source
     val scoped = page.sourceRouteId.isNotBlank() || page.sourceRevision.isNotBlank() ||
         page.sourceSessionEpoch.isNotBlank() ||
         page.sourceImageToken.isNotBlank() || page.headerSecretRef.isNotBlank() ||
-        page.headerSecretBinding.isNotBlank() || page.transform.isNotBlank() ||
+        page.headerSecretBinding.isNotBlank() || page.transform.isNotBlank() || page.localArtifactGeneration.isNotBlank() ||
         merged.keys.any { it !in publicImageHeaders }
     if (!scoped) return page.url
     // Length prefixes retain exact boundaries; only the digest is retained in cache keys.
     val identity = buildString {
         fun field(value: String) { append(value.length).append(':').append(value) }
-        field("reader-owned-v1"); field(actualSource); field(page.url); field(page.sourceRevision)
+        field(if (page.localArtifactGeneration.isBlank()) "reader-owned-v1" else "reader-downloaded-v1")
+        field(actualSource); field(page.url); field(page.sourceRevision)
         field(page.sourceSessionEpoch); field(page.sourceImageToken); field(page.headerSecretRef)
         field(page.headerSecretBinding); field(page.transform)
+        if (page.localArtifactGeneration.isNotBlank()) field(page.localArtifactGeneration)
         merged.entries.sortedBy { it.key }.forEach { (name, value) -> field(name); field(value) }
     }
     return "reader-owned:" + sha256(identity.encodeToByteArray()).joinToString("") {

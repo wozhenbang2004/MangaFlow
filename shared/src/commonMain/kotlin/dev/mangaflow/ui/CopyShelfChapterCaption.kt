@@ -1,0 +1,61 @@
+package dev.mangaflow.ui
+
+import dev.mangaflow.data.CopyMangaRepository
+import dev.mangaflow.data.Manga
+import dev.mangaflow.data.MangaDetail
+import dev.mangaflow.data.SourceKeys
+
+private const val CopyNumberedMojibakePrefix = "\u00e7\u00ac\u00ac" // UTF-8 for 第 read as single-byte text.
+private val CopyNumberedChapter = Regex("""^\s*第\s*[0-9０-９零〇一二三四五六七八九十百千两兩]+(?:[.．][0-9０-９]+)?\s*[話话章卷回集節节]""")
+// Windows-1252's 0x80..0x9F range. Unassigned slots have no recoverable glyph.
+private const val Windows1252C1 = "\u20ac\u0000\u201a\u0192\u201e\u2026\u2020\u2021" +
+    "\u02c6\u2030\u0160\u2039\u0152\u0000\u017d\u0000" +
+    "\u0000\u2018\u2019\u201c\u201d\u2022\u2013\u2014" +
+    "\u02dc\u2122\u0161\u203a\u0153\u0000\u017e\u0178"
+
+private fun decodeCopyShelfCaption(value: String, windows1252: Boolean): String? {
+    val bytes = ByteArray(value.length)
+    for ((index, character) in value.withIndex()) {
+        val code = character.code
+        val byte = if (!windows1252) code.takeIf { it <= 0xff } ?: return null
+        else if (code < 0x80 || code in 0xa0..0xff) code
+        else Windows1252C1.indexOf(character).takeIf { it >= 0 }?.plus(0x80) ?: return null
+        bytes[index] = byte.toByte()
+    }
+    val decoded = try {
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    } catch (_: Exception) {
+        return null
+    }
+    return decoded.takeIf { it.encodeToByteArray().contentEquals(bytes) }
+}
+
+/** Only the Copy shelf's numbered chapter caption. A lost byte cannot reconstruct a name. */
+internal fun copyShelfChapterCaption(value: String, exactCatalogTitle: () -> String? = { null }): String {
+    if (!value.trimStart().startsWith(CopyNumberedMojibakePrefix)) return value
+    val decoded = decodeCopyShelfCaption(value, windows1252 = false) ?: decodeCopyShelfCaption(value, windows1252 = true)
+    if (decoded != null && '\uFFFD' !in decoded)
+        return decoded.takeIf(CopyNumberedChapter::containsMatchIn) ?: value
+    return exactCatalogTitle()?.takeIf {
+        it.isNotBlank() && '\uFFFD' !in it && !it.trimStart().startsWith(CopyNumberedMojibakePrefix)
+    } ?: "已保存章节"
+}
+
+internal fun copyShelfChapterCaption(source: CopyMangaRepository, manga: Manga, chapterId: String, value: String): String {
+    if (manga.sourceId != "copy" || SourceKeys.isEncoded(manga.id) || SourceKeys.isEncoded(chapterId)) return value
+    return copyShelfChapterCaption(value) {
+        // Memory-only, only after failed lossless repair. A title is not chapter evidence.
+        if (!source.isExactPublicChapterKey(manga.id, chapterId)) null
+        else exactCopyShelfChapterTitle(source.cachedDetail(manga.id), manga.id, chapterId)
+    }
+}
+
+internal fun exactCopyShelfChapterTitle(cached: MangaDetail?, mangaId: String, chapterId: String): String? =
+    cached?.takeIf {
+        it.manga.sourceId == "copy" && it.manga.id == mangaId &&
+            (it.manga.sourceMangaId.isBlank() || it.manga.sourceMangaId == mangaId)
+    }?.chapters?.singleOrNull { chapter ->
+        chapter.sourceId == "copy" && chapter.id == chapterId &&
+            (chapter.sourceMangaId.isBlank() || chapter.sourceMangaId == mangaId) &&
+            (chapter.sourceChapterId.isBlank() || chapter.sourceChapterId == chapterId)
+    }?.title

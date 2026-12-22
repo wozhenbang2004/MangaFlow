@@ -80,6 +80,7 @@ internal class ReaderEnhancementController(
     private val sourceId: String,
     parentScope: CoroutineScope,
     workSourceId: String = sourceId,
+    private val preparedChapter: PreparedMangaReaderSource? = null,
 ) : AutoCloseable {
     val sessionKey = "reader-enhancement:${content.directory}:${randomUuid()}"
     val displays = ReaderEnhancementDisplays()
@@ -482,6 +483,11 @@ internal class ReaderEnhancementController(
         var completedLease: EnhancedAssetLease? = null
         var cacheHit = false
         try {
+            // An explicitly chosen saved version is a disk read, not a preparation job.
+            preparedChapter?.let {
+                displayPreparedChapterPage(it, index, id, epoch, original)
+                return
+            }
             val inventoryFailure = try {
                 center.awaitImageInventory()
                 null
@@ -652,6 +658,59 @@ internal class ReaderEnhancementController(
             }
             if (retryOriginal) queueIfUseful(index)
         }
+    }
+
+    private suspend fun displayPreparedChapterPage(read: PreparedMangaReaderSource, index: Int, id: String,
+        epoch: Long, shown: Original) {
+        val local = read.store.chapterPageForOffline(read.owner, index)?.takeIf {
+            read.canRead() &&
+            it.url == shown.page.url && it.index == shown.page.index &&
+                readerEnhancementSourceVersion(it) == readerEnhancementSourceVersion(shown.page) &&
+                it.sourceRouteId.ifBlank { read.sourceId } == shown.source
+        }
+        val input = local?.let { readerFilePath(it.url) }?.let { StorageFile(it) }
+        var lease: EnhancedAssetLease? = null
+        try {
+            if (local != null && input != null) {
+                center.awaitImageInventory()
+                val (key, stamp) = withContext(Dispatchers.IO) {
+                    val bytes = input.length() to input.lastModified()
+                    preparedMangaPageKey(center, read.task, local, input, shown.source, index) to bytes
+                }
+                if (read.canRead()) lease = cache.acquire(key.identity)
+                val result = lease
+                val bytes = result?.takeIf { read.canRead() && read.store.chapterPageForOffline(read.owner, index) == local }?.let {
+                    withContext(Dispatchers.IO) {
+                        if (stamp == (input.length() to input.lastModified())) it.file.length() else 0L
+                    }.takeIf { length -> length > 0 }
+                }
+                synchronized(lock) {
+                    if (!valid(index, id, epoch, shown)) return
+                    cacheLookups++
+                    if (result != null && bytes != null && read.canRead()) {
+                        cacheHits++
+                        releaseHeldLocked(index)
+                        held[index] = result
+                        heldBytes[index] = bytes
+                        lease = null
+                        assets[index] = ReaderEnhancedPage(result.identity, result.file.toURI(), result.width, result.height,
+                            shown.diskKey, 0L, cacheHit = true, originalUnchanged = result.originalUnchanged,
+                            monochrome = key.content == EngineContent.BLACK_WHITE)
+                        details.remove(index)
+                        retainWithinBudgetLocked()
+                        publishLocked()
+                        return
+                    }
+                }
+            }
+            synchronized(lock) {
+                if (valid(index, id, epoch, shown)) {
+                    cacheMisses[index] = shown.identity
+                    details[index] = "这页没有可用的已增强结果，显示原图"
+                    publishLocked()
+                }
+            }
+        } finally { lease?.close() }
     }
 
     private class OriginalFile(val path: String, private var snapshot: DiskCache.Snapshot?) : AutoCloseable {

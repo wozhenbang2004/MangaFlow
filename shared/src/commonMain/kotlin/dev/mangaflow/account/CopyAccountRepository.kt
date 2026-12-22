@@ -86,6 +86,9 @@ class CopyAccountRepository(context: Context) {
     val profile: StateFlow<AccountProfile?> = mutableProfile.asStateFlow()
     @kotlin.concurrent.Volatile private var version = 0L
     val sessionVersion: Long get() = version
+    internal fun ownsShelfDisplaySession(username: String, expected: Long): Boolean = synchronized(sessionLock) {
+        version == expected && sessionCredential != null && mutableProfile.value?.username == username
+    }
     /** Only a committed credential contributes to this opaque queue owner; no token leaves the repository. */
     internal fun readingQueueOwner(): CopyReadingOwner? = synchronized(sessionLock) {
         val profile = mutableProfile.value ?: return@synchronized null

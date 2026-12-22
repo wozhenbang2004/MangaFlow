@@ -178,7 +178,7 @@ internal fun SiteRankingsScreen(
                 MotionTabs(if (awards) 1 else 0, listOf("榜单", "获奖"), onSelect = {
                     if (enabled) awards = it == 1
                 }, treatment = MotionTabTreatment.Soft, controlHeight = 44.dp,
-                    modifier = Modifier.width(width))
+                    modifier = Modifier.width(width), singleAndroidTouchFeedback = true)
             }
         }
     }
@@ -412,7 +412,7 @@ private fun RankingSourceTabs(
                 treatment = if (desktop) MotionTabTreatment.Soft else MotionTabTreatment.Underline,
                 indicator = selectionColor, controlHeight = 44.dp, fontSize = 12.sp,
                 role = Role.Tab, selectionVisible = selectionVisible, enabled = enabled,
-                tooltips = sites.map { it.title },
+                tooltips = sites.map { it.title }, singleAndroidTouchFeedback = true,
                 leadingIcon = { index, interaction, _ ->
                     ReviewSourceMark(sites[index].id, Modifier.desktopGlyphMotion(interaction, enabled), size = 15.dp)
                 },
@@ -516,6 +516,12 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             visibilityThreshold = IntOffset(1, 1)) else snap()
     }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val comparisonCoverHeight = when {
+        indexed || compactRows -> null
+        desktop -> 102.dp
+        platformKind == PlatformKind.ANDROID -> 90.dp
+        else -> null
+    }
     val empty = state.entries.isEmpty()
     val firstError = state.error?.takeIf { empty || (state.failedPage ?: 0) == 0 }
     val fetching = empty && (state.loading || state.restoringSelection)
@@ -557,7 +563,12 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
             state = grid, modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = if (indexed) 20.dp else 16.dp, end = if (indexed) 26.dp else if (desktop) 24.dp else 16.dp,
                 top = if (indexed) top else top + 6.dp, bottom = 24.dp + screenFitContentInsets().asPaddingValues().calculateBottomPadding()),
-            horizontalArrangement = Arrangement.spacedBy(28.dp), verticalArrangement = Arrangement.spacedBy(if (indexed) 0.dp else 6.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            verticalArrangement = Arrangement.spacedBy(when {
+                indexed -> 0.dp
+                comparisonCoverHeight != null && platformKind == PlatformKind.ANDROID -> 8.dp
+                else -> 6.dp
+            })) {
             if (empty || state.refreshing || firstError != null) item(key = "rank-status", span = { GridItemSpan(maxLineSpan) }) {
                 val site = state.selection.site.title
                 Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 9.dp)
@@ -593,7 +604,7 @@ private fun RankingPane(state: SiteRankingsState, backdrop: HazeState,
                 if (indexed) DesktopRankingRow(entry, selection.kind, selectionKey, entry.work.key in state.linkedIds, ordinalWidth,
                     marked, enter, inspect, item)
                 else SiteRankingRow(entry, selection.kind, entry.work.key in state.linkedIds, ordinalWidth,
-                    selectionKey, marked, compactRows, enter, inspect, modifier = item)
+                    selectionKey, marked, compactRows, comparisonCoverHeight, enter, inspect, modifier = item)
             }
             if (!empty && (state.loadingMore || state.error != null && firstError == null ||
                     state.hasMore && firstError == null)) item(
@@ -686,14 +697,18 @@ private fun rankingValueLabel(kind: SiteRankingKind): String = when (kind) {
 
 @Composable
 private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linked: Boolean, ordinalWidth: Dp,
-    selectionKey: String, marked: Boolean, compact: Boolean,
+    selectionKey: String, marked: Boolean, compact: Boolean, comparisonCoverHeight: Dp?,
     onOpen: (SiteRankedWork) -> Unit, onInspect: (SiteRankedWork) -> Unit, modifier: Modifier) {
     val w = entry.work
     val colors = MaterialTheme.colorScheme
-    val lead = entry.position == 1
-    val coverEmphasis by animateFloatAsState(if (lead) 1f else 0f, if (LocalMotionEnabled.current)
-        spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap(), label = "rank-cover-size")
-    val coverHeight = if (compact) 90.dp + 12.dp * coverEmphasis else 102.dp + 30.dp * coverEmphasis
+    val alignedComparison = comparisonCoverHeight != null
+    // Emphasize the leading ordinal without changing the cover or text comparison axes.
+    val lead = !alignedComparison && entry.position == 1
+    val coverHeight = if (comparisonCoverHeight != null) comparisonCoverHeight else {
+        val coverEmphasis by animateFloatAsState(if (lead) 1f else 0f, if (LocalMotionEnabled.current)
+            spring(MangaMotion.NavigationDamping, MangaMotion.GestureStiffness) else snap(), label = "rank-cover-size")
+        if (compact) 90.dp + 12.dp * coverEmphasis else 102.dp + 30.dp * coverEmphasis
+    }
     val coverWidth = coverHeight * (2f / 3f)
     val interaction = remember { MutableInteractionSource() }
     val transition = LocalMangaCoverTransition.current
@@ -715,7 +730,8 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
         else -> rankingValueLabel(kind)
     }
     val figures: @Composable () -> Unit = {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth(),
+            verticalAlignment = if (alignedComparison) Alignment.Top else Alignment.CenterVertically) {
             FlowRow(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (data != null) Text(mangaNumberText(data), Modifier.alignByBaseline(),
@@ -752,8 +768,16 @@ private fun SiteRankingRow(entry: SiteRankingEntry, kind: SiteRankingKind, linke
             CatalogueCover(w.manga, Modifier.width(coverWidth).height(coverHeight)
                 .desktopGlyphMotion(interaction, true, GlyphMotion.Cover)
                 .mangaSharedCover(w.manga.id, placement).mangaCoverCard(9.dp, shadowRadius = 7.dp))
-            Column(Modifier.weight(1f).padding(start = if (compact) 10.dp else 14.dp).heightIn(min = coverHeight),
-                verticalArrangement = if (compact) Arrangement.Center else Arrangement.SpaceBetween) {
+            Column(Modifier.weight(1f).padding(start = when {
+                alignedComparison && platformKind == PlatformKind.ANDROID -> 12.dp
+                compact -> 10.dp
+                else -> 14.dp
+            }).heightIn(min = coverHeight),
+                verticalArrangement = when {
+                    alignedComparison -> Arrangement.spacedBy(8.dp)
+                    compact -> Arrangement.Center
+                    else -> Arrangement.SpaceBetween
+                }) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(w.manga.title, style = if (lead) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(17.sp, 22.sp),
                         maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis)

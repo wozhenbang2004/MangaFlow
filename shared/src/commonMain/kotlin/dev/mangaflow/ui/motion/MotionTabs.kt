@@ -211,6 +211,7 @@ internal fun MotionTabs(
     scrubPosition: State<Float?>? = null,
     enabled: Boolean = true,
     hoverLens: Boolean = false,
+    singleAndroidTouchFeedback: Boolean = false,
     leadingIcon: (@Composable (index: Int, interaction: MutableInteractionSource, color: Color) -> Unit)? = null,
     itemContent: (@Composable (index: Int, selected: Boolean, color: Color) -> Unit)? = null,
 ) {
@@ -257,7 +258,14 @@ internal fun MotionTabs(
         (desktop || LocalInputModeManager.current.inputMode == InputMode.Keyboard)
     val focusTargets = if (keyNavigation) remember(labels.size) { List(labels.size) { FocusRequester() } } else null
     val direction = LocalLayoutDirection.current
-    val contrastMark = LocalPlatformAccessibilityPreferences.current.increaseContrast && !pageTabs
+    val preferences = LocalPlatformAccessibilityPreferences.current
+    val contrastMark = preferences.increaseContrast && !pageTabs
+    // Standard touch tabs already get immediate contact feedback from motionPress.
+    // Keep the local press ink for other surfaces and accessibility/input modes.
+    val singleTouchFeedback = singleAndroidTouchFeedback && platformKind == PlatformKind.ANDROID &&
+        !inGlassGroup && scrubPosition == null && motion && !preferences.touchExploration &&
+        !preferences.increaseContrast && !preferences.reduceTransparency &&
+        LocalInputModeManager.current.inputMode == InputMode.Touch
     val selectionInteractions = remember(labels.size) { List(labels.size) { MutableInteractionSource() } }
     val groupPresses = if (movingGroupFill) selectionInteractions.map { it.collectIsPressedAsState() } else emptyList()
     val tabWidths = remember(labels.size) { mutableStateMapOf<Int, Int>() }
@@ -386,7 +394,7 @@ internal fun MotionTabs(
                 val interaction = selectionInteractions[i]
                 val pressed = when {
                     movingGroupFill -> groupPresses[i].value
-                    desktop && !inGlassGroup -> false
+                    singleTouchFeedback || (desktop && !inGlassGroup) -> false
                     else -> interaction.collectIsPressedAsState().value
                 }
                 // Ordinary desktop tabs draw hover and keyboard focus above their contents in motionPress.

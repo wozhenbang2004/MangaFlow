@@ -85,6 +85,7 @@ internal fun BookshelfBook(
     dragEnabled: Boolean = true,
     decodeSize: IntSize? = null,
     coverPlacement: String? = null,
+    cloudChapterCaption: String? = null,
 ) {
     val interaction = remember(manga.id) { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -98,7 +99,7 @@ internal fun BookshelfBook(
         "读至 ${it.chapterTitle.ifBlank { "已保存章节" }}，" +
             (detailReadingPage(it)?.let { page -> "第 $page 页，共 ${it.pageCount} 页" }
                 ?: "第 ${it.pageIndex.coerceAtLeast(0).toLong() + 1} 页")
-    } ?: "尚未阅读"
+    } ?: cloudChapterCaption?.let { "拷贝进度：$it" } ?: "尚未阅读"
 
     Box(modifier.widthIn(min = 48.dp).heightIn(min = 64.dp)
         .then(gesture)

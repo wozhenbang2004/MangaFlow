@@ -32,11 +32,18 @@ data class BrowseSnapshot(
     val searchSources: Map<String, FederatedSearchSource> = emptyMap(),
 )
 
-/** Disposable public lists only. Favorites, reading positions and downloads live elsewhere. */
-class BrowseCache(context: Context) {
+internal enum class BrowseCachePartition(val folder: String, val owner: String, val maxItems: Int) {
+    PUBLIC("browse-cache", "browse", 600),
+    COPY_SHELF_DISPLAY("copy-shelf-display-cache", "copy-shelf-display", 21_618),
+}
+
+/** Disposable list projections only; account-bound views never share the public folder. */
+class BrowseCache internal constructor(context: Context, private val partition: BrowseCachePartition) {
+    constructor(context: Context) : this(context, BrowseCachePartition.PUBLIC)
+
     private val application = context.applicationContext
     private val policy get() = contentCachePreferences(application)
-    private val directory = File(context.applicationContext.cacheDir, "browse-cache")
+    private val directory = File(context.applicationContext.cacheDir, partition.folder)
     private val memory = LinkedHashMap<String, BrowseSnapshot>(MAX_ENTRIES)
     private val memoryLock = StorageLock()
     private val diskLock = Mutex()
@@ -47,7 +54,7 @@ class BrowseCache(context: Context) {
     private val automaticCleanup get() = ExperiencePolicyStore.get(application).state.value.runtime.automaticCleanup
 
     internal val cacheOwner: AuxiliaryDiskCacheOwner = object : AuxiliaryDiskCacheOwner {
-        override val ownerId = "browse"
+        override val ownerId = partition.owner
         override suspend fun snapshot(): List<AuxiliaryCacheEntry> = withContext(Dispatchers.IO) {
             diskLock.withLock {
                 val versions = synchronized(memoryLock) {
@@ -109,7 +116,7 @@ class BrowseCache(context: Context) {
                     val updatedAt = json.getLong("updatedAt")
                     val page = json.getInt("page")
                     val values = json.getJSONArray("items")
-                    if (!usableTime(updatedAt) || page !in 0..MAX_PAGE || values.length() > MAX_ITEMS) return@runCatching null
+                    if (!usableTime(updatedAt) || page !in 0..MAX_PAGE || values.length() > partition.maxItems) return@runCatching null
                     val items = (0 until values.length()).map { index ->
                         val value = values.getJSONObject(index)
                         readCachedManga(value)
@@ -192,8 +199,8 @@ class BrowseCache(context: Context) {
         }
     }
 
-    suspend fun write(snapshot: BrowseSnapshot, generation: Long): Unit = withContext(Dispatchers.IO) {
-        if (!policy.storeOnDisk) return@withContext
+    suspend fun write(snapshot: BrowseSnapshot, generation: Long, canWrite: () -> Boolean = { true }): Unit = withContext(Dispatchers.IO) {
+        if (!policy.storeOnDisk || !canWrite()) return@withContext
         // Keep the last complete cached page range rather than truncating and skipping manga.
         if (!withinBounds(snapshot) || generation != epoch.get()) return@withContext
         // Superseded requests should not encode a large range merely to be rejected after IO.
@@ -224,7 +231,7 @@ class BrowseCache(context: Context) {
         }.toString().encodeToByteArray()
         if (encoded.size > MAX_FILE_BYTES) return@withContext
         diskLock.withLock {
-            if (generation != epoch.get() || !policy.storeOnDisk) return@withLock
+            if (generation != epoch.get() || !policy.storeOnDisk || !canWrite()) return@withLock
             // A later page or refresh can finish while this write is waiting for IO.
             if (synchronized(memoryLock) { memory[snapshot.key] !== snapshot }) return@withLock
             runCatching {
@@ -234,6 +241,10 @@ class BrowseCache(context: Context) {
                 val output = atomic.startWrite()
                 try {
                     output.write(encoded)
+                    if (!canWrite()) {
+                        atomic.failWrite(output)
+                        return@runCatching
+                    }
                     atomic.finishWrite(output)
                 } catch (failure: Exception) {
                     atomic.failWrite(output)
@@ -290,7 +301,7 @@ class BrowseCache(context: Context) {
     private fun usableTime(updatedAt: Long): Boolean =
         policy.enabled && wallTimeMillis() - updatedAt in -CLOCK_SKEW_MS..policy.retentionMillis && updatedAt > 0
 
-    private fun withinBounds(snapshot: BrowseSnapshot): Boolean = snapshot.items.size <= MAX_ITEMS &&
+    private fun withinBounds(snapshot: BrowseSnapshot): Boolean = snapshot.items.size <= partition.maxItems &&
         snapshot.sourceMatches.size <= MAX_ITEMS && snapshot.sourceMatches.values.sumOf(List<Manga>::size) <= MAX_SOURCE_HITS &&
         snapshot.sourceNextPages.size <= MAX_SOURCES && snapshot.sourceNextPages.values.all { it in 0..MAX_PAGE } &&
         snapshot.sourceChoiceIds.size <= MAX_ITEMS && snapshot.searchSources.size <= MAX_SOURCES &&

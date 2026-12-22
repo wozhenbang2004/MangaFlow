@@ -91,6 +91,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+internal enum class ExperienceSettingsStart { OVERVIEW, DOWNLOAD_PARALLELISM }
+
 private enum class ExperienceWorkspace { OVERVIEW, TUNING, RESOURCES }
 private enum class ExperienceSaveIndicator { QUIET, SAVING, SAVED }
 private const val INVALID_EXPERIENCE_VALUE = "请修正当前数值，或取消该项编辑"
@@ -100,7 +102,8 @@ private const val INVALID_EXPERIENCE_VALUE = "请修正当前数值，或取消�
 @OptIn(ExperimentalLayoutApi::class)
 internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, onDismiss: () -> Unit,
     onOpenStorage: (() -> Unit)? = null, onOpenNetwork: (() -> Unit)? = null,
-    onOpenSourceChecks: (() -> Unit)? = null, onClosed: (() -> Unit)? = null) {
+    onOpenSourceChecks: (() -> Unit)? = null, onClosed: (() -> Unit)? = null,
+    start: ExperienceSettingsStart = ExperienceSettingsStart.OVERVIEW) {
     if (platformKind == PlatformKind.DESKTOP && onClosed == null && !retainAfterFirstOpen(visible)) return
     val context = LocalMangaContext.current
     val store = remember(context) { ExperiencePolicyStore.get(context) }
@@ -120,9 +123,12 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
     var baselineMode by remember(store) { mutableStateOf(store.state.value.mode) }
     var draft by remember(store) { mutableStateOf(store.overrides.value) }
     var draftMode by remember(store) { mutableStateOf(store.state.value.mode) }
-    var workspace by rememberSaveable { mutableStateOf(ExperienceWorkspace.OVERVIEW) }
+    val fromDownloads = start == ExperienceSettingsStart.DOWNLOAD_PARALLELISM
+    val initialWorkspace = if (fromDownloads) ExperienceWorkspace.TUNING else ExperienceWorkspace.OVERVIEW
+    val initialCategory = if (fromDownloads) "parallel" else "reading"
+    var workspace by rememberSaveable { mutableStateOf(initialWorkspace) }
     var report by rememberSaveable { mutableStateOf("device") }
-    var expanded by rememberSaveable { mutableStateOf("reading") }
+    var expanded by rememberSaveable { mutableStateOf(initialCategory) }
     var showLegend by rememberSaveable { mutableStateOf(false) }
     var pendingExit by remember { mutableStateOf<String?>(null) }
     var handoff by remember { mutableStateOf<String?>(null) }
@@ -238,10 +244,11 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
             // Do not replace newer accepted edits while their writer is still draining.
             pendingExit = null
             if (!applying && !dirty) reload()
-            workspace = ExperienceWorkspace.OVERVIEW
-            expanded = "reading"
+            workspace = initialWorkspace
+            expanded = initialCategory
             showLegend = false
             overviewScroll.scrollTo(0)
+            if (fromDownloads) optionScroll.scrollTo(0)
         }
     }
     LaunchedEffect(savedCustom, savedBudget.mode) {
@@ -262,11 +269,14 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
             showSaveReceipt = false
         }
     }
+    val hostWindow = LocalMangaWindow.current
+    val compactPortrait = platformKind == PlatformKind.ANDROID &&
+        hostWindow.width < 600.dp && hostWindow.height > hostWindow.width
     MotionDialog(visible, onDismissRequest = {
         if (pendingExit != null) pendingExit = null
         else requestExit()
     }, properties = DialogProperties(usePlatformDefaultWidth = false),
-        maximumWidth = 1040.dp * LocalMangaWindow.current.fontScale,
+        maximumWidth = 1040.dp * hostWindow.fontScale,
         onClosed = {
             val destination = handoff
             handoff = null
@@ -306,7 +316,17 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                 } else arrival.snapTo(1f)
             }
             LaunchedEffect(wide) { focus.clearFocus(force = true) }
-            val panelWidth = if (wide) maxWidth else minOf(maxWidth, 640.dp * window.fontScale)
+            // Spend only spare width on the gutter: keep the normal 16dp padding on both sides
+            // and room for the tab labels before taking width away from the text at larger sizes.
+            val sparePortraitWidth = maxWidth - 32.dp - 256.dp * window.fontScale.coerceAtLeast(1f)
+            val portraitGutter = when {
+                !compactPortrait -> 0.dp
+                sparePortraitWidth >= 24.dp -> 12.dp
+                sparePortraitWidth >= 16.dp -> 8.dp
+                sparePortraitWidth >= 8.dp -> 4.dp
+                else -> 0.dp
+            }
+            val panelWidth = if (wide) maxWidth else minOf(maxWidth - portraitGutter * 2, 640.dp * window.fontScale)
             val maximumHeight = minOf(maxHeight, window.height * .96f, if (wide) 780.dp else window.height)
                 .coerceAtLeast(1.dp)
             val radius = if (window.width < 600.dp) 16.dp else 22.dp
@@ -371,7 +391,7 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                                 modifier = Modifier.size(44.dp)) { Icon(Icons.Outlined.Refresh, "刷新资源采样", Modifier.size(18.dp)) }
                         }
                     }
-                    Row(Modifier.weight(1f).fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
+                    Row(Modifier.weight(1f).fillMaxWidth().padding(top = if (compactPortrait) 8.dp else 6.dp, bottom = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(if (wide) 24.dp else 0.dp)) {
                         if (wide && workspace == ExperienceWorkspace.TUNING) Column(
                             Modifier.width(176.dp * window.fontScale).fillMaxHeight().verticalScroll(navigationScroll)) {
@@ -391,7 +411,7 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                             }
                             if (workspace == ExperienceWorkspace.OVERVIEW) {
                                 ExperienceOverview(preview, savedBudget, draft, savedCustom, interactive,
-                                    applying = applying, backdrop = backdrop,
+                                    applying = applying, backdrop = backdrop, compactPortrait = compactPortrait,
                                     resourceSummary = if (desktop) resources else null,
                                     onMode = { mode ->
                                         if (interactive && settleEditor()) {
@@ -416,7 +436,8 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
                                     currentDraft = { draft },
                                     mode = draftMode,
                                     onOpenNetwork = onOpenNetwork?.let { { requestExit("network") } },
-                                    onOpenSourceChecks = onOpenSourceChecks?.let { { requestExit("source-checks") } })
+                                    onOpenSourceChecks = onOpenSourceChecks?.let { { requestExit("source-checks") } },
+                                    downloadControlsFirst = fromDownloads)
                             }
                         }
                         if (desktop) DesktopVerticalScrollbar(detailScroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight())
@@ -462,7 +483,7 @@ internal fun ExperienceSettingsDialog(visible: Boolean, backdrop: HazeState?, on
 /** The left column owns mode selection. Every shortcut describes the last applied budget. */
 @Composable
 private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBudget, custom: ExperienceOverrides,
-    saved: ExperienceOverrides, enabled: Boolean, applying: Boolean, backdrop: HazeState?,
+    saved: ExperienceOverrides, enabled: Boolean, applying: Boolean, backdrop: HazeState?, compactPortrait: Boolean,
     resourceSummary: (@Composable () -> Unit)?, onMode: (ExperienceMode) -> Unit, onCategory: (String) -> Unit) {
     val customized = remember(custom) { buildList {
         if (experienceReadingCustom(custom)) add("阅读")
@@ -478,7 +499,8 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
     var showUsage by rememberSaveable { mutableStateOf(false) }
     PreferenceWorkspace(splitWidth = 660.dp, preview = {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            PreferenceSectionLabel("运行模式", Modifier.padding(vertical = 6.dp))
+            PreferenceSectionLabel("运行模式", if (compactPortrait) Modifier.padding(top = 8.dp, bottom = 4.dp)
+                else Modifier.padding(vertical = 6.dp))
             ExperienceStrategyPanel(preview, applied, custom, saved, customized, enabled, applying, backdrop, onMode)
             if (resourceSummary != null) SettingsDisclosure("资源占用", "内存与缓存", Icons.Outlined.Memory,
                 showUsage, { showUsage = !showUsage }, compact = true) {
@@ -486,8 +508,9 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
             }
         }
     }, controls = {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            PreferenceSectionLabel("常用设置", Modifier.padding(vertical = 6.dp))
+        Column(Modifier.fillMaxWidth().then(if (compactPortrait) Modifier.padding(top = 8.dp) else Modifier),
+            verticalArrangement = Arrangement.spacedBy(if (compactPortrait) 0.dp else 2.dp)) {
+            PreferenceSectionLabel("常用设置", Modifier.padding(vertical = if (compactPortrait) 4.dp else 6.dp))
             val next = when {
                 !saved.crossChapter || saved.runtime.nextChapterPages == 0 -> "关闭"
                 !applied.crossChapter -> "暂缓"
@@ -503,7 +526,8 @@ private fun ExperienceOverview(preview: ExperienceBudget, applied: ExperienceBud
                 Icons.Outlined.AutoAwesome, enabled = enabled) { onCategory("manga-enhancement") }
             SettingsLinkRow("番剧增强与补帧", defaults.getValue(EnhancementContent.ANIME).defaultQualitySummary(true),
                 Icons.Outlined.SlowMotionVideo, enabled = enabled) { onCategory("anime-enhancement") }
-            PreferenceSectionLabel("任务与设备", Modifier.padding(vertical = 6.dp))
+            PreferenceSectionLabel("任务与设备", if (compactPortrait) Modifier.padding(top = 12.dp, bottom = 4.dp)
+                else Modifier.padding(vertical = 6.dp))
             SettingsLinkRow("并行调度", "预读上限 ${applied.prefetchRequests} 个 · 解码上限 ${applied.decodeRequests} 个",
                 Icons.Outlined.AccountTree, enabled = enabled) { onCategory("parallel") }
             SettingsLinkRow("多源补页", if (applied.standbySources > 0) "可预热 ${applied.standbySources} 个备用源"
@@ -835,7 +859,7 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
     store: ExperiencePolicyStore, budget: ExperienceBudget, appliedBudget: ExperienceBudget, editor: ExperienceEditor, custom: ExperienceOverrides,
     onChange: (ExperienceOverrides) -> Unit, currentDraft: () -> ExperienceOverrides,
     mode: ExperienceMode,
-    onOpenNetwork: (() -> Unit)?, onOpenSourceChecks: (() -> Unit)?) {
+    onOpenNetwork: (() -> Unit)?, onOpenSourceChecks: (() -> Unit)?, downloadControlsFirst: Boolean) {
     val usage by store.usage.collectAsStateWithLifecycle()
     val appliedCustom by store.overrides.collectAsStateWithLifecycle()
     val automaticMemoryBudget = remember(custom, mode, appliedBudget) {
@@ -962,6 +986,27 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
             val desktopForeground = platformKind == PlatformKind.DESKTOP
             val foregroundAutomaticLabel = if (desktopForeground) "桌面默认策略" else "模式目标"
             val foregroundAutomaticDisplay = "不限".takeIf { desktopForeground }
+            val downloadControls: @Composable () -> Unit = {
+                if (downloadControlsFirst) {
+                    Text("漫画下载", style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    ExperienceHint("并行按章节和图片请求计算，不会把一张图分段。每源预算也用于原有阅读策略。")
+                }
+                ExperienceLiveNumber("下载页面", custom.downloadPages, budget.goal.backgroundPages, 1..maximumBackgroundPageParallelism, "任务",
+                    editor, active && expanded == "parallel", effective = appliedBudget.backgroundPages) { change(custom.copy(downloadPages = it)) }
+                if (downloadControlsFirst) ExperienceDownloadBudget(custom.downloadPages, appliedBudget.backgroundPages, "页")
+                ExperienceLiveNumber("每源请求", custom.sourcePages, budget.goal.sourceParallelism, 1..8, "任务",
+                    editor, active && expanded == "parallel", effective = appliedBudget.sourceParallelism) { change(custom.copy(sourcePages = it)) }
+                if (downloadControlsFirst) ExperienceDownloadBudget(custom.sourcePages, appliedBudget.sourceParallelism, "请求")
+                ExperienceLiveNumber("下载章节", custom.chapters, budget.goal.chapterParallelism, 1..4, "章",
+                    editor, active && expanded == "parallel", effective = appliedBudget.chapterParallelism) { change(custom.copy(chapters = it)) }
+                if (downloadControlsFirst) ExperienceDownloadBudget(custom.chapters, appliedBudget.chapterParallelism, "话")
+            }
+            if (downloadControlsFirst) {
+                downloadControls()
+                Text("阅读与图片处理", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             ExperienceHint("同时处理的任务上限，不是提前准备的页数。")
             ExperienceLiveNumber("当前页请求", custom.readerRequests, budget.goal.readerRequests.takeUnless { desktopForeground }, 1..4, "任务",
                 editor, active && expanded == "parallel", effective = appliedBudget.readerRequests.takeUnless { desktopForeground },
@@ -974,12 +1019,7 @@ private fun ExperienceSettings(active: Boolean, expanded: String,
                 editor, active && expanded == "parallel", effective = appliedBudget.prefetchRequests) { change(custom.copy(prefetchRequests = it)) }
             ExperienceLiveNumber("图片解码", custom.decodeRequests, budget.goal.decodeRequests, 1..4, "任务",
                 editor, active && expanded == "parallel", effective = appliedBudget.decodeRequests) { change(custom.copy(decodeRequests = it)) }
-            ExperienceLiveNumber("下载页面", custom.downloadPages, budget.goal.backgroundPages, 1..maximumBackgroundPageParallelism, "任务",
-                editor, active && expanded == "parallel", effective = appliedBudget.backgroundPages) { change(custom.copy(downloadPages = it)) }
-            ExperienceLiveNumber("每源请求", custom.sourcePages, budget.goal.sourceParallelism, 1..8, "任务",
-                editor, active && expanded == "parallel", effective = appliedBudget.sourceParallelism) { change(custom.copy(sourcePages = it)) }
-            ExperienceLiveNumber("下载章节", custom.chapters, budget.goal.chapterParallelism, 1..4, "章",
-                editor, active && expanded == "parallel", effective = appliedBudget.chapterParallelism) { change(custom.copy(chapters = it)) }
+            if (!downloadControlsFirst) downloadControls()
             ExperienceTools("parallel", "并行", active && expanded == "parallel", detail, ::toggleDetail,
                 experienceParallelCustom(custom), onRestore = {
                     closeEditor(); change(custom.copy(readerRequests = null, resolveRequests = null, prefetchRequests = null,
@@ -1411,6 +1451,12 @@ internal fun ExperienceReveal(expanded: Boolean, content: @Composable ColumnScop
             }
         }.graphicsLayer { alpha = reveal.value },
         verticalArrangement = Arrangement.spacedBy(4.dp), content = content)
+}
+
+@Composable
+private fun ExperienceDownloadBudget(configured: Int?, applied: Int, unit: String) {
+    val setting = configured?.let { "手动 $it $unit" } ?: "跟随自动"
+    ExperienceHint("$setting · 生效预算 $applied $unit")
 }
 
 /** The experience dialog saves immediately; other consumers retain explicit numeric acceptance. */

@@ -145,6 +145,7 @@ internal fun ExpandingSearchBar(
     focusInputOnExpand: Boolean = true,
     titleAndTagsOnly: Boolean = false,
     collapsedLabel: String? = null,
+    subtleCompactInputGlass: Boolean = false,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
@@ -312,6 +313,10 @@ internal fun ExpandingSearchBar(
             interactionSource = if (expanded && active) searchInteraction else null,
             softCard = true,
             materialExpansion = { progress.value },
+            // Let the existing height transition return the full panel tint as results open.
+            compactSearchInput = if (subtleCompactInputGlass && !scopeExpanded && searchTarget != SearchTarget.TAG) ({
+                1f - searchRevealWindow(contentHeight.value.value, 44f, 68f)
+            }) else null,
         ) {}
 
         val scopeInView by remember(exposedWidth, panelWidth) {

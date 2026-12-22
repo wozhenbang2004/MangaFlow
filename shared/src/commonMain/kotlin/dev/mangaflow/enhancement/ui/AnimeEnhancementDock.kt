@@ -32,6 +32,7 @@ import dev.mangaflow.enhancement.engine.EngineInventory
 import dev.mangaflow.experience.PlaybackDeviceReading
 import dev.mangaflow.experience.playbackDeviceReadings
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.CompactGlassPopover
 import dev.mangaflow.ui.CompactMenuAction
 import dev.mangaflow.ui.motion.MotionIconButton
@@ -225,7 +226,7 @@ private fun DockEffectControl(
             val description = "${label}设置，" + if (on) signal.label else "已关闭"
             Box {
                 MotionIconButton(onClick = onExpand, enabled = settingsEnabled, tooltip = description,
-                    modifier = Modifier.width(32.dp).height(42.dp)) {
+                    modifier = Modifier.width(32.dp).height(42.dp), releaseAccent = !windowsPlatform) {
                     AnimeGlassIcon(Icons.Outlined.ExpandMore, description, Modifier.size(17.dp))
                 }
                 EnhancementReceipt(signal, Modifier.align(Alignment.TopEnd).padding(top = 1.dp, end = 1.dp), frames)

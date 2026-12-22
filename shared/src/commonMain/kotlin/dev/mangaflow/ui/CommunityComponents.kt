@@ -413,7 +413,8 @@ private fun CuratedReviewCluster(
             val shown = if (showSimilar) cluster.rows else cluster.rows.take(1)
             shown.forEach { row -> key(row.stableKey()) {
                 sources[row.sourceId]?.takeIf { it.subjectId == row.subjectId }?.let { source ->
-                    CommunityDiscussionComment(source, row.review, loadReplies, comfortable = true)
+                    CommunityDiscussionComment(source, row.review, loadReplies, comfortable = true,
+                        previewCopyWorkReplies = source.id == "copy" && row.review.kind == ReviewKind.COMMENT)
                 }
             } }
             if (cluster.rows.size > 1 || hidePromotions && cluster.promotion) Row(
@@ -831,6 +832,7 @@ internal fun CommunityDiscussionComment(
     muted: Color = CommunityMuted,
     comfortable: Boolean = false,
     modifier: Modifier = Modifier,
+    previewCopyWorkReplies: Boolean = false,
 ) {
     val hasReplies = ((source.id == "copy" && review.kind == ReviewKind.COMMENT) || source.supportsReplies) &&
         source.subjectId.isNotBlank() && (review.replyCount ?: if (review.canLoadReplies) 1 else 0) > 0
@@ -843,7 +845,8 @@ internal fun CommunityDiscussionComment(
         if (hasReplies) {
             key(source.id, source.subjectId, review.id, review.url, source.externalIds) {
                 CommentReplies(source, review, loadReplies, foreground, muted,
-                    leadingInset = if (comfortable) ComfortableCommentInset else 36.dp, parent = parent)
+                    leadingInset = if (comfortable) ComfortableCommentInset else 36.dp, parent = parent,
+                    previewCopyWorkReplies = previewCopyWorkReplies)
             }
         } else parent(null)
     }
@@ -858,6 +861,7 @@ private fun CommentReplies(
     muted: Color,
     leadingInset: Dp,
     parent: @Composable ((@Composable () -> Unit)?) -> Unit,
+    previewCopyWorkReplies: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var rows by remember { mutableStateOf<List<MangaReview>>(emptyList()) }
@@ -871,6 +875,11 @@ private fun CommentReplies(
     var request by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val fetchReplies by rememberUpdatedState(loadReplies)
+    val previews = if (previewCopyWorkReplies) remember(source.subjectId, review.id) {
+        CopyWorkReplyPreviews(source, review.id, scope, { rows }, { expanded }) { subject, row, page ->
+            fetchReplies(subject, row, page)
+        }
+    } else null
     val motion = LocalMotionEnabled.current
     val animateReplies by rememberUpdatedState(motion)
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1f else 1f
@@ -890,6 +899,7 @@ private fun CommentReplies(
                         arriving = result.items.mapTo(linkedSetOf()) { it.id } - existing
                     }
                     rows = (if (page == 0 && result.error == null) result.items else rows + result.items).distinctBy { it.id }
+                    previews?.rootRowsChanged()
                     nextPage = result.nextPage
                     error = result.error
                     if (result.error != null) failedPage = page
@@ -928,6 +938,7 @@ private fun CommentReplies(
             request?.cancel()
             busy = false
             arriving = emptySet()
+            previews?.close()
         }
     }
     parent {
@@ -966,7 +977,7 @@ private fun CommentReplies(
         Column(Modifier.fillMaxWidth().motionInputGate(expanded)) {
             val hasTail = error != null || busy || nextPage != null || rows.isEmpty()
             val incoming = remember(arriving) { arriving.withIndex().associate { it.value to it.index } }
-            rows.forEachIndexed { index, reply ->
+            val replyRow: @Composable (MangaReview, Int, Int?, CopyReplyOccurrence?) -> Unit = { reply, indent, rootIndex, occurrence ->
                 key(source.subjectId, review.id, reply.id) {
                     val order = incoming[reply.id]
                     val entrance = if (arrival != null && order != null) Modifier.graphicsLayer {
@@ -976,10 +987,23 @@ private fun CommentReplies(
                         translationX = direction * rest * 13.dp.toPx()
                         translationY = -rest * 6.dp.toPx()
                     } else Modifier
-                    Box(Modifier.fillMaxWidth().replyBranch(leadingInset, accent, index == rows.lastIndex && !hasTail)
+                    Box(Modifier.fillMaxWidth().padding(start = (indent * 12).dp)
+                        .replyBranch(leadingInset, accent, rootIndex == rows.lastIndex && !hasTail)
                         .padding(start = leadingInset, top = 6.dp, bottom = 8.dp)) {
-                        CommentContent(reply, entrance, foreground, muted, showReplyCount = true, compactReply = true)
+                        val control: (@Composable () -> Unit)? = if (previews != null && occurrence != null && previews.supports(reply)) {
+                            // A pressed action cannot follow a duplicate row to another branch.
+                            { key(occurrence) { CopyWorkReplyControl(reply, occurrence, previews, muted, accent) } }
+                        } else null
+                        CommentContent(reply, entrance, foreground, muted, showReplyCount = control == null,
+                            compactReply = true, replyControl = control)
                     }
+                }
+            }
+            if (previews == null) rows.forEachIndexed { index, reply -> replyRow(reply, 0, index, null) }
+            else for (item in previews.items(rows)) when (item) {
+                is CopyReplyItem.Row -> replyRow(item.review, item.indent, item.rootIndex, item.occurrence)
+                is CopyReplyItem.Status -> key(source.subjectId, review.id, item.owner.occurrence, "copy-reply-status") {
+                    CopyWorkReplyStatus(item, previews, leadingInset, muted, accent)
                 }
             }
             if (hasTail) Box(Modifier.fillMaxWidth().replyBranch(leadingInset, accent, true)
@@ -1005,6 +1029,53 @@ private fun CommentReplies(
                 Icon(Icons.Outlined.KeyboardArrowUp, null, Modifier.size(16.dp))
                 Text("收起回复", fontSize = 12.sp)
             }
+        }
+    }
+}
+
+@Composable
+private fun CopyWorkReplyControl(review: MangaReview, occurrence: CopyReplyOccurrence,
+    previews: CopyWorkReplyPreviews, muted: Color, accent: Color) {
+    val open = previews.entry(occurrence)?.expanded == true
+    val interaction = remember(occurrence) { MutableInteractionSource() }
+    val count = "${review.replyCount} 条回复"
+    val label = if (open) "收起 · $count" else count
+    Row(Modifier.heightIn(min = 44.dp)
+        .semantics { stateDescription = if (open) "该条回复已展开" else "该条回复已收起" }
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+            onClickLabel = if (open) "收起该条回复" else "查看该条回复", onClick = { previews.toggle(review, occurrence) })
+        .motionPress(interaction, pressedScale = .97f), verticalAlignment = Alignment.CenterVertically) {
+        Text(mangaNumberText(label), color = if (open) accent else muted, fontSize = 12.sp,
+            lineHeight = 17.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(3.dp))
+        Icon(if (open) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null,
+            Modifier.size(16.dp), tint = if (open) accent else muted)
+    }
+}
+
+@Composable
+private fun CopyWorkReplyStatus(item: CopyReplyItem.Status, previews: CopyWorkReplyPreviews,
+    leadingInset: Dp, muted: Color, accent: Color) {
+    val preview = previews.entry(item.owner.occurrence) ?: return
+    val notice = preview.request != null || preview.error != null || preview.nextPage != null || preview.rows.isEmpty()
+    if (item.duplicates == 0 && !notice) return
+    Column(Modifier.fillMaxWidth().padding(start = leadingInset + (item.indent * 12).dp)) {
+        if (item.duplicates > 0) Text(mangaNumberText("${item.duplicates} 条已在本串显示"),
+            color = muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+        when {
+            preview.request != null -> Row(Modifier.heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(Modifier.size(14.dp), color = muted, strokeWidth = 1.5.dp)
+                Text("正在读取该条回复", color = muted, fontSize = 12.sp)
+            }
+            preview.error != null -> CommentFailure(preview.error, false) { previews.retry(item.owner) }
+            preview.nextPage != null -> TextButton(onClick = { previews.more(item.owner) },
+                modifier = Modifier.heightIn(min = 44.dp), contentPadding = PaddingValues(0.dp)) {
+                Text("更多回复", color = accent, fontSize = 12.sp)
+            }
+            preview.rows.isEmpty() && preview.loaded -> Text("来源没有返回该条回复", color = muted, fontSize = 12.sp,
+                modifier = Modifier.padding(vertical = 4.dp))
+            !preview.loaded -> CommentFailure("未能读取该条回复", false) { previews.retry(item.owner) }
         }
     }
 }

@@ -33,6 +33,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatDecimal
 import dev.mangaflow.platform.formatInstantMillis
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.PreferenceNotice
@@ -44,6 +45,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val EnhancementPage.supportsScopeSelection: Boolean
+    get() = this == EnhancementPage.QUALITY || this == EnhancementPage.FRAME || this == EnhancementPage.PREPARATION
 
 /** Defaults have two media categories; contextual records retain their actual content identity. */
 @Composable
@@ -68,6 +72,10 @@ internal fun EnhancementCenterPanel(
     }
     val navigation = remember(content, sessionKey) { EnhancementNavigation() }
     val primaryPages = enhancementPrimaryPages(content)
+    // Keep the editor target for this live session only; a restored reader has a new session.
+    val readerEditSession = if (sessionKey != null && readerState != null &&
+        content != EnhancementContent.ANIME && platformKind != PlatformKind.IOS)
+        remember(content, sessionKey) { mutableStateOf(true) } else null
     val editorState = rememberSaveableStateHolder()
     val editorKey = "enhancement:${content.name}:${sessionKey ?: "defaults"}"
     DisposableEffect(editorKey) { onDispose { editorState.removeState(editorKey) } }
@@ -93,6 +101,9 @@ internal fun EnhancementCenterPanel(
         val railWidth = (146.dp * window.fontScale).coerceAtMost(204.dp)
         val bounds = if (split) Modifier.fillMaxWidth().height(minOf(window.height, 696.dp))
             else Modifier.fillMaxWidth().heightIn(max = minOf(window.panelHeight, 560.dp))
+        // Leave the original scrolling placement available when a fixed row would crowd the editor.
+        val pinReaderScope = readerEditSession != null && navigation.page.supportsScopeSelection &&
+            window.panelHeight >= 320.dp * window.fontScale.coerceAtLeast(1f)
         MotionBackHandler(visible && navigation.parent != null, state = null, onBack = { navigation.back() })
         Column(bounds) {
             val actionSize = if (desktop) 36.dp else 44.dp
@@ -149,6 +160,13 @@ internal fun EnhancementCenterPanel(
             }
             MediaSettingsWorkspace(split, destinations, navigation.primary, ::navigate, railWidth,
                 Modifier.weight(1f, fill = split)) {
+                if (pinReaderScope && readerEditSession != null) {
+                    Box(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp)) {
+                        EnhancementScope(content, readerEditSession.value, readerEditor = true) {
+                            readerEditSession.value = it
+                        }
+                    }
+                }
                 Box(Modifier.fillMaxWidth().weight(1f, fill = split)) {
                     Column(Modifier.fillMaxWidth().mediaSettingsPage(content to navigation.page, desktop)
                         .verticalScroll(scroll).padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp)) {
@@ -156,6 +174,7 @@ internal fun EnhancementCenterPanel(
                             EnhancementSettingsContent(content, sessionKey, page = navigation.page, onPageChange = ::navigate,
                                 showContentRecords = !canSwitchMedia,
                                 readerState = readerState, readerDisplays = readerDisplays,
+                                readerEditSession = readerEditSession, readerScopePinned = pinReaderScope,
                                 onRetryTask = onRetryTask, onCancelTask = onCancelTask,
                                 onCompare = onCompare?.let { { compareAfterClose = true; onDismiss() } })
                         }
@@ -183,6 +202,9 @@ internal fun EnhancementSettingsContent(
     onRetryTask: ((String) -> Boolean)? = null,
     onCancelTask: ((String) -> Boolean)? = null,
     readerDisplays: ReaderEnhancementDisplays? = null,
+    usePlaybackEnhancementOverview: Boolean = false,
+    readerEditSession: MutableState<Boolean>? = null,
+    readerScopePinned: Boolean = false,
 ) {
     val context = LocalMangaContext.current
     val center = remember(context) { EnhancementCenter.get(context) }
@@ -201,7 +223,7 @@ internal fun EnhancementSettingsContent(
     val videoState = videoPreparation?.state?.collectAsStateWithLifecycle()?.value
     val telemetry by center.telemetry.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var editSession by rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) }
+    var editSession by (readerEditSession ?: rememberSaveable(content, sessionKey) { mutableStateOf(sessionKey != null) })
     var animeStatusScope by rememberSaveable(content, sessionKey) { mutableIntStateOf(0) }
     var modelKey by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     var editingPreset by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
@@ -211,6 +233,8 @@ internal fun EnhancementSettingsContent(
     var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
     var revision by remember(content, activeKey) { mutableLongStateOf(0L) }
     var manualVideoSettings by rememberSaveable(content, activeKey) { mutableStateOf(false) }
+    var combinedExpanded by rememberSaveable(content, activeKey) { mutableStateOf(false) }
+    var frameReadingsExpanded by rememberSaveable(content, sessionKey) { mutableStateOf(false) }
     var beforeCombined by remember(content, activeKey) { mutableStateOf<EnhancementPolicy?>(null) }
     var pending by remember(content, activeKey) { mutableIntStateOf(0) }
     var notice by remember(content, activeKey, page) { mutableStateOf<String?>(null) }
@@ -272,6 +296,11 @@ internal fun EnhancementSettingsContent(
     fun openModel(key: String) { modelKey = key; onPageChange(EnhancementPage.MODEL_DETAIL) }
     fun openEngine(id: String) { engineId = id; onPageChange(EnhancementPage.ENGINE_DETAIL) }
     val anime = content == EnhancementContent.ANIME
+    val compactPlayback = usePlaybackEnhancementOverview && anime && platformKind == PlatformKind.ANDROID
+    val windowsPlaybackOverview = usePlaybackEnhancementOverview && anime && windowsPlatform
+    val dashboardPlayback = animePlayback?.takeIf { (compactPlayback || windowsPlaybackOverview) &&
+        sessionKey != null && it.assetKey != null &&
+        sessionKey == animeEnhancementSessionKey(it) }
     val modelArrival = rememberModelArrival(
         draft.modelId ?: if (anime) draft.animePresetModels else draft.mangaPresetModels, content to activeKey)
     val signals = if (anime && sessionKey != null && animePlayback?.assetKey != null &&
@@ -302,9 +331,14 @@ internal fun EnhancementSettingsContent(
         editingPreset = null
         onPageChange(EnhancementPage.QUALITY)
     }
+    val confirmedPolicy = sessionKey?.let { sessions[it] }?.takeIf { it.content == content }?.policy ?: saved.getValue(content)
+    val frameSummary = if (compactPlayback) dashboardPlayback?.androidDashboardMotionStatus(confirmedPolicy, signals?.frames) else null
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (sessionKey != null && page in setOf(EnhancementPage.QUALITY, EnhancementPage.FRAME, EnhancementPage.PREPARATION))
-            EnhancementScope(content, editSession) { editSession = it; notice = null }
+        if (!readerScopePinned && sessionKey != null &&
+            (page.supportsScopeSelection || (compactPlayback || windowsPlaybackOverview) && page == EnhancementPage.STATUS))
+            EnhancementScope(content, editSession, compactPlayer = compactPlayback || windowsPlaybackOverview, readerEditor = readerEditSession != null) {
+                editSession = it; notice = null
+            }
         else if (page in setOf(EnhancementPage.QUALITY_OPTIONS, EnhancementPage.FRAME_OPTIONS,
                 EnhancementPage.MODELS, EnhancementPage.MODEL_DETAIL))
             EnhancementQuiet(if (activeKey != null) if (anime) "应用于这部番剧，换集和重开后保留" else "应用于这部漫画，切章和重开后保留"
@@ -339,9 +373,17 @@ internal fun EnhancementSettingsContent(
                         }
                     }
                 }
+                if (compactPlayback) AndroidPlaybackEnhancementDashboard(draft, inventory,
+                    pictureStatus = dashboardPlayback?.androidDashboardPictureStatus(signals?.picture),
+                    motionStatus = frameSummary,
+                    onPicture = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
+                    onFrames = { onPageChange(EnhancementPage.FRAME) })
+                if (windowsPlaybackOverview) WindowsPlaybackEnhancementOverview(draft, confirmedPolicy, dashboardPlayback, signals, inventory)
                 if (anime && animePlayback != null && signals != null) {
-                    EnhancementSignalValue("当前画质", signals.picture, signals.picture.label)
-                    if (signals.frames.enabled) EnhancementSignalValue("当前补帧", signals.frames, signals.frames.label, frames = true)
+                    if (!compactPlayback && !windowsPlaybackOverview) {
+                        EnhancementSignalValue("当前画质", signals.picture, signals.picture.label)
+                        if (signals.frames.enabled) EnhancementSignalValue("当前补帧", signals.frames, signals.frames.label, frames = true)
+                    }
                     val effect = animePlayback.videoEnhancement
                     val protection = animePlayback.currentEnhancementProtection()?.takeIf { it.picture }
                     val reason = when {
@@ -361,14 +403,17 @@ internal fun EnhancementSettingsContent(
                     anime && platformKind == PlatformKind.ANDROID && activeKey != null && current.assetKey != null &&
                         activeKey == animeEnhancementSessionKey(current)
                 }
-                if (mobileVideo != null) {
-                    AndroidCombinedPlayback(mobileVideo, draft, inventory, progress, pending == 0, beforeCombined, signals,
+                val combined: @Composable (AnimePlayerState) -> Unit = { current ->
+                    AndroidCombinedPlayback(current, draft, inventory, progress, pending == 0, beforeCombined, signals,
                         onInstall = { center.installEngine(it) },
                         onApply = { choice ->
                             beforeCombined = draft
                             change(choice)
                         },
                         onRestore = { previous -> beforeCombined = null; change(previous) })
+                }
+                if (mobileVideo != null && !compactPlayback) {
+                    combined(mobileVideo)
                     val mode = when {
                         !draft.realtimeEnhancementEnabled || draft.tier == QualityTier.ORIGINAL -> "原画"
                         draft.adaptiveVideoScale -> "自适应"
@@ -378,8 +423,8 @@ internal fun EnhancementSettingsContent(
                     EnhancementDetailToggle(manualVideoSettings, { manualVideoSettings = !manualVideoSettings },
                         "手动调整画质 · $mode")
                 }
-                if (mobileVideo == null || manualVideoSettings) EnhancementQuality(content, draft, inventory, ::change,
-                    modelArrival = modelArrival,
+                if (compactPlayback || mobileVideo == null || manualVideoSettings) EnhancementQuality(content, draft, inventory, ::change,
+                    modelArrival = modelArrival, compactPlayer = compactPlayback,
                     onOpenModels = { editingPreset = null; onPageChange(EnhancementPage.MODELS) },
                     onOpenOptions = { onPageChange(EnhancementPage.QUALITY_OPTIONS) },
                     onEditPreset = {
@@ -388,6 +433,10 @@ internal fun EnhancementSettingsContent(
                             ?: ImageStyle.MONOCHROME.name
                         onPageChange(EnhancementPage.MODELS)
                     })
+                if (compactPlayback && mobileVideo != null) {
+                    EnhancementDetailToggle(combinedExpanded, { combinedExpanded = !combinedExpanded }, "组合方案 · 清晰 + 流畅")
+                    if (combinedExpanded) combined(mobileVideo)
+                }
                 qualityFooter?.invoke()
                 if (editSession && sessionKey != null && sessions[sessionKey]?.content == content)
                     AnimeEnhancementNavigation(Icons.Outlined.RestartAlt, "恢复跟随默认设置", onClick = {
@@ -413,10 +462,12 @@ internal fun EnhancementSettingsContent(
             }
             EnhancementPage.QUALITY_OPTIONS -> EnhancementQualityOptions(content, draft, inventory, ::change)
             EnhancementPage.FRAME -> {
+                if (compactPlayback) EnhancementSignalValue("本番补帧", signals?.frames,
+                    frameSummary ?: "暂无播放回执", frames = true)
                 AnimeEnhancementFrames(draft, inventory, progress, ::change,
                     onInstallEngine = { center.installEngine(it) },
                     onOpenEngines = { onPageChange(EnhancementPage.FRAME_ENGINES) },
-                    onOpenQuality = { onPageChange(EnhancementPage.FRAME_OPTIONS) }) {
+                    onOpenQuality = { onPageChange(EnhancementPage.FRAME_OPTIONS) }, compactPlayer = compactPlayback) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Box(Modifier.weight(1f)) { AnimeTextField(fpsDraft, { fpsDraft = it }, "自定义 FPS") }
@@ -430,50 +481,35 @@ internal fun EnhancementSettingsContent(
                         }) { Text("保存") }
                     }
                 }
-                animePlayback?.takeIf { activeKey != null && it.assetKey != null &&
-                    activeKey == animeEnhancementSessionKey(it) }?.let { current ->
-                    val currentPolicy = center.settings.policy(content, activeKey)
-                    val motion = current.realtimeMotion
-                    val flowing = current.isPlaying && !current.isBuffering && !current.playbackSuppressed &&
-                        current.hasVideoTracks != false && current.firstFrameRendered != false
-                    EnhancementDivider()
-                    Text("当前播放", style = MaterialTheme.typography.titleSmall)
-                    EnhancementSignalValue("补帧状态", signals?.frames, when {
-                        !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
-                        currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
-                        platformKind == PlatformKind.DESKTOP && signals != null && !signals.frames.showing &&
-                            motion?.phase == AnimeVideoEnhancementPhase.ACTIVE ->
-                            signals.frames.label
-                        platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
-                        else -> current.mobileMotionStatus(signals?.frames)
-                    }, frames = true)
-                    motion?.detail?.takeIf { detail ->
-                        detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP ||
-                            motion.phase != AnimeVideoEnhancementPhase.ACTIVE)
-                    }?.let { EnhancementQuiet(it, error = motion.phase == AnimeVideoEnhancementPhase.FAILED) }
-                    motion?.let { state ->
-                        state.outputInterpolatedFrames?.takeIf { it >= 0L }?.let { output ->
-                            EnhancementValue("插值帧 · 累计", "已生成 ${state.synthesizedFrames} / 视频输出 $output")
-                        }
+                val framePlayback = if (compactPlayback) dashboardPlayback else animePlayback?.takeIf {
+                    activeKey != null && it.assetKey != null && activeKey == animeEnhancementSessionKey(it)
+                }
+                framePlayback?.let { current ->
+                    if (!compactPlayback) {
+                        val currentPolicy = center.settings.policy(content, activeKey)
+                        val motion = current.realtimeMotion
+                        EnhancementDivider()
+                        Text("当前播放", style = MaterialTheme.typography.titleSmall)
+                        EnhancementSignalValue("补帧状态", signals?.frames, when {
+                            !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
+                            currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
+                            platformKind == PlatformKind.DESKTOP && signals != null && !signals.frames.showing &&
+                                motion?.phase == AnimeVideoEnhancementPhase.ACTIVE ->
+                                signals.frames.label
+                            platformKind == PlatformKind.DESKTOP -> current.desktopMotionStatus()
+                            else -> current.mobileMotionStatus(signals?.frames)
+                        }, frames = true)
+                    } else {
+                        EnhancementDetailToggle(frameReadingsExpanded, { frameReadingsExpanded = !frameReadingsExpanded }, "补帧运行详情")
                     }
-                    if (motion?.inputWidth != null && motion.inputHeight != null) {
-                        EnhancementValue("补帧输入", "${motion.inputWidth} × ${motion.inputHeight}")
-                        current.currentPictureSubmission()?.dimensions?.let { EnhancementValue("画质提交尺寸", it) }
-                        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(ANDROID_COMBINED_MOTION_HELP)
-                    }
-                    motion?.targetFps?.takeIf { it.isFinite() && it > 0.0 }?.let {
-                        EnhancementValue("补帧目标", formatDecimal(it, 1) + " FPS")
-                    }
-                    current.frameMetrics?.outputFps?.takeIf { flowing && it.isFinite() && it >= 0.0 }?.let {
-                        EnhancementValue("实时输出帧率", formatDecimal(it, 1) + " FPS")
-                    }
+                    if (!compactPlayback || frameReadingsExpanded) AnimeFrameReadings(current)
                 }
             }
             EnhancementPage.FRAME_OPTIONS -> EnhancementFrameOptions(draft, ::change)
             EnhancementPage.PREPARATION -> {
                 val currentIssue = animePlayback?.takeIf { activeKey != null &&
                     activeKey == animeEnhancementSessionKey(it) }?.preparedVideoIssue
-                EnhancementPreparation(content, draft, inventory, ::change, currentIssue)
+                EnhancementPreparation(content, draft, inventory, ::change, currentIssue, compactPlayer = compactPlayback)
                 EnhancementDivider()
                 Text("下载后", style = MaterialTheme.typography.titleSmall)
                 if (activeKey == null) {
@@ -812,6 +848,54 @@ private fun EnhancementSignalValue(name: String, signal: EnhancementSignal?, val
         if (signal != null) EnhancementReceipt(signal, frames = frames)
         Box(Modifier.weight(1f)) { EnhancementValue(name, value) }
     }
+}
+
+@Composable
+private fun AnimeFrameReadings(current: AnimePlayerState) {
+    val motion = current.realtimeMotion
+    val flowing = current.isPlaying && !current.isBuffering && !current.playbackSuppressed &&
+        current.hasVideoTracks != false && current.firstFrameRendered != false
+    motion?.detail?.takeIf { detail ->
+        detail.isNotBlank() && (platformKind != PlatformKind.DESKTOP || motion.phase != AnimeVideoEnhancementPhase.ACTIVE)
+    }?.let { EnhancementQuiet(it, error = motion.phase == AnimeVideoEnhancementPhase.FAILED) }
+    motion?.let { state ->
+        state.outputInterpolatedFrames?.takeIf { it >= 0L }?.let { output ->
+            EnhancementValue("插值帧 · 累计", "已生成 ${state.synthesizedFrames} / 视频输出 $output")
+        }
+    }
+    if (motion?.inputWidth != null && motion.inputHeight != null) {
+        EnhancementValue("补帧输入", "${motion.inputWidth} × ${motion.inputHeight}")
+        current.currentPictureSubmission()?.dimensions?.let { EnhancementValue("画质提交尺寸", it) }
+        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(ANDROID_COMBINED_MOTION_HELP)
+    }
+    motion?.targetFps?.takeIf { it.isFinite() && it > 0.0 }?.let {
+        EnhancementValue("补帧目标", formatDecimal(it, 1) + " FPS")
+    }
+    current.frameMetrics?.outputFps?.takeIf { flowing && it.isFinite() && it >= 0.0 }?.let {
+        EnhancementValue("实时输出帧率", formatDecimal(it, 1) + " FPS")
+    }
+}
+
+private fun AnimePlayerState.androidDashboardPictureStatus(signal: EnhancementSignal?): String = when {
+    preEnhanced -> "播放离线增强版"
+    hasVideoTracks == false -> "无视频轨道"
+    videoEnhancement.renderedOriginalFallback -> "已恢复原画"
+    else -> when (signal) {
+        EnhancementSignal.OFF -> "原画"
+        EnhancementSignal.WAITING -> "等待增强帧"
+        EnhancementSignal.SUSPENDED -> "保护中"
+        EnhancementSignal.INACTIVE -> "当前未运行"
+        EnhancementSignal.PAUSED -> "暂停测量"
+        EnhancementSignal.SUBMITTED -> "已提交增强帧"
+        else -> signal?.label ?: "暂无播放回执"
+    }
+}
+
+private fun AnimePlayerState.androidDashboardMotionStatus(confirmed: EnhancementPolicy, signal: EnhancementSignal?): String = when {
+    preEnhanced -> "播放离线增强版"
+    hasVideoTracks == false -> "无视频轨道"
+    !confirmed.realtimeInterpolationEnabled || confirmed.frameMode == FrameMode.ORIGINAL -> "原始帧率"
+    else -> mobileMotionStatus(signal)
 }
 
 private fun AnimePlayerState.mobileMotionStatus(signal: EnhancementSignal?): String {

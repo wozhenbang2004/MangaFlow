@@ -3,6 +3,8 @@ package dev.mangaflow.anime.cloud
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrl
 import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.net.NetworkClient
+import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.net.Request
 import dev.mangaflow.net.RequestBody
 import kotlinx.coroutines.CancellationException
@@ -39,6 +41,29 @@ internal fun interface SearchProvider {
     suspend fun find(query: String, refresh: Boolean, publish: suspend (List<ShareHint>) -> Unit)
 }
 
+// Keep raw URLs, response contents, and exception text out of status messages.
+private enum class CloudSearchProblem(val explanation: String) {
+    OFFLINE("设备未连接网络"),
+    TIMEOUT("搜索渠道响应超时"),
+    RESTRICTED("搜索渠道拒绝了请求"),
+    RATE_LIMITED("搜索渠道限流"),
+    SERVICE("搜索渠道暂时不可用"),
+    RESPONSE("搜索渠道返回的数据无法读取"),
+    CONNECTION("无法连接搜索渠道"),
+    UNKNOWN("网络搜索暂不可用"),
+}
+
+private class CloudSearchFailure(val problem: CloudSearchProblem) : Exception()
+
+private fun cloudSearchProblem(exception: Exception): CloudSearchProblem =
+    if (exception is CloudSearchFailure) exception.problem else when (networkFailureKind(exception)) {
+        NetworkFailureKind.NO_NETWORK -> CloudSearchProblem.OFFLINE
+        NetworkFailureKind.DNS, NetworkFailureKind.CONNECTION, NetworkFailureKind.TLS -> CloudSearchProblem.CONNECTION
+        NetworkFailureKind.CONNECT_TIMEOUT, NetworkFailureKind.RESPONSE_TIMEOUT,
+        NetworkFailureKind.TRANSFER_TIMEOUT, NetworkFailureKind.REQUEST_TIMEOUT -> CloudSearchProblem.TIMEOUT
+        null -> CloudSearchProblem.UNKNOWN
+    }
+
 /** Application lifetime. Share connection pools and fair per-service slots across detail and search. */
 internal class CloudSearchSources {
     private val client by lazy { NetworkClient(connectTimeoutMillis = 6_000, callTimeoutMillis = 14_000) }
@@ -48,8 +73,18 @@ internal class CloudSearchSources {
 
     private suspend fun load(request: Request, slots: Semaphore): JsonObject = slots.withPermit {
         val response = client.execute(request, 8L * 1024 * 1024)
-        check(response.code == 200) { "网盘搜索暂不可用" }
-        Json.parseToJsonElement(response.text()).jsonObject
+        if (response.code != 200) throw CloudSearchFailure(when (response.code) {
+            401, 403 -> CloudSearchProblem.RESTRICTED
+            408, 504 -> CloudSearchProblem.TIMEOUT
+            429 -> CloudSearchProblem.RATE_LIMITED
+            in 500..599 -> CloudSearchProblem.SERVICE
+            else -> CloudSearchProblem.UNKNOWN
+        })
+        try {
+            Json.parseToJsonElement(response.text()).jsonObject
+        } catch (_: IllegalArgumentException) {
+            throw CloudSearchFailure(CloudSearchProblem.RESPONSE)
+        }
     }
 
     // https://www.pansousuo.com/api-docs — start with the fast local index, then fold in
@@ -64,15 +99,15 @@ internal class CloudSearchSources {
                 .addQueryParameter("p", page.toString())
             if (aggregate && page == 1) url.addQueryParameter("src", "remote")
             val root = load(Request.Builder().url(url.build()).header("Accept", "application/json").build(), catalogueSlots)
-            check(root.text("blocked") !in listOf("1", "true")) { "该来源未提供结果" }
-            val results = root["items"] as? JsonArray ?: error("网盘索引格式已变化")
+            if (root.text("blocked") in listOf("1", "true")) throw CloudSearchFailure(CloudSearchProblem.RESTRICTED)
+            val results = root["items"] as? JsonArray ?: throw CloudSearchFailure(CloudSearchProblem.RESPONSE)
             if (results.isNotEmpty()) {
                 val rows = results.mapNotNull { raw ->
                     val row = raw as? JsonObject ?: return@mapNotNull null
                     row.share(row.text("pan"), row.text("title"), "share_url", "access_code")
                 }
                 val ids = results.mapNotNull { (it as? JsonObject)?.text("share_url") }
-                check(previousPage != ids) { "网盘索引重复返回了同一页" }
+                if (previousPage == ids) throw CloudSearchFailure(CloudSearchProblem.RESPONSE)
                 previousPage = ids
                 if (rows.isNotEmpty()) publish(rows)
             }
@@ -102,10 +137,10 @@ internal class CloudSearchSources {
         if (!token.isNullOrBlank()) request.header("Authorization", "Bearer $token")
         val root = load(request.build(), if (endpoint == BuiltInIndex) aggregateSlots else configuredSlots)
         check(root.text("code") == "0") { "网盘搜索暂不可用" }
-        val data = root["data"] as? JsonObject ?: error("网盘搜索响应不完整")
+        val data = root["data"] as? JsonObject ?: throw CloudSearchFailure(CloudSearchProblem.RESPONSE)
         val groups = data["merged_by_type"] as? JsonObject
         val posts = data["results"] as? JsonArray
-        check(groups != null || posts != null || data.text("total") == "0") { "网盘搜索格式已变化" }
+        if (groups == null && posts == null && data.text("total") != "0") throw CloudSearchFailure(CloudSearchProblem.RESPONSE)
         val rows = buildList {
             for ((kind, group) in groups.orEmpty()) for (entry in (group as? JsonArray).orEmpty()) {
                 val row = entry as? JsonObject ?: continue
@@ -128,7 +163,7 @@ internal class CloudSearchSources {
 private sealed interface Batch {
     class Start(val count: Int) : Batch
     class Rows(val values: List<ShareHint>) : Batch
-    class End(val source: Int, val failed: Boolean) : Batch
+    class End(val source: Int, val problem: CloudSearchProblem?) : Batch
 }
 
 /** Late verified names extend the same search. All updates are folded by one collector. */
@@ -141,7 +176,7 @@ internal fun searchCloudShares(
     val pending = IntArray(providers.size)
     val scores = mutableMapOf<String, Int>()
     var hits = emptyList<ShareHint>()
-    var failed = false
+    val problems = mutableSetOf<CloudSearchProblem>()
     var succeeded = false
     channelFlow<Batch> {
         val started = mutableSetOf<String>()
@@ -151,16 +186,17 @@ internal fun searchCloudShares(
             send(Batch.Start(added.size))
             for (query in added) providers.forEachIndexed { index, provider ->
                 launch {
-                    val success = try {
-                        withTimeoutOrNull(45_000L) {
+                    val problem = try {
+                        val completed = withTimeoutOrNull(45_000L) {
                             provider.find(query, refresh) { send(Batch.Rows(it)) }
                             true
-                        } == true
+                        }
+                        if (completed == null) CloudSearchProblem.TIMEOUT else null
                     } catch (cancel: CancellationException) {
                         currentCoroutineContext().ensureActive()
-                        false
-                    } catch (_: Exception) { false }
-                    send(Batch.End(index, failed = !success))
+                        CloudSearchProblem.UNKNOWN
+                    } catch (failure: Exception) { cloudSearchProblem(failure) }
+                    send(Batch.End(index, problem))
                 }
             }
         }
@@ -173,14 +209,14 @@ internal fun searchCloudShares(
             }
             is Batch.End -> {
                 pending[batch.source]--
-                if (batch.failed) failed = true else succeeded = true
+                if (batch.problem != null) problems.add(batch.problem) else succeeded = true
             }
         }
         val complete = pending.count { it == 0 }
         val busy = complete < providers.size
         val issue = when {
-            !failed || busy -> null
-            !succeeded && hits.isEmpty() -> "网络搜索暂不可用"
+            problems.isEmpty() || busy -> null
+            !succeeded && hits.isEmpty() -> problems.singleOrNull()?.explanation ?: "网络搜索未完成，请稍后重试"
             else -> "部分网络搜索未完成"
         }
         emit(IndexState(hits = hits, busy = busy, error = issue, searched = complete, total = providers.size))

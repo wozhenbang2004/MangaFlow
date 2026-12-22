@@ -61,6 +61,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -151,12 +152,19 @@ import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.data.Manga
 import dev.mangaflow.typography.MangaFontScene
 import dev.mangaflow.data.MangaRepository
+import dev.mangaflow.enhancement.DownloadedMangaReadChoice
 import dev.mangaflow.enhancement.EnhancementCenter
 import dev.mangaflow.enhancement.EnhancementContent
+import dev.mangaflow.enhancement.EnhancementPolicy
 import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.enhancement.ReaderChapterEnhancementTask
+import dev.mangaflow.enhancement.enhancementOutputScales
+import dev.mangaflow.enhancement.offlineMangaContent
 import dev.mangaflow.enhancement.ui.EnhancementCenterPanel
 import dev.mangaflow.storage.ReadingProgress
+import dev.mangaflow.storage.BodySourceRegistry
+import dev.mangaflow.storage.ChapterDownloadPostAction
+import dev.mangaflow.storage.ChapterOfflineOwner
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadCommandResult
 import dev.mangaflow.storage.DownloadStatus
@@ -244,6 +252,12 @@ private data class DownloadInspection(
         sourceId == entry.manga.sourceId && chapterId == entry.chapter.id && createdAt == entry.createdAt &&
         filter.includes(entry.status)
 }
+
+private data class PendingDownloadedMangaRead(
+    val inspection: DownloadInspection,
+    val original: DownloadRunIdentity,
+    val choice: DownloadedMangaReadChoice,
+)
 
 // Layout depends on membership/order/completion, never on page or byte progress.
 private data class DownloadDirectoryEntry(
@@ -388,6 +402,8 @@ fun DownloadsScreen(
     onRefreshForQueue: ((DownloadEntry, Boolean) -> Deferred<DownloadCommandResult>)? = null,
     onRetryForQueue: ((DownloadEntry, Boolean) -> Deferred<DownloadCommandResult>)? = null,
     findRequest: Int = 0,
+    onReadWithChoice: ((DownloadEntry, DownloadedMangaReadChoice) -> Unit)? = null,
+    offlineSourceRegistry: BodySourceRegistry? = null,
 ) {
     fun sourceIncluded(sourceId: String): Boolean =
         (includedSourceIds == null || sourceId in includedSourceIds) && sourceId !in excludedSourceIds
@@ -429,6 +445,7 @@ fun DownloadsScreen(
     var workQuery by workSearchKeyword
     val currentDownloadScope by rememberUpdatedState(downloadScope)
     var inspection by remember(downloadScope) { mutableStateOf<DownloadInspection?>(null) }
+    var pendingDownloadedRead by remember(downloadScope) { mutableStateOf<PendingDownloadedMangaRead?>(null) }
     var qualityReturn by remember(downloadScope) { mutableStateOf<DownloadInspection?>(null) }
     var removingRuns by remember(store) { mutableStateOf<Set<DownloadRunIdentity>>(emptySet()) }
     fun isRemoving(entry: DownloadEntry) = removingRuns.isNotEmpty() && DownloadRunIdentity(entry) in removingRuns
@@ -467,6 +484,8 @@ fun DownloadsScreen(
     var queueActionsPresent by remember { mutableStateOf(false) }
     var pendingNetworkSettings by remember { mutableStateOf(false) }
     var showNetworkSettings by remember { mutableStateOf(false) }
+    var pendingParallelSettings by remember(downloadScope) { mutableStateOf(false) }
+    var showParallelSettings by remember(downloadScope) { mutableStateOf(false) }
     var showEnhancement by remember(downloadScope) { mutableStateOf(false) }
     var pendingEnhancement by remember(downloadScope) { mutableStateOf(false) }
     var filterMenuExpanded by remember { mutableStateOf(false) }
@@ -585,6 +604,7 @@ fun DownloadsScreen(
 
     fun clearInspection() {
         inspection = null
+        pendingDownloadedRead = null
         if (qualityReturn != null) {
             qualityReturn = null
             pendingEnhancement = false
@@ -622,6 +642,7 @@ fun DownloadsScreen(
         val current = resolveInspection(target) ?: return
         if (!matchesSelection(entry, current)) return
         if (desktop && selectWork) expandedBooks = listOf(target.mangaId)
+        pendingDownloadedRead = null
         inspection = target
     }
     val motion = LocalMotionEnabled.current
@@ -706,6 +727,12 @@ fun DownloadsScreen(
             if (active) showNetworkSettings = true
         }
     }
+    LaunchedEffect(downloadScope, pendingParallelSettings, queueActionsPresent, showQueueActions) {
+        if (pendingParallelSettings && !queueActionsPresent && !showQueueActions) {
+            pendingParallelSettings = false
+            if (active && currentDownloadScope === downloadScope) showParallelSettings = true
+        }
+    }
     LaunchedEffect(active, pendingEnhancement, queueActionsPresent, showQueueActions, qualityReturn) {
         if (pendingEnhancement && qualityReturn == null &&
             !queueActionsPresent && !showQueueActions) {
@@ -745,19 +772,72 @@ fun DownloadsScreen(
             else "已加入 $queued 话；${failure}") }
     }
 
+    fun availablePreparedRead(entry: DownloadEntry, task: ReaderChapterEnhancementTask?,
+        offlineContent: EnhancementContent?): DownloadedMangaReadChoice.Prepared? {
+        if (offlineContent != enhancementContent) return null
+        val known = task?.takeIf { it.content == enhancementContent && it.completedPages > 0 } ?: return null
+        val owner = known.offlineOwner?.takeIf { it.matches(entry) } ?: return null
+        if (owner.receipt != null && (entry.postAction as? ChapterDownloadPostAction.Enhance)?.acceptedGeneration != owner.generation)
+            return null
+        return DownloadedMangaReadChoice.Prepared(known)
+    }
+
+    fun openDownloadRead(request: PendingDownloadedMangaRead) {
+        val current = resolveInspection(request.inspection)?.takeIf {
+            request.original == DownloadRunIdentity(it) && it.status == DownloadStatus.COMPLETED &&
+                it.totalPages > 0 && it.completedPages == it.totalPages
+        } ?: run {
+            if (active && currentDownloadScope === downloadScope && request.inspection.filter == filter)
+                scope.launch { snackbar.showSnackbar("这份下载已变化，请重新打开章节") }
+            return
+        }
+        val choice = when (val requested = request.choice) {
+            DownloadedMangaReadChoice.Original -> requested
+            is DownloadedMangaReadChoice.Prepared -> {
+                val live = enhancementCenter.chapters.state.value.firstOrNull {
+                    it.id == requested.task.id && it.generation == requested.task.generation
+                }
+                val currentContent = offlineSourceRegistry?.entries?.value?.let { offlineMangaContent(current, it) }
+                availablePreparedRead(current, live, currentContent) ?: run {
+                    scope.launch { snackbar.showSnackbar("增强记录已变化，请重新选择阅读方式") }
+                    return
+                }
+            }
+        }
+        onReadWithChoice?.invoke(current, choice)
+    }
+
     val renderTaskDetails: @Composable (DownloadEntry?, Boolean) -> Unit = { captured, inPane ->
         val entry = captured?.let { liveDownload(it, queue) }
         val selection = shownInspection?.takeIf { entry != null && it.matches(entry) }
         val enhancement = entry?.let { chapterEnhancementFor(it, enhancementTasks) }
+        val preparedRead = if (entry == null || onReadWithChoice == null || !android && !desktop) null else {
+            val registry = offlineSourceRegistry?.entries?.collectAsStateWithLifecycle()?.value
+            val content = registry?.let { offlineMangaContent(entry, it) }
+            if (content != enhancementContent) null else allEnhancementTasks.firstNotNullOfOrNull {
+                availablePreparedRead(entry, it, content)
+            }
+        }
+        val handoffOwner = entry?.let {
+            (it.postAction as? ChapterDownloadPostAction.Enhance)?.let { action ->
+                ChapterOfflineOwner(it.id, it.progress.generation, action.receipt)
+            }
+        }
+        val problem = if (handoffOwner == null) null else {
+            val problems by enhancementCenter.chapters.handoffProblems.collectAsStateWithLifecycle()
+            problems[handoffOwner]
+        }
+        val handoffBusy = if (handoffOwner == null) false else {
+            val inFlight by enhancementCenter.chapters.handoffInFlight.collectAsStateWithLifecycle()
+            handoffOwner in inFlight
+        }
         fun currentTarget(shown: DownloadEntry): DownloadEntry? {
             return selection?.takeIf { inspection === it && it.matches(shown) }
                 ?.let(::resolveInspection)?.takeIf { matchesSelection(shown, it) && it.status == shown.status }
         }
         fun matchesEnhancement(download: DownloadEntry, expected: ReaderChapterEnhancementTask?): Boolean {
-            val current = enhancementCenter.chapters.state.value.firstOrNull {
-                it.content == enhancementContent && it.mangaId == download.manga.id &&
-                    it.chapterId == download.chapter.id && it.downloadCreatedAt == download.createdAt
-            }
+            val current = chapterEnhancementFor(download,
+                indexDownloadEnhancements(enhancementCenter.chapters.state.value, enhancementContent))
             if (expected == null || current == null) return current == null && expected == null
             return current.id == expected.id && current.generation == expected.generation && current.phase == expected.phase
         }
@@ -765,6 +845,21 @@ fun DownloadsScreen(
             val download = entry?.let(::currentTarget) ?: return
             if (matchesEnhancement(download, expected)) change(expected.id)
         }
+        fun offlineTarget(shown: DownloadEntry, expected: ReaderChapterEnhancementTask?): DownloadEntry? =
+            currentTarget(shown)?.takeIf { it.status == DownloadStatus.COMPLETED && matchesEnhancement(it, expected) }
+
+        fun queueOffline(download: DownloadEntry, policy: EnhancementPolicy): String? {
+            val liveInventory = enhancementCenter.inventory.value
+            if (policy.cacheMiB == 0 || policy.tier == QualityTier.ORIGINAL ||
+                policy.scale !in enhancementOutputScales(enhancementContent, policy, liveInventory))
+                return "当前画质或缓存预算不可用，请核对本次设置"
+            val result = runCatching { enhancementCenter.chapters.enqueue(download, enhancementContent, policy) }
+            val failure = result.exceptionOrNull()
+            if (failure != null) return failure.message ?: "无法建立本章离线增强任务"
+            scope.launch { snackbar.showSnackbar("本章离线增强任务已受理") }
+            return null
+        }
+
         DownloadTaskDetails(
             entry = entry, active = active, refreshing = entry?.let { it.id in refreshingIds } == true,
             backdrop = backdrop, inPane = inPane,
@@ -775,6 +870,38 @@ fun DownloadsScreen(
             onRetry = { currentTarget(it)?.let { target -> retrySelection(listOf(target)) } },
             onRetryUsingLatestRoute = { currentTarget(it)?.let { target -> retrySelection(listOf(target), useLatestRoute = true) } },
             enhancement = enhancement,
+            preparedRead = preparedRead,
+            onReadChoice = onReadWithChoice?.takeIf { platformKind == PlatformKind.ANDROID || desktop }?.let {
+                { shown, choice ->
+                    val download = currentTarget(shown)
+                    if (download != null && selection != null && download.status == DownloadStatus.COMPLETED &&
+                        download.totalPages > 0 && download.completedPages == download.totalPages) {
+                        val request = PendingDownloadedMangaRead(selection, DownloadRunIdentity(download), choice)
+                        // Do not open the reader behind the departing Android/compact dialog.
+                        if (!inPane) pendingDownloadedRead = request
+                        inspection = null
+                        if (inPane) openDownloadRead(request)
+                    }
+                }
+            },
+            handoffProblem = problem, handoffBusy = handoffBusy,
+            onRetryHandoff = { shown -> currentTarget(shown)?.let { enhancementCenter.chapters.retryOfflineHandoff(it, enhancementContent) } },
+            enhancementContent = enhancementContent,
+            enhancementInventory = enhancementCenter.inventory,
+            onChooseOfflineQuality = { shown, expected ->
+                offlineTarget(shown, expected)?.let { download ->
+                    val defaults = enhancementCenter.settings.policyForWork(
+                        enhancementContent, download.manga.id, download.manga.sourceId)
+                    val choice = if (defaults.tier == QualityTier.ORIGINAL) defaults.copy(tier = QualityTier.AUTO) else defaults
+                    val scales = enhancementOutputScales(enhancementContent, choice, enhancementCenter.inventory.value)
+                    if (choice.scale in scales || scales.isEmpty()) choice
+                    else choice.copy(scale = if (2 in scales) 2 else scales.first())
+                }
+            },
+            onStartOfflineEnhancement = { shown, expected, policy ->
+                val download = offlineTarget(shown, expected)
+                if (download == null) "下载或增强任务已变化，请取消后重新选择" else queueOffline(download, policy)
+            },
             onEnhance = { shown, expected ->
                 val download = currentTarget(shown)
                 if (download != null && matchesEnhancement(download, expected)) {
@@ -782,11 +909,22 @@ fun DownloadsScreen(
                 }
             },
             onPauseEnhancement = { changeEnhancement(it, enhancementCenter.chapters::pause) },
-            onResumeEnhancement = { changeEnhancement(it, enhancementCenter.chapters::resume) },
+            onResumeEnhancement = { expected ->
+                val download = entry?.let(::currentTarget)
+                if (download != null && matchesEnhancement(download, expected)) {
+                    runCatching { enhancementCenter.chapters.resume(expected.id, download) }.onFailure { error ->
+                        scope.launch { snackbar.showSnackbar(error.message ?: "无法继续本章增强") }
+                    }
+                }
+            },
             onCancelEnhancement = { changeEnhancement(it, enhancementCenter.chapters::cancel) },
             onQualitySettings = { entry?.let(::currentTarget)?.let { openQuality(it, inPane) } },
             onClosed = {
-                if (pendingEnhancement && qualityReturn != null) {
+                val read = pendingDownloadedRead
+                if (read != null) {
+                    pendingDownloadedRead = null
+                    if (inspection == null) openDownloadRead(read)
+                } else if (pendingEnhancement && qualityReturn != null) {
                     pendingEnhancement = false
                     if (qualityReturn?.let(::resolveInspection) != null) showEnhancement = true
                     else qualityReturn = null
@@ -977,6 +1115,7 @@ fun DownloadsScreen(
                         Box {
                             val toggleQueueMenu = {
                                 pendingNetworkSettings = false
+                                pendingParallelSettings = false
                                 filterMenuExpanded = false
                                 showQueueActions = !showQueueActions
                             }
@@ -1019,6 +1158,12 @@ fun DownloadsScreen(
                                     pendingNetworkSettings = true
                                     showQueueActions = false
                                 }
+                                CompactMenuAction(Icons.Outlined.AccountTree, "下载并行", enabled = active) {
+                                    if (active && currentDownloadScope === downloadScope) {
+                                        pendingParallelSettings = true
+                                        showQueueActions = false
+                                    }
+                                }
                                 CompactMenuAction(Icons.Outlined.AutoAwesome, "画质与性能") { openQuality() }
                                 if (canManageSaved) CompactMenuAction(Icons.Outlined.AutoAwesome, "增强已下载章节") {
                                     enhanceChapters(completedEntries)
@@ -1055,7 +1200,8 @@ fun DownloadsScreen(
     }
 
     val overlayFree = !showQueueActions && !queueActionsPresent && !filterMenuExpanded && !showNetworkSettings &&
-        !showEnhancement && !showImportSources && pendingImport == null && pendingDeletion == null
+        pendingDownloadedRead == null && !pendingParallelSettings && !showParallelSettings && !showEnhancement && !showImportSources &&
+        pendingImport == null && pendingDeletion == null
     BoxWithConstraints(Modifier.fillMaxSize().onPreviewKeyEvent { event ->
         // An inspection owns text selection, including the frame before its pane is drawn.
         if (!active || !desktop || !overlayFree || chapterFieldFocused || inspection != null || inspectedTask != null ||
@@ -1181,7 +1327,7 @@ fun DownloadsScreen(
                 val showSummary = !loading && pageFilter == filter && works.isNotEmpty() && pageFilter != DownloadFilter.SAVED && !managing &&
                     (activeEntries.isNotEmpty() || pausedEntries.isNotEmpty() || currentEntries.any { it.status == DownloadStatus.FAILED })
                 val summary: @Composable () -> Unit = {
-                    DownloadQueueSummary(currentEntries, works.size, searching, enabled = canUseChapters && pageFilter == filter,
+                    DownloadQueueSummary(currentEntries, queue, works.size, searching, enabled = canUseChapters && pageFilter == filter,
                         pausable = activeEntries, resumable = pausedEntries, retryable = retryableEntries,
                         onPause = { dispatchQueue(QueueCommand.PAUSE, activeEntries) },
                         onResume = { dispatchQueue(QueueCommand.RESUME, pausedEntries) },
@@ -1497,6 +1643,7 @@ fun DownloadsScreen(
             maximumHeight = maxHeight,
             onToggle = { if (active) {
                 pendingNetworkSettings = false
+                pendingParallelSettings = false
                 filterMenuExpanded = !filterMenuExpanded
                 showQueueActions = false
             } },
@@ -1526,6 +1673,9 @@ fun DownloadsScreen(
     NetworkDownloadDialog(showNetworkSettings && active, backdrop, { showNetworkSettings = false },
         repository = repository as? dev.mangaflow.data.UnifiedMangaRepository,
         initialScene = NetworkDownloadScene.CATEGORIES)
+    if (retainAfterFirstOpen(showParallelSettings)) ExperienceSettingsDialog(
+        visible = showParallelSettings && active, backdrop = backdrop,
+        onDismiss = { showParallelSettings = false }, start = ExperienceSettingsStart.DOWNLOAD_PARALLELISM)
 
     key(downloadScope) {
         val request = pendingDeletion?.takeIf { active && !queueActionsPresent && !showQueueActions && it.targets.isNotEmpty() }
@@ -1705,20 +1855,26 @@ private fun ChapterPreparationRow(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadQueueSummary(
-    entries: List<DownloadEntry>, works: Int, searching: Boolean, enabled: Boolean,
+    entries: List<DownloadEntry>, queue: State<DownloadQueueSnapshot>, works: Int, searching: Boolean, enabled: Boolean,
     pausable: List<DownloadEntry>, resumable: List<DownloadEntry>, retryable: List<DownloadEntry>,
     onPause: () -> Unit, onResume: () -> Unit, onRetry: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val counts = remember(entries) { entries.groupingBy { it.status }.eachCount() }
-    val running = counts[DownloadStatus.RUNNING] ?: 0
-    val queued = (counts[DownloadStatus.QUEUED] ?: 0) + (counts[DownloadStatus.WAITING] ?: 0)
+    val observed = remember(entries) { entries.filter { it.observesTransfer() } }
+    val (running, queued, waiting) = if (observed.isEmpty()) DownloadActivityCounts() else {
+        // Keep byte samples out of the stable directory and update this subtree only when a count changes.
+        val activity by remember(observed, queue) {
+            derivedStateOf(structuralEqualityPolicy()) { downloadActivityCounts(observed, queue.value) }
+        }
+        activity
+    }
     val paused = counts[DownloadStatus.PAUSED] ?: 0
     val failed = counts[DownloadStatus.FAILED] ?: 0
     val saved = counts[DownloadStatus.COMPLETED] ?: 0
     val desktop = platformKind == PlatformKind.DESKTOP
     Column(Modifier.fillMaxWidth().padding(start = if (desktop) 8.dp else 0.dp,
-        top = if (desktop) 14.dp else 6.dp, bottom = 5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        top = if (desktop) 12.dp else 8.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { heading() },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(if (searching) "匹配的下载" else "下载队列", Modifier.weight(1f),
@@ -1726,9 +1882,10 @@ private fun DownloadQueueSummary(
             Text(mangaNumberText("$works 部 · ${entries.size} 话"), style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant)
         }
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(15.dp),
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            listOf(Triple(running, "下载中", DownloadStatus.RUNNING), Triple(queued, "等待", DownloadStatus.WAITING),
+            listOf(Triple(running, "进行中", DownloadStatus.RUNNING), Triple(queued, "排队", DownloadStatus.QUEUED),
+                Triple(waiting, "等待恢复", DownloadStatus.WAITING),
                 Triple(paused, "暂停", DownloadStatus.PAUSED), Triple(failed, "失败", DownloadStatus.FAILED),
                 Triple(saved, "已保存", DownloadStatus.COMPLETED)).forEach { (count, name, phase) ->
                 if (count > 0) key(phase) {

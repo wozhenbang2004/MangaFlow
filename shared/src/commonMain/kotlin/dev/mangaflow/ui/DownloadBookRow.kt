@@ -362,20 +362,23 @@ internal fun DownloadChapterRow(
     }
 }
 
-internal typealias DownloadEnhancements = Map<Triple<String, String, Long>, ReaderChapterEnhancementTask>
+internal data class DownloadEnhancementKey(val manga: String, val chapter: String, val createdAt: Long, val generation: String?)
+internal typealias DownloadEnhancements = Map<DownloadEnhancementKey, ReaderChapterEnhancementTask>
 
-// Preserve the first (most recent) matching task. A replacement download owns a different creation time.
+// Keep legacy rows reachable; a receipt-bound row can only describe the same actual original.
 internal fun indexDownloadEnhancements(tasks: List<ReaderChapterEnhancementTask>, content: EnhancementContent): DownloadEnhancements =
     buildMap {
         for (task in tasks) {
             if (task.content != content) continue
-            val id = Triple(task.mangaId, task.chapterId, task.downloadCreatedAt)
+            val id = DownloadEnhancementKey(task.mangaId, task.chapterId, task.downloadCreatedAt, task.offlineOwner?.generation)
             if (id !in this) put(id, task)
         }
     }
 
-internal fun chapterEnhancementFor(entry: DownloadEntry, tasks: DownloadEnhancements) =
-    tasks[Triple(entry.manga.id, entry.chapter.id, entry.createdAt)]
+internal fun chapterEnhancementFor(entry: DownloadEntry, tasks: DownloadEnhancements): ReaderChapterEnhancementTask? {
+    val key = DownloadEnhancementKey(entry.manga.id, entry.chapter.id, entry.createdAt, entry.progress.generation)
+    return tasks[key]?.takeIf { it.offlineOwner?.matches(entry) == true } ?: tasks[key.copy(generation = null)]
+}
 
 internal fun chapterEnhancementPhase(phase: EnhancementTaskPhase): String = when (phase) {
     EnhancementTaskPhase.QUEUED -> "排队中"
@@ -436,7 +439,7 @@ private fun DownloadInlineTransferSummary(
     val interaction = remember { MutableInteractionSource() }
     val saved = entries.count { it.status == DownloadStatus.COMPLETED }
     val allSaved = saved == entries.size
-    val signal = downloadStatusColor(entry.status)
+    val signal = downloadStatusColor(downloadDisplayStatus(entry))
     val phase = downloadTransferPhaseLabel(entry, now)
     val status = when {
         entries.size == 1 -> phase

@@ -8,6 +8,13 @@ import dev.mangaflow.platform.PlatformContext
 
 enum class AnimeDownloadStatus { QUEUED, DOWNLOADING, WAITING, PAUSED, COMPLETED, FAILED }
 
+/** A healthy original is not changed simply because another download recipe was selected. */
+internal sealed interface AnimeDownloadEnqueueResult {
+    val id: String
+    data class Queued(override val id: String) : AnimeDownloadEnqueueResult
+    data class AlreadySaved(override val id: String, val completedGeneration: String) : AnimeDownloadEnqueueResult
+}
+
 data class AnimeDownloadEntry(
     val id: String,
     val subject: AnimeSubject,
@@ -27,6 +34,10 @@ data class AnimeDownloadEntry(
     val error: String? = null,
     val createdAt: Long,
     val updatedAt: Long,
+    /** Null keeps the legacy global after-download preference. */
+    val postAction: AnimeDownloadPostAction? = null,
+    /** The validated completed original represented by this row, not the stable download ID. */
+    internal val completedGeneration: String? = null,
 )
 
 sealed interface AnimeDownloadReadIssue {

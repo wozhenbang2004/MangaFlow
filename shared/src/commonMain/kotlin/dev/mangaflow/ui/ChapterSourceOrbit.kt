@@ -144,6 +144,7 @@ internal fun ChapterSourceOrbit(
     onPresenceChange: (Boolean) -> Unit = {},
     onClosingChange: (Boolean) -> Unit = {},
     hasStatus: Boolean = false,
+    statusHeight: Dp = 72.dp,
     status: @Composable (active: Boolean) -> Unit = {},
     sourceItem: @Composable (index: Int, modifier: Modifier, dismiss: () -> Unit, reveal: () -> Float, active: Boolean) -> Unit,
 ) {
@@ -238,7 +239,7 @@ internal fun ChapterSourceOrbit(
                     (maxWidth - 16.dp).coerceAtLeast(1.dp))
                 val railWidthPx = with(density) { railWidth.toPx() }
                 val rowHeightPx = with(density) { rowHeight.toPx() }
-                val statusRoom = with(density) { 80.dp.toPx() }
+                val statusRoom = with(density) { (statusHeight + 8.dp).toPx() }
                 val capacity = ((height - edge * 2f - statusRoom) / rowHeightPx).toInt().coerceIn(2, 6)
                 val paged = count > capacity
                 val pageSize = if (paged) capacity - 1 else capacity
@@ -331,7 +332,7 @@ internal fun ChapterSourceOrbit(
                             }
                         }
                     }
-                    if (hasStatus) Column(Modifier.fillMaxWidth().heightIn(max = 72.dp)
+                    if (hasStatus) Column(Modifier.fillMaxWidth().heightIn(max = statusHeight)
                         .motionInputGate(canInteract)
                         .graphicsLayer { alpha = ((progress.value - .5f) / .5f).coerceIn(0f, 1f) }
                         .verticalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 4.dp)) { status(canInteract) }

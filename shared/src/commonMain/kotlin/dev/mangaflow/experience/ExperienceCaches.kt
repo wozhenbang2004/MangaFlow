@@ -427,8 +427,9 @@ internal class ExperienceDiskCache(
             if (coilCleanFilename.matches(name)) meta.size ?: 0L else 0L
         }
     } catch (_: IOException) { null }
-    private fun clearFiles(): Long {
+    private fun clearFiles(beforeRemoval: (() -> Unit)? = null): Long {
         val before = physicalSize()
+        beforeRemoval?.invoke()
         try {
             delegate?.clear()
             removedWhileLeased += keyLeases.keys
@@ -468,13 +469,13 @@ internal class ExperienceDiskCache(
         } finally { snapshot.close() }
         unchanged && changeEntry(key) { delegate?.remove(key) == true }
     }
-    internal fun clearWhenIdle(allowed: () -> Boolean): Long = synchronized(lock) {
+    internal fun clearWhenIdle(beforeRemoval: (() -> Unit)? = null, allowed: () -> Boolean): Long = synchronized(lock) {
         if (closed || !allowed()) return@synchronized 0L
         if (leases != 0) {
             clearWhenReleased = true
             return@synchronized 0L
         }
-        clearFiles()
+        clearFiles(beforeRemoval)
     }
 
     private fun acquireLease(key: String) { leases++; keyLeases[key] = (keyLeases[key] ?: 0) + 1 }

@@ -19,8 +19,10 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -90,7 +92,12 @@ private val glassSettle = spring<Float>(dampingRatio = .64f, stiffness = MangaMo
 private const val MaxTabLensOpacity = .76f
 
 /** The ink inside equal hit cells. Label bounds come from the same type size and weights as the tabs. */
-internal data class HeaderInkCells(val inset: Dp, val ink: List<DpSize>, val wraps: Boolean = false)
+internal data class HeaderInkCells(
+    val inset: Dp, val ink: List<DpSize>, val wraps: Boolean = false,
+    val compactGuardInset: DpSize? = null,
+)
+
+internal fun HeaderInkCells.compactIconGuard(): HeaderInkCells = copy(compactGuardInset = DpSize(.5.dp, .5.dp))
 
 /** Application role/layout glue; the complete Haze 2.1 runtime owns every material stage. */
 @Composable
@@ -111,6 +118,7 @@ internal fun LiquidGlassSurface(
     contentColor: Color? = null,
     headerInk: HeaderInkCells? = null,
     lensTravel: () -> Float = { 0f },
+    compactSearchInput: (() -> Float)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -172,8 +180,11 @@ internal fun LiquidGlassSurface(
         Modifier.background(tintColor.copy(alpha = 1f))
     } else if (liquid) {
         val themedGlass = (if (clear && (!soft || tabLens)) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
+        val inputCompactness = if (role == GlassSurfaceRole.SEARCH && light && !soft && compactSearchInput != null) {
+            rememberUpdatedState(compactSearchInput)
+        } else null
         val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk,
-            adaptiveAction, compactHeader, pointerLens, adaptiveDock, desktopReadingDock, frosted, soft) {
+            adaptiveAction, compactHeader, pointerLens, adaptiveDock, desktopReadingDock, frosted, soft, inputCompactness) {
             themedGlass.then {
                 shape(shape)
                 val progress = expansion.value().coerceIn(0f, 1f)
@@ -222,8 +233,9 @@ internal fun LiquidGlassSurface(
                             refractionDisplacement = 9.dp + 2.dp * progress,
                             refractionProfile = RefractionProfile.Edge(4.dp + 1.dp * progress),
                             blurRadius = if (soft) softToolbarBlur else navigationBlur, depth = toolbarDepth) }
-                        val bodyTint = navigationTint + (if (light) .20f else .18f) * progress
-                        tint(tintColor.copy(alpha = bodyTint))
+                        val compactness = inputCompactness?.value?.invoke() ?: 0f
+                        val tintGrowth = if (light) .20f - .08f * compactness else .18f
+                        tint(tintColor.copy(alpha = navigationTint + tintGrowth * progress))
                         whitePoint(if (light) .015f else -.03f)
                         contrast(0f)
                         specularIntensity(if (light) .38f else .31f)
@@ -479,7 +491,7 @@ internal fun LiquidGlassSurface(
             if (darkInk) Color(0xFFBDC1C7) else Color(0xFF42454B)
         } else if (darkInk) Color(0xFFA0A0A0) else Color(0xFF56565A)
         val blend = if (darkInk) BlendMode.Lighten else BlendMode.Darken
-        if (headerInk != null) Modifier.headerInkContrast(headerInk, tone, blend)
+        if (headerInk != null) Modifier.headerInkContrast(headerInk, tone, blend, compact = light && darkInk)
         else Modifier.drawWithCache {
             // A comic can be solid black or white. Support the ink through the middle of the
             // dock while the outer curve keeps the page colour and its original contrast.
@@ -505,18 +517,48 @@ internal fun LiquidGlassSurface(
 }
 
 /** Each correction blends into the sampled pixels behind one label or glyph. The gaps stay clear. */
-private fun Modifier.headerInkContrast(cells: HeaderInkCells, tone: Color, blend: BlendMode) = drawWithCache {
+private fun Modifier.headerInkContrast(cells: HeaderInkCells, tone: Color, blend: BlendMode, compact: Boolean) = drawWithCache {
     val inset = cells.inset.toPx()
     val slot = (size.width - 2f * inset) / cells.ink.size.coerceAtLeast(1)
     if (slot <= 0f || size.height <= 0f) return@drawWithCache onDrawBehind { }
+    fun centerX(index: Int): Float {
+        val visual = if (layoutDirection == LayoutDirection.Rtl) cells.ink.lastIndex - index else index
+        return inset + (visual + .5f) * slot
+    }
+    val compactInset = cells.compactGuardInset?.takeIf { compact && !cells.wraps }
+    if (compactInset != null) {
+        val feather = 3.dp.toPx()
+        val horizontal = compactInset.width.toPx()
+        val vertical = compactInset.height.toPx()
+        if (cells.ink.all { it.width.toPx() + 2f * (horizontal + feather) <= slot &&
+                it.height.toPx() + 2f * (vertical + feather) <= size.height }) {
+            val cores = cells.ink.mapIndexed { index, ink ->
+                val x = centerX(index)
+                val y = size.height / 2f
+                val rx = ink.width.toPx() / 2f + horizontal
+                val ry = ink.height.toPx() / 2f + vertical
+                Rect(x - rx, y - ry, x + rx, y + ry)
+            }
+            // Keep the old contrast at the ink (~.94 combined); spend it only on the
+            // measured bounds and give the outside edge a narrow, faint transition.
+            val coats = listOf(feather to tone.copy(alpha = .12f), feather / 2f to tone.copy(alpha = .24f),
+                0f to tone.copy(alpha = .91f))
+            return@drawWithCache onDrawBehind {
+                for (core in cores) for ((spread, color) in coats) {
+                    drawRoundRect(color, topLeft = Offset(core.left - spread, core.top - spread),
+                        size = Size(core.width + spread * 2f, core.height + spread * 2f),
+                        cornerRadius = CornerRadius(1.dp.toPx() + spread), blendMode = blend)
+                }
+            }
+        }
+    }
     val spots = cells.ink.mapIndexed { index, ink ->
         val width = ink.width.toPx().coerceAtMost(slot)
         val lines = if (cells.wraps && ink.width.toPx() > slot) 2 else 1
         val height = (ink.height.toPx() * lines).coerceAtMost(size.height)
         val rx = minOf(slot / 2f, width * .67f + 7.dp.toPx())
         val ry = minOf(size.height / 2f, height * .67f + 5.dp.toPx())
-        val visual = if (layoutDirection == LayoutDirection.Rtl) cells.ink.lastIndex - index else index
-        val x = inset + (visual + .5f) * slot
+        val x = centerX(index)
         val y = size.height / 2f
         Rect(x - rx, y - ry, x + rx, y + ry)
     }

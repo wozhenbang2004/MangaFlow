@@ -25,6 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
@@ -50,7 +51,9 @@ import dev.mangaflow.data.SiteRankingFilters
 import dev.mangaflow.data.SiteRankingGenre
 import dev.mangaflow.data.SiteRankingSelection
 import dev.mangaflow.data.SiteRankingStatus
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatInstantMillis
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.ui.motion.MotionDialog
 import dev.mangaflow.ui.motion.GlyphMotion
@@ -88,6 +91,7 @@ internal fun SiteRankingFiltersDialog(
     val preview = draft.normalized()
     val changeFilters: (SiteRankingFilters) -> Unit = { filters -> draft = draft.copy(filters = filters) }
     val desktop = fitsDesktopIndex(LocalMangaWindow.current.width, 900.dp)
+    val androidBangumi = platformKind == PlatformKind.ANDROID && preview.site == RankingSite.BANGUMI
 
     MotionDialog(visible = open, onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false), maximumWidth = if (desktop) 884.dp else 520.dp,
@@ -121,7 +125,9 @@ internal fun SiteRankingFiltersDialog(
                             Icon(Icons.Outlined.Close, "关闭筛选，不应用修改", Modifier.size(19.dp))
                         }
                     }
-                    RankingFilterColumns(split, scroll, advancedScroll, Modifier.weight(1f).fillMaxWidth(), basic = {
+                    if (androidBangumi) RankingFilterBoundary()
+                    RankingFilterColumns(split, scroll, advancedScroll, Modifier.weight(1f).fillMaxWidth(),
+                        compactBody = androidBangumi, basic = {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             RankingFilterHeading("排序")
                             val kinds = preview.availableKinds
@@ -206,7 +212,7 @@ internal fun SiteRankingFiltersDialog(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (yearValid) colors.onSurfaceVariant else colors.error)
                             if (yearValid && preview.supportsMonth) {
-                                RankingFilterHeading("首发月份", Modifier.padding(top = 7.dp))
+                                RankingFilterHeading("首发月份", Modifier.padding(top = if (androidBangumi) 4.dp else 7.dp))
                                 RankingFilterChoices(listOf("不限") + (1..12).map { "${it}月" },
                                     selected = preview.filters.month ?: 0,
                                     enabled = open,
@@ -314,6 +320,7 @@ internal fun SiteRankingFiltersDialog(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2,
                         overflow = TextOverflow.Ellipsis)
+                    if (androidBangumi) RankingFilterBoundary()
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
@@ -355,13 +362,21 @@ internal fun SiteRankingFiltersDialog(
 }
 
 @Composable
+private fun RankingFilterBoundary() {
+    Spacer(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
+}
+
+@Composable
 private fun RankingFilterColumns(split: Boolean, left: ScrollState, right: ScrollState, modifier: Modifier,
-    basic: @Composable ColumnScope.() -> Unit, advanced: @Composable ColumnScope.() -> Unit) {
+    compactBody: Boolean, basic: @Composable ColumnScope.() -> Unit, advanced: @Composable ColumnScope.() -> Unit) {
     if (!split) {
-        val desktop = dev.mangaflow.platform.platformKind == dev.mangaflow.platform.PlatformKind.DESKTOP
-        Box(modifier) {
-            Column(Modifier.fillMaxSize().verticalScroll(left).padding(top = 12.dp, bottom = 12.dp,
-                end = if (desktop) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        val desktop = platformKind == PlatformKind.DESKTOP
+        // The scroll viewport ends above the fixed actions, including when the keyboard resizes it.
+        Box(if (compactBody) modifier.clipToBounds() else modifier) {
+            Column(Modifier.fillMaxSize().verticalScroll(left).padding(
+                top = if (compactBody) 8.dp else 12.dp,
+                bottom = if (compactBody) 16.dp else 12.dp, end = if (desktop) 12.dp else 0.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compactBody) 12.dp else 18.dp)) {
                 basic()
                 advanced()
             }

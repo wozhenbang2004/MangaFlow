@@ -73,6 +73,9 @@ internal class QuarkFolder(val id: String = "0", val name: String? = null, val p
 
 internal class QuarkFileAction(val file: QuarkShareEntry, val episode: AnimeEpisode, val download: Boolean)
 
+// A literal &#39; would otherwise look like an explicit #39 episode marker.
+private fun quarkFilenameText(name: String) = name.replace("&#39;", "'")
+
 internal class QuarkShareVisit(val link: QuarkLink) {
     var folder by mutableStateOf(QuarkFolder())
     var selected by mutableStateOf<QuarkShareEntry?>(null)
@@ -94,6 +97,7 @@ internal class QuarkShareVisit(val link: QuarkLink) {
 @Composable
 internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
     shares: QuarkWebShares, visit: QuarkShareVisit, website: CloudShareWebsite, visible: Boolean, dismiss: () -> Unit,
+    onSignedIn: () -> Unit,
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
@@ -164,9 +168,10 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
         val added = withContext(Dispatchers.Default) {
             val pendingFiles = rows.filter { it.id !in known && it.video }.map { CloudFile(it.id, "/${it.name}") }
             if (pendingFiles.isEmpty()) return@withContext emptyMap<String, String?>()
-            matcher.value.match(pendingFiles, emptySet()) { true }.associate { match ->
-                match.file.accountId to match.episodeId?.takeIf { match.confidence == Confidence.HIGH }
-            }
+            matcher.value.match(pendingFiles, emptySet(), evidenceName = { quarkFilenameText(it.name) }) { true }
+                .associate { match ->
+                    match.file.accountId to match.episodeId?.takeIf { match.confidence == Confidence.HIGH }
+                }
         }
         if (added.isNotEmpty()) episodeByFile = known + added
     }
@@ -189,22 +194,34 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
         QuarkSignInPane(shares, website, visit, signIn, visible) {
             folder.loginRequired = false
             visit.login = null
+            onSignedIn()
         }
         return
     }
 
     if (file != null) {
         val checking = file.id !in episodeByFile && chosen == null
-        val suggestedEpisode = episodeByFile[file.id] ?: focus?.id ?: detail.episodes.singleOrNull()?.id
+        val matchedEpisode = episodeByFile[file.id]
+        val suggestedEpisode = matchedEpisode ?: focus?.id ?: detail.episodes.singleOrNull()?.id
         val episode = (chosen ?: suggestedEpisode)?.let(episodes::get)
+        val episodeHint = when {
+            chosen != null -> "使用你手动选择的集数"
+            matchedEpisode != null -> "根据文件名匹配到这集"
+            focus != null -> "未能匹配文件集数，暂用打开资源时的集数"
+            else -> "未能匹配文件集数，暂用目录中唯一一集"
+        }
         fun start(download: Boolean) {
             if (episode != null && visit.pending == null) visit.pending = QuarkFileAction(file, episode, download)
         }
         AnimeScrollableList(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
-                Text(file.name, style = MaterialTheme.typography.titleSmall)
+                Text(quarkFilenameText(file.name), style = MaterialTheme.typography.titleSmall)
                 if (checking) AnimeQuietLabel("正在匹配集数…")
-                else CloudEpisodeChooser(detail, episode?.id, { chosen = it }, enabled = pending == null)
+                else {
+                    CloudEpisodeChooser(detail, episode?.id, { chosen = it }, enabled = pending == null)
+                    if (platformKind == PlatformKind.ANDROID && episode != null && pending == null)
+                        AnimeQuietLabel(episodeHint)
+                }
                 CloudVideoActions(!checking && episode != null && pending == null, { start(false) }, { start(true) },
                     playLabel = "转存并播放", downloadLabel = "转存并下载")
                 AnimeQuietLabel(progress ?: actionError ?: "所选视频将保存到夸克网盘的漫流文件夹", Modifier.padding(top = 6.dp))
@@ -224,7 +241,7 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
         folder.name?.let { name -> item { AnimeQuietLabel(name, Modifier.padding(vertical = 6.dp)) } }
         items(ordered, key = { it.id }) { entry ->
             val label = episodeByFile[entry.id]?.let(episodes::get)?.let(::animeEpisodeLabel)
-            AnimePaneChoice(entry.name, false, {
+            AnimePaneChoice(quarkFilenameText(entry.name), false, {
                 if (entry.directory) visit.folder = QuarkFolder(entry.id, entry.name, folder) else visit.selected = entry
             }, if (entry.directory) Icons.Outlined.FolderOpen else Icons.Outlined.PlayCircleOutline, detail = label)
         }

@@ -31,7 +31,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,11 +43,15 @@ import dev.mangaflow.anime.AnimePlaybackPresentation
 import dev.mangaflow.anime.player.AnimePlayer
 import dev.mangaflow.anime.player.AnimePlayerCapability
 import dev.mangaflow.anime.player.AnimePlayerPhase
+import dev.mangaflow.anime.player.AnimePlayerState
 import dev.mangaflow.anime.player.AnimePlayerSurface
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.storage.getSharedPreferences
+import dev.mangaflow.platform.windowsPlatform
+import dev.mangaflow.ui.DesktopMenuAction
+import dev.mangaflow.ui.DesktopMoreButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -134,20 +141,46 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                             style = MaterialTheme.typography.labelSmall)
                     }
                     val alternate = mode == AnimePlaybackPresentation.DOCKED
+                    val compactFloating = platformKind == PlatformKind.ANDROID && mode == AnimePlaybackPresentation.FLOATING
+                    val windowsFloating = windowsPlatform && mode == AnimePlaybackPresentation.FLOATING
+                    fun changeWindowsMode(next: AnimePlaybackPresentation) {
+                        val current = player.state.value
+                        if (controller.playbackPresentation.value == AnimePlaybackPresentation.FLOATING &&
+                            current.sessionGeneration == panel.sessionGeneration && current.assetKey == panel.assetKey &&
+                            !current.inPictureInPicture) controller.setCompactPlaybackPresentation(next)
+                    }
+                    val windowModes: (@Composable () -> Unit)? = if (windowsFloating) ({
+                        key(panel.sessionGeneration, panel.assetKey) {
+                            DesktopMoreButton(
+                                listOf(
+                                    DesktopMenuAction("阅读时停靠", icon = Icons.Outlined.ViewSidebar) {
+                                        changeWindowsMode(AnimePlaybackPresentation.DOCKED)
+                                    },
+                                    DesktopMenuAction("独立置顶小窗", icon = Icons.Outlined.PictureInPictureAlt) {
+                                        changeWindowsMode(AnimePlaybackPresentation.DETACHED)
+                                    },
+                                ),
+                                label = "小窗模式", triggerTint = Color.White,
+                            )
+                        }
+                    }) else null
+                    // Use the larger targets where they fit without taking over the top drag strip.
+                    val compactControlHeight = if (compactFloating) (height - 36.dp).coerceIn(34.dp, 44.dp) else null
                     AnimeMiniTransport(
                         modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                         player = player,
                         onRestore = controller::requestFullPlaybackView,
                         onClose = controller::closePlayback,
-                        secondary = MiniPlaybackAction(
+                        secondary = if (!compactFloating && !windowsFloating) MiniPlaybackAction(
                             if (alternate) "取消阅读停靠" else "阅读时停靠", Icons.Outlined.ViewSidebar,
                             { controller.setCompactPlaybackPresentation(if (alternate) AnimePlaybackPresentation.FLOATING
-                                else AnimePlaybackPresentation.DOCKED) }),
-                        external = if (desktop) MiniPlaybackAction("独立置顶小窗", Icons.Outlined.PictureInPictureAlt,
+                                else AnimePlaybackPresentation.DOCKED) }) else null,
+                        external = if (desktop && !windowsFloating) MiniPlaybackAction("独立置顶小窗", Icons.Outlined.PictureInPictureAlt,
                             { controller.setCompactPlaybackPresentation(AnimePlaybackPresentation.DETACHED) })
-                        else if (AnimePlayerCapability.PICTURE_IN_PICTURE in panel.capabilities)
+                        else if (!desktop && !compactFloating && AnimePlayerCapability.PICTURE_IN_PICTURE in panel.capabilities)
                             MiniPlaybackAction("系统画中画", Icons.Outlined.PictureInPictureAlt, player::enterPictureInPicture)
                         else null,
+                        compactControlHeight = compactControlHeight, windowModes = windowModes,
                     )
                     if (resizeCorners) {
                         val frameGeometry = MiniResizeGeometry(
@@ -159,10 +192,11 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                             horizontal = nextX
                             vertical = nextY
                         }
+                        val lightGrips = compactFloating || windowsFloating
                         MiniResizeCorner(Modifier.align(Alignment.TopStart), true, direction, frameGeometry,
-                            applyResize, savePlacement)
+                            applyResize, savePlacement, compactGrip = lightGrips)
                         MiniResizeCorner(Modifier.align(Alignment.TopEnd), false, direction, frameGeometry,
-                            applyResize, savePlacement)
+                            applyResize, savePlacement, compactGrip = lightGrips)
                     }
                 }
             }
@@ -184,14 +218,18 @@ private fun MiniResizeCorner(
     frame: MiniResizeGeometry,
     onResize: (width: Float, horizontal: Float, vertical: Float) -> Unit,
     onDone: () -> Unit,
+    compactGrip: Boolean,
 ) {
     val geometry by rememberUpdatedState(frame)
     val applyResize by rememberUpdatedState(onResize)
     val finish by rememberUpdatedState(onDone)
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val sign = if (direction == LayoutDirection.Ltr) 1 else -1
+    val atLeft = atStart == (direction == LayoutDirection.Ltr)
+    val label = if (atLeft) "拖动左上角调整小窗大小" else "拖动右上角调整小窗大小"
     Box(
         modifier.size(36.dp).pointerHoverIcon(PointerIcon.Crosshair)
+            .then(if (compactGrip) Modifier.semantics { contentDescription = label } else Modifier)
             .onGloballyPositioned { coordinates = it }
             .pointerInput(atStart, sign) {
                 var start: Offset? = null
@@ -227,10 +265,12 @@ private fun MiniResizeCorner(
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(24.dp).background(Color.Black.copy(alpha = .48f), CircleShape),
+        if (compactGrip) {
+            Box(Modifier.size(11.dp, 2.dp).rotate(if (atLeft) 45f else -45f)
+                .background(Color.White.copy(alpha = .68f), CircleShape))
+        } else Box(Modifier.size(24.dp).background(Color.Black.copy(alpha = .48f), CircleShape),
             contentAlignment = Alignment.Center) {
-            val atLeft = atStart == (direction == LayoutDirection.Ltr)
-            Icon(Icons.Outlined.OpenInFull, if (atLeft) "拖动左上角调整小窗大小" else "拖动右上角调整小窗大小",
+            Icon(Icons.Outlined.OpenInFull, label,
                 Modifier.size(14.dp).rotate(if (atLeft) 90f else 0f), tint = Color(0xFFDCE8FF))
         }
     }
@@ -241,6 +281,8 @@ private data class AnimeMiniSnapshot(
     val aspect: Float,
     val systemPip: Boolean,
     val capabilities: Set<AnimePlayerCapability>,
+    val sessionGeneration: Long,
+    val assetKey: String?,
 ) {
     constructor(state: dev.mangaflow.anime.player.AnimePlayerState) : this(
         state.phase,
@@ -248,6 +290,8 @@ private data class AnimeMiniSnapshot(
             .coerceIn(1f, 2.4f),
         state.inPictureInPicture,
         state.capabilities,
+        if (windowsPlatform) state.sessionGeneration else 0L,
+        state.assetKey.takeIf { windowsPlatform },
     )
 }
 
@@ -265,28 +309,41 @@ internal fun AnimeMiniTransport(
     modifier: Modifier = Modifier,
     secondary: MiniPlaybackAction? = null,
     external: MiniPlaybackAction? = null,
+    compactControlHeight: Dp? = null,
+    windowModes: (@Composable () -> Unit)? = null,
 ) {
     val observed = player.state.collectAsStateWithLifecycle()
     val playWhenReady by remember(observed) { derivedStateOf { observed.value.playWhenReady } }
+    val showTransport by remember(observed, compactControlHeight) {
+        derivedStateOf { compactControlHeight == null || observed.value.canUseMiniTransport() }
+    }
     CompositionLocalProvider(LocalContentColor provides Color.White) {
         Row(modifier.background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .93f)))),
             horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+            val bounds = if (compactControlHeight != null) Modifier.weight(1f).height(compactControlHeight)
+                else Modifier.size(34.dp)
             fun toggle() {
-                if (player.state.value.playWhenReady) player.pause() else player.play()
+                val current = player.state.value
+                if (compactControlHeight != null && !current.canUseMiniTransport()) return
+                if (current.playWhenReady) player.pause() else player.play()
             }
-            MiniPlaybackButton(MiniPlaybackAction(if (playWhenReady) "暂停" else "继续播放",
-                if (playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, ::toggle))
-            secondary?.let { MiniPlaybackButton(it) }
-            external?.let { MiniPlaybackButton(it) }
-            MiniPlaybackButton(MiniPlaybackAction("返回完整播放器", Icons.Outlined.FitScreen, onRestore))
-            MiniPlaybackButton(MiniPlaybackAction("停止播放", Icons.Outlined.Close, onClose))
+            if (showTransport) MiniPlaybackButton(MiniPlaybackAction(if (playWhenReady) "暂停" else "继续播放",
+                if (playWhenReady) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, ::toggle), bounds)
+            secondary?.let { MiniPlaybackButton(it, bounds) }
+            external?.let { MiniPlaybackButton(it, bounds) }
+            MiniPlaybackButton(MiniPlaybackAction("返回完整播放器", Icons.Outlined.FitScreen, onRestore), bounds)
+            windowModes?.invoke()
+            MiniPlaybackButton(MiniPlaybackAction("停止播放", Icons.Outlined.Close, onClose), bounds)
         }
     }
 }
 
+private fun AnimePlayerState.canUseMiniTransport(): Boolean =
+    assetKey != null && !inPictureInPicture && phase != AnimePlayerPhase.IDLE && phase != AnimePlayerPhase.RELEASED
+
 @Composable
-private fun MiniPlaybackButton(action: MiniPlaybackAction) {
-    MotionIconButton(onClick = action.click, modifier = Modifier.size(34.dp), tooltip = action.label) {
+private fun MiniPlaybackButton(action: MiniPlaybackAction, modifier: Modifier) {
+    MotionIconButton(onClick = action.click, modifier = modifier, tooltip = action.label) {
         Icon(action.icon, action.label, Modifier.size(18.dp))
     }
 }

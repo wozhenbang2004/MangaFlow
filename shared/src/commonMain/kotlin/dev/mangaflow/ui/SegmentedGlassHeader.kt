@@ -179,7 +179,11 @@ internal fun SegmentedGlassHeader(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val quiet = useQuietLandscapeHeader()
-    val actionInk = if (quiet || tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset)
+    val compactGuard = tabInk?.compactGuardInset != null
+    val menuInk = if (compactGuard) NavigationMenuInk.compactIconGuard() else NavigationMenuInk
+    val actionInk = if (quiet || tabInk == null) null else rememberHeaderActionInk(actionsWidth, actionInset).let {
+        if (compactGuard) it.compactIconGuard() else it
+    }
     Column(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth().zIndex(1f)) {
         val stacked = maxWidth < 44.dp + 12.dp + controlsWidth + actionsWidth
@@ -231,7 +235,7 @@ internal fun SegmentedGlassHeader(
         } else if (centeredTabs && centerFits) {
             Box(Modifier.fillMaxWidth().heightIn(min = 44.dp)) {
                 HeaderGlassSurface(backdrop, Modifier.align(Alignment.TopStart).size(44.dp),
-                    quietShadow = true, ink = NavigationMenuInk) { navigation() }
+                    quietShadow = true, ink = menuInk) { navigation() }
                 Column(Modifier.align(Alignment.TopCenter).width(controlsWidth).graphicsLayer {
                     alpha = controlsAlpha()
                     compositingStrategy = CompositingStrategy.ModulateAlpha
@@ -244,7 +248,7 @@ internal fun SegmentedGlassHeader(
         } else if (stacked) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                    HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow, ink = NavigationMenuInk) { navigation() }
+                    HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow, ink = menuInk) { navigation() }
                     Spacer(Modifier.weight(1f))
                     HeaderGlassSurface(backdrop, Modifier.width(actionsWidth).graphicsLayer {
                         alpha = controlsAlpha()
@@ -261,7 +265,7 @@ internal fun SegmentedGlassHeader(
         } else {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.Top) {
-            HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow, ink = NavigationMenuInk) { navigation() }
+            HeaderGlassSurface(backdrop, Modifier.size(44.dp), quietShadow, ink = menuInk) { navigation() }
             Box(Modifier.weight(1f)) {
                 GlassControlGroup(backdrop, controlsWidth, actionsWidth, controlsAlpha, actions, content,
                     quietShadow = quietShadow, tabInk = tabInk, actionInk = actionInk)

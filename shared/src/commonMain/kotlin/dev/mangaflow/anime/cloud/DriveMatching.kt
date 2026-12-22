@@ -91,7 +91,7 @@ private fun inferredQuality(file: CloudFile, subs: List<CloudFile>): MediaQualit
 }
 
 private fun CloudFile.parentDirectory(): String = path.substringBeforeLast('/').ifEmpty { "/" }
-private fun CloudFile.stem() = normalizeNfkc(name.substringBeforeLast('.')).trim()
+private fun CloudFile.stem(evidenceName: String = name) = normalizeNfkc(evidenceName.substringBeforeLast('.')).trim()
 private fun CloudFile.sidecarOwner(): String {
     val directory = parentDirectory()
     val above = directory.substringBeforeLast('/').ifEmpty { "/" }
@@ -169,7 +169,12 @@ internal class DriveMatching(private val detail: AnimeDetail) {
             path.split('/').any { animeWorkTitleKey(it) in fullKeys }
     }
 
-    fun match(files: Collection<CloudFile>, pinned: Set<String>, selected: (CloudFile) -> Boolean): List<MediaAsset> {
+    fun match(files: Collection<CloudFile>, pinned: Set<String>, selected: (CloudFile) -> Boolean): List<MediaAsset> =
+        match(files, pinned, CloudFile::name, selected)
+
+    /** A provider can supply a text view for episode parsing without rewriting the file identity. */
+    fun match(files: Collection<CloudFile>, pinned: Set<String>, evidenceName: (CloudFile) -> String,
+        selected: (CloudFile) -> Boolean): List<MediaAsset> {
         val subs = Sidecars(files)
         return files.filter { it.isVideo }.mapNotNull { file ->
             val forced = pinned.any { file.path.startsWith(it.trimEnd('/') + "/") }
@@ -177,14 +182,15 @@ internal class DriveMatching(private val detail: AnimeDetail) {
                 val key = animeWorkTitleKey(file.path)
                 if (fragments.none { it in key }) return@mapNotNull null
                 // An episode number from a partial title is never a playback selection.
-                return@mapNotNull identify(file, subs.forVideo(file)).copy(episodeId = null, confidence = Confidence.LOW)
+                return@mapNotNull identify(file, subs.forVideo(file), evidenceName(file))
+                    .copy(episodeId = null, confidence = Confidence.LOW)
             }
-            identify(file, subs.forVideo(file))
+            identify(file, subs.forVideo(file), evidenceName(file))
         }
     }
 
-    private fun identify(file: CloudFile, subs: List<CloudFile>): MediaAsset {
-        val stem = file.stem()
+    private fun identify(file: CloudFile, subs: List<CloudFile>, evidenceName: String): MediaAsset {
+        val stem = file.stem(evidenceName)
         val path = file.parentDirectory() + "/" + stem
         val special = specialLabel.find(stem)
         val actualSeason = seasonOf(path)

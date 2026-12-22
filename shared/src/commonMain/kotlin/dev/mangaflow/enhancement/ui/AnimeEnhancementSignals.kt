@@ -154,7 +154,7 @@ internal fun AndroidAnimeEnhancementButton(
     val frames = if (signals.frames.enabled) signals.frames.label else "已关闭"
     val label = "画质与补帧，画质$picture，补帧$frames"
     Box {
-        MotionIconButton(onClick = onClick, modifier = Modifier.size(44.dp), tooltip = label) {
+        MotionIconButton(onClick = onClick, modifier = Modifier.size(44.dp), tooltip = label, releaseAccent = false) {
             AnimeGlassIcon(Icons.Outlined.AutoAwesome, label, Modifier.size(20.dp))
         }
         // A submitted image and released interpolation frames are separate observations.

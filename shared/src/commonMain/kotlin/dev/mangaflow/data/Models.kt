@@ -62,6 +62,8 @@ data class Page(
     val transform: String = "",
     /** Ephemeral image-source routing identity for a user-selected backup page. */
     val sourceRouteId: String = "",
+    /** Reader-only cache fence for an explicitly opened downloaded original; never a source version. */
+    val localArtifactGeneration: String = "",
 )
 
 interface MangaRepository {

@@ -91,6 +91,7 @@ data class DownloadEntry(
     val needsSourceRefresh: Boolean = false,
     val routingError: Boolean = false,
     val progress: DownloadProgress = DownloadProgress(),
+    val postAction: ChapterDownloadPostAction? = null,
 )
 
 /** One immutable publication. Only a page sample may reuse the previous directory.
@@ -553,6 +554,7 @@ class DownloadStore private constructor(context: Context) {
     internal suspend fun enqueuePreparedChapter(
         manga: Manga, chapter: Chapter, pages: List<Page>, headers: Map<String, String>,
         route: DownloadRouteSnapshot, expectedEntryId: String?, expectedGeneration: String?, expectedWorkId: String?,
+        postAction: ChapterDownloadPostAction? = null,
     ): PreparedChapterCommit? {
         require(expectedEntryId == null && expectedGeneration == null && expectedWorkId == null ||
             expectedEntryId == chapterKey(manga.id, chapter.id) && !expectedGeneration.isNullOrBlank() && expectedWorkId != null) {
@@ -561,7 +563,7 @@ class DownloadStore private constructor(context: Context) {
         var committed: PreparedChapterCommit? = null
         enqueueInternal(manga, chapter, pages, headers, route = route,
             requireAbsent = expectedEntryId == null,
-            expectedGeneration = expectedGeneration, expectedWorkId = expectedWorkId,
+            expectedGeneration = expectedGeneration, expectedWorkId = expectedWorkId, postAction = postAction,
             onAccepted = { record -> committed = PreparedChapterCommit(record.entry.id, record.generation, record.workId) })
         return committed
     }
@@ -579,6 +581,7 @@ class DownloadStore private constructor(context: Context) {
         requireAbsent: Boolean = false,
         expectedGeneration: String? = null,
         expectedWorkId: String? = null,
+        postAction: ChapterDownloadPostAction? = null,
         onAccepted: (DownloadRecord) -> Unit = {},
     ): String? = withContext(Dispatchers.IO) {
         awaitReady()
@@ -624,6 +627,7 @@ class DownloadStore private constructor(context: Context) {
                     totalPages = pages.size,
                     downloadedBytes = files.sumOf(File::length),
                     createdAt = old?.entry?.createdAt ?: wallTimeMillis(),
+                    postAction = postAction ?: old?.entry?.postAction,
                 )
                 prunePartialDownloads(id, pages, headers)
                 save(DownloadRecord(entry, pages, headers, route = capturedRoute))
@@ -849,6 +853,98 @@ class DownloadStore private constructor(context: Context) {
         restoreChapter(chapterKey(mangaId, chapterId))
         synchronized(lock) { records[chapterKey(mangaId, chapterId)]?.pages?.takeIf { it.isNotEmpty() } }
     }
+
+    /** Verifies the original owner without resolving any image. Retained source metadata stays intact. */
+    internal suspend fun chapterManifestForOfflineRead(owner: ChapterOfflineOwner): List<Page>? = withContext(Dispatchers.IO) {
+        awaitReady()
+        val pages = synchronized(lock) { ownedChapterForOfflineLocked(owner)?.pages ?: return@withContext null }
+        pages.map { it.copy(localArtifactGeneration = owner.generation) }
+    }
+
+    internal suspend fun pageForOfflineRead(owner: ChapterOfflineOwner, shown: Page): Page? =
+        chapterPageForOffline(owner, shown.index)?.copy(localArtifactGeneration = owner.generation)?.takeIf {
+            it.copy(url = shown.url) == shown
+        }
+
+    /**
+     * Verify the requested original without repairing it or asking its source for a page.
+     * Owner is checked again after reading so a replacement cannot lend its files or its receipt.
+     */
+    internal suspend fun completedChapterForOffline(owner: ChapterOfflineOwner): List<Page>? = withContext(Dispatchers.IO) {
+        awaitReady()
+        val snapshot = synchronized(lock) { ownedChapterForOfflineLocked(owner) } ?: return@withContext null
+        val pages = snapshot.pages.mapIndexed { index, page ->
+            currentCoroutineContext().ensureActive()
+            val file = pageFile(owner.downloadId, index)
+            readablePageFile(snapshot, index, file) ?: return@withContext null
+            page.copy(url = file.toURI().toString())
+        }
+        synchronized(lock) {
+            if (ownedChapterForOfflineLocked(owner)?.pages == snapshot.pages) pages else null
+        }
+    }
+
+    /** Recheck a single page of the same downloaded manifest before handing it to the image worker. */
+    internal suspend fun chapterPageForOffline(owner: ChapterOfflineOwner, index: Int): Page? = withContext(Dispatchers.IO) {
+        val snapshot = synchronized(lock) { ownedChapterForOfflineLocked(owner) } ?: return@withContext null
+        val page = snapshot.pages.getOrNull(index) ?: return@withContext null
+        val file = pageFile(owner.downloadId, index)
+        readablePageFile(snapshot, index, file) ?: return@withContext null
+        synchronized(lock) {
+            if (ownedChapterForOfflineLocked(owner)?.pages?.getOrNull(index) == page) page.copy(url = file.toURI().toString())
+            else null
+        }
+    }
+
+    /**
+     * Only an exact completed original can durably acknowledge its own receipt. The caller has
+     * already persisted the downstream row; no enhancement writer runs inside the download lock.
+     */
+    internal suspend fun acknowledgeChapterOffline(owner: ChapterOfflineOwner): Boolean = withContext(Dispatchers.IO) {
+        if (owner.receipt == null || completedChapterForOffline(owner) == null) return@withContext false
+        synchronized(lock) {
+            val current = ownedChapterForOfflineLocked(owner) ?: return@synchronized false
+            val action = current.entry.postAction as? ChapterDownloadPostAction.Enhance ?: return@synchronized false
+            if (action.acceptedGeneration != owner.generation)
+                save(current.copy(entry = current.entry.copy(postAction = action.copy(acceptedGeneration = owner.generation))))
+            true
+        }
+    }
+
+    /** A capacity retry may forget only metadata tied to an original that is conclusively retired. */
+    internal suspend fun retiredChapterOfflineOwners(owners: List<ChapterOfflineOwner>): Set<ChapterOfflineOwner> =
+        withContext(Dispatchers.IO) {
+            awaitReady()
+            if (owners.isEmpty()) return@withContext emptySet()
+            // A failed listing is not evidence that any folder has been removed.
+            val names = try { FileSystem.SYSTEM.list(root.nativePath).mapTo(mutableSetOf()) { it.name } }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { null }
+            val retired = mutableSetOf<ChapterOfflineOwner>()
+            for (owner in owners.distinct()) {
+                if (!owner.downloadId.matches(SHA256_HEX)) continue
+                currentCoroutineContext().ensureActive()
+                val terminalOwner = chapterChanges.getOrPut(owner.downloadId) { Mutex() }.withLock {
+                    val current = synchronized(lock) { records[owner.downloadId] }
+                    if (current != null) {
+                        current.generation != owner.generation && current.entry.status == DownloadStatus.COMPLETED &&
+                            current.entry.totalPages > 0 && current.entry.completedPages == current.entry.totalPages
+                    } else {
+                        if (names == null || owner.downloadId in names) return@withLock false
+                        try { FileSystem.SYSTEM.metadataOrNull(directory(owner.downloadId).nativePath) == null }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { false }
+                    }
+                }
+                if (terminalOwner) retired += owner
+            }
+            retired
+        }
+
+    private fun ownedChapterForOfflineLocked(owner: ChapterOfflineOwner): DownloadRecord? =
+        records[owner.downloadId]?.takeIf {
+            it.generation == owner.generation && owner.matches(it.entry) && it.pages.size == it.entry.totalPages
+        }
 
     /** Read-only preview: prefer a saved first image, never start a transfer or enqueue a job. */
     suspend fun coverPage(mangaId: String, chapterId: String, preferLocal: Boolean = true): Page? = withContext(Dispatchers.IO) {
@@ -1748,6 +1844,7 @@ private fun DownloadRecord.toJson() = JSONObject().apply {
     put("needsSourceRefresh", entry.needsSourceRefresh)
     put("routingError", entry.routingError)
     put("createdAt", entry.createdAt)
+    writeChapterDownloadPostAction(entry.postAction)
     put("workId", workId)
     put("generation", generation)
     put("networkAttempts", networkAttempts)
@@ -1809,6 +1906,7 @@ private fun readRecord(json: JSONObject): DownloadRecord {
                 failureReason = if (routeProblem) DownloadFailureReason.ROUTE else DownloadFailureReason.entries.firstOrNull {
                     it.name == savedProgress?.optString("failureReason") },
                 httpStatus = savedProgress?.takeIf { it.has("httpStatus") }?.optInt("httpStatus")),
+            postAction = json.readChapterDownloadPostAction(),
         ),
         pages = pages,
         headers = headers.keys().asSequence().associateWith(headers::getString),

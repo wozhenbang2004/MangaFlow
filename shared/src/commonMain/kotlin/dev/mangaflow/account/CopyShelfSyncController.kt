@@ -2,16 +2,24 @@ package dev.mangaflow.account
 
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
+import dev.mangaflow.data.CopyMangaConfig
 import dev.mangaflow.data.CopyMangaRepository
 import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.data.SourceException
 import dev.mangaflow.data.SourceKeys
+import dev.mangaflow.experience.contentCachePreferences
 import dev.mangaflow.json.JSONArray
 import dev.mangaflow.json.JSONObject
+import dev.mangaflow.net.HttpUrl.Companion.toHttpUrlOrNull
 import dev.mangaflow.platform.PlatformContext
 import dev.mangaflow.platform.applicationContext
+import dev.mangaflow.platform.sha256
+import dev.mangaflow.platform.wallTimeMillis
 import dev.mangaflow.platform.storage.preferences
+import dev.mangaflow.storage.BrowseCache
+import dev.mangaflow.storage.BrowseCachePartition
+import dev.mangaflow.storage.BrowseSnapshot
 import dev.mangaflow.storage.LibraryStore
 import dev.mangaflow.storage.SavedResumeTarget
 import dev.mangaflow.storage.ReadingProgress
@@ -77,6 +85,10 @@ data class CopyShelfSyncState(
     val busy: Boolean get() = checking || importing || uploading || projecting
 }
 
+/** Never substituted for the verified cloud membership used by comparison and import. */
+internal data class CopyShelfDisplaySnapshot(val owner: String, val session: Long, val cached: BrowseSnapshot)
+private data class CompleteShelfDisplayRead(val operation: Long, val rows: List<Manga>)
+
 /** Read-only comparison; every merge is explicit and cloud reading is written only by the reader. */
 class CopyShelfSyncController(
     context: PlatformContext,
@@ -86,7 +98,17 @@ class CopyShelfSyncController(
     private val scope: CoroutineScope,
 ) {
     // Separate from library backup data: an old restored backup must not restore cloud deletion authority.
-    private val disk by lazy { preferences(applicationContext(context), "mangaflow_copy_shelf_sync") }
+    private val application = applicationContext(context)
+    private val disk by lazy { preferences(application, "mangaflow_copy_shelf_sync") }
+    private val shelfDisplayCache = BrowseCache(application, BrowseCachePartition.COPY_SHELF_DISPLAY)
+    internal val displayCacheOwner get() = shelfDisplayCache.cacheOwner
+    private val mutableDisplayCache = MutableStateFlow<CopyShelfDisplaySnapshot?>(null)
+    internal val displayCache: StateFlow<CopyShelfDisplaySnapshot?> = mutableDisplayCache.asStateFlow()
+    private var displayLoad: Job? = null
+    private var displaySave: Job? = null
+    private var displayPartition: CopyReadingOwner? = null
+    private var lastDisplayRead: CompleteShelfDisplayRead? = null
+    private var publishedDisplayRows: List<Manga>? = null
     private val mutableState = MutableStateFlow(CopyShelfSyncState())
     val state: StateFlow<CopyShelfSyncState> = mutableState.asStateFlow()
     private var owner: String? = null
@@ -146,6 +168,7 @@ class CopyShelfSyncController(
         generation++
         owner = nextOwner
         session = nextSession
+        resetDisplayCache(nextOwner, nextSession)
         snapshot = emptyList()
         remoteProgress = emptyMap()
         observedProgress = emptyMap()
@@ -182,6 +205,86 @@ class CopyShelfSyncController(
                 ready.complete(Unit)
                 if (owns(lease)) mutableState.value = mutableState.value.copy(error = failure.message ?: "收藏同步状态暂时无法恢复。")
             }
+        }
+    }
+
+    internal fun ownsDisplay(name: String?): Boolean = name != null && name == owner && displayOwnerCurrent(name, session)
+
+    internal fun displayFavoritesFor(candidate: CopyShelfDisplaySnapshot?, name: String?): List<Manga>? {
+        if (candidate == null || name != candidate.owner || !displayOwnerCurrent(candidate.owner, candidate.session)) return null
+        // Respect disabled storage, eviction and a user clearing this opaque cache entry.
+        return shelfDisplayCache.cached(candidate.cached.key)?.takeIf { it === candidate.cached }?.items
+    }
+
+    private fun displayOwnerCurrent(name: String, version: Long): Boolean =
+        accountRepository.ownsShelfDisplaySession(name, version)
+
+    private fun displayKey(partition: CopyReadingOwner): String = sha256(
+        "copy-shelf-display-v1:${partition.name.length}:${partition.name}:${partition.credentialDigest}".encodeToByteArray())
+        .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+
+    private fun resetDisplayCache(name: String?, version: Long) {
+        displayLoad?.cancel()
+        displaySave?.cancel()
+        lastDisplayRead = null
+        publishedDisplayRows = null
+        mutableDisplayCache.value = null
+        // An account's display name may be the supplied login ID, not a stable backend identity.
+        val partition = accountRepository.readingQueueOwner()?.takeIf { it.name == name && it.version == version }
+        displayPartition = partition
+        displayLoad = partition?.let { accepted -> scope.launch {
+            if (!displayOwnerCurrent(accepted.name, version)) return@launch
+            val cached = shelfDisplayCache.read(displayKey(accepted), shelfDisplayCache.generation)
+            if (cached != null && !cached.hasMore && cached.items.all(::nativeCopy) && displayOwnerCurrent(accepted.name, version))
+                mutableDisplayCache.value = CopyShelfDisplaySnapshot(accepted.name, version, cached)
+        } }
+    }
+
+    private fun rememberDisplayFavorites(rows: List<Manga>) {
+        val partition = displayPartition ?: return
+        val account = partition.name
+        val version = partition.version
+        if (!contentCachePreferences(application).enabled || !displayOwnerCurrent(account, version) || !rows.all(::nativeCopy)) return
+        // The domain and final callbacks can replay one complete read across either a time boundary or a cache clear.
+        val receipt = CompleteShelfDisplayRead(operationId, rows)
+        val previousRead = lastDisplayRead
+        if (previousRead == receipt) return
+        lastDisplayRead = receipt
+        val acceptedAt = wallTimeMillis()
+        val previous = mutableDisplayCache.value
+        val recent = previous?.cached?.updatedAt?.let { acceptedAt - it in 0L until DISPLAY_REVALIDATION_MILLIS } == true
+        if (publishedDisplayRows == rows && recent && displayFavoritesFor(previous, account) != null) {
+            // A newer scan can confirm exactly what is displayed while different rows are still being prepared.
+            if (previousRead?.rows != rows) displaySave?.cancel()
+            return
+        }
+        val read = displayLoad
+        displaySave?.cancel()
+        displaySave = scope.launch {
+            val writer = currentCoroutineContext()[Job]
+            // The cold read's LRU insertion must finish before publishing a newer complete scan.
+            read?.join()
+            if (!displayOwnerCurrent(account, version)) return@launch
+            val cards = withContext(Dispatchers.Default) {
+                val public = CopyMangaConfig()
+                rows.map { manga ->
+                    val cover = manga.coverUrl.toHttpUrlOrNull()?.takeIf { url ->
+                        url.isHttps && url.port == 443 && url.username.isEmpty() && url.password.isEmpty() &&
+                            public.trustedImageDomains.any { url.host == it || url.host.endsWith(".$it") }
+                    }?.let { "https://${it.host}${it.encodedPath}" }.orEmpty()
+                    Manga(manga.id, manga.title, cover, authors = manga.authors, latestChapter = manga.latestChapter,
+                        sourceUrl = "${public.websiteOrigin}/comic/${manga.id}", sourceUuid = manga.sourceUuid,
+                        popularity = manga.popularity, totalPopularity = manga.totalPopularity)
+                }
+            }
+            if (!displayOwnerCurrent(account, version)) return@launch
+            val generation = shelfDisplayCache.generation
+            val snapshot = BrowseSnapshot(displayKey(partition), cards, page = 0, hasMore = false, updatedAt = acceptedAt)
+            shelfDisplayCache.remember(snapshot, generation)
+            if (shelfDisplayCache.cached(snapshot.key) !== snapshot) return@launch
+            publishedDisplayRows = rows
+            mutableDisplayCache.value = CopyShelfDisplaySnapshot(account, version, snapshot)
+            shelfDisplayCache.write(snapshot, generation) { writer?.isActive == true && displayOwnerCurrent(account, version) }
         }
     }
 
@@ -280,6 +383,7 @@ class CopyShelfSyncController(
         evidenceRevision++
         if (favorites && remote.favoritesReady) {
             snapshot = remote.favorites
+            rememberDisplayFavorites(remote.favorites)
             reconcileSubmittedAdds(snapshot)
         }
         if (progress) {
@@ -301,6 +405,7 @@ class CopyShelfSyncController(
             requireOwner(lease)
             evidenceRevision++
             snapshot = favorites
+            rememberDisplayFavorites(favorites)
             mutableState.value = mutableState.value.copy(favoritesReady = true, favoritesError = null)
             favorites
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -1049,6 +1154,7 @@ class CopyShelfSyncController(
     private fun nativeChapter(id: String) = CHAPTER_ID.matches(id) && id.any { it != '0' && it != '-' }
 
     private companion object {
+        const val DISPLAY_REVALIDATION_MILLIS = 15L * 60_000L
         val COPY_ID = Regex("[A-Za-z0-9_-]{1,160}")
         val CHAPTER_ID = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     }

@@ -5,6 +5,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +21,7 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -28,23 +31,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.storage.ChapterDownloadPostAction
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
+import dev.mangaflow.enhancement.DownloadedMangaReadChoice
+import dev.mangaflow.enhancement.EnhancementContent
+import dev.mangaflow.enhancement.EnhancementPolicy
 import dev.mangaflow.enhancement.EnhancementTaskPhase
+import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.enhancement.ReaderChapterEnhancementTask
+import dev.mangaflow.enhancement.activeMangaModels
+import dev.mangaflow.enhancement.engine.EngineInventory
+import dev.mangaflow.enhancement.enhancementOutputScales
+import dev.mangaflow.enhancement.enhancementPresetDescription
+import dev.mangaflow.enhancement.ui.EnhancementChoices
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
@@ -55,6 +70,14 @@ import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionInputGate
 import dev.mangaflow.ui.motion.rememberKeyboardNavigation
+import kotlinx.coroutines.flow.StateFlow
+
+private data class DownloadOfflineEnhancementDraft(
+    val entry: DownloadEntry,
+    val expected: ReaderChapterEnhancementTask?,
+    val policy: EnhancementPolicy,
+    val problem: String? = null,
+)
 
 /** A single task facts/control surface for the queue pane and the retained narrow/modal PANEL. */
 @Composable
@@ -70,6 +93,15 @@ internal fun DownloadTaskDetails(
     onRetry: (DownloadEntry) -> Unit,
     onRetryUsingLatestRoute: (DownloadEntry) -> Unit,
     enhancement: ReaderChapterEnhancementTask? = null,
+    preparedRead: DownloadedMangaReadChoice.Prepared? = null,
+    onReadChoice: ((DownloadEntry, DownloadedMangaReadChoice) -> Unit)? = null,
+    handoffProblem: String? = null,
+    handoffBusy: Boolean = false,
+    onRetryHandoff: ((DownloadEntry) -> Unit)? = null,
+    enhancementContent: EnhancementContent,
+    enhancementInventory: StateFlow<EngineInventory>,
+    onChooseOfflineQuality: (DownloadEntry, ReaderChapterEnhancementTask?) -> EnhancementPolicy?,
+    onStartOfflineEnhancement: (DownloadEntry, ReaderChapterEnhancementTask?, EnhancementPolicy) -> String?,
     onEnhance: ((DownloadEntry, ReaderChapterEnhancementTask?) -> Unit)? = null,
     onPauseEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
     onResumeEnhancement: (ReaderChapterEnhancementTask) -> Unit = {},
@@ -80,12 +112,19 @@ internal fun DownloadTaskDetails(
     if (inPane && entry == null) return
     var retained by remember { mutableStateOf(entry) }
     var retainedEnhancement by remember { mutableStateOf(enhancement) }
-    SideEffect { if (entry != null) { retained = entry; retainedEnhancement = enhancement } }
+    var retainedPreparedRead by remember { mutableStateOf(preparedRead) }
+    SideEffect { if (entry != null) {
+        retained = entry; retainedEnhancement = enhancement; retainedPreparedRead = preparedRead
+    } }
     val shown = entry ?: retained ?: return
+    val shownPreparedRead = if (entry != null) preparedRead else retainedPreparedRead
     val enhanced = (if (entry != null) enhancement else retainedEnhancement)?.takeIf {
         it.mangaId == shown.manga.id && it.chapterId == shown.chapter.id && it.downloadCreatedAt == shown.createdAt
     }
     val enabled = entry != null && active
+    var offlineDraft by remember(entry != null, shown.id, shown.createdAt, shown.manga.sourceId, shown.progress.generation) {
+        mutableStateOf<DownloadOfflineEnhancementDraft?>(null)
+    }
     val now = downloadObservationTime(listOf(shown), enabled)
     val colors = MaterialTheme.colorScheme
     val local = shown.manga.sourceUrl == LOCAL_SOURCE_URL
@@ -98,7 +137,7 @@ internal fun DownloadTaskDetails(
     }
     val content: @Composable () -> Unit = {
         val bounds = if (inPane) Modifier else Modifier.heightIn(max = minOf(LocalMangaWindow.current.height * .86f, 580.dp))
-        Column(Modifier.fillMaxWidth().then(bounds).padding(horizontal = if (inPane) 0.dp else 18.dp, vertical = 10.dp)) {
+        Column(Modifier.fillMaxWidth().then(bounds).padding(horizontal = if (inPane) 0.dp else 16.dp, vertical = 8.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (inPane) {
                     val backFocus = remember { FocusRequester() }
@@ -113,9 +152,9 @@ internal fun DownloadTaskDetails(
                         tooltip = "返回章节") {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回章节", Modifier.size(20.dp))
                     }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(8.dp))
                 }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(shown.chapter.title, style = MaterialTheme.typography.titleLarge,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (!inPane) Text(shown.manga.title, style = MaterialTheme.typography.bodySmall,
@@ -128,11 +167,12 @@ internal fun DownloadTaskDetails(
             val scroll = key(shown.id, shown.createdAt) { rememberScrollState() }
             val facts: @Composable (Modifier) -> Unit = { modifier ->
                 Column(modifier.fillMaxWidth().verticalScroll(scroll).motionInputGate(enabled)
-                    .padding(top = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val tone = downloadStatusColor(shown.status)
+                    .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val displayStatus = downloadDisplayStatus(shown)
+                    val tone = downloadStatusColor(displayStatus)
                     val hasMessage = shown.error.isNotBlank() || shown.status == DownloadStatus.FAILED
-                    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
-                        .padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(12.dp))
+                        .padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val mark: @Composable (DownloadStatus) -> Unit = { phase ->
@@ -145,13 +185,27 @@ internal fun DownloadTaskDetails(
                                 }, null, Modifier.size(18.dp), tint = downloadStatusColor(phase))
                             }
                             key(shown.id, shown.createdAt) {
-                                MotionSwap(shown.status, Modifier.size(18.dp), content = mark)
+                                MotionSwap(displayStatus, Modifier.size(18.dp), content = mark)
                             }
-                            Text(downloadTransferPhaseLabel(shown, now), style = MaterialTheme.typography.titleSmall,
+                            Text(downloadDisplayStatusLabel(displayStatus), style = MaterialTheme.typography.titleSmall,
                                 color = tone)
                         }
+                        val detail = downloadTransferDetail(shown) ?: if (displayStatus == DownloadStatus.WAITING)
+                            "未记录具体等待原因" else null
+                        val retry = downloadRetryLabel(shown, now)
+                        val elapsed = downloadElapsedLabel(shown, now)
+                        if (detail != null || retry != null || elapsed != null) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                detail?.let {
+                                    DownloadFactRow(if (displayStatus == DownloadStatus.RUNNING) "当前步骤" else "原因", it)
+                                }
+                                retry?.let { DownloadFactRow("自动重试", it) }
+                                elapsed?.let { DownloadFactRow("时间", it) }
+                            }
+                            HorizontalDivider(color = colors.outlineVariant)
+                        }
                         FlowRow(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
-                            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(shown.completedPages.toString(), Modifier.alignByBaseline(),
                                 style = mangaMetricValueStyle(29.sp, 35.sp), color = colors.onSurface)
                             val saved = if (shown.totalPages > 0) "/ ${shown.totalPages} 页已保存" else "页已保存 · 总页数待获取"
@@ -172,8 +226,8 @@ internal fun DownloadTaskDetails(
                         val failed = shown.status == DownloadStatus.FAILED
                         val ink = if (failed) colors.onErrorContainer else colors.onSurface
                         Column(Modifier.fillMaxWidth().background(if (failed) colors.errorContainer.copy(alpha = .6f)
-                            else colors.surfaceContainerLow, RoundedCornerShape(10.dp))
-                            .padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            else colors.surfaceContainerLow, RoundedCornerShape(12.dp))
+                            .padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(if (failed) "失败详情" else "最近一次传输", style = MaterialTheme.typography.titleSmall, color = ink)
                             val cause = shown.error.ifBlank { shown.progress.failureReason?.label ?: "未记录具体原因" }
                             key(shown.id, shown.createdAt, shown.progress.generation, cause) {
@@ -199,15 +253,15 @@ internal fun DownloadTaskDetails(
                         }
                     } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
                     downloadTransferByteLabel(shown, now).takeIf(String::isNotBlank)?.let {
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            val receiving = shown.status == DownloadStatus.RUNNING && shown.progress.activePages > 0
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val receiving = displayStatus == DownloadStatus.RUNNING && shown.progress.activePages > 0
                             DownloadFactRow(if (receiving) "正在接收" else "已接收数据", it)
                             DownloadProgressLine(listOf(shown))
                         }
                     }
-                    if (shown.progress.activePages > 1) DownloadFactRow("同时接收", "${shown.progress.activePages} 页")
+                    if (shown.progress.activePages > 1) DownloadFactRow("并行处理", "${shown.progress.activePages} 页")
                     if (!local) {
-                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("任务线路", style = MaterialTheme.typography.titleSmall)
                             DownloadFactRow("来源", source)
                             DownloadFactRow("已记录线路", shown.progress.routeLabel.ifBlank { "尚未记录" })
@@ -220,6 +274,49 @@ internal fun DownloadTaskDetails(
                         PlatformKind.IOS -> "后台可能被系统挂起，重新打开后恢复；强制退出后不能保证继续下载。"
                         else -> "后台任务由系统调度；系统暂停时保留已保存内容和可用断点。"
                     }, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    if (onReadChoice != null && shown.status == DownloadStatus.COMPLETED && shown.totalPages > 0 &&
+                        shown.completedPages == shown.totalPages) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (shownPreparedRead == null) MotionButton(
+                                    onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) }, enabled = enabled,
+                                    modifier = Modifier.heightIn(min = 44.dp)) { Text("读原图") }
+                                else {
+                                    MotionTextButton(onClick = { onReadChoice(shown, DownloadedMangaReadChoice.Original) },
+                                        enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) { Text("读原图") }
+                                    MotionButton(onClick = { onReadChoice(shown, shownPreparedRead) }, enabled = enabled,
+                                        modifier = Modifier.heightIn(min = 44.dp)) { Text("优先已增强") }
+                                }
+                            }
+                            if (shownPreparedRead != null) Text("只读已有的增强缓存，缺页显示原图，不实时处理。",
+                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        }
+                    }
+                    when (val action = shown.postAction) {
+                        ChapterDownloadPostAction.OriginalOnly -> DownloadFactRow("本次画质", "仅下载原图，可另行手动增强")
+                        is ChapterDownloadPostAction.Enhance -> {
+                            DownloadFactRow("本次画质", "下载后离线增强 · ${action.recipe.tier.label} · ${action.recipe.scale}×")
+                            if (shown.status == DownloadStatus.COMPLETED) {
+                                val accepted = action.acceptedGeneration == shown.progress.generation
+                                val explicitPhase = enhanced?.takeIf { it.offlineDownloadReceipt == action.receipt }?.phase
+                                val pausedOrCancelled = explicitPhase == EnhancementTaskPhase.PAUSED ||
+                                    explicitPhase == EnhancementTaskPhase.CANCELLED
+                                DownloadFactRow("离线增强", when {
+                                    accepted -> "增强任务已受理，原图仍可阅读"
+                                    explicitPhase == EnhancementTaskPhase.PAUSED -> "增强已暂停，原图仍可阅读"
+                                    explicitPhase == EnhancementTaskPhase.CANCELLED -> "增强已取消，原图仍可阅读"
+                                    handoffBusy -> "正在核对本机原图，未开始增强"
+                                    else -> handoffProblem ?: "增强未开始，原图仍可阅读"
+                                })
+                                if (!accepted && !pausedOrCancelled && onRetryHandoff != null) MotionTextButton(
+                                    onClick = { onRetryHandoff(shown) }, enabled = enabled && !handoffBusy,
+                                    modifier = Modifier.align(Alignment.End).heightIn(min = 44.dp)) { Text("重试增强") }
+                            }
+                        }
+                        is ChapterDownloadPostAction.Unavailable -> DownloadFactRow("本次画质", "选项无法读取，未自动增强")
+                        ChapterDownloadPostAction.FollowDefaults, null -> Unit
+                    }
                     if (shown.status == DownloadStatus.COMPLETED || enhanced != null) {
                         Spacer(Modifier.height(6.dp))
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -246,6 +343,14 @@ internal fun DownloadTaskDetails(
                         key(shown.progress.generation, enhanced?.id, enhanced?.generation, enhanced?.phase) {
                             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                if (shown.status == DownloadStatus.COMPLETED && offlineDraft == null && enhanced?.phase !in
+                                    setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING)) {
+                                    MotionTextButton(enabled = enabled, onClick = {
+                                        onChooseOfflineQuality(shown, enhanced)?.let { choice ->
+                                            offlineDraft = DownloadOfflineEnhancementDraft(shown, enhanced, choice)
+                                        }
+                                    }) { Text("仅本章离线增强", style = MaterialTheme.typography.labelMedium) }
+                                }
                                 onQualitySettings?.let { open -> MotionTextButton(onClick = open, enabled = enabled) {
                                     Text("画质设置", style = MaterialTheme.typography.labelMedium)
                                 } }
@@ -276,6 +381,19 @@ internal fun DownloadTaskDetails(
                                     EnhancementTaskPhase.COMPLETED -> Unit
                                 }
                             }
+                        }
+                        val draft = offlineDraft
+                        if (draft != null && shown.status == DownloadStatus.COMPLETED) {
+                            val inventory by enhancementInventory.collectAsStateWithLifecycle()
+                            DownloadOfflineQuality(enhancementContent, inventory, draft.policy, draft.problem, enabled,
+                                onChange = { if (offlineDraft === draft) offlineDraft = draft.copy(policy = it, problem = null) },
+                                onCancel = { if (offlineDraft === draft) offlineDraft = null },
+                                onConfirm = {
+                                    if (offlineDraft === draft) {
+                                        val problem = onStartOfflineEnhancement(draft.entry, draft.expected, draft.policy)
+                                        offlineDraft = problem?.let { draft.copy(problem = it) }
+                                    }
+                                })
                         }
                     }
                 }
@@ -316,6 +434,57 @@ internal fun DownloadTaskDetails(
         Box(Modifier.padding(horizontal = 12.dp)) {
             FloatingPanel(Modifier.fillMaxWidth(), backdrop) {
                 key(shown.id, shown.manga.id, shown.chapter.id, shown.createdAt) { content() }
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun DownloadOfflineQuality(content: EnhancementContent, inventory: EngineInventory, policy: EnhancementPolicy,
+    problem: String?, enabled: Boolean, onChange: (EnhancementPolicy) -> Unit, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val scales = remember(content, inventory, policy) { enhancementOutputScales(content, policy, inventory) }
+    val preset = remember(content, inventory, policy) { enhancementPresetDescription(content, policy, inventory) }
+    val revealHeading = remember { BringIntoViewRequester() }
+    LaunchedEffect(revealHeading) { withFrameNanos { }; revealHeading.bringIntoView() }
+    Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
+        .padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("仅本章离线增强", Modifier.bringIntoViewRequester(revealHeading).semantics { heading() },
+            style = MaterialTheme.typography.titleSmall)
+        Text("保留原始下载。增强页单独缓存，不改默认画质，也不打开阅读时实时增强。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        EnhancementChoices(QualityTier.entries.filterNot { it == QualityTier.ORIGINAL },
+            if (policy.modelId == null) policy.tier else QualityTier.ORIGINAL, label = { it.label },
+            onSelect = { tier ->
+                if (enabled) {
+                    val choice = policy.copy(tier = tier, modelId = null)
+                    val options = enhancementOutputScales(content, choice, inventory)
+                    val scale = when {
+                        choice.scale in options || options.isEmpty() -> choice.scale
+                        2 in options -> 2
+                        else -> options.first()
+                    }
+                    onChange(choice.copy(scale = scale))
+                }
+            }, description = "为本章选择离线增强档位")
+        if (scales.isNotEmpty()) EnhancementChoices(scales, policy.scale, label = { "$it×" },
+            onSelect = { if (enabled) onChange(policy.copy(scale = it)) },
+            description = if (policy.activeMangaModels.isEmpty()) "本章输出倍率" else "无首选模型时的输出倍率")
+        if (policy.modelId != null) Text("沿用既有固定模型", style = MaterialTheme.typography.labelSmall)
+        if (policy.activeMangaModels.isNotEmpty()) Text("首选模型使用自身倍率，其他页面使用所选倍率。",
+            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+        Text(if (inventory.engines.isEmpty()) "尚未读取到可用的本机增强能力" else preset.algorithm,
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (policy.cacheMiB == 0) Text("本作增强缓存为 0 MiB。请在阅读器的本作画质设置中打开「提前准备 → 增强缓存」，调整后重新打开本面板。",
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (problem != null) Text(problem, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall, color = colors.error)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            MotionTextButton(onClick = onCancel, enabled = enabled) { Text("取消") }
+            MotionButton(onClick = onConfirm, enabled = enabled && policy.cacheMiB > 0 && policy.scale in scales) {
+                Text("开始离线增强")
             }
         }
     }

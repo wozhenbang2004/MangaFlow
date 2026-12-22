@@ -34,6 +34,9 @@ import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.*
+import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
+import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadTarget
+import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
 import dev.mangaflow.enhancement.EnhancementContent
 import dev.mangaflow.enhancement.animeEnhancementSessionKey
 import dev.mangaflow.enhancement.ui.MediaSettingsWorkspace
@@ -55,7 +58,7 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 internal enum class AnimePlayerPanel {
-    GENERAL, ADVANCED, VIDEO, VIDEO_SOURCE, VIDEO_PREFERENCE, AUDIO, SUBTITLES, SPEED, SLEEP, SKIP, SEEK_STEP, PREPARATION, BUFFER, NEXT_PREPARATION, DOWNLOADS,
+    GENERAL, ADVANCED, VIDEO, VIDEO_SOURCE, VIDEO_PREFERENCE, AUDIO, SUBTITLES, SPEED, SLEEP, SKIP, SEEK_STEP, PREPARATION, BUFFER, NEXT_PREPARATION, DOWNLOADS, DOWNLOAD_OPTIONS,
     DANMAKU, DANMAKU_SEARCH, DANMAKU_DISPLAY, DANMAKU_ACCESS,
 }
 
@@ -76,6 +79,20 @@ private fun AnimePlayerState.pictureInPictureTarget(
         screen.selectedEpisodeId != episode || screen.resolving || screen.playbackTarget != null ||
         screen.pendingPlayback != null) return null
     return AnimePictureInPictureTarget(subjectId, episode, asset, sessionGeneration, timelineGeneration, fullscreen)
+}
+
+private data class AnimeReadingDockTarget(
+    val subjectId: String, val episodeId: String, val assetKey: String, val session: Long, val timeline: Long,
+)
+
+private fun AnimePlayerState.readingDockTarget(screen: AnimeScreenState): AnimeReadingDockTarget? {
+    val subject = screen.detail?.subject?.id ?: return null
+    val episode = episodeId ?: return null
+    val asset = assetKey ?: return null
+    if (inPictureInPicture || phase == AnimePlayerPhase.IDLE || phase == AnimePlayerPhase.RELEASED ||
+        screen.selectedEpisodeId != episode || screen.resolving || screen.playbackTarget != null ||
+        screen.pendingPlayback != null) return null
+    return AnimeReadingDockTarget(subject, episode, asset, sessionGeneration, timelineGeneration)
 }
 
 /** One retained panel owns all playback disclosures; no dialog-on-dialog navigation. */
@@ -125,17 +142,26 @@ internal fun AnimePlayerSettings(
     var onlineDraft by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var pendingDownload by remember { mutableStateOf<AnimeDownloadSelection?>(null) }
+    var downloadTarget by remember { mutableStateOf<AnimeEpisodeDownloadTarget?>(null) }
+    var downloadEnqueueOwner by remember { mutableStateOf<Any?>(null) }
+    var existingDownload by remember { mutableStateOf<AnimeDownloadEnqueueResult.AlreadySaved?>(null) }
+    val stillVisible by rememberUpdatedState(visible)
     var pendingSourceEpisode by remember { mutableStateOf<AnimeEpisode?>(null) }
     var pendingStorage by remember { mutableStateOf(false) }
     var pendingPictureInPicture by remember { mutableStateOf<AnimePictureInPictureTarget?>(null) }
+    var pendingReadingDock by remember { mutableStateOf<AnimeReadingDockTarget?>(null) }
     var videoReturnSection by remember { mutableStateOf(AnimePlayerPanel.GENERAL) }
     var sourceReturnSection by remember { mutableStateOf(AnimePlayerPanel.GENERAL) }
+    var downloadReturnSection by remember { mutableStateOf(AnimePlayerPanel.ADVANCED) }
     LaunchedEffect(visible, initialSection, initialEnhancementPage) {
         if (visible) {
             section = initialSection; error = null; pendingDownload = null; pendingSourceEpisode = null
+            downloadTarget = null; downloadEnqueueOwner = null; existingDownload = null
             pendingStorage = false; videoReturnSection = AnimePlayerPanel.GENERAL
             pendingPictureInPicture = null
+            pendingReadingDock = null
             sourceReturnSection = AnimePlayerPanel.GENERAL
+            downloadReturnSection = AnimePlayerPanel.ADVANCED
             enhancementNavigation.reset(initialEnhancementPage)
             speedDraft = playback.speed.toString(); holdDraft = state.settings.longPressSpeed.toString()
             openingDraft = state.settings.skipOpeningSeconds.toString(); endingDraft = state.settings.skipEndingSeconds.toString()
@@ -177,6 +203,13 @@ internal fun AnimePlayerSettings(
     val scrollKey = if (section == AnimePlayerPanel.VIDEO) "video:${enhancementPage.name}" else section.name
     val sectionScroll = remember(scrollKey) { sectionScrolls.getOrPut(scrollKey) { LazyListState() } }
     fun show(next: AnimePlayerPanel) {
+        if (section == AnimePlayerPanel.DOWNLOAD_OPTIONS && next != section) {
+            downloadTarget = null
+            downloadEnqueueOwner = null
+        }
+        if (next == AnimePlayerPanel.DOWNLOADS && section != next) {
+            downloadReturnSection = if (section == AnimePlayerPanel.DOWNLOAD_OPTIONS) AnimePlayerPanel.GENERAL else section
+        } else if (next != AnimePlayerPanel.DOWNLOADS) existingDownload = null
         if (next == AnimePlayerPanel.SEEK_STEP) seekStepDraft = state.settings.seekStepSeconds.toString()
         if (next == AnimePlayerPanel.VIDEO_SOURCE && section != AnimePlayerPanel.VIDEO_PREFERENCE)
             sourceReturnSection = if (section == AnimePlayerPanel.VIDEO) AnimePlayerPanel.VIDEO else AnimePlayerPanel.GENERAL
@@ -202,6 +235,8 @@ internal fun AnimePlayerSettings(
         section in setOf(AnimePlayerPanel.BUFFER, AnimePlayerPanel.NEXT_PREPARATION) -> "返回播放准备"
         section == AnimePlayerPanel.VIDEO_SOURCE && sourceReturnSection == AnimePlayerPanel.VIDEO -> "返回画质"
         section == AnimePlayerPanel.VIDEO_PREFERENCE -> "返回片源与显示"
+        section == AnimePlayerPanel.DOWNLOAD_OPTIONS ||
+            section == AnimePlayerPanel.DOWNLOADS && downloadReturnSection == AnimePlayerPanel.GENERAL -> "返回播放设置"
         section == AnimePlayerPanel.VIDEO && enhancementParent != null -> "返回${enhancementParent.titleFor(enhancementSessionKey != null)}"
         section == AnimePlayerPanel.VIDEO && videoReturnSection == AnimePlayerPanel.PREPARATION -> "返回播放准备"
         (section == AnimePlayerPanel.VIDEO && videoReturnSection == AnimePlayerPanel.ADVANCED) ||
@@ -216,17 +251,24 @@ internal fun AnimePlayerSettings(
             section in setOf(AnimePlayerPanel.BUFFER, AnimePlayerPanel.NEXT_PREPARATION) -> show(AnimePlayerPanel.PREPARATION)
             section == AnimePlayerPanel.VIDEO_PREFERENCE -> show(AnimePlayerPanel.VIDEO_SOURCE)
             section == AnimePlayerPanel.VIDEO_SOURCE -> show(sourceReturnSection)
+            section == AnimePlayerPanel.DOWNLOADS -> show(downloadReturnSection)
             section == AnimePlayerPanel.VIDEO && enhancementParent != null -> { enhancementNavigation.back(); error = null }
             atEnhancementRoot -> onDismiss()
             section == AnimePlayerPanel.VIDEO -> show(videoReturnSection)
             section in setOf(AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.SEEK_STEP,
-                AnimePlayerPanel.DOWNLOADS, AnimePlayerPanel.PREPARATION) -> show(AnimePlayerPanel.ADVANCED)
+                AnimePlayerPanel.PREPARATION) -> show(AnimePlayerPanel.ADVANCED)
             section in setOf(AnimePlayerPanel.DANMAKU_SEARCH, AnimePlayerPanel.DANMAKU_DISPLAY,
                 AnimePlayerPanel.DANMAKU_ACCESS) -> show(AnimePlayerPanel.DANMAKU)
             else -> show(AnimePlayerPanel.GENERAL)
         }
     }
     val desktop = platformKind == PlatformKind.DESKTOP
+    val hostWindow = LocalMangaWindow.current
+    val compactHome = platformKind == PlatformKind.ANDROID &&
+        hostWindow.height > hostWindow.width &&
+        initialSection == AnimePlayerPanel.GENERAL && section == AnimePlayerPanel.GENERAL
+    // The same full-player visibility flag allows an app-only dock without system PiP permission.
+    val canOfferReadingDock = platformKind == PlatformKind.ANDROID && pictureInPictureFullscreen == false
     val hasGlassChoice = LocalDesktopGlassAppearance.current != null
     AnimePlaybackPanel(visible, overVideo, artwork, onDismiss,
         maximumWidth = if (desktop) 684.dp else 456.dp,
@@ -237,10 +279,12 @@ internal fun AnimePlayerSettings(
         val sourceEpisode = pendingSourceEpisode
         val storage = pendingStorage
         val pictureInPicture = pendingPictureInPicture
+        val readingDock = pendingReadingDock
         pendingDownload = null
         pendingSourceEpisode = null
         pendingStorage = false
         pendingPictureInPicture = null
+        pendingReadingDock = null
         onClosed()
         if (request != null) onPlayDownload(request)
         else if (sourceEpisode != null) onSources(sourceEpisode)
@@ -250,13 +294,20 @@ internal fun AnimePlayerSettings(
             // The retained dialog is gone. A different episode, seek or Back must not take over this handoff.
             if (player.state.value.pictureInPictureTarget(controller.state.value, pictureInPictureFullscreen) == pictureInPicture)
                 player.enterPictureInPicture()
+        } else if (readingDock != null && canOfferReadingDock &&
+            controller.playbackPresentation.value == AnimePlaybackPresentation.FULL &&
+            player.state.value.readingDockTarget(controller.state.value) == readingDock) {
+            controller.setCompactPlaybackPresentation(AnimePlaybackPresentation.DOCKED)
         }
     }) {
             MotionBackHandler(visible && section != AnimePlayerPanel.GENERAL, state = null, onBack = ::back)
             val window = LocalMangaWindow.current
             val split = desktop && window.width >= 548.dp * window.fontScale && window.height >= 320.dp * window.fontScale
             val railWidth = (124.dp * window.fontScale).coerceAtMost(170.dp)
-            Column(Modifier.fillMaxWidth().height(window.height)) {
+            // The dialog still owns the whole window; only the overview surface wraps its body
+            // within the host's safe/IME-aware height limit.
+            val panelHeight = if (compactHome) Modifier.heightIn(max = window.height) else Modifier.height(window.height)
+            Column(Modifier.fillMaxWidth().then(panelHeight)) {
                 Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 3.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (section != AnimePlayerPanel.GENERAL && !atEnhancementRoot) MotionIconButton(onClick = ::back,
@@ -283,6 +334,7 @@ internal fun AnimePlayerSettings(
                         AnimePlayerPanel.PREPARATION -> "播放准备"
                         AnimePlayerPanel.NEXT_PREPARATION -> "下一集准备"
                         AnimePlayerPanel.DOWNLOADS -> "离线下载"
+                        AnimePlayerPanel.DOWNLOAD_OPTIONS -> "下载此集"
                         AnimePlayerPanel.DANMAKU -> "弹幕"
                         AnimePlayerPanel.DANMAKU_SEARCH -> "匹配本集弹幕"
                         AnimePlayerPanel.DANMAKU_DISPLAY -> "弹幕显示与时间"
@@ -296,7 +348,8 @@ internal fun AnimePlayerSettings(
                     }
                 }
                 MediaSettingsWorkspace(split, remember(capabilities) { playbackDestinations(capabilities) },
-                    section.desktopDestination, onSelect = { next ->
+                    (if (section == AnimePlayerPanel.DOWNLOADS) downloadReturnSection else section).desktopDestination,
+                    onSelect = { next ->
                         if (next != section || next == AnimePlayerPanel.VIDEO && enhancementPage != EnhancementPage.QUALITY) {
                             show(next)
                             if (next == AnimePlayerPanel.VIDEO) {
@@ -305,19 +358,21 @@ internal fun AnimePlayerSettings(
                             }
                             if (next == AnimePlayerPanel.VIDEO_SOURCE) sourceReturnSection = AnimePlayerPanel.GENERAL
                         }
-                    }, railWidth = railWidth, modifier = Modifier.weight(1f)) {
+                    }, railWidth = railWidth, modifier = Modifier.weight(1f, fill = !compactHome)) {
                 if (section == AnimePlayerPanel.VIDEO && enhancementPage in enhancementTabs) {
                     AnimeChoiceStrip(enhancementTabs.map { it.titleFor(enhancementSessionKey != null) }, enhancementTabs.indexOf(enhancementPage),
                         onSelect = { navigateEnhancement(enhancementTabs[it]) },
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp), active = visible)
                 }
                 if (section == AnimePlayerPanel.DOWNLOADS) AnimeDownloadsContent(controller, state, backdrop,
-                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false))
+                    onPlay = { pendingDownload = it; onDismiss() }, modifier = Modifier.weight(1f, fill = false),
+                    initialSavedDownload = existingDownload)
                 else if (section in setOf(AnimePlayerPanel.DANMAKU, AnimePlayerPanel.DANMAKU_SEARCH,
                     AnimePlayerPanel.DANMAKU_DISPLAY, AnimePlayerPanel.DANMAKU_ACCESS)) AnimeDanmakuPane(section, controller, state,
                     onSection = ::show, modifier = Modifier.weight(1f, fill = false))
                 else PlaybackSettingsList(sectionScroll, section == AnimePlayerPanel.GENERAL, desktop,
-                    Modifier.weight(1f).mediaSettingsPage(scrollKey, desktop)) {
+                    Modifier.weight(1f, fill = !compactHome).mediaSettingsPage(scrollKey, desktop),
+                    wrapHeight = compactHome) {
                     when (section) {
                         AnimePlayerPanel.GENERAL -> {
                             if (split && episode != null) item {
@@ -329,7 +384,7 @@ internal fun AnimePlayerSettings(
                                     }
                                 }
                             }
-                            item { AnimeQuickPlaybackSpeed(playback.speed, visible, onChange = { speed ->
+                            item { AnimeQuickPlaybackSpeed(playback.speed, visible, labelled = compactHome, onChange = { speed ->
                                 speedDraft = speed.toString()
                                 controller.player.setSpeed(speed)
                             }, onMore = { show(AnimePlayerPanel.SPEED) }) }
@@ -367,6 +422,17 @@ internal fun AnimePlayerSettings(
                                         })
                                     }
                                 }
+                            if ((platformKind == PlatformKind.ANDROID || windowsPlatform) &&
+                                controller.canOfferCurrentDownload(state, playback)) item(key = "download-current-episode") {
+                                AnimePlayerSettingLink(Icons.Outlined.Download, currentEpisodeDownloadLabel(state), "") {
+                                    if (visible && section == AnimePlayerPanel.GENERAL) {
+                                        controller.currentEpisodeDownloadTarget(playback)?.let {
+                                            downloadTarget = it
+                                            show(AnimePlayerPanel.DOWNLOAD_OPTIONS)
+                                        }
+                                    }
+                                }
+                            }
                             if (protection != null) item(key = "active-enhancement-protection") {
                                 AnimePlayerSettingLink(protection.symbol, protection.actionLabel, protection.reasonLabel) {
                                     show(AnimePlayerPanel.VIDEO)
@@ -429,6 +495,17 @@ internal fun AnimePlayerSettings(
                                 SettingsToggle("后台播放声音", state.settings.backgroundAudio, Icons.Outlined.Headphones,
                                     onCheckedChange = { enabled -> controller.updatePlaybackSettings { it.copy(backgroundAudio = enabled) } })
                             }
+                            if (canOfferReadingDock) playback.readingDockTarget(state)?.let { target ->
+                                item {
+                                    AnimePlayerSettingLink(Icons.Outlined.ViewSidebar, "阅读时停靠", "切为阅读时的小窗") {
+                                        if (visible && controller.playbackPresentation.value == AnimePlaybackPresentation.FULL &&
+                                            player.state.value.readingDockTarget(controller.state.value) == target) {
+                                            pendingReadingDock = target
+                                            onDismiss()
+                                        }
+                                    }
+                                }
+                            }
                             if (AnimePlayerCapability.PICTURE_IN_PICTURE in capabilities) item {
                                 val eligible = playback.pictureInPictureTarget(state, pictureInPictureFullscreen)
                                 val label = when {
@@ -457,7 +534,7 @@ internal fun AnimePlayerSettings(
                                 navigateEnhancement(EnhancementPage.DISPLAY)
                             } }
                             item { AnimePlayerSettingsSection("离线") }
-                            item { CompactMenuAction(Icons.Outlined.Download, if (state.driveTranscoded && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE) "下载本集原文件" else "下载当前集",
+                            item { CompactMenuAction(Icons.Outlined.Download, currentEpisodeDownloadLabel(state),
                                 enabled = !state.resolving && state.selectedEpisodeId != null &&
                                     playback.phase in setOf(AnimePlayerPhase.READY, AnimePlayerPhase.ENDED),
                                 onClick = { controller.downloadCurrent(); show(AnimePlayerPanel.DOWNLOADS) }) }
@@ -484,6 +561,7 @@ internal fun AnimePlayerSettings(
                                     EnhancementSettingsContent(EnhancementContent.ANIME,
                                         sessionKey = enhancementSessionKey,
                                         animePlayback = currentMedia, page = enhancementPage, onPageChange = ::navigateEnhancement,
+                                        usePlaybackEnhancementOverview = true,
                                         qualityFooter = {
                                             val resolution = currentMedia?.let {
                                                 state.playbackResolutions.firstOrNull { it.id == state.selectedResolutionId }?.label
@@ -816,6 +894,32 @@ internal fun AnimePlayerSettings(
                                     automaticRecoveryAttempts = retries) }; error = null }
                             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("应用缓冲设置") } }
                         }
+                        AnimePlayerPanel.DOWNLOAD_OPTIONS -> item(key = "download-options") {
+                            downloadTarget?.let { target ->
+                                val inventory by controller.offlineDownloadInventory.collectAsStateWithLifecycle()
+                                val choices = remember(inventory, target.canTryOfflineEnhancement, target.canTryOfflineFrames) {
+                                    inventory.animeOfflineDownloadChoices(target.canTryOfflineEnhancement, target.canTryOfflineFrames)
+                                }
+                                AnimeEpisodeDownloadChoices(target, choices,
+                                    current = visible && target.matches(playback) && controller.canOfferCurrentDownload(state, playback),
+                                    submitting = downloadEnqueueOwner != null) { choice ->
+                                    if (!stillVisible || section != AnimePlayerPanel.DOWNLOAD_OPTIONS ||
+                                        downloadTarget !== target || downloadEnqueueOwner != null) return@AnimeEpisodeDownloadChoices
+                                    val receiptOwner = Any()
+                                    downloadEnqueueOwner = receiptOwner
+                                    error = null
+                                    controller.downloadEpisodeWithChoice(target, choice) callback@{ result ->
+                                        if (!stillVisible || section != AnimePlayerPanel.DOWNLOAD_OPTIONS ||
+                                            downloadTarget !== target || downloadEnqueueOwner !== receiptOwner) return@callback
+                                        downloadEnqueueOwner = null
+                                        result.fold(onSuccess = { receipt ->
+                                            existingDownload = receipt as? AnimeDownloadEnqueueResult.AlreadySaved
+                                            show(AnimePlayerPanel.DOWNLOADS)
+                                        }, onFailure = { failure -> error = failure.message ?: "下载还未登记，请重试。" })
+                                    }
+                                }
+                            }
+                        }
                         AnimePlayerPanel.DOWNLOADS -> Unit
                         AnimePlayerPanel.DANMAKU, AnimePlayerPanel.DANMAKU_SEARCH,
                         AnimePlayerPanel.DANMAKU_DISPLAY, AnimePlayerPanel.DANMAKU_ACCESS -> Unit
@@ -829,9 +933,13 @@ internal fun AnimePlayerSettings(
     }
 }
 
+private fun currentEpisodeDownloadLabel(state: AnimeScreenState) =
+    if (state.driveTranscoded && state.selectedPlaybackOption?.sourceId == dev.mangaflow.anime.cloud.CLOUD_SOURCE)
+        "下载本集原文件" else "下载当前集"
+
 private val AnimePlayerPanel.desktopDestination: AnimePlayerPanel
     get() = when (this) {
-        AnimePlayerPanel.SPEED -> AnimePlayerPanel.GENERAL
+        AnimePlayerPanel.SPEED, AnimePlayerPanel.DOWNLOAD_OPTIONS -> AnimePlayerPanel.GENERAL
         AnimePlayerPanel.VIDEO_PREFERENCE -> AnimePlayerPanel.VIDEO_SOURCE
         AnimePlayerPanel.DANMAKU_SEARCH, AnimePlayerPanel.DANMAKU_ACCESS, AnimePlayerPanel.DANMAKU_DISPLAY -> AnimePlayerPanel.DANMAKU
         AnimePlayerPanel.SLEEP, AnimePlayerPanel.SKIP, AnimePlayerPanel.SEEK_STEP, AnimePlayerPanel.BUFFER,
@@ -853,9 +961,9 @@ private fun playbackDestinations(capabilities: Set<AnimePlayerCapability>) = bui
 
 @Composable
 private fun PlaybackSettingsList(scroll: LazyListState, overview: Boolean, desktop: Boolean,
-    modifier: Modifier, content: LazyListScope.() -> Unit) {
+    modifier: Modifier, wrapHeight: Boolean, content: LazyListScope.() -> Unit) {
     Box(modifier.fillMaxWidth()) {
-        LazyColumn(Modifier.fillMaxSize(), state = scroll,
+        LazyColumn(if (wrapHeight) Modifier.fillMaxWidth() else Modifier.fillMaxSize(), state = scroll,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(if (overview) 1.dp else 5.dp), content = content)
         if (desktop) DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 3.dp))
@@ -863,10 +971,27 @@ private fun PlaybackSettingsList(scroll: LazyListState, overview: Boolean, deskt
 }
 
 @Composable
-private fun AnimeQuickPlaybackSpeed(speed: Float, active: Boolean, onChange: (Float) -> Unit, onMore: () -> Unit) {
+private fun AnimeQuickPlaybackSpeed(speed: Float, active: Boolean, labelled: Boolean,
+    onChange: (Float) -> Unit, onMore: () -> Unit) {
     val presets = remember(speed) {
         val common = listOf(1f, 1.25f, 1.5f, 2f)
         if (speed in common) common else (common + speed).sorted()
+    }
+    val choices: @Composable (Modifier) -> Unit = { modifier ->
+        AnimeChoiceStrip(presets.map(::animeSpeedLabel), presets.indexOf(speed), onSelect = { onChange(presets[it]) },
+            modifier = modifier.semantics { contentDescription = "播放倍速" }, active = active)
+    }
+    if (labelled) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("播放倍速", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                MotionTextButton(onClick = onMore, enabled = active,
+                    modifier = Modifier.heightIn(min = 44.dp).semantics { contentDescription = "更多倍速与长按设置" },
+                    contentPadding = PaddingValues(horizontal = 8.dp)) { Text("更多") }
+            }
+            choices(Modifier.fillMaxWidth())
+        }
+        return
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -874,8 +999,7 @@ private fun AnimeQuickPlaybackSpeed(speed: Float, active: Boolean, onChange: (Fl
             tooltip = "更多倍速与长按设置") {
             Icon(Icons.Outlined.Speed, "更多倍速与长按设置", Modifier.size(19.dp))
         }
-        AnimeChoiceStrip(presets.map(::animeSpeedLabel), presets.indexOf(speed), onSelect = { onChange(presets[it]) },
-            modifier = Modifier.weight(1f).semantics { contentDescription = "播放倍速" }, active = active)
+        choices(Modifier.weight(1f))
     }
 }
 

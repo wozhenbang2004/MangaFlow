@@ -178,6 +178,8 @@ import dev.mangaflow.storage.DownloadStore.Companion.LOCAL_SOURCE_URL
 import dev.mangaflow.storage.DetailAppearanceStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mangaflow.storage.DownloadStatus
+import dev.mangaflow.storage.ChapterDownloadPostAction
+import dev.mangaflow.storage.ChapterDownloadSelectionOwner
 import dev.mangaflow.storage.ChapterPreparationState
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
@@ -275,6 +277,7 @@ fun DetailScreen(
     onDesktopFindHandled: (Int) -> Unit = {},
     onFavoriteResult: (((Boolean) -> Unit) -> Unit)? = null,
     onBatchDownload: ((List<Pair<Chapter, ChapterVariant>>, DownloadRouteMode?) -> Unit)? = null,
+    onConfiguredDownload: ((Chapter, ChapterVariant, DownloadRouteMode?, ChapterDownloadPostAction, ChapterDownloadSelectionOwner) -> Unit)? = null,
 ) {
     val current = detail?.manga ?: manga
     // Source details, late chapter batches and a change of layout all belong to the same visit.
@@ -361,13 +364,14 @@ fun DetailScreen(
         if (color != null) extractedCoverColor = color
     }
     val coverColor = extractedCoverColor ?: DetailSurface
-    val atmosphereColor by animateColorAsState(lerp(DetailBackground, coverColor, .48f),
+    val atmosphereColor = animateColorAsState(lerp(DetailBackground, coverColor, .48f),
         animationSpec = if (motion) tween(420, easing = MangaMotion.EnterEasing) else snap(),
         label = "detail-artwork-atmosphere")
-    val informationTone by animateColorAsState(lerp(DetailBackground, coverColor,
+    val informationTone = animateColorAsState(lerp(DetailBackground, coverColor,
         if (DetailBackground.luminance() > .5f) .035f else .07f),
         animationSpec = if (motion) tween(420, easing = MangaMotion.EnterEasing) else snap(),
         label = "detail-information-tone")
+    val drawPalette = platformKind == PlatformKind.ANDROID && !adultProfile
     val lightDetail = DetailBackground.luminance() > .5f
     val accessibility = LocalPlatformAccessibilityPreferences.current
     val opaqueInformation = accessibility.reduceTransparency || accessibility.increaseContrast
@@ -534,7 +538,7 @@ fun DetailScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(informationTone)) {
+    Box(Modifier.fillMaxSize().detailPaletteBackground(informationTone, drawPalette)) {
     BoxWithConstraints(
         Modifier.fillMaxSize().align(Alignment.TopCenter)
             .screenFitViewport().imePadding(),
@@ -712,7 +716,7 @@ fun DetailScreen(
         // Floating controls sample the final composed scene through the existing Haze source.
         val toolbarWidth = if (fixedDetail) Modifier.width(desktopWidth)
             else Modifier.widthIn(max = MangaLayout.DetailWidth).fillMaxWidth()
-        Box(Modifier.fillMaxSize().mangaHazeSource(readingBackdrop).background(informationTone)) {
+        Box(Modifier.fillMaxSize().mangaHazeSource(readingBackdrop).detailPaletteBackground(informationTone, drawPalette)) {
             val summaryScroll = rememberScrollState()
             if (artworkStage) {
                 // The catalogue is its own reading plane. No oversized glass slab sits over the cover.
@@ -744,7 +748,7 @@ fun DetailScreen(
                         }
                     }
                     placeSection(DetailSectionPlacement(
-                        Modifier.width(catalogueWidth).fillMaxHeight().background(informationTone), 12.dp,
+                        Modifier.width(catalogueWidth).fillMaxHeight().detailPaletteBackground(informationTone, drawPalette), 12.dp,
                     ))
                 }
             } else if (desktopDetail) {
@@ -765,7 +769,7 @@ fun DetailScreen(
                 if (desktopHeroHeight != null) {
                     Column(frame, verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         book()
-                        sectionPane(Modifier.fillMaxWidth().weight(1f).background(informationTone,
+                        sectionPane(Modifier.fillMaxWidth().weight(1f).background(informationTone.value,
                             RoundedCornerShape(16.dp)).padding(top = 8.dp), 14.dp) {}
                     }
                 } else Row(frame, horizontalArrangement = Arrangement.spacedBy(columnGap)) {
@@ -779,7 +783,7 @@ fun DetailScreen(
                             dock(Modifier.fillMaxWidth(), true)
                         }
                     }
-                    sectionPane(Modifier.weight(1f).fillMaxHeight().background(informationTone,
+                    sectionPane(Modifier.weight(1f).fillMaxHeight().background(informationTone.value,
                         RoundedCornerShape(16.dp)).padding(top = 8.dp), 12.dp) {}
                 }
             } else {
@@ -843,7 +847,7 @@ fun DetailScreen(
                         }
                     }
                     Column(
-                        Modifier.weight(1f).fillMaxWidth().background(informationTone)
+                        Modifier.weight(1f).fillMaxWidth().detailPaletteBackground(informationTone, drawPalette)
                             // Share the grid's scroll mutex as well as its position: a new drag
                             // on the surrounding surface must cancel an existing grid fling.
                             .scrollable(artworkScroll, Orientation.Vertical,
@@ -874,10 +878,11 @@ fun DetailScreen(
                 }
                 val end = size.height.coerceAtLeast(1f)
                 val solidEnd = (toolbarClearance.toPx() / end).coerceIn(0f, .99f)
+                val paper = informationTone.value
                 drawRect(Brush.verticalGradient(
-                    0f to informationTone.copy(alpha = reveal),
-                    solidEnd to informationTone.copy(alpha = reveal),
-                    1f to informationTone.copy(alpha = 0f),
+                    0f to paper.copy(alpha = reveal),
+                    solidEnd to paper.copy(alpha = reveal),
+                    1f to paper.copy(alpha = 0f),
                 ))
             })
             // Measure after the foreground, paint before it and its toolbar.
@@ -891,7 +896,7 @@ fun DetailScreen(
                         layout(layer.width, layer.height) { layer.placeRelative(0, 0) }
                     }
                     .graphicsLayer { clip = true }
-                    .mangaHazeSource(artworkBackdrop).background(atmosphereColor),
+                    .mangaHazeSource(artworkBackdrop).detailPaletteBackground(atmosphereColor, drawPalette),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 if (!artworkFirst && !opaqueInformation && coverBitmap == null) {
@@ -915,10 +920,10 @@ fun DetailScreen(
                     val left = if (artworkStage) (size.width - desktopWidth.toPx()) / 2f
                         else (size.width - fieldWidth) / 2f
                     val focalX = left + fieldWidth * .45f
-                    val accent = if (opaqueInformation) informationTone else
-                        lerp(informationTone, coverColor, appearance.strength * .36f)
+                    val paper = informationTone.value
+                    val accent = if (opaqueInformation) paper else lerp(paper, coverColor, appearance.strength * .36f)
                     val field = Brush.radialGradient(
-                        colors = listOf(accent, informationTone),
+                        colors = listOf(accent, paper),
                         center = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - focalX else focalX,
                             size.height * (if (artworkStage) .38f else .25f)),
                         radius = maxOf(1f, fieldWidth * (.52f + appearance.blur * .012f)),
@@ -933,10 +938,11 @@ fun DetailScreen(
                         val x = start + bookWidth * fraction
                         return if (layoutDirection == LayoutDirection.Rtl) size.width - x else x
                     }
+                    val paper = informationTone.value
                     val side = Brush.linearGradient(
-                        0f to informationTone.copy(alpha = if (lightDetail) .14f else .23f),
-                        .48f to informationTone.copy(alpha = if (lightDetail) .46f else .55f),
-                        1f to informationTone.copy(alpha = if (lightDetail) .86f else .90f),
+                        0f to paper.copy(alpha = if (lightDetail) .14f else .23f),
+                        .48f to paper.copy(alpha = if (lightDetail) .46f else .55f),
+                        1f to paper.copy(alpha = if (lightDetail) .86f else .90f),
                         start = Offset(absoluteX(.15f), 0f), end = Offset(absoluteX(.59f), 0f),
                     )
                     val height = size.height.coerceAtLeast(1f)
@@ -945,17 +951,17 @@ fun DetailScreen(
                     val fadeEnd = if (posterHeightPx.intValue > 0)
                         (posterTop.toPx() + posterHeightPx.intValue).coerceIn(1f, height) else height
                     val foot = Brush.verticalGradient(
-                        colors = listOf(informationTone.copy(alpha = .06f), informationTone),
+                        colors = listOf(paper.copy(alpha = .06f), paper),
                         startY = (fadeEnd - 80.dp.toPx()).coerceAtLeast(0f), endY = fadeEnd,
                     )
                     onDrawBehind {
-                        if (opaqueInformation || bookWidth <= 0f) drawRect(informationTone) else {
+                        if (opaqueInformation || bookWidth <= 0f) drawRect(paper) else {
                             drawRect(side)
                             val travel = if (desktopDetail) summaryScroll.value.toFloat() else -header.heightOffset
                             val shift = travel.coerceIn(0f, fadeEnd)
-                            if (shift >= fadeEnd) drawRect(informationTone) else {
+                            if (shift >= fadeEnd) drawRect(paper) else {
                                 translate(top = -shift) { drawRect(foot) }
-                                if (shift > 0f) drawRect(informationTone, topLeft = Offset(0f, size.height - shift),
+                                if (shift > 0f) drawRect(paper, topLeft = Offset(0f, size.height - shift),
                                     size = Size(size.width, shift))
                             }
                         }
@@ -966,7 +972,7 @@ fun DetailScreen(
             if (!fixedDetail) Box(Modifier.matchParentSize().zIndex(-1f).drawBehind {
                 val chapterTop = maxOf(toolbarPixels.toFloat(),
                     naturalHeroHeight.intValue + header.heightOffset).coerceIn(0f, size.height)
-                drawRect(informationTone, topLeft = Offset(0f, chapterTop),
+                drawRect(informationTone.value, topLeft = Offset(0f, chapterTop),
                     size = Size(size.width, size.height - chapterTop))
             })
         }
@@ -1026,6 +1032,15 @@ fun DetailScreen(
                     }
                 },
                 onDismiss = { if (pendingDownload == pending) { pendingDownload = null; pendingDownloadAnchor = null } },
+                onSelectConfigured = onConfiguredDownload?.takeIf {
+                    platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP
+                }?.let { submit ->
+                    { variant, route, action, owner ->
+                        if (active && pendingDownload == pending) submit(pending, variant, route, action, owner)
+                    }
+                },
+                enhancementContent = if (adultProfile) dev.mangaflow.enhancement.EnhancementContent.ADULT_MANGA
+                    else dev.mangaflow.enhancement.EnhancementContent.MANGA,
                 anchor = pendingDownloadAnchor, repository = repository)
         }
     }
@@ -1204,13 +1219,18 @@ private fun ArtworkBookmark(saved: Boolean, label: String, tint: Color, fill: ()
     }
 }
 
+// Remember the draw node by its colour state, not its current animation value.
+@Composable
+private fun Modifier.detailPaletteBackground(color: State<Color>, drawOnly: Boolean): Modifier =
+    if (drawOnly) then(remember(color) { Modifier.drawBehind { drawRect(color.value) } }) else background(color.value)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HeroBookInformation(
     manga: Manga,
     cover: Painter,
     backdrop: HazeState,
-    informationTone: Color,
+    informationTone: State<Color>,
     scene: State<Float>?,
     compact: Boolean,
     artworkHeadroom: Dp,
@@ -1345,7 +1365,7 @@ private fun HeroBookInformation(
                             .motionPress(titleInteraction, enabled = infoVisible, pressedScale = .985f))
                     val showAuthors = !shortArtwork && manga.authors.any(String::isNotBlank)
                     if (showAuthors) AuthorNames(manga.authors, ink, enabled = infoVisible, onAuthor = onAuthor)
-                    BookPublication(manga, lerp(ink, informationTone, .24f), shortArtwork)
+                    BookPublication(manga, ink, shortArtwork, informationTone = informationTone)
                 }
             }
             if (!shortArtwork) {
@@ -1367,19 +1387,21 @@ private fun HeroBookInformation(
 
 /** Publication and catalogue progress have different owners. Keep them visually separate. */
 @Composable
-private fun BookPublication(manga: Manga, ink: Color, compact: Boolean = false, modifier: Modifier = Modifier) {
+private fun BookPublication(manga: Manga, ink: Color, compact: Boolean = false, modifier: Modifier = Modifier,
+    informationTone: State<Color>? = null) {
     val status = manga.status.trim()
     val latest = manga.latestChapter.trim().takeUnless { it == status }.orEmpty()
     if (status.isEmpty() && latest.isEmpty()) return
     val line = listOfNotNull(status.takeIf(String::isNotEmpty),
         latest.takeIf(String::isNotEmpty)?.let { "更新至 $it" }).joinToString("  ·  ")
-    Text(mangaNumberText(line), modifier, color = ink, style = MaterialTheme.typography.bodySmall,
+    val color = informationTone?.let { lerp(ink, it.value, .24f) } ?: ink
+    Text(mangaNumberText(line), modifier, color = color, style = MaterialTheme.typography.bodySmall,
         lineHeight = 18.sp, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
 private fun DesktopBookSummary(
-    manga: Manga, cover: Painter, aspect: Float, paper: Color, adultProfile: Boolean, onPosterHeight: (Int) -> Unit,
+    manga: Manga, cover: Painter, aspect: Float, paper: State<Color>, adultProfile: Boolean, onPosterHeight: (Int) -> Unit,
     onIntroduction: () -> Unit, onRatings: (() -> Unit)?, onAuthor: ((String) -> Unit)?, onTag: ((String) -> Unit)?,
     heroHeight: Dp?, artworkStageHeight: Dp?, readAction: @Composable () -> Unit, scene: State<Float>?,
     copyArrival: State<Float>?, interactive: Boolean,
@@ -1456,8 +1478,9 @@ private fun DesktopBookSummary(
             }
         }
     } else if (heroHeight != null) {
+        val color = paper.value
         Row(Modifier.fillMaxWidth().height(heroHeight).background(Brush.horizontalGradient(listOf(
-            paper.copy(alpha = .26f), paper.copy(alpha = .94f), paper)), RoundedCornerShape(16.dp))
+            color.copy(alpha = .26f), color.copy(alpha = .94f), color)), RoundedCornerShape(16.dp))
             .padding(horizontal = 18.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
             poster(Modifier.width(heroHeight * .71f).fillMaxHeight())
             Column(Modifier.weight(1.15f).fillMaxHeight()) {

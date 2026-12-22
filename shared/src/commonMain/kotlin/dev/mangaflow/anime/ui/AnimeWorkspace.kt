@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -1005,6 +1006,8 @@ private fun AnimeWorkspaceContent(
                                     primary = primaryTabs.takeIf { workspaceTabs && !stackDesktopTabs },
                                     showTitle = shownDetail == null || heroCollapsed,
                                     tabsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
+                                    quietDiscoveryInk = platformKind == PlatformKind.ANDROID &&
+                                        shown.depth == 0 && artPage && !artworkHeader,
                                     navigation = {
                                         if (shown.depth == 0 && !directoryDetailOpen && !rankingPage) navigation()
                                         else MotionIconButton(onClick = {
@@ -1450,7 +1453,7 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
     navigationVisible: Boolean, artworkHeader: Boolean, navigation: @Composable () -> Unit,
     primary: (@Composable () -> Unit)?, showTitle: Boolean,
     tabsWidth: Dp, actionsWidth: Dp, controlsAlpha: () -> Float,
-    actions: (@Composable () -> Unit)?) {
+    quietDiscoveryInk: Boolean, actions: (@Composable () -> Unit)?) {
     val headerModifier = Modifier.windowInsetsPadding(screenFitContentInsets().only(WindowInsetsSides.Top))
         .padding(horizontal = 8.dp, vertical = 2.dp)
     if (artworkHeader) {
@@ -1492,14 +1495,20 @@ private fun AnimeWorkspaceHeader(root: Boolean, title: String, backdrop: HazeSta
         return
     }
     if (root && primary != null && actions != null) {
-        val tabInk = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp)
+        val tabInk = rememberBrowseTabInk(animePrimaryLabels, animePrimaryTypeSize, 0.dp).let { ink ->
+            // The existing tab label lifts on selection; keep its travel inside the guard.
+            if (quietDiscoveryInk) ink.copy(compactGuardInset = DpSize(1.25.dp, 4.dp)) else ink
+        }
         if (navigationVisible) {
             SegmentedGlassHeader(backdrop, navigation, headerModifier.semantics { paneTitle = title },
                 controlsWidth = tabsWidth, actionsWidth = actionsWidth, controlsAlpha = controlsAlpha,
                 quietShadow = true, actions = actions, tabInk = tabInk) { primary() }
         } else Box(headerModifier.semantics { paneTitle = title }) {
+            val actionInk = rememberHeaderActionInk(actionsWidth).let {
+                if (quietDiscoveryInk) it.compactIconGuard() else it
+            }
             GlassControlGroup(backdrop, tabsWidth, actionsWidth, controlsAlpha, actions,
-                content = { primary() }, quietShadow = true, tabInk = tabInk, actionInk = rememberHeaderActionInk(actionsWidth))
+                content = { primary() }, quietShadow = true, tabInk = tabInk, actionInk = actionInk)
         }
         return
     }

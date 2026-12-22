@@ -38,20 +38,23 @@ internal fun surfaceRevealAlpha(progress: Float): Float {
 }
 
 /** Uncover real menu rows from their button or mouse position, at their final type size. */
-internal fun Modifier.anchoredMenuReveal(progress: State<Float>, radius: Dp, origin: () -> TransformOrigin): Modifier =
+internal fun Modifier.anchoredMenuReveal(progress: State<Float>, radius: Dp, initialWidth: Dp? = null,
+    origin: () -> TransformOrigin): Modifier =
     graphicsLayer {
         val visible = progress.value.coerceIn(0f, 1f)
         val anchor = origin()
         alpha = surfaceRevealAlpha(visible)
         translationY = (anchor.pivotFractionY * 2f - 1f) * 4.dp.toPx() * (1f - visible)
         clip = visible < 1f
-        shape = if (clip) MenuRevealShape(visible, anchor, radius) else RectangleShape
+        shape = if (clip) MenuRevealShape(visible, anchor, radius, initialWidth) else RectangleShape
     }
 
-private data class MenuRevealShape(val progress: Float, val origin: TransformOrigin, val radius: Dp) : Shape {
+private data class MenuRevealShape(val progress: Float, val origin: TransformOrigin, val radius: Dp,
+    val initialWidth: Dp?) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline = with(density) {
         val hidden = 1f - progress
-        val cutX = minOf(size.width * .28f, 46.dp.toPx()) * hidden
+        val cutX = (initialWidth?.let { (size.width - it.toPx()).coerceAtLeast(0f) }
+            ?: minOf(size.width * .28f, 46.dp.toPx())) * hidden
         val firstRow = maxOf(40.dp.toPx(), size.height * .24f).coerceAtMost(size.height)
         val cutY = (size.height - firstRow) * hidden
         val x = cutX * origin.pivotFractionX

@@ -67,6 +67,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Bookmarks
@@ -177,6 +178,8 @@ fun LibraryScreen(
     onOpen: (Manga) -> Unit, onDetails: (Manga) -> Unit,
     onContinue: (ReadingProgress) -> Unit, onOpenPageCollection: (PageCollection) -> Unit, onDiscover: () -> Unit,
     onRetryOpen: () -> Unit, onCancelOpen: () -> Unit,
+    onOpenCopyShelfBook: (Manga) -> Unit, onRetryCopyShelfBook: (LibraryOpenState) -> Unit,
+    onDismissCopyShelfBook: (LibraryOpenState) -> Unit,
     onRemoveFavorite: (Manga) -> Unit, onRemoveHistory: (String) -> Unit,
     backdrop: HazeState, navigation: @Composable () -> Unit, toolbar: @Composable (@Composable () -> Unit) -> Unit,
     wallpaper: @Composable () -> Unit = {},
@@ -196,6 +199,8 @@ fun LibraryScreen(
     cloudHasMore: Boolean = false,
     cloudError: String? = null,
     cloudComplete: Boolean = true,
+    cloudShowingCache: Boolean = false,
+    cloudCachedOnlyIds: Set<String> = emptySet(),
     onAddCloudFavorite: ((Manga) -> Unit)? = null,
     onMoreCloudFavorites: (() -> Unit)? = null,
     onRefreshCloudFavorites: (() -> Unit)? = null,
@@ -266,7 +271,10 @@ fun LibraryScreen(
     }
     var showCollections by rememberSaveable { mutableStateOf(false) }
     var showStats by rememberSaveable { mutableStateOf(false) }
+    var resumeRotationPaused by rememberSaveable(adultProfile) { mutableStateOf(false) }
+    var desktopResumeLead by rememberSaveable(adultProfile) { mutableStateOf<String?>(null) }
     var libraryActionsOpen by remember { mutableStateOf(false) }
+    var libraryActionsPresent by remember { mutableStateOf(false) }
     var pendingLibraryTool by remember { mutableStateOf<LibraryToolDestination?>(null) }
     val shelfOptions = remember(copyShelfAvailable, siteSources) { buildList {
         add(UnifiedShelfScope.LOCAL.name to "本机")
@@ -398,6 +406,10 @@ fun LibraryScreen(
             .distinctBy { it.sourceId to it.id }
     }
     val cloudKeys = remember(copyBooks) { copyBooks.mapTo(mutableSetOf()) { it.sourceId to it.id } }
+    val liveCloudKeys = remember(cloudKeys, cloudCachedOnlyIds) {
+        if (cloudCachedOnlyIds.isEmpty()) cloudKeys
+        else cloudKeys.filterNotTo(mutableSetOf()) { (_, id) -> id in cloudCachedOnlyIds }
+    }
     // Kotlin's stable sort preserves the source order for ties. A cloud refresh must not
     // reconstruct and re-sort the local shelf, and reading progress cannot reorder Copy.
     val addedAt = libraryStore.favoriteAddedTimes.collectAsStateWithLifecycle()
@@ -454,9 +466,9 @@ fun LibraryScreen(
         derivedStateOf { kotlin.math.abs(targetFilter - shelfMarker.value) > .001f }
     }
     val matchingBooks = if (findBooks) {
-        rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, cloudKeys) { book ->
+        rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, liveCloudKeys) { book ->
             val chapter = resumeTarget(book)?.chapterTitle ?: savedProgress(book)?.chapterTitle
-                ?: cloudMetadata[book.id]?.chapterTitle?.takeIf { (book.sourceId to book.id) in cloudKeys }
+                ?: cloudMetadata[book.id]?.chapterTitle?.takeIf { (book.sourceId to book.id) in liveCloudKeys }
             book.readingSearchText(chapter.orEmpty())
         }
     } else books
@@ -490,7 +502,7 @@ fun LibraryScreen(
             var undone = false
             try {
                 undone = snackbar.showSnackbar(
-                    if (cloudKeys.contains(manga.sourceId to manga.id)) "已移出本机 · 拷贝仍保留" else "已移出书架",
+                    if (liveCloudKeys.contains(manga.sourceId to manga.id)) "已移出本机 · 拷贝仍保留" else "已移出书架",
                     actionLabel = "撤销",
                     withDismissAction = true, duration = SnackbarDuration.Short) == SnackbarResult.ActionPerformed
                 if (undone) haptics.perform(dev.mangaflow.ui.motion.FeelEvent.Undo)
@@ -549,6 +561,35 @@ fun LibraryScreen(
     val collectionActive = active && libraryReady && !showCollections && !showStats && !libraryActionsOpen &&
         chapterHistoryManga == null && managedBook == null && opening?.loading != true
     val warmCovers = collectionActive && ordinaryCovers && draggedFavorite == null
+    val localizeCopyFirstChapter = androidManga || windowsPlatform && !adultProfile
+    val copyFirstChapter = opening?.takeIf { localizeCopyFirstChapter && !showHistory &&
+        shelfScope == UnifiedShelfScope.COPY && it.manga.sourceId == "copy" && sourceIncluded("copy") &&
+        it.copyShelfFirstChapterAttempt != null }
+    val shownCopyFirstChapter = copyFirstChapter?.takeIf { active }?.let { attempt ->
+        key(attempt.copyShelfFirstChapterAttempt) {
+            val busy = rememberDelayedBusy(attempt.loading)
+            attempt.takeUnless { it.loading && !busy }
+        }
+    }
+    val anchorKey = shownCopyFirstChapter?.let { "${it.manga.sourceId}:${it.manga.id}" }
+    val safeTop = with(density) { headerPadding.roundToPx() }
+    val safeBottom = with(density) { bottomInset.roundToPx() }
+    val minCueWidth = with(density) { (96.dp * density.fontScale.coerceAtLeast(1f)).roundToPx() }
+    // An offscreen/repositioned book must not take away the only Cancel/Retry action.
+    val canAnchorOpening by remember(favoritesPosition, anchorKey, safeTop, safeBottom, minCueWidth,
+        libraryReady, preparingMatches) {
+        derivedStateOf {
+            if (anchorKey == null || !libraryReady || preparingMatches) false
+            else {
+                val viewport = favoritesPosition.layoutInfo
+                viewport.visibleItemsInfo.any {
+                    it.key == anchorKey && it.size.width >= minCueWidth &&
+                        it.offset.y >= viewport.viewportStartOffset + safeTop &&
+                        it.offset.y + it.size.height <= viewport.viewportEndOffset - safeBottom
+                }
+            }
+        }
+    }
     Box(Modifier.fillMaxSize().mangaHazeSource(backdrop)
         .background(if (backgroundInParent) Color.Transparent else MaterialTheme.colorScheme.background)) {
         wallpaper()
@@ -675,11 +716,23 @@ fun LibraryScreen(
                                 key = "resume-reading", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
+                                val rotationViewportReady: () -> Boolean = {
+                                    val layout = favoritesPosition.layoutInfo
+                                    val row = layout.visibleItemsInfo.firstOrNull { it.key == "resume-reading" }
+                                    collectionActive && !showHistory && !finding && !libraryActionsPresent &&
+                                        opening == null && draggedFavorite == null && !favoritesPosition.isScrollInProgress &&
+                                        row != null && row.size.height > 0 &&
+                                        row.offset.y >= layout.viewportStartOffset + headerHeightPx &&
+                                        row.offset.y + row.size.height <= layout.viewportEndOffset - with(density) { bottomInset.roundToPx() }
+                                }
                                 if (androidManga) Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
                                     PhoneResumeShelf(recent, repository, active && !showHistory,
                                         onAll = { onCancelOpen(); showHistory = true },
                                         onContinue = onContinue,
-                                        onHistory = { onCancelOpen(); chapterHistoryManga = it })
+                                        onHistory = { onCancelOpen(); chapterHistoryManga = it },
+                                        rotationPaused = resumeRotationPaused,
+                                        onRotationPaused = { resumeRotationPaused = it },
+                                        rotationViewportReady = rotationViewportReady)
                                 } else Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).sceneArrival(scene, 1)) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text("继续阅读", Modifier.weight(1f).padding(bottom = if (desktop) 10.dp else 0.dp)
@@ -692,7 +745,13 @@ fun LibraryScreen(
                                         }
                                     }
                                     if (desktop) DesktopResumeShelf(recent, repository, active && !showHistory, onContinue, onDetails,
-                                        onHistory = { chapterHistoryManga = it })
+                                        onHistory = { chapterHistoryManga = it },
+                                        rotation = if (windowsPlatform && !adultProfile) DesktopResumeRotation(
+                                            selectedKey = { desktopResumeLead },
+                                            onSelect = { desktopResumeLead = it },
+                                            paused = { resumeRotationPaused },
+                                            onPaused = { resumeRotationPaused = it },
+                                            viewportReady = rotationViewportReady) else null)
                                     else ContinueRow(recent.first(), repository, prominent = true,
                                         onContinue = { if (active) onContinue(it) },
                                         onHistory = { if (active) chapterHistoryManga = recent.first().manga },
@@ -790,20 +849,25 @@ fun LibraryScreen(
                                 androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                             }) { CopyShelfImportHint(copyNotice, active, importCopy) }
                             if (shelfScope == UnifiedShelfScope.COPY && !cloudComplete &&
-                                (cloudLoading || cloudError != null || cloudHasMore)) item(
+                                (cloudLoading || cloudError != null || cloudHasMore || cloudShowingCache)) item(
                                 key = "cloud-shelf-status", span = {
                                     androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)
                                 }) {
                                 TextButton(onClick = {
                                     if (cloudError != null) onRefreshCloudFavorites?.invoke()
                                     else if (cloudHasMore) onMoreCloudFavorites?.invoke()
+                                    else if (cloudShowingCache) onRefreshCloudFavorites?.invoke()
                                 }, enabled = active && !cloudLoading &&
-                                    (cloudError != null || cloudHasMore),
+                                    (cloudError != null || cloudHasMore || cloudShowingCache && onRefreshCloudFavorites != null),
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp)) {
                                     if (cloudLoading) dev.mangaflow.ui.motion.MotionBusyIndicator(
                                         Modifier.size(13.dp), strokeWidth = 1.4.dp)
                                     else Icon(Icons.Outlined.Sync, null, Modifier.size(14.dp))
                                     Text(when {
+                                        cloudShowingCache && cloudLoading -> "显示上次缓存 · 正在刷新"
+                                        cloudShowingCache && cloudError != null -> "显示上次缓存 · 重试"
+                                        cloudShowingCache && cloudHasMore -> "显示上次缓存 · 继续读取"
+                                        cloudShowingCache -> "显示上次缓存 · 刷新"
                                         cloudError != null -> "拷贝收藏暂未读取 · 重试"
                                         cloudLoading -> "正在接入拷贝书架"
                                         else -> "继续读取拷贝收藏"
@@ -837,12 +901,35 @@ fun LibraryScreen(
                                 contentType = { _, _ -> "shelf-book" }) { position, manga ->
                                 val local = (manga.sourceId to manga.id) in localKeys
                                 val fromCopy = (manga.sourceId to manga.id) in cloudKeys
+                                val liveCopyMember = (manga.sourceId to manga.id) in liveCloudKeys
                                 val remote = siteShelf != null
                                 val allowLocalRemoval = local && !remote
-                                val addBook = if (remote) onAddSiteFavorite else onAddCloudFavorite
+                                val addBook = if (remote) onAddSiteFavorite
+                                    else onAddCloudFavorite.takeUnless { fromCopy && !liveCopyMember }
                                 val saved = savedProgress(manga)?.takeIf { it.chapterId.isNotBlank() }
                                 val preferred = resumeTarget(manga)
                                 val hasContinuation = preferred != null || saved != null
+                                val readBook: () -> Unit = {
+                                    if (localizeCopyFirstChapter && shelfScope == UnifiedShelfScope.COPY &&
+                                        fromCopy && !hasContinuation)
+                                        onOpenCopyShelfBook(manga)
+                                    else onOpen(manga)
+                                }
+                                val bookOpening = shownCopyFirstChapter?.takeIf { canAnchorOpening &&
+                                    it.manga.id == manga.id && it.manga.sourceId == manga.sourceId }
+                                fun chapterCaption(chapterId: String, raw: String) =
+                                    copyShelfChapterCaption(repository.copy, manga, chapterId, raw)
+                                val shownSaved = saved?.let {
+                                    val caption = chapterCaption(it.chapterId, it.chapterTitle)
+                                    if (caption == it.chapterTitle) it else it.copy(chapterTitle = caption)
+                                }
+                                val shownPreferred = preferred?.let {
+                                    val caption = chapterCaption(it.chapterId, it.chapterTitle)
+                                    if (caption == it.chapterTitle) it else it.copy(chapterTitle = caption)
+                                }
+                                val knownCopyCaption = cloudMetadata[manga.id]?.takeIf {
+                                    liveCopyMember && it.chapterId.isNotBlank() && !hasContinuation
+                                }?.let { chapterCaption(it.chapterId, it.chapterTitle).ifBlank { "已保存章节" } }
                                 val dragged = ownsFavoriteDrag(manga)
                                 val interaction = remember(manga.id) { MutableInteractionSource() }
                                 val hovered by interaction.collectIsHoveredAsState()
@@ -867,7 +954,8 @@ fun LibraryScreen(
                                     onDetails(manga)
                                 }
                                 val bookActions = listOf(
-                                    DesktopMenuAction(if (hasContinuation) "继续阅读" else "开始阅读", icon = Icons.Outlined.AutoStories) { onOpen(manga) },
+                                    DesktopMenuAction(if (hasContinuation) "继续阅读" else "开始阅读",
+                                        icon = Icons.Outlined.AutoStories, onClick = readBook),
                                     DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList, onClick = openBookDetails),
                                     DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onCancelOpen(); chapterHistoryManga = manga },
                                     when {
@@ -892,10 +980,12 @@ fun LibraryScreen(
                                     SwipeToRemove(onRemove = { removeFavoriteWithUndo(manga) },
                                         label = "移出本机收藏", enabled = allowLocalRemoval && !dragged && !desktop) {
                                         BookshelfBook(
-                                            manga, repository, saved,
-                                            resumeTarget = preferred,
-                                            opening = opening?.let { it.manga.id == manga.id && it.loading } == true,
-                                            onOpen = { onOpen(manga) },
+                                            manga, repository, shownSaved,
+                                            resumeTarget = shownPreferred,
+                                            cloudChapterCaption = knownCopyCaption,
+                                            opening = opening?.let { it !== copyFirstChapter &&
+                                                it.manga.id == manga.id && it.loading } == true,
+                                            onOpen = readBook,
                                             dragging = dragged, dragEnabled = allowLocalRemoval,
                                             deleteArmed = dragged && trashArmed,
                                             onDragStart = { point ->
@@ -929,8 +1019,8 @@ fun LibraryScreen(
                                         .padding(horizontal = 5.dp, vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                        if (local) Icon(Icons.Outlined.Bookmarks, "本机与拷贝", Modifier.size(13.dp))
-                                        ChapterSourceLogo("copy", "拷贝", Modifier.size(15.dp))
+                                        if (local && liveCopyMember) Icon(Icons.Outlined.Bookmarks, "本机与拷贝", Modifier.size(13.dp))
+                                        ChapterSourceLogo("copy", if (liveCopyMember) "拷贝" else "拷贝缓存", Modifier.size(15.dp))
                                     }
                                     if ((fromCopy || remote) && addBook != null) {
                                         Box(Modifier.align(Alignment.TopEnd)) {
@@ -952,6 +1042,15 @@ fun LibraryScreen(
                                             }
                                         }
                                     }
+                                    if (bookOpening != null) key(bookOpening.copyShelfFirstChapterAttempt, bookOpening.loading) {
+                                        // Windows already reveals details and its context actions above the artwork.
+                                        // Fit this receipt to its contents beneath them, not to every cover edge.
+                                        val cue = if (windowsPlatform)
+                                            Modifier.align(Alignment.BottomEnd).padding(4.dp).widthIn(max = 224.dp)
+                                        else Modifier.align(Alignment.BottomCenter).padding(4.dp).fillMaxWidth()
+                                        CopyShelfOpeningCue(bookOpening, inBook = true, onRetry = onRetryCopyShelfBook,
+                                            onDismiss = onDismissCopyShelfBook, modifier = cue)
+                                    }
                                     }
                                     Box(Modifier.fillMaxWidth()) {
                                         Column(Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -961,7 +1060,7 @@ fun LibraryScreen(
                                                 onClickLabel = if (hasContinuation) "继续阅读" else "开始阅读",
                                                 onLongClickLabel = "书架作品操作",
                                                 onLongClick = { onCancelOpen(); managedBook = bookKey },
-                                                onClick = { onOpen(manga) })
+                                                onClick = readBook)
                                             .motionPress(interaction, pressedScale = .99f, enabled = active)
                                             .padding(start = 1.dp, end = 1.dp, top = 8.dp, bottom = 9.dp)) {
                                             Text(manga.title, fontFamily = mangaFontFamily(MangaFontScene.WORK_TITLE),
@@ -970,14 +1069,13 @@ fun LibraryScreen(
                                                 fontWeight = FontWeight.SemiBold,
                                                 minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             // An adopted cloud chapter has no observed local page cursor.
-                                            if ((androidManga || desktop) && preferred == null && saved != null)
-                                                PhoneShelfProgress(saved, bookWidth, fontScale)
+                                            if ((androidManga || desktop) && shownPreferred == null && shownSaved != null)
+                                                PhoneShelfProgress(shownSaved, bookWidth, fontScale)
                                             else Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                val progressText = preferred?.chapterTitle?.ifBlank { "继续阅读" }
-                                                    ?: saved?.phoneResumeLocation()
-                                                    ?: cloudMetadata[manga.id]?.chapterTitle?.takeIf { fromCopy && it.isNotBlank() }
-                                                        ?.let { "拷贝 · $it" } ?: "未读"
+                                                val progressText = shownPreferred?.chapterTitle?.ifBlank { "继续阅读" }
+                                                    ?: shownSaved?.phoneResumeLocation()
+                                                    ?: knownCopyCaption?.let { "拷贝 · $it" } ?: "未读"
                                                 if (preferred == null && saved != null) ChapterReadMark(saved, size = 12.dp)
                                                 Text(mangaNumberText(progressText), color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     style = MaterialTheme.typography.labelSmall, fontSize = 12.sp,
@@ -1017,8 +1115,16 @@ fun LibraryScreen(
                 if (showHistory) DesktopVerticalScrollbar(historyPosition, track)
                 else DesktopVerticalScrollbar(favoritesPosition, track)
             }
-            LibraryOpeningNotice(opening?.takeIf { sourceIncluded(it.manga.sourceId) }, onRetryOpen, onCancelOpen,
-                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).widthIn(max = 480.dp))
+            if (copyFirstChapter == null) {
+                LibraryOpeningNotice(opening?.takeIf { sourceIncluded(it.manga.sourceId) }, onRetryOpen, onCancelOpen,
+                    Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).widthIn(max = 480.dp))
+            } else if (!canAnchorOpening && shownCopyFirstChapter != null) {
+                key(shownCopyFirstChapter.copyShelfFirstChapterAttempt, shownCopyFirstChapter.loading) {
+                    CopyShelfOpeningCue(shownCopyFirstChapter, inBook = false, onRetry = onRetryCopyShelfBook,
+                        onDismiss = onDismissCopyShelfBook,
+                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp).widthIn(max = 288.dp))
+                }
+            }
         }
         }
     }
@@ -1160,6 +1266,7 @@ fun LibraryScreen(
                                 onDismiss = { libraryActionsOpen = false },
                                 maximumWidth = (192.dp * density.fontScale.coerceAtLeast(1f)).coerceAtMost(208.dp),
                                 onPresenceChange = { present ->
+                                    libraryActionsPresent = present
                                     if (!present) {
                                         val destination = pendingLibraryTool
                                         pendingLibraryTool = null
@@ -1376,6 +1483,46 @@ private fun EmptyBookshelf(onDiscover: () -> Unit, editorial: Boolean) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         TextButton(onClick = onDiscover) { Text("去发现") }
+    }
+}
+
+/** Keep only the actual action buttons interactive so a drag can still scroll the shelf. */
+@Composable
+private fun CopyShelfOpeningCue(
+    state: LibraryOpenState, inBook: Boolean,
+    onRetry: (LibraryOpenState) -> Unit, onDismiss: (LibraryOpenState) -> Unit, modifier: Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dismissLabel = if (state.loading) "取消打开《${state.manga.title}》" else "收起《${state.manga.title}》的错误"
+    Column(modifier.clip(RoundedCornerShape(10.dp)).background(colors.surfaceContainer),
+        horizontalAlignment = Alignment.End) {
+        if (!inBook) Text(state.manga.title, Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp),
+            style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (state.loading) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (inBook) "打开中" else "正在打开章节…",
+                    Modifier.padding(start = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                MotionIconButton({ onDismiss(state) }, Modifier.size(44.dp)
+                    .semantics { contentDescription = dismissLabel }, tooltip = dismissLabel) {
+                    Text("取消", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                }
+            }
+        } else {
+            Text(state.error ?: "暂时无法打开，请重试。",
+                Modifier.padding(start = 7.dp, end = 7.dp, top = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                color = colors.error, style = MaterialTheme.typography.labelSmall,
+                maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Row {
+                val retryLabel = "重试打开《${state.manga.title}》"
+                MotionIconButton({ onRetry(state) }, Modifier.size(44.dp), tooltip = retryLabel) {
+                    Icon(Icons.Outlined.Refresh, retryLabel, Modifier.size(18.dp))
+                }
+                MotionIconButton({ onDismiss(state) }, Modifier.size(44.dp), tooltip = dismissLabel) {
+                    Icon(Icons.Outlined.Close, dismissLabel, Modifier.size(17.dp))
+                }
+            }
+        }
     }
 }
 

@@ -252,8 +252,11 @@ internal fun rememberReaderPageTransfer(attempt: ReaderLoadAttempt, page: Page,
     return progress
 }
 
+internal const val LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE = "本地原图不可用，请返回下载查看"
+
 /** Do not present transport URLs, request keys or raw exception chains as reading UI. */
 internal fun readerPageErrorLabel(raw: String): String = when {
+    raw == LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE -> raw
     raw == "已停止等待" -> raw
     raw.contains("准备等待超时") || raw.contains("资源等待超时") -> "准备资源等待超时"
     raw.contains("等待下载资源") || raw.contains("资源保护暂缓") || raw.contains("内存保护暂缓") -> "资源暂缓"

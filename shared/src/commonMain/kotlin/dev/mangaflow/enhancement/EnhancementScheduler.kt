@@ -164,6 +164,12 @@ class EnhancementScheduler(
     fun cancel(id: String, reason: String) = synchronized(lock) {
         entries[id]?.let { cancelEntry(it, reason) }; publish(); wake.trySend(Unit)
     }
+    internal fun cancelGeneration(id: String, generation: Long) {
+        synchronized(lock) {
+            val entry = entries[id]?.takeIf { it.task.generation == generation } ?: return@synchronized
+            cancelEntry(entry, "用户取消"); publish(); wake.trySend(Unit)
+        }
+    }
     fun cancelSession(sessionKey: String) = cancelSession(sessionKey, "会话已结束")
     fun cancelSession(sessionKey: String, reason: String) = synchronized(lock) {
         entries.values.filter { it.task.sessionKey == sessionKey && !it.result.isCompleted }

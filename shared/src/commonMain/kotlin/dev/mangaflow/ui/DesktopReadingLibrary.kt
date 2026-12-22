@@ -72,10 +72,22 @@ import kotlin.math.abs
 internal fun DesktopResumeShelf(
     recent: List<ReadingProgress>, repository: MangaRepository, active: Boolean,
     onContinue: (ReadingProgress) -> Unit, onDetails: (Manga) -> Unit, onHistory: (Manga) -> Unit,
+    rotation: DesktopResumeRotation? = null,
 ) {
-    val latest = recent.firstOrNull() ?: return
+    if (recent.isEmpty()) return
+    if (rotation != null) {
+        val old = rotation.selectedKey()
+        if (old != null && recent.none { it.historyBookKey() == old }) SideEffect {
+            if (rotation.selectedKey() == old) rotation.onSelect(recent.first().historyBookKey())
+        }
+    }
+    val controls = if (rotation != null && recent.size > 1) {
+        val keys = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
+        rememberDesktopResumeControls(rotation, keys, active)
+    } else null
+    val latest = recent[controls?.index ?: 0]
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    BoxWithConstraints(Modifier.fillMaxWidth().then(controls?.modifier ?: Modifier)) {
         val density = LocalDensity.current
         val split = recent.size > 1 && maxWidth >= 660.dp * density.fontScale.coerceAtLeast(1f)
         val gap = 18.dp
@@ -87,27 +99,34 @@ internal fun DesktopResumeShelf(
         // Keep the same book and menu owners as the secondary list moves below the lead.
         FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (split) 2 else 1,
             horizontalArrangement = Arrangement.spacedBy(gap), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.width(leadWidth).align(Alignment.CenterVertically).padding(vertical = 4.dp)) {
-                key(latest.manga.sourceId, latest.manga.id) {
-                    DesktopContextMenuArea(if (active) listOf(
-                        DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onHistory(latest.manga) },
-                        DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(latest.manga) })
-                        else emptyList()) {
-                        ReadingShelfLead(latest, repository, active, onContinue, onDetails, prominent = true,
-                            onHistory = { onHistory(latest.manga) })
+            val columnAlignment = if (controls != null) Alignment.Top else Alignment.CenterVertically
+            Box(Modifier.width(leadWidth).align(columnAlignment).padding(vertical = 4.dp)) {
+                Column {
+                    key(latest.manga.sourceId, latest.manga.id) {
+                        DesktopResumeContext(if (active) listOf(
+                            DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onHistory(latest.manga) },
+                            DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(latest.manga) })
+                            else emptyList(), controls) {
+                            ReadingShelfLead(latest, repository, active, onContinue, onDetails, prominent = true,
+                                onHistory = { onHistory(latest.manga) })
+                        }
                     }
+                    if (controls != null) DesktopResumeNavigation(controls, active)
                 }
             }
-            if (recent.size > 1) Column(Modifier.width(secondaryWidth).align(Alignment.CenterVertically),
+            if (recent.size > 1) Column(Modifier.width(secondaryWidth).align(columnAlignment),
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("其他最近阅读", Modifier.padding(start = 4.dp, bottom = 5.dp).semantics { heading() },
+                Text(if (controls != null) "最近阅读" else "其他最近阅读",
+                    Modifier.padding(start = 4.dp, bottom = 5.dp).semantics { heading() },
                     style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                recent.drop(1).forEach { progress -> key(progress.manga.sourceId, progress.manga.id) {
-                    DesktopContextMenuArea(if (active) listOf(
+                // Windows keeps every normal recent row in the same place as the separate preview advances.
+                val entries = if (controls != null) recent else recent.drop(1)
+                entries.forEach { progress -> key(progress.manga.sourceId, progress.manga.id) {
+                    DesktopResumeContext(if (active) listOf(
                         DesktopMenuAction("继续阅读", icon = Icons.Outlined.AutoStories) { onContinue(progress) },
                         DesktopMenuAction("详情与目录", icon = Icons.Outlined.ViewList) { onDetails(progress.manga) },
                         DesktopMenuAction("章节记录", icon = Icons.Outlined.History) { onHistory(progress.manga) })
-                        else emptyList()) {
+                        else emptyList(), controls) {
                         ContinueRow(progress, repository, { if (active) onContinue(it) }, namedHistory = true,
                             onHistory = { if (active) onHistory(progress.manga) })
                     }

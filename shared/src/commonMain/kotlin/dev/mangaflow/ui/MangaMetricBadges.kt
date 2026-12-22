@@ -5,10 +5,13 @@ import dev.mangaflow.platform.*
 import dev.mangaflow.ui.platform.*
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -121,6 +124,8 @@ internal fun MangaMetricBadges(
     plain: Boolean = false,
     valueSize: TextUnit? = null,
     periodHeat: Boolean = false,
+    wrapSearchValues: Boolean = false,
+    protectSearchHeat: Boolean = false,
     onExpand: (() -> Unit)? = null,
 ) {
     SourceMetricBadges(
@@ -137,6 +142,8 @@ internal fun MangaMetricBadges(
         popularity = manga.popularity,
         totalPopularity = manga.totalPopularity,
         periodHeat = periodHeat || manga.rank != null,
+        wrapSearchValues = wrapSearchValues,
+        protectSearchHeat = protectSearchHeat,
         onExpand = onExpand,
     )
 }
@@ -158,6 +165,8 @@ internal fun SourceMetricBadges(
     totalPopularity: Long? = null,
     periodHeat: Boolean = false,
     sourceOrder: List<String> = emptyList(),
+    wrapSearchValues: Boolean = false,
+    protectSearchHeat: Boolean = false,
     onExpand: (() -> Unit)? = null,
 ) {
     val fan = LocalMetricSourceFan.current
@@ -186,6 +195,10 @@ internal fun SourceMetricBadges(
                     (metric.ratingCount?.let { "，$it 人评分" } ?: ""), metric.sourceId)
         } }
     val textStyle = mangaMetricValueStyle(valueSize ?: 12.sp)
+    if (wrapSearchValues) {
+        SearchMetricGroups(listOfNotNull(heatToken) + scores, modifier, foreground, textStyle)
+        return
+    }
     val unitFamily = mangaFontFamily(MangaFontScene.INTERFACE)
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -226,8 +239,10 @@ internal fun SourceMetricBadges(
             else token
         }
         val heatStyle = textStyle
-        val heatWidth = fittedHeat?.let { fittedHeatMark + innerGap + tokenPadding * 2f +
+        val fullHeatWidth = fittedHeat?.let { fittedHeatMark + innerGap + tokenPadding * 2f +
             measurer.measure(metricValueText(it.value, heatStyle.fontSize, unitFamily = unitFamily), heatStyle, maxLines = 1).size.width } ?: 0f
+        val showHeatValue = !protectSearchHeat || fullHeatWidth <= availableWidth
+        val heatWidth = if (showHeatValue) fullHeatWidth else fittedHeatMark + tokenPadding * 2f
         val widths = remember(scores, textStyle, unitFamily, density, tokenPadding, innerGap, sourceWidths, heatMarkWidth, measurer) {
             scores.map(::tokenWidth)
         }
@@ -288,7 +303,7 @@ internal fun SourceMetricBadges(
             fittedHeat?.let {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MetricBadge(it, foreground, heatStyle, plain, compact,
-                        heatIconSize = with(density) { fittedHeatMark.toDp() })
+                        heatIconSize = with(density) { fittedHeatMark.toDp() }, showValue = showHeatValue)
                     if (count > 0 || stack.isNotEmpty())
                         androidx.compose.foundation.layout.Spacer(Modifier.width(with(density) { heatSeparation.toDp() }))
                 }
@@ -311,6 +326,51 @@ internal fun SourceMetricBadges(
                         val request = fan?.request
                         alpha = if (request != null && request.key === anchorKey && request.popupOrigin != null) 0f else 1f
                     })
+        }
+    }
+}
+
+/** Android search rows wrap whole source/value groups instead of clipping score digits. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchMetricGroups(tokens: List<MetricToken>, modifier: Modifier, ink: Color, style: TextStyle) {
+    if (tokens.isEmpty()) return
+    val measurer = rememberTextMeasurer()
+    val family = mangaFontFamily(MangaFontScene.INTERFACE)
+    val density = LocalDensity.current
+    val heatMark = 14.dp * density.fontScale.coerceAtLeast(1f)
+    val sourceMark = metricSourceWidth()
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val available = constraints.maxWidth
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (token in tokens) {
+                val heat = token.popularity != null
+                val flame = token.sourceId == "copy"
+                fun valueWidth(value: String): Int = measurer.measure(
+                    metricValueText(value, style.fontSize, unitFamily = family),
+                    style, maxLines = 1, softWrap = false).size.width
+                val gapPx = with(density) { 3.dp.roundToPx() }
+                val markPx = with(density) { (if (flame) heatMark else sourceMark).roundToPx() }
+                val rawWidth = valueWidth(token.value)
+                val fittedMark = if (heat && rawWidth + markPx + gapPx > available)
+                    minOf(markPx, maxOf(with(density) { 8.dp.roundToPx() }, (available * .20f).toInt()), available)
+                    else markPx
+                // Keep the existing compact heat notation if a complete line can still fit.
+                val shortened = if (heat && rawWidth + fittedMark + gapPx > available) token.copy(
+                    value = token.value.replace(Regex("\\.[0-9]+(?=[万亿]$)"), "")) else token
+                val shortenedWidth = if (shortened == token) rawWidth else valueWidth(shortened.value)
+                val inlineWidth = shortenedWidth + fittedMark + gapPx
+                val inline = inlineWidth <= available
+                val shown = if (!inline && rawWidth <= available) token else shortened
+                val shownWidth = if (shown == token) rawWidth else shortenedWidth
+                // At unusually large type, keep source and score together rather than showing an orphan number.
+                val stacked = !inline && maxOf(shownWidth, fittedMark) <= available
+                val width = if (inline) inlineWidth else if (stacked) maxOf(shownWidth, fittedMark) else fittedMark
+                MetricBadge(shown, ink, style, plain = true, compact = true,
+                    modifier = if (width <= available) Modifier.width(with(density) { width.toDp() }) else Modifier,
+                    heatIconSize = if (flame) with(density) { fittedMark.toDp() } else null,
+                    showValue = inline || stacked, stackValue = stacked)
+            }
         }
     }
 }
@@ -348,21 +408,33 @@ private fun MetricBadge(
     compact: Boolean,
     modifier: Modifier = Modifier,
     heatIconSize: Dp? = null,
+    showValue: Boolean = true,
+    stackValue: Boolean = false,
 ) {
     val onDark = foreground.luminance() > .5f
-    Row(modifier.semantics(mergeDescendants = true) { contentDescription = token.description }
-        .padding(horizontal = if (plain) 0.dp else 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+    val group = modifier.semantics(mergeDescendants = true) { contentDescription = token.description }
+        .padding(horizontal = if (plain) 0.dp else 2.dp)
+    val mark: @Composable () -> Unit = {
         if (token.sourceId == "copy") {
             val size = heatIconSize ?: 14.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
             MangaHeatFlame(token.popularity ?: 0L,
                 Modifier.size(width = size, height = size * (16f / 14f)), onDark = onDark)
         } else ReviewSourceMark(token.sourceId, Modifier.width(metricSourceWidth()), size = 15.dp, onDark = onDark)
-        Text(metricValueText(token.value, textStyle.fontSize, foreground.copy(alpha = foreground.alpha * .56f),
+    }
+    val value: @Composable () -> Unit = {
+        if (showValue) Text(metricValueText(token.value, textStyle.fontSize, foreground.copy(alpha = foreground.alpha * .56f),
                 unitFamily = mangaFontFamily(MangaFontScene.INTERFACE)),
             color = foreground.copy(alpha = foreground.alpha * .90f), style = textStyle,
             maxLines = 1, softWrap = false)
+    }
+    if (stackValue) Column(group, horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        mark()
+        value()
+    } else Row(group, verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        mark()
+        value()
     }
 }
 

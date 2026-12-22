@@ -34,6 +34,15 @@ private val accountCookies = setOf("__puus", "__pus", "__uid", "__kp", "__kps", 
 
 internal class QuarkWebAccount(val id: String, val nickname: String)
 
+internal sealed interface QuarkLoginStatus {
+    data object Unknown : QuarkLoginStatus
+    data object Checking : QuarkLoginStatus
+    data object SignedOut : QuarkLoginStatus
+    data object Restored : QuarkLoginStatus
+    data class Verified(val nickname: String) : QuarkLoginStatus
+    data object Expired : QuarkLoginStatus
+}
+
 internal class QuarkWebSession(initial: String = "") {
     private val pairs = linkedMapOf<String, String>()
 
@@ -88,26 +97,47 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
     private val gate = Mutex()
     private val signedIn = MutableStateFlow<QuarkWebAccount?>(null)
     val account = signedIn.asStateFlow()
+    private val login = MutableStateFlow<QuarkLoginStatus>(QuarkLoginStatus.Unknown)
+    val loginStatus = login.asStateFlow()
     private var session: QuarkWebSession? = null
     private var loaded = false
 
-    suspend fun <T> useSession(block: suspend (QuarkWebSession?) -> T): T = withContext(Dispatchers.IO) {
+    /** Restore this app's existing session locally, without making an account request. */
+    suspend fun restoreLoginStatus() = withContext(Dispatchers.IO) {
+        gate.withLock {
+            try { restore() }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { /* The status stays unknown if local storage is unavailable. */ }
+        }
+    }
+
+    suspend fun <T> useSession(accountProof: Boolean = false,
+        block: suspend (QuarkWebSession?) -> T,
+    ): T = withContext(Dispatchers.IO) {
         gate.withLock {
             restore()
             val current = session
             val before = current?.header
-            try {
+            val result = try {
                 block(current)
             } catch (expired: DriveAuthRequired) {
-                if (current != null) clear()
+                if (current != null) clear(expired = true)
                 throw expired
             } finally {
                 val owner = signedIn.value
                 if (session === current && current != null && owner != null && current.header != before) {
-                    if (!current.authenticated || sessionId(current) != owner.id) clear()
+                    if (!current.authenticated || sessionId(current) != owner.id) clear(expired = true)
                     else persist(current, owner)
                 }
             }
+            // A public share listing also succeeds without an account. Only existing
+            // account-owned media operations can confirm a restored session this way.
+            val owner = signedIn.value
+            if (accountProof && current != null && session === current && owner != null &&
+                current.authenticated && sessionId(current) == owner.id) {
+                login.value = QuarkLoginStatus.Verified(owner.nickname)
+            }
+            result
         }
     }
 
@@ -175,21 +205,32 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
             loaded = true
             session = grant
             signedIn.value = owner
+            login.value = QuarkLoginStatus.Verified(owner.nickname)
         }
     }
 
     private fun restore() {
         if (loaded) return
-        val stored = readSecret(context, SessionKey)?.let(::JSONObject)
-        if (stored != null) {
-            val restored = QuarkWebSession(stored.optString("cookie"))
-            val id = sessionId(restored)
-            if (id != null && restored.authenticated) {
-                session = restored
-                signedIn.value = QuarkWebAccount(id, stored.optString("nickname"))
+        login.value = QuarkLoginStatus.Checking
+        try {
+            val stored = readSecret(context, SessionKey)?.let(::JSONObject)
+            var status: QuarkLoginStatus = QuarkLoginStatus.SignedOut
+            if (stored != null) {
+                val restored = QuarkWebSession(stored.optString("cookie"))
+                val id = sessionId(restored)
+                status = QuarkLoginStatus.Unknown
+                if (id != null && restored.authenticated) {
+                    session = restored
+                    signedIn.value = QuarkWebAccount(id, stored.optString("nickname"))
+                    status = QuarkLoginStatus.Restored
+                }
             }
+            loaded = true
+            login.value = status
+        } catch (failure: Exception) {
+            login.value = QuarkLoginStatus.Unknown
+            throw failure
         }
-        loaded = true
     }
 
     private fun sessionId(session: QuarkWebSession): String? = session.uid?.let { animeHash("quark-web:$it") }
@@ -198,11 +239,13 @@ internal class QuarkWebAuth(private val context: PlatformContext) {
         writeSecret(context, SessionKey, JSONObject().put("cookie", session.header).put("nickname", owner.nickname).toString())
     }
 
-    private fun clear() {
+    private fun clear(expired: Boolean = false) {
+        if (expired) login.value = QuarkLoginStatus.Expired
         deleteSecret(context, SessionKey)
         loaded = true
         session = null
         signedIn.value = null
+        if (!expired) login.value = QuarkLoginStatus.SignedOut
     }
 
     suspend fun call(base: String, query: Map<String, String> = emptyMap(), body: JSONObject? = null,

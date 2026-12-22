@@ -105,6 +105,7 @@ internal fun CompactGlassPopover(
     panelModifier: Modifier = Modifier,
     glassRole: GlassSurfaceRole = GlassSurfaceRole.POPOVER,
     actionNavigation: Boolean = false,
+    initialRevealWidth: Dp? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val motion = LocalMotionEnabled.current
@@ -224,7 +225,8 @@ internal fun CompactGlassPopover(
         // desktop surface even when no source was registered by their owning pane.
         val desktopMenu = desktop && (glassRole == GlassSurfaceRole.POPOVER || backdrop == null)
         val radius = if (desktopMenu) DesktopFloatKind.Menu.radius else 18.dp
-        val surface = width.motionInputGate(visible).then(panelModifier).anchoredMenuReveal(reveal, radius) { origin }
+        val surface = width.motionInputGate(visible).then(panelModifier)
+            .anchoredMenuReveal(reveal, radius, initialRevealWidth) { origin }
         val body: @Composable () -> Unit = {
             val windowHeight = (LocalMangaWindow.current.height - (if (compact) 16.dp else 64.dp)).coerceAtLeast(1.dp)
             val height = if (scrollContent) minOf(windowHeight, maximumHeight, with(density) { anchorRoom.toDp() })

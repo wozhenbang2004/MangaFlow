@@ -8,6 +8,7 @@ import dev.mangaflow.data.sources.createJmDownloadSession
 import dev.mangaflow.net.DownloadRouteException
 import dev.mangaflow.net.NetworkClient
 import dev.mangaflow.net.NetworkFailureKind
+import dev.mangaflow.net.NetworkTransferException
 import dev.mangaflow.net.networkFailureKind
 import dev.mangaflow.experience.AdmissionWait
 import dev.mangaflow.experience.ExperienceAdmissionDeferred
@@ -121,6 +122,11 @@ internal suspend fun runChapterDownload(context: PlatformContext, id: String, wo
                                                 true
                                             }
                                             if (!downloaded) break
+                                        } catch (timeout: TimeoutCancellationException) {
+                                            // A nested source timeout is not an OS/user cancellation of this worker.
+                                            currentCoroutineContext().ensureActive()
+                                            throw NetworkTransferException(NetworkFailureKind.REQUEST_TIMEOUT,
+                                                "来源图片处理超时", timeout)
                                         } catch (deferred: ExperienceAdmissionDeferred) {
                                             selection.withLock { if (deferredWait == null) deferredWait = deferred }
                                             break
@@ -132,10 +138,10 @@ internal suspend fun runChapterDownload(context: PlatformContext, id: String, wo
                                     worker.invokeOnCompletion { changed.trySend(Unit) }
                                 }
                             }
-                            val settled = workers.all { it.isCompleted }
-                            val done = selection.withLock { deferredWait != null ||
-                                store.nextPageIndex(id, workId, visited) == null }
-                            if (settled && done) break
+                            // The completed slots cannot consume any remaining pages. Settle
+                            // this attempt using the current manifest rather than waiting for
+                            // another signal from slots that have already ended.
+                            if (workers.all { it.isCompleted }) break
                             changed.receive()
                         }
                     } finally {

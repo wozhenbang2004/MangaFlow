@@ -31,7 +31,7 @@ internal class QuarkWebShares(context: PlatformContext) {
     }
 
     suspend fun video(link: QuarkLink, entry: QuarkShareEntry, onStep: suspend (String) -> Unit): SharedVideo =
-        auth.useSession { session ->
+        auth.useSession(accountProof = true) { session ->
             val owner = auth.account.value ?: throw DriveAuthRequired()
             if (session == null) throw DriveAuthRequired()
             check(entry.video) { "请选择视频文件" }
@@ -69,7 +69,7 @@ internal class QuarkWebShares(context: PlatformContext) {
             SharedVideo(access.url, entry.name, access.headers, file)
         }
 
-    suspend fun open(file: CloudFile): MediaAccessSession = auth.useSession { session ->
+    suspend fun open(file: CloudFile): MediaAccessSession = auth.useSession(accountProof = true) { session ->
         check(session != null && auth.account.value?.id == file.accountId) { "请登录原来的夸克账号后继续下载" }
         ticket(file, session)
     }

@@ -966,6 +966,7 @@ private fun MangaFlowContent(
     val account by model.account.collectAsStateWithLifecycle()
     val copyShelfSyncSnapshot = model.copyShelfSync.state.collectAsStateWithLifecycle()
     val copyShelfSync by copyShelfSyncSnapshot
+    val copyShelfDisplayCache by model.copyShelfSync.displayCache.collectAsStateWithLifecycle()
     val copyShelfOwner by remember(copyShelfSyncSnapshot) { derivedStateOf { copyShelfSyncSnapshot.value.owner } }
     val siteSyncSnapshots = model.services.adultShelfSync.mapValues { (id, controller) ->
         androidx.compose.runtime.key(id) { controller.state.collectAsStateWithLifecycle() }
@@ -2431,6 +2432,8 @@ private fun MangaFlowContent(
                                 initialCollection = current.session.collection,
                                 startAtBeginning = current.session.startAtBeginning,
                                 initialPageIndex = current.session.initialPageIndex,
+                                downloadedRead = current.session.downloadedRead,
+                                offlineSourceRegistry = model.bodySources,
                                 sourceResumePolicy = sourceResumePolicy,
                                 onSourceResumePolicy = model::setSourceResumePolicy,
                                 repository = model.repository, libraryStore = model.library, downloadStore = model.downloads,
@@ -2655,6 +2658,10 @@ private fun MangaFlowContent(
                                 onBatchDownload = { targets, route ->
                                     onRequestNotifications()
                                     model.downloadChapterBatch(current.state.manga, targets, route)
+                                },
+                                onConfiguredDownload = { chapter, variant, route, action, owner ->
+                                    onRequestNotifications()
+                                    model.downloadConfiguredChapter(current.state.manga, chapter, variant, route, action, owner)
                                 },
                                 onReviewMore = model::moreReviews, onReviewRetry = model::retryReviews,
                                 onReviewMatch = model::matchReviews, onReviewRelink = model::relinkReviews,
@@ -2964,22 +2971,46 @@ private fun MangaFlowContent(
                                             onOpen = model::openRankedWork, onInspect = model::inspectRankedWork,
                                         )
                                     }
-                                    Section.LIBRARY -> LibraryScreen(
+                                    Section.LIBRARY -> {
+                                        val copyOwner = account.profile?.username?.takeUnless { restrictedMode }
+                                        val syncOwnsCopyShelf = copyOwner != null && copyShelfSync.owner == copyOwner &&
+                                            model.copyShelfSync.ownsDisplay(copyOwner)
+                                        val verifiedCopyShelf = syncOwnsCopyShelf && copyShelfSync.favoritesReady
+                                        val hasRenderedCompleteCopyShelf = verifiedCopyShelf &&
+                                            (!copyShelfSync.projecting || copyShelfSync.cloudFavorites.isNotEmpty())
+                                        val cachedCopyShelf = if (hasRenderedCompleteCopyShelf) null
+                                            else model.copyShelfSync.displayFavoritesFor(copyShelfDisplayCache, copyOwner)
+                                        val copyComplete = verifiedCopyShelf && cachedCopyShelf == null
+                                        val liveCopyShelf = when {
+                                            copyOwner == null -> emptyList()
+                                            copyComplete -> copyShelfSync.cloudFavorites
+                                            else -> account.favorites
+                                        }
+                                        val shownCopyShelf = remember(liveCopyShelf, cachedCopyShelf) {
+                                            if (cachedCopyShelf == null) liveCopyShelf
+                                            else (liveCopyShelf + cachedCopyShelf).distinctBy(Manga::id)
+                                        }
+                                        val cachedOnly = remember(liveCopyShelf, cachedCopyShelf) {
+                                            if (cachedCopyShelf == null) emptySet() else {
+                                                val liveIds = liveCopyShelf.mapTo(mutableSetOf(), Manga::id)
+                                                cachedCopyShelf.mapNotNullTo(mutableSetOf()) { book ->
+                                                    book.id.takeUnless(liveIds::contains)
+                                                }
+                                            }
+                                        }
+                                        LibraryScreen(
                                         desktopFindRequest = libraryFindRequest,
-                                        cloudFavorites = if (!restrictedMode && account.profile != null) {
-                                            if (copyShelfSync.owner == account.profile?.username && copyShelfSync.favoritesReady)
-                                                copyShelfSync.cloudFavorites else account.favorites
-                                        } else emptyList(),
+                                        cloudFavorites = shownCopyShelf,
+                                        cloudShowingCache = cachedCopyShelf != null,
+                                        cloudCachedOnlyIds = cachedOnly,
                                         cloudMetadata = copyShelfRemote.items.takeIf {
                                             !restrictedMode && copyShelfRemote.owner == account.profile?.username
                                         }.orEmpty(),
-                                        cloudLoading = !restrictedMode && account.profile != null &&
-                                            (copyShelfSync.checking || account.favoritesLoading),
-                                        cloudHasMore = !restrictedMode && account.profile != null &&
-                                            !copyShelfSync.favoritesReady && account.favoritesHasMore,
-                                        cloudError = copyShelfSync.favoritesError ?: account.favoritesError,
-                                        cloudComplete = restrictedMode || account.profile == null ||
-                                            copyShelfSync.owner == account.profile?.username && copyShelfSync.favoritesReady,
+                                        cloudLoading = copyOwner != null &&
+                                            (syncOwnsCopyShelf && copyShelfSync.checking || account.favoritesLoading),
+                                        cloudHasMore = copyOwner != null && !verifiedCopyShelf && account.favoritesHasMore,
+                                        cloudError = copyShelfSync.favoritesError.takeIf { syncOwnsCopyShelf } ?: account.favoritesError,
+                                        cloudComplete = copyOwner == null || copyComplete,
                                         onAddCloudFavorite = if (restrictedMode || account.profile == null) null
                                             else model::addCloudMangaToLibrary,
                                         onMoreCloudFavorites = model::moreCloudFavorites,
@@ -3031,8 +3062,12 @@ private fun MangaFlowContent(
                                         onRemoveHistory = model::removeHistory,
                                         onDiscover = { changeSection(Section.DISCOVER) },
                                         onRetryOpen = model::retryLibraryReading, onCancelOpen = model::cancelLibraryReading,
+                                        onOpenCopyShelfBook = model::readFirstChapterFromCopyShelf,
+                                        onRetryCopyShelfBook = model::retryCopyShelfFirstChapter,
+                                        onDismissCopyShelfBook = model::dismissCopyShelfFirstChapter,
                                         includedSourceIds = profileIncludes, excludedSourceIds = profileExcludes,
-                                    )
+                                        )
+                                    }
                                     Section.DOWNLOADS -> DownloadsScreen(store = model.downloads, repository = model.repository, onRead = model::openDownload,
                                         adultProfile = restrictedMode,
                                         onRetry = model::retryDownload, onDetails = model::openManga,
@@ -3049,7 +3084,9 @@ private fun MangaFlowContent(
                                         preparations = model.chapterPreparations.collectAsStateWithLifecycle().value,
                                         onCancelPreparation = model::cancelChapterPreparation,
                                         onRetryPreparation = model::retryChapterPreparation,
-                                        onRetryPreparationUsingLatestRoute = model::retryChapterPreparationUsingLatestRoute)
+                                        onRetryPreparationUsingLatestRoute = model::retryChapterPreparationUsingLatestRoute,
+                                        onReadWithChoice = model::openDownloadWithChoice,
+                                        offlineSourceRegistry = model.bodySources)
                                     Section.ACCOUNT -> if (restrictedMode) ContentProfileAccountScreen(
                                         repository = model.repository,
                                         sources = profileInstalledSources,
@@ -3353,6 +3390,7 @@ private fun MangaFlowContent(
                                 } else closeSearch()
                             },
                             focusInputOnExpand = !retainAndroidSearch || !androidSearchReturnedFromDetail,
+                            subtleCompactInputGlass = platformKind == PlatformKind.ANDROID && !restrictedMode && !copyGroupSearch,
                             onPresenceChange = { searchPresent = it },
                             onForegroundState = { searchForeground = it },
                             onQuery = browseActions::setQuery,

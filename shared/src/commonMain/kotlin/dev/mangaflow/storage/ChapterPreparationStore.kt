@@ -107,6 +107,7 @@ class ChapterPreparationStore(
         val retryAt: Long = 0L,
         val attempts: Int = 0,
         val receipt: CompletableDeferred<DownloadCommandResult>? = null,
+        val postAction: ChapterDownloadPostAction? = null,
     )
 
     init {
@@ -115,8 +116,19 @@ class ChapterPreparationStore(
                 check(directory.isDirectory || directory.mkdirs()) { "无法恢复章节准备队列，请检查本机存储。" }
                 directory.listFiles().orEmpty().filter { it.name.endsWith(".json") }.forEach { file ->
                     try {
-                        require(file.length() in 1..2_097_152L)
-                        val restored = readPreparation(JSONObject(StorageAtomicFile(file).openRead().bufferedReader().use { it.readText() }))
+                        val size = file.length()
+                        require(size in 1L..(JOURNAL_LIMIT + CHAPTER_POST_ACTION_BYTES))
+                        val text = StorageAtomicFile(file).openRead().bufferedReader().use { it.readText() }
+                        val json = JSONObject(text)
+                        if (size > JOURNAL_LIMIT) {
+                            require(json.has(CHAPTER_POST_ACTION) && json.toString() == text &&
+                                text.encodeToByteArray().size.toLong() == size)
+                            val action = json.remove(CHAPTER_POST_ACTION)
+                            val baseline = json.toString().encodeToByteArray().size.toLong()
+                            require(baseline in 1L..JOURNAL_LIMIT && size - baseline in 1L..CHAPTER_POST_ACTION_BYTES)
+                            json.put(CHAPTER_POST_ACTION, action)
+                        }
+                        val restored = readPreparation(json)
                         require(file.name == digest(restored.state.id) + ".json")
                         val settled = if (restored.state.phase == ChapterPreparationPhase.FAILED) restored else restored.copy(
                             state = restored.state.copy(phase = ChapterPreparationPhase.WAITING,
@@ -145,6 +157,8 @@ class ChapterPreparationStore(
         manga: Manga, chapter: Chapter, routeMode: DownloadRouteMode? = null,
         refreshingEntry: DownloadEntry? = null, frozenRoute: DownloadRouteSnapshot? = null,
         receipt: CompletableDeferred<DownloadCommandResult>? = null,
+        postAction: ChapterDownloadPostAction? = null,
+        selection: ChapterDownloadSelectionOwner? = null,
     ) {
         val route = runCatching { frozenRoute?.checked() ?: DownloadRoutingStore.get(app).sourceSnapshot(
             SourceKeys.decodeChapter(chapterSourceMangaId(manga.id, chapter), chapter.id).sourceId,
@@ -153,7 +167,7 @@ class ChapterPreparationStore(
             initialized.await()
             downloads.awaitReady()
             val accepted = mutation.withLock {
-                persistRequest(manga, chapter, routeMode, route, refreshingEntry, receipt).also {
+                persistRequest(manga, chapter, routeMode, route, refreshingEntry, receipt, postAction, selection).also {
                     if (it != null) synchronized(lock) { publish() }
                 }
             }
@@ -209,15 +223,22 @@ class ChapterPreparationStore(
     private fun persistRequest(
         manga: Manga, chapter: Chapter, routeMode: DownloadRouteMode?, route: Result<DownloadRouteSnapshot>,
         refreshingEntry: DownloadEntry? = null, receipt: CompletableDeferred<DownloadCommandResult>? = null,
+        postAction: ChapterDownloadPostAction? = null,
+        selection: ChapterDownloadSelectionOwner? = null,
     ): Preparation? {
         val id = ChapterPreparationState.key(manga.id, chapter.id)
         val old = refreshingEntry ?: downloads.entryFor(manga.id, chapter.id)
-        if (synchronized(lock) { records[id]?.state?.phase?.let { it != ChapterPreparationPhase.FAILED } == true } ||
-            old?.status in SETTLED_DOWNLOADS) {
+        val previous = synchronized(lock) { records[id] }
+        if ((previous != null && previous.state.phase != ChapterPreparationPhase.FAILED) || old?.status in SETTLED_DOWNLOADS) {
             receipt?.complete(DownloadCommandResult.CHANGED)
             return null
         }
         val current = old?.let { downloads.record(it.id) }
+        if (selection != null && (selection.downloadGeneration != current?.generation ||
+                selection.preparationGeneration != previous?.state?.generation)) {
+            receipt?.complete(DownloadCommandResult.CHANGED)
+            return null
+        }
         val changed = old != null && current?.entry !== old
         val generation = synchronized(lock) { ++sequence }
         val problem = when {
@@ -229,7 +250,10 @@ class ChapterPreparationStore(
             route.getOrNull(), if (problem.isEmpty()) ChapterPreparationPhase.WAITING else ChapterPreparationPhase.FAILED,
             error = problem.ifBlank { if (scheduler.systemManaged) "等待系统网络调度" else "等待准备" },
             refreshingEntryId = current?.entry?.id)
-        val next = Preparation(state, randomUuid(), current?.let { Target(it.entry.id, it.generation, it.workId) }, receipt = receipt)
+        val target = current?.let { Target(it.entry.id, it.generation, it.workId) }
+        val acceptedAction = if (changed) current?.entry?.postAction else
+            postAction ?: previous?.takeIf { it.target == target }?.postAction ?: current?.entry?.postAction
+        val next = Preparation(state, randomUuid(), target, receipt = receipt, postAction = acceptedAction)
         try {
             write(next)
         } catch (_: Exception) {
@@ -284,14 +308,21 @@ class ChapterPreparationStore(
         val current = synchronized(lock) { records[id]?.takeIf { it.state.generation == generation &&
             it.state.phase == ChapterPreparationPhase.FAILED } } ?: return
         if (!useLatestRoute && current.state.route == null) return
-        val expected = current.target?.let { downloads.entryFor(current.state.manga.id, current.state.chapter.id) }
+        val live = downloads.entryFor(current.state.manga.id, current.state.chapter.id)
+        val expected = live.takeIf { current.target != null }
         if (current.target != null && expected?.id != current.target.entryId) {
             cancel(id, generation)
             return
         }
+        val owner = expected?.let { entry -> downloads.record(entry.id)?.takeIf { it.entry === entry } }
+        val retainedAction = current.postAction.takeIf {
+            if (current.target == null) live == null
+            else owner?.let { Target(it.entry.id, it.generation, it.workId) } == current.target
+        }
+        val selection = retainedAction?.let { ChapterDownloadSelectionOwner(owner?.generation, generation) }
         enqueue(current.state.manga, current.state.chapter,
             routeMode = if (useLatestRoute) null else current.state.routeMode, refreshingEntry = expected,
-            frozenRoute = if (useLatestRoute) null else current.state.route)
+            frozenRoute = if (useLatestRoute) null else current.state.route, postAction = retainedAction, selection = selection)
     }
 
     fun resumePending() {
@@ -364,7 +395,7 @@ class ChapterPreparationStore(
                         val committed = withContext(NonCancellable) { mutation.withLock {
                             if (!owns(task)) return@withLock null
                             downloads.enqueuePreparedChapter(task.state.manga, task.state.chapter, prepared.pages,
-                                prepared.headers, route, target?.entryId, target?.generation, target?.workId)
+                                prepared.headers, route, target?.entryId, target?.generation, target?.workId, task.postAction)
                         }
                         }
                         // A cancel that arrived during the atomic handoff owns only this new writer.
@@ -542,6 +573,7 @@ class ChapterPreparationStore(
         put("schema", 1); put("id", state.id); put("generation", state.generation); put("workId", workId)
         put("manga", state.manga.toJson()); put("chapter", state.chapter.toJson())
         put("phase", state.phase.name); put("error", state.error); put("retryAt", retryAt); put("attempts", attempts)
+        writeChapterDownloadPostAction(postAction)
         state.routeMode?.let { put("routeMode", it.name) }
         state.route?.let { route -> put("route", JSONObject().apply {
             put("mode", route.mode.name)
@@ -576,7 +608,8 @@ class ChapterPreparationStore(
             json.optString("routeMode").takeIf { it.isNotBlank() }?.let(DownloadRouteMode::valueOf), route,
             ChapterPreparationPhase.valueOf(json.getString("phase")), json.optString("error"), target?.entryId)
         require(state.phase == ChapterPreparationPhase.FAILED || route != null)
-        return Preparation(state, work, target, json.optLong("retryAt"), json.optInt("attempts").coerceIn(0, 3))
+        return Preparation(state, work, target, json.optLong("retryAt"), json.optInt("attempts").coerceIn(0, 3),
+            postAction = json.readChapterDownloadPostAction())
     }
 
     private fun waitText(wait: AdmissionWait): String = when (wait.reason) {
@@ -600,6 +633,7 @@ class ChapterPreparationStore(
     }
 
     private companion object {
+        const val JOURNAL_LIMIT = 2_097_152L
         val SETTLED_DOWNLOADS = setOf(DownloadStatus.COMPLETED, DownloadStatus.QUEUED, DownloadStatus.RUNNING, DownloadStatus.WAITING)
         val WORK_ID = Regex("[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}")
         fun digest(value: String) = sha256(value.encodeToByteArray()).joinToString("") {

@@ -43,6 +43,15 @@ internal fun EngineContent.mangaStyle(): ImageStyle = when (this) {
 internal val EnhancementPolicy.activeMangaModels: Map<ImageStyle, String>
     get() = if (modelId == null) mangaPresetModels[tier].orEmpty() else emptyMap()
 
+/** An explicit offline pin must not silently fall back, unlike the existing live preferences. */
+internal fun readyOfflineMangaPin(inventory: EngineInventory, id: String, image: EngineContent): EngineModel? {
+    val model = inventory.models.firstOrNull { it.id == id && image in it.contents } ?: return null
+    return model.takeIf { model ->
+        inventory.engines.any { it.id == model.engineId && image in it.contents && model.nativeScale in it.supportedScales &&
+            it.readiness in setOf(EngineReadiness.BUILT_IN, EngineReadiness.READY_FOR_TRIAL) }
+    }
+}
+
 internal fun EnhancementPolicy.withMangaModel(tier: QualityTier, kind: ImageStyle, id: String?): EnhancementPolicy {
     val old = mangaPresetModels[tier].orEmpty()
     val next = if (id == null) old - kind else old + (kind to id)

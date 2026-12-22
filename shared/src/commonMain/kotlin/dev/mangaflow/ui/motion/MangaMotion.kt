@@ -254,6 +254,7 @@ private fun Modifier.motionPressFeedback(
     feedbackColor: Color = MaterialTheme.colorScheme.onSurface,
     iconFocus: DesktopHoverFocus? = null,
     command: Boolean = false,
+    releaseAccent: Boolean = true,
 ): Modifier {
     val desktop = platformKind == PlatformKind.DESKTOP
     val keyboard = !desktop && LocalInputModeManager.current.inputMode == InputMode.Keyboard
@@ -261,7 +262,11 @@ private fun Modifier.motionPressFeedback(
     val feedbackEnabled = enabled && windowActive
     val motion = LocalMotionEnabled.current
     val accessibility = LocalPlatformAccessibilityPreferences.current
-    val accent = motion && (!desktop || (!accessibility.increaseContrast && !accessibility.reduceTransparency))
+    // A disclosure can hand off to its panel without a second accent on the trigger.
+    // Keep the existing accessibility feedback and the independent press/focus states.
+    val useReleaseAccent = releaseAccent || accessibility.touchExploration ||
+        accessibility.increaseContrast || accessibility.reduceTransparency
+    val accent = useReleaseAccent && motion && (!desktop || (!accessibility.increaseContrast && !accessibility.reduceTransparency))
     val light = remember(interaction, feedbackEnabled, accent) { mutableFloatStateOf(1f) }
     val interactionPressed by heldPressState(interaction, feedbackEnabled, accent, light)
     val hovered = desktop && (iconFocus?.hovered ?: interaction.collectIsHoveredAsState().value)
@@ -457,7 +462,7 @@ private fun Modifier.motionPressFeedback(
         }
     } else Modifier
     val cursor = if (desktop && enabled) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier
-    val releaseLight = if (desktop || !motion || !feedbackEnabled) Modifier else Modifier.drawWithContent {
+    val releaseLight = if (desktop || !accent || !feedbackEnabled) Modifier else Modifier.drawWithContent {
         drawContent()
         val phase = light.floatValue
         if (phase >= 1f || cancelledContact || size.minDimension < 4f) return@drawWithContent
@@ -521,6 +526,7 @@ internal fun MotionIconButton(
     tooltip: String? = null,
     interactionSource: MutableInteractionSource? = null,
     glyphMotion: GlyphMotion = GlyphMotion.Lift,
+    releaseAccent: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val interaction = interactionSource ?: remember { MutableInteractionSource() }
@@ -531,7 +537,8 @@ internal fun MotionIconButton(
     Box(modifier.size(if (LocalCompactCommands.current) 34.dp else 48.dp)
         .clickable(enabled = enabled, interactionSource = interaction, indication = null,
             role = Role.Button, onClick = onClick)
-        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true, iconFocus = focus),
+        .motionPressFeedback(interaction, enabled, MangaMotion.IconPressScale, icon = true, iconFocus = focus,
+            releaseAccent = releaseAccent),
         contentAlignment = Alignment.Center) {
         Box(Modifier.desktopGlyphMotion(interaction, enabled, glyphMotion, focus?.engaged)
             .then(if (enabled) Modifier else Modifier.graphicsLayer { alpha = .38f }),

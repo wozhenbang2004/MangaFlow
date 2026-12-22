@@ -154,6 +154,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -248,10 +249,16 @@ fun SettingsScreen(
     val experienceMode by experienceModeFlow.collectAsStateWithLifecycle(initialValue = experienceStore.state.value.mode)
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
+    val android = platformKind == PlatformKind.ANDROID
     val hasGlassChoice = LocalDesktopGlassAppearance.current != null
     // The root resolves the profile before supplying a real preview work.
     val appearanceManga = appearancePreview.takeIf { desktop }
     var settingsCategory by rememberSaveable { mutableStateOf(0) }
+    var settingsCategoryChanged by remember { mutableStateOf(false) }
+    fun selectSettingsCategory(index: Int) {
+        if ((android || desktop) && index != settingsCategory) settingsCategoryChanged = true
+        settingsCategory = index
+    }
     val categoryScrolls = List(4) { rememberLazyListState() }
     val visibleScroll = categoryScrolls[settingsCategory]
     val cacheScope = rememberCoroutineScope()
@@ -311,7 +318,8 @@ fun SettingsScreen(
         foundSetting = key
         findRequest++
     }
-    val settingsScene = rememberSceneArrival(settingsCategory, screenActive)
+    // Keep the first visit's entrance. Real category changes already animate the retained body.
+    val settingsScene = if (settingsCategoryChanged) null else rememberSceneArrival(settingsCategory, screenActive)
     fun searchTarget(key: String): Modifier = if (desktop && key == foundSetting) {
         Modifier.bringIntoViewRequester(foundHeader)
             .then(if (key in focusableSearchHeaders) Modifier.focusRequester(foundHeaderFocus) else Modifier)
@@ -670,8 +678,10 @@ fun SettingsScreen(
                         SettingsLinkRow("网络与下载", networkRouteOverview(routes), Icons.Outlined.SwapVert,
                             inlineDetail = true) { showNetworkDownloads = true }
                         SettingsGroup("版本与更新", startsNewGroup = true)
+                        val singleNotesFold = android || windowsPlatform
+                        val updateSizeMotion = if (LocalMotionEnabled.current) tween<IntSize>(MangaMotion.Content) else snap<IntSize>()
                         Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                            .animateContentSize(if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap()),
+                            .then(if (singleNotesFold) Modifier else Modifier.animateContentSize(updateSizeMotion)),
                             verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             val updateTextInset = if (desktop) 46.dp else 32.dp
                             val checked = update.lastChecked.takeIf { it > 0 }?.let(::settingsLastCheck)
@@ -681,31 +691,37 @@ fun SettingsScreen(
                             val phase = update.phase
                             val release = update.release
                             val updateVisible = screenActive && (selected == null || selected == 3)
-                            Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
-                                .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                                SettingsRowIcon(Icons.Outlined.SystemUpdate)
-                                Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text("软件更新", style = MaterialTheme.typography.titleSmall, color = foreground)
-                                    val version = release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
-                                        ?: "v${platformVersion(LocalContext.current)}"
-                                    Text(listOfNotNull(version, checked).joinToString(" · "),
-                                        style = MaterialTheme.typography.bodySmall, color = secondary,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.then(if (timestamp == null) Modifier else Modifier
-                                            .semantics { contentDescription = "$version，上次检查 $timestamp" }
-                                            .clickable(role = Role.Button, onClickLabel = "查看完整检查时间") {
-                                                showPlatformMessage(context, "上次检查 $timestamp")
-                                            }))
+                            val updateHeader: @Composable () -> Unit = {
+                                Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
+                                    .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    SettingsRowIcon(Icons.Outlined.SystemUpdate)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("软件更新", style = MaterialTheme.typography.titleSmall, color = foreground)
+                                        val version = release?.let { "v${platformVersion(LocalContext.current)} → ${it.versionName}" }
+                                            ?: "v${platformVersion(LocalContext.current)}"
+                                        Text(listOfNotNull(version, checked).joinToString(" · "),
+                                            style = MaterialTheme.typography.bodySmall, color = secondary,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.then(if (timestamp == null) Modifier else Modifier
+                                                .semantics { contentDescription = "$version，上次检查 $timestamp" }
+                                                .clickable(role = Role.Button, onClickLabel = "查看完整检查时间") {
+                                                    showPlatformMessage(context, "上次检查 $timestamp")
+                                                }))
+                                    }
+                                    SettingsUpdateAction(updateManager, update, desktop, updateVisible)
                                 }
-                                SettingsUpdateAction(updateManager, update, desktop, updateVisible)
+                                if (update.message.isNotBlank() && (phase != UpdatePhase.IDLE || update.message != UpdateState().message)) {
+                                    Text(update.message, style = MaterialTheme.typography.bodySmall,
+                                        color = if (phase == UpdatePhase.ERROR) colors.error else secondary,
+                                        modifier = Modifier.padding(start = updateTextInset, bottom = 2.dp)
+                                            .semantics { if (updateVisible) liveRegion = LiveRegionMode.Polite })
+                                }
                             }
-                            if (update.message.isNotBlank() && (phase != UpdatePhase.IDLE || update.message != UpdateState().message)) {
-                                Text(update.message, style = MaterialTheme.typography.bodySmall,
-                                    color = if (phase == UpdatePhase.ERROR) colors.error else secondary,
-                                    modifier = Modifier.padding(start = updateTextInset, bottom = 2.dp)
-                                        .semantics { if (updateVisible) liveRegion = LiveRegionMode.Polite })
-                            }
+                            // The notes disclosure already animates its own height; only update status needs this tween.
+                            if (singleNotesFold) Column(Modifier.fillMaxWidth().animateContentSize(updateSizeMotion),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)) { updateHeader() }
+                            else updateHeader()
                             if (release != null) {
                                 if (release.notes.isNotBlank()) {
                                     SettingsDisclosure("更新说明", release.versionName, Icons.Outlined.Info,
@@ -798,7 +814,7 @@ fun SettingsScreen(
             Box(Modifier.widthIn(max = 1_200.dp).fillMaxSize()) {
                 DesktopSettingsLayout(settingsCategory, { index ->
                     foundSetting = null
-                    settingsCategory = index
+                    selectSettingsCategory(index)
                 }, 0.dp, links, desktopFindRequest, settingsContent)
             }
         }
@@ -812,9 +828,10 @@ fun SettingsScreen(
             else -> null
         }
         SectionTabViewport(settingsCategory, labels.size, 252.dp * scale,
-            Modifier.widthIn(max = 640.dp).fillMaxWidth().sceneArrival(settingsScene, 0, (-7).dp)
+            Modifier.widthIn(max = 640.dp).fillMaxWidth()
+                .then(if (android) Modifier else Modifier.sceneArrival(settingsScene, 0, (-7).dp))
                 .padding(horizontal = 14.dp, vertical = 6.dp)) { rail ->
-            MotionTabs(settingsCategory, labels, onSelect = { settingsCategory = it },
+            MotionTabs(settingsCategory, labels, onSelect = ::selectSettingsCategory,
                 modifier = Modifier.width(rail), track = colors.surfaceContainerHigh,
                 indicator = colors.surface, treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
                 controlHeight = maxOf(46.dp, 30.dp * scale), selectionBackdrop = sourceBackdrop,

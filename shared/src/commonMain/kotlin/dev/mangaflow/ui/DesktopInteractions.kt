@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -82,6 +83,7 @@ internal fun DesktopContextMenuArea(
     actions: List<DesktopMenuAction>,
     backdrop: HazeState? = null,
     onMenuOpened: (() -> Unit)? = null,
+    onMenuPresenceChange: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) {
@@ -126,7 +128,8 @@ internal fun DesktopContextMenuArea(
             }
         }) {
         content()
-        AnchoredActionMenu(visible, actions, { visible = false }, backdrop, pointerAnchor = anchor)
+        AnchoredActionMenu(visible, actions, { visible = false }, backdrop, pointerAnchor = anchor,
+            onPresenceChange = onMenuPresenceChange ?: {})
     }
 }
 
@@ -136,6 +139,7 @@ internal fun DesktopMoreButton(
     actions: List<DesktopMenuAction>,
     label: String = "更多操作",
     backdrop: HazeState? = null,
+    triggerTint: Color? = null,
     onExpandedChange: (Boolean) -> Unit = {},
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) return
@@ -148,7 +152,7 @@ internal fun DesktopMoreButton(
         restoreFocus = false
     }
     Box {
-        DesktopMoreTrigger(visible, label, Modifier.focusRequester(trigger)) {
+        DesktopMoreTrigger(visible, label, Modifier.focusRequester(trigger), tint = triggerTint) {
             restoreFocus = false
             visible = !visible
         }
@@ -161,7 +165,7 @@ internal fun DesktopMoreButton(
 @Composable
 internal fun DesktopMoreTrigger(
     visible: Boolean, label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
-    onClick: () -> Unit,
+    tint: Color? = null, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val reveal = animateFloatAsState(if (visible) 1f else 0f,
@@ -176,7 +180,7 @@ internal fun DesktopMoreTrigger(
         tooltip = label.takeUnless { visible }) {
         Icon(Icons.Outlined.MoreHoriz, label, Modifier.size(19.dp).graphicsLayer {
             rotationZ = 90f * reveal.value
-        }, tint = if (visible) colors.primary else colors.onSurfaceVariant)
+        }, tint = tint ?: (if (visible) colors.primary else colors.onSurfaceVariant))
     }
 }
 

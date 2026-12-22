@@ -58,7 +58,8 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
                 emit(Triple(catalog.matching(matching, scores), catalog.unavailable, catalog.scanned))
             }
         }.distinctUntilChanged()
-        val remote = search(detail, matching, refresh)
+        val refreshOwner = if (refresh) currentCoroutineContext().job else null
+        val remote = search(detail, matching, refreshOwner)
         val scores = mutableMapOf<String, Int>()
         emitAll(combine(remote, matches, documents.builtInRead, documents.readError) { search, (local, unavailable, count), scan, issue ->
             // The same share can arrive first online, then with a better title or code locally.
@@ -110,7 +111,12 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         })
     }.flowOn(Dispatchers.IO)
 
-    private class Lookup(val key: String, val state: MutableStateFlow<IndexState> = MutableStateFlow(IndexState()), var job: Job? = null)
+    private class Lookup(val key: String, val state: MutableStateFlow<IndexState> = MutableStateFlow(IndexState())) {
+        var job: Job? = null
+        // Guarded with the lookup registry, not inferred from the merged document/online status.
+        var terminalFailure = false
+        var nextRefreshOwner: Job? = null
+    }
     private val recent = linkedMapOf<String, Lookup>()
 
     suspend fun configure(input: String, token: String) = withContext(Dispatchers.IO) {
@@ -141,7 +147,7 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         }
     }
 
-    private fun search(detail: AnimeDetail, matching: CloudShareMatching, refresh: Boolean): StateFlow<IndexState> = synchronized(guard) {
+    private fun search(detail: AnimeDetail, matching: CloudShareMatching, refreshOwner: Job?): StateFlow<IndexState> = synchronized(guard) {
         val id = detail.subject.id
         val server = endpoint
         val key = "anime.hints." + animeHash("4\u0000" + server + "\u0000" + id + "\u0000" +
@@ -154,56 +160,82 @@ internal class AuthorizedIndex(private val context: PlatformContext) {
         }
         recent[id] = row
         while (recent.size > 8) recent.remove(recent.keys.first())?.job?.cancel()
-        if (row.job?.isActive != true) {
-            row.job = jobs.launch(Dispatchers.IO) {
-                row.state.update { it.copy(busy = true, error = null, searched = 0, total = 0) }
-                try {
-                    val providers = config.withLock {
-                        if (server != endpoint) return@launch
-                        val bookmarks = runCatching { saved(id) }.getOrDefault(emptyList())
-                        val cachedKey = key in cachedKeys()
-                        val cached = if (cachedKey) runCatching { readHints(key) }.getOrNull() else null
-                        row.state.update { it.copy(saved = bookmarks, hits = mergeCloudShares(cached.orEmpty() + it.hits)) }
-                        val age = wallTimeMillis() - (disk.getString("$key.time")?.toLongOrNull() ?: 0)
-                        val incomplete = disk.getBoolean("$key.partial")
-                        val lifetime = if (incomplete || row.state.value.hits.isEmpty()) EmptyFreshMs else ResultsFreshMs
-                        if (!refresh && !incomplete && cached != null && age in 0L until lifetime) return@launch
-                        providers(server)
-                    }
-                    val previousHits = row.state.value.hits
-                    val scores = mutableMapOf<String, Int>()
-                    searchCloudShares(providers, flowOf(matching.queries), refresh, matching).collect { update ->
-                        val visible = if (previousHits.isNotEmpty() && (update.busy || update.error != null))
-                            mergeCloudShares(matching.order(update.hits + previousHits, scores)) else update.hits
-                        row.state.update { update.copy(saved = it.saved, hits = visible) }
-                    }
-                    val snapshot = row.state.value
-                    val partial = snapshot.error != null
-                    val hits = snapshot.hits
-                    if (snapshot.total == 0 || partial && hits.isEmpty()) return@launch
-                    config.withLock {
-                        currentCoroutineContext().ensureActive()
-                        if (server != endpoint) return@withLock
-                        val keys = listOf(key) + (cachedKeys() - key)
-                        // On a locked device the UI can still use the live search and document data.
-                        if (runCatching { writeHints(key, hits) }.isSuccess) {
-                            val edit = disk.edit()
-                            keys.drop(8).forEach {
-                                runCatching { deleteSecret(context, it) }
-                                edit.remove("$it.time").remove("$it.partial")
-                            }
-                            // A partial search must not suppress another attempt for the full freshness window.
-                            edit.putString("$key.time", wallTimeMillis().toString()).putBoolean("$key.partial", partial)
-                                .putString("recent", keys.take(8).joinToString(",")).apply()
+        if (row.job?.isActive == true) {
+            // A failed result can be interactive while its previous lookup still saves the cache.
+            // Keep one manual retry from this live watcher, without interrupting the writer.
+            if (row.terminalFailure && refreshOwner?.isActive == true) row.nextRefreshOwner = refreshOwner
+        } else startLookup(id, server, row, matching, refresh = refreshOwner != null)
+        row.state.asStateFlow()
+    }
+
+    /** Called under guard; do not start the next attempt until the old Job is fully complete. */
+    private fun startLookup(id: String, server: String, row: Lookup, matching: CloudShareMatching, refresh: Boolean) {
+        row.terminalFailure = false
+        row.nextRefreshOwner = null
+        val key = row.key
+        val job = jobs.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            row.state.update { it.copy(busy = true, error = null, searched = 0, total = 0) }
+            try {
+                val providers = config.withLock {
+                    if (server != endpoint) return@launch
+                    val bookmarks = runCatching { saved(id) }.getOrDefault(emptyList())
+                    val cachedKey = key in cachedKeys()
+                    val cached = if (cachedKey) runCatching { readHints(key) }.getOrNull() else null
+                    row.state.update { it.copy(saved = bookmarks, hits = mergeCloudShares(cached.orEmpty() + it.hits)) }
+                    val age = wallTimeMillis() - (disk.getString("$key.time")?.toLongOrNull() ?: 0)
+                    val incomplete = disk.getBoolean("$key.partial")
+                    val lifetime = if (incomplete || row.state.value.hits.isEmpty()) EmptyFreshMs else ResultsFreshMs
+                    if (!refresh && !incomplete && cached != null && age in 0L until lifetime) return@launch
+                    providers(server)
+                }
+                val previousHits = row.state.value.hits
+                val scores = mutableMapOf<String, Int>()
+                searchCloudShares(providers, flowOf(matching.queries), refresh, matching).collect { update ->
+                    val visible = if (previousHits.isNotEmpty() && (update.busy || update.error != null))
+                        mergeCloudShares(matching.order(update.hits + previousHits, scores)) else update.hits
+                    if (!update.busy && update.error != null) synchronized(guard) {
+                        if (recent[id] === row) {
+                            row.terminalFailure = true
+                            row.state.update { update.copy(saved = it.saved, hits = visible) }
                         }
+                    } else row.state.update { update.copy(saved = it.saved, hits = visible) }
+                }
+                val snapshot = row.state.value
+                val partial = snapshot.error != null
+                val hits = snapshot.hits
+                if (snapshot.total == 0 || partial && hits.isEmpty()) return@launch
+                config.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (server != endpoint) return@withLock
+                    val keys = listOf(key) + (cachedKeys() - key)
+                    // On a locked device the UI can still use the live search and document data.
+                    if (runCatching { writeHints(key, hits) }.isSuccess) {
+                        val edit = disk.edit()
+                        keys.drop(8).forEach {
+                            runCatching { deleteSecret(context, it) }
+                            edit.remove("$it.time").remove("$it.partial")
+                        }
+                        // A partial search must not suppress another attempt for the full freshness window.
+                        edit.putString("$key.time", wallTimeMillis().toString()).putBoolean("$key.partial", partial)
+                            .putString("recent", keys.take(8).joinToString(",")).apply()
                     }
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (failure: Exception) {
-                    row.state.update { it.copy(error = "网盘搜索暂不可用") }
-                } finally { row.state.update { it.copy(busy = false) } }
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                row.state.update { it.copy(error = "网盘搜索暂不可用") }
+            } finally { row.state.update { it.copy(busy = false) } }
+        }
+        row.job = job
+        job.invokeOnCompletion { failure ->
+            synchronized(guard) {
+                if (recent[id] !== row || row.job !== job) return@synchronized
+                val retry = row.nextRefreshOwner
+                row.nextRefreshOwner = null
+                if (failure == null && retry?.isActive == true)
+                    startLookup(id, server, row, matching, refresh = true)
             }
         }
-        row.state.asStateFlow()
+        job.start()
     }
 
     private fun saved(id: String): List<ShareHint> {

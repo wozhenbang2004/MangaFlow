@@ -20,12 +20,14 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,12 +73,29 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.chapterSourceMangaId
 import dev.mangaflow.data.sourceDisplayName
+import dev.mangaflow.enhancement.EnhancementCenter
+import dev.mangaflow.enhancement.EnhancementContent
+import dev.mangaflow.enhancement.EnhancementPolicy
+import dev.mangaflow.enhancement.ImageStyle
+import dev.mangaflow.enhancement.QualityTier
+import dev.mangaflow.enhancement.activeMangaModels
+import dev.mangaflow.enhancement.enhancementOutputScales
+import dev.mangaflow.enhancement.enhancementPresetDescription
+import dev.mangaflow.enhancement.engine.EngineContent
+import dev.mangaflow.enhancement.mangaStyles
+import dev.mangaflow.enhancement.pageContent
+import dev.mangaflow.enhancement.readyOfflineMangaPin
+import dev.mangaflow.enhancement.ui.EnhancementChoices
 import dev.mangaflow.net.DownloadCategory
 import dev.mangaflow.net.DownloadRouteMode
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.randomUuid
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
+import dev.mangaflow.storage.ChapterDownloadPostAction
+import dev.mangaflow.storage.ChapterDownloadSelectionOwner
+import dev.mangaflow.storage.ChapterOfflineRecipe
 import dev.mangaflow.storage.ChapterPreparationPhase
 import dev.mangaflow.storage.ChapterPreparationState
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +110,8 @@ internal fun ChapterDownloadSourceSheet(
     backdrop: HazeState,
     onSelect: (ChapterVariant, DownloadRouteMode?) -> Unit,
     onDismiss: () -> Unit,
+    onSelectConfigured: ((ChapterVariant, DownloadRouteMode?, ChapterDownloadPostAction, ChapterDownloadSelectionOwner) -> Unit)? = null,
+    enhancementContent: EnhancementContent = EnhancementContent.MANGA,
     anchor: Rect? = null,
     repository: MangaRepository? = null,
     preparations: Map<String, ChapterPreparationState> = emptyMap(),
@@ -99,13 +120,18 @@ internal fun ChapterDownloadSourceSheet(
     var submitted by remember(manga.id, chapter.logicalId, chapter.id) { mutableStateOf(false) }
     var inspected by remember(manga.id, chapter.logicalId, chapter.id) { mutableStateOf<String?>(null) }
     var route by remember(manga.id, chapter.logicalId, chapter.id) { mutableStateOf<DownloadRouteMode?>(null) }
+    var quality by remember(manga.id, manga.sourceId, chapter.logicalId, chapter.id, enhancementContent) {
+        mutableStateOf<ChapterDownloadQuality?>(null)
+    }
     val colors = MaterialTheme.colorScheme
     ChapterSourceOrbit("download:${manga.id}:${chapter.logicalId.ifBlank { chapter.id }}",
         "下载来源", chapter.title, anchor, backdrop, variants.size, onDismiss,
-        hasStatus = true,
+        hasStatus = true, statusHeight = if (onSelectConfigured != null) 120.dp else 72.dp,
         status = { routeActive ->
             TaskDownloadRouteControl(DownloadCategory.CHAPTERS, route, { route = it },
                 enabled = routeActive && !submitted, backdrop = backdrop)
+            if (onSelectConfigured != null && variants.isNotEmpty()) ChapterDownloadQualityControl(manga, enhancementContent,
+                quality, routeActive && !submitted, backdrop) { quality = it }
             if (variants.isEmpty()) Text("本章暂无可用来源，更新目录后重试。",
                 color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 18.sp)
             inspected?.let { Text(it, color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 17.sp) }
@@ -149,10 +175,108 @@ internal fun ChapterDownloadSourceSheet(
             onClick = {
                 if (!submitted && !preparing) {
                     submitted = true
-                    onSelect(variant, route)
+                    val action = quality?.action()
+                    if (action != null && onSelectConfigured != null) onSelectConfigured(variant, route, action,
+                        ChapterDownloadSelectionOwner(entry?.progress?.generation, preparation?.generation))
+                    else onSelect(variant, route)
                     dismiss()
                 }
             })
+    }
+}
+
+private enum class ChapterDownloadQualityMode(val title: String, val short: String) {
+    DEFAULT("沿用默认", "默认"), ORIGINAL("仅下载原图", "仅原图"), ENHANCE("下载后离线增强", "离线增强"),
+}
+
+private data class ChapterDownloadQuality(val mode: ChapterDownloadQualityMode, val recipe: ChapterOfflineRecipe? = null) {
+    fun action(): ChapterDownloadPostAction = when (mode) {
+        ChapterDownloadQualityMode.DEFAULT -> ChapterDownloadPostAction.FollowDefaults
+        ChapterDownloadQualityMode.ORIGINAL -> ChapterDownloadPostAction.OriginalOnly
+        ChapterDownloadQualityMode.ENHANCE -> ChapterDownloadPostAction.Enhance(randomUuid(), checkNotNull(recipe))
+    }
+}
+
+@Composable
+private fun ChapterDownloadQualityControl(manga: Manga, content: EnhancementContent, current: ChapterDownloadQuality?,
+    enabled: Boolean, backdrop: HazeState, onApply: (ChapterDownloadQuality) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    var opened by remember { mutableStateOf(false) }
+    var draftMode by remember { mutableStateOf(ChapterDownloadQualityMode.DEFAULT) }
+    var policy by remember { mutableStateOf(EnhancementPolicy()) }
+    val colors = MaterialTheme.colorScheme
+    LaunchedEffect(enabled) { if (!enabled) open = false }
+    val context = LocalMangaContext.current
+    val center = remember(context) { EnhancementCenter.get(context) }
+    Box(Modifier.fillMaxWidth()) {
+        MotionTextButton(onClick = {
+            if (!enabled) return@MotionTextButton
+            draftMode = current?.mode ?: ChapterDownloadQualityMode.DEFAULT
+            val saved = current?.recipe?.offlinePolicy()
+                ?: center.settings.policyForWork(content, manga.id, manga.sourceId)
+            policy = if (saved.tier == QualityTier.ORIGINAL) saved.copy(tier = QualityTier.AUTO) else saved
+            opened = true
+            open = true
+        }, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+            Icon(Icons.Outlined.AutoAwesome, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+            Text("画质 · ${current?.mode?.short ?: "默认"}", Modifier.padding(start = 4.dp),
+                style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (opened) CompactGlassPopover(visible = open && enabled, backdrop = backdrop, onDismiss = { open = false },
+            maximumWidth = 340.dp, alignToStart = true) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本次下载画质", style = MaterialTheme.typography.titleSmall)
+                Text("原图保留。仅本次下载生效，不改变阅读时或默认画质。", style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+                EnhancementChoices(ChapterDownloadQualityMode.entries, draftMode, label = { it.title },
+                    onSelect = { if (open && enabled) draftMode = it }, description = "仅本次下载的处理方式", columns = 1)
+                val configuring = draftMode == ChapterDownloadQualityMode.ENHANCE
+                val canApply = if (configuring) {
+                    val inventory by center.inventory.collectAsStateWithLifecycle()
+                    val scales = enhancementOutputScales(content, policy, inventory)
+                    val considered = if (policy.style == ImageStyle.AUTO) mangaStyles else listOf(policy.style)
+                    val unavailable = considered.filter { kind ->
+                        val model = policy.activeMangaModels[kind] ?: return@filter false
+                        readyOfflineMangaPin(inventory, model, kind.pageContent(EngineContent.COLOR)) == null
+                    }
+                    val allUnavailable = unavailable.size == considered.size
+                    fun choose(value: EnhancementPolicy) {
+                        val available = enhancementOutputScales(content, value, inventory)
+                        policy = if (available.isEmpty() || value.scale in available) value
+                            else value.copy(scale = 2.takeIf { it in available } ?: available.first())
+                    }
+                    EnhancementChoices(QualityTier.entries.filterNot { it == QualityTier.ORIGINAL },
+                        if (policy.modelId == null) policy.tier else QualityTier.ORIGINAL, label = { it.label },
+                        onSelect = { if (open && enabled) choose(policy.copy(tier = it, modelId = null)) },
+                        description = "下载完成后使用的增强档位")
+                    if (scales.isNotEmpty()) EnhancementChoices(scales, policy.scale, label = { "${it}×" },
+                        onSelect = { if (open && enabled) choose(policy.copy(scale = it)) },
+                        description = if (policy.activeMangaModels.isEmpty()) "离线输出倍率" else "无首选模型时的离线倍率")
+                    val help = when {
+                        policy.cacheMiB == 0 -> "本作增强缓存为 0 MiB。可先仅下载原图，之后再手动增强。"
+                        allUnavailable -> "所需的首选模型不可用。可改选档位，或先仅下载原图。"
+                        scales.isEmpty() -> "当前没有可用的离线增强配置，仍可下载原图。"
+                        policy.scale !in scales -> "请选择本机可用的倍率。"
+                        unavailable.isNotEmpty() -> "${unavailable.joinToString("、") { it.label }}的首选模型不可用；如遇这类页面会保留原图，其他页面仍按本次设置增强。"
+                        policy.activeMangaModels.isNotEmpty() -> "已有首选模型保留自身倍率；未指定模型的页面按本次档位处理。"
+                        else -> enhancementPresetDescription(content, policy, inventory).algorithm
+                    }
+                    Text(help, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    policy.cacheMiB > 0 && policy.scale in scales && !allUnavailable
+                } else true
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+                    MotionTextButton(onClick = { open = false }, enabled = enabled && open) { Text("取消") }
+                    MotionButton(onClick = {
+                        if (enabled && open && canApply) {
+                            onApply(ChapterDownloadQuality(draftMode,
+                                if (configuring) ChapterOfflineRecipe.from(policy) else null))
+                            open = false
+                        }
+                    }, enabled = enabled && open && canApply) { Text("用于本次") }
+                }
+            }
+        }
     }
 }
 

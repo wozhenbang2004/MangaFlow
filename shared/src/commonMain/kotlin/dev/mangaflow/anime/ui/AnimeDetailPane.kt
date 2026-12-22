@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
@@ -1903,30 +1904,42 @@ private fun WatchStatusPicker(open: Boolean, status: AnimeWatchStatus?, native: 
         }, onDismiss = onDismiss, backdrop = backdrop, onPresenceChange = onPresence)
         return
     }
-    CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = onPresence, maximumWidth = 292.dp) {
+    CompactGlassPopover(open, backdrop, onDismiss, onPresenceChange = onPresence, maximumWidth = 292.dp,
+        initialRevealWidth = 92.dp) {
         val colors = MaterialTheme.colorScheme
-        Row(Modifier.fillMaxWidth().selectableGroup().semantics { paneTitle = "追番状态" }) {
-            options.forEach { option ->
-                val interaction = remember { MutableInteractionSource() }
-                val current = status == option
-                val ink = if (current) colors.onPrimaryContainer else colors.onSurface
-                Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(14.dp))
-                    .then(if (current) Modifier.background(colors.primaryContainer) else Modifier)
-                    .selectable(current, interactionSource = interaction, indication = null, enabled = open,
-                        role = Role.RadioButton, onClick = { onDismiss(); onSelect(option) })
-                    .motionPress(interaction, enabled = open, pressedScale = .94f)
-                    .padding(vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
-                    Icon(watchStatusIcon(option), null, Modifier.size(18.dp), tint = ink)
-                    Text(animeStatusLabel(option), color = ink, style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal)
+        Column(Modifier.fillMaxWidth().semantics { paneTitle = "追番状态" }) {
+            Text("追番状态", Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
+                .semantics { heading() }, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth().selectableGroup()) {
+                options.forEach { option ->
+                    val interaction = remember { MutableInteractionSource() }
+                    val current = status == option
+                    val ink = if (current) colors.onPrimaryContainer else colors.onSurface
+                    Column(Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(14.dp))
+                        .then(if (current) Modifier.background(colors.primaryContainer) else Modifier)
+                        .selectable(current, interactionSource = interaction, indication = null, enabled = open,
+                            role = Role.RadioButton, onClick = { onDismiss(); onSelect(option) })
+                        .motionPress(interaction, enabled = open, pressedScale = .94f)
+                        .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
+                        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                            Icon(watchStatusIcon(option), null, Modifier.size(18.dp), tint = ink)
+                            if (current) Box(Modifier.align(Alignment.TopEnd).size(5.dp)
+                                .background(ink, CircleShape))
+                        }
+                        Text(animeStatusLabel(option), color = ink, style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1, fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal)
+                    }
                 }
             }
-        }
-        if (!native) CompactMenuAction(Icons.Outlined.Sync, "核对追番进度", enabled = open) {
-            onDismiss()
-            onTrack()
+            if (!native) {
+                Spacer(Modifier.height(8.dp))
+                CompactMenuAction(Icons.Outlined.Sync, "核对追番进度", enabled = open) {
+                    onDismiss()
+                    onTrack()
+                }
+            }
         }
     }
 }

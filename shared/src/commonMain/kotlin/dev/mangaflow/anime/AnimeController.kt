@@ -21,12 +21,21 @@ import dev.mangaflow.anime.player.AnimeLocalMedia
 import dev.mangaflow.anime.player.AnimeLocalMediaLease
 import dev.mangaflow.anime.player.AnimeLocalResource
 import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
+import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
+import dev.mangaflow.anime.downloads.AnimeDownloadPostAction
+import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadChoice
+import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadTarget
+import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
+import dev.mangaflow.anime.downloads.captureAnimeDownloadEnhancement
+import dev.mangaflow.anime.downloads.mayBeSingleMp4ForOfflineEnhancement
+import dev.mangaflow.anime.downloads.checkAnimeDownloadInput
 import dev.mangaflow.anime.downloads.sniffAnimeVideo
 import dev.mangaflow.platform.sha256
 import dev.mangaflow.storage.localDocumentFile
 import dev.mangaflow.anime.player.androidPictureRate
 import dev.mangaflow.anime.player.createAnimePlayer
 import dev.mangaflow.anime.player.isNearAnimeEpisodeEnd
+import dev.mangaflow.anime.player.playbackIdentity
 import dev.mangaflow.anime.sources.AnimeMetadataRepository
 import dev.mangaflow.anime.sources.BANGUMI_PROVIDER
 import dev.mangaflow.anime.sources.ANILIST_PROVIDER
@@ -90,7 +99,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
@@ -724,6 +735,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             driveSearch.value = detail.subject.id to it
         }
         if (id == null) retryShareSearch.tryEmit(detail.subject.id)
+    }
+
+    /** Retry the work's share index without rescanning the user's enabled drives. */
+    internal fun retryShareIndex(subjectId: String) {
+        if (state.value.detail?.subject?.id == subjectId) retryShareSearch.tryEmit(subjectId)
     }
 
     private fun driveSelection(episode: AnimeEpisode, files: List<MediaAsset>): MediaAsset? {
@@ -8461,24 +8477,142 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         }
     }
 
+    internal fun canOfferCurrentDownload(screen: AnimeScreenState, playback: AnimePlayerState) =
+        currentDownloadShortcutOwner(screen, playback) != null
+
+    private fun currentDownloadShortcutOwner(screen: AnimeScreenState, playback: AnimePlayerState): ActivePlayback? {
+        val owner = active ?: return null
+        if (owner.localMedia != null || screen.resolving || screen.playbackTarget != null ||
+            screen.selectedEpisodeId != owner.episode.id ||
+            (playback.phase != AnimePlayerPhase.READY && playback.phase != AnimePlayerPhase.ENDED) ||
+            !belongsTo(owner, playback) || isRetiredAnimeSource(owner.asset.sourceId)) return null
+        val asset = owner.asset
+        val drive = asset.driveFile
+        // Transcoded cloud playback saves the authorized original, not the in-player stream.
+        if (drive != null && asset.driveTranscoded) return owner.takeIf { cloud?.account(drive.accountId) != null }
+        val input = if (drive == null || asset.subtitles.isEmpty()) asset else asset.copy(subtitles = emptyList())
+        return try {
+            checkAnimeDownloadInput(input)
+            owner
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    internal val offlineDownloadInventory get() = enhancementCenter.inventory
+
+    internal fun currentEpisodeDownloadTarget(shown: AnimePlayerState): AnimeEpisodeDownloadTarget? {
+        val now = playerInstance?.state?.value ?: return null
+        val assetKey = now.assetKey ?: return null
+        if (now.sessionGeneration != shown.sessionGeneration || now.episodeId != shown.episodeId ||
+            assetKey != shown.assetKey) return null
+        val owner = currentDownloadShortcutOwner(state.value, now) ?: return null
+        return AnimeEpisodeDownloadTarget(owner.detail.subject.title, owner.episode, owner.option.sourceName,
+            now.sessionGeneration, assetKey, canTryOfflineEnhancement(owner.asset), canTryOfflineFrames(owner.asset, now))
+    }
+
+    private fun canTryOfflineEnhancement(asset: AnimePlaybackAsset): Boolean {
+        if (platformKind != PlatformKind.ANDROID) return true
+        val file = asset.driveFile
+        // A transcoded stream does not speak for the raw drive file. Never probe a server for this preview.
+        val mime = if (asset.driveTranscoded) file?.mime else asset.mimeType ?: file?.mime
+        return mayBeSingleMp4ForOfflineEnhancement(mime, file?.name ?: asset.url)
+    }
+
+    private fun canTryOfflineFrames(asset: AnimePlaybackAsset, playback: AnimePlayerState): Boolean {
+        // Android publishes the source decoder size. A transcode cannot attest the original's size.
+        if (platformKind != PlatformKind.ANDROID || asset.driveTranscoded) return true
+        val width = playback.videoWidth ?: return true
+        val height = playback.videoHeight ?: return true
+        return width.toLong() * height <= 1_280L * 720L
+    }
+
+    private data class EpisodeDownloadRegistrationKey(
+        val subjectId: String, val episodeId: String, val nativeEpisode: String, val original: String,
+    )
+    private class EpisodeDownloadRegistration(val mutex: Mutex = Mutex(), var users: Int = 0)
+    // Player settings and this controller scope operate on Main. Remove each entry as soon as its last request finishes.
+    private val episodeDownloadRegistrations = mutableMapOf<EpisodeDownloadRegistrationKey, EpisodeDownloadRegistration>()
+
+    private fun downloadRegistrationKey(owner: ActivePlayback): EpisodeDownloadRegistrationKey {
+        val file = owner.asset.driveFile
+        // A drive transcode and raw playback of that same version both request the same authorized original.
+        return EpisodeDownloadRegistrationKey(owner.detail.subject.id, owner.episode.id,
+            file?.key ?: owner.asset.sourceEpisodeId, file?.let { "drive:${it.key}" } ?: owner.asset.playbackIdentity())
+    }
+
+    internal fun downloadEpisodeWithChoice(
+        target: AnimeEpisodeDownloadTarget, choice: AnimeEpisodeDownloadChoice,
+        onResult: (Result<AnimeDownloadEnqueueResult>) -> Unit,
+    ) {
+        val current = playerInstance?.state?.value
+        val owner = current?.takeIf(target::matches)?.let { currentDownloadShortcutOwner(state.value, it) }
+        if (owner == null) {
+            onResult(Result.failure(IllegalStateException("播放内容或下载条件已变化，请重新选择要下载的剧集。")))
+            return
+        }
+        val action = when (choice) {
+            AnimeEpisodeDownloadChoice.FollowDefaults -> null
+            AnimeEpisodeDownloadChoice.OriginalOnly -> AnimeDownloadPostAction.OriginalOnly
+            is AnimeEpisodeDownloadChoice.Enhance -> {
+                val policy = offlineDownloadInventory.value.animeOfflineDownloadChoices(
+                    canTryOfflineEnhancement(owner.asset), canTryOfflineFrames(owner.asset, checkNotNull(current)))
+                    .policy(choice)
+                if (policy == null) {
+                    onResult(Result.failure(IllegalStateException("所选离线模型或媒体已变化，请重新选择。")))
+                    return
+                }
+                captureAnimeDownloadEnhancement(policy)
+            }
+        }
+        // Order the short registration/resolve step for this original, not unrelated media transfers.
+        // An already completed prior registration is still immutable and reports AlreadySaved.
+        val key = downloadRegistrationKey(owner)
+        val registration = episodeDownloadRegistrations.getOrPut(key) { EpisodeDownloadRegistration() }
+        registration.users++
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = try {
+                registration.mutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    library.awaitReady()
+                    Result.success(saveEpisodeDownload(owner, action))
+                }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) { Result.failure(failure) }
+            finally {
+                registration.users--
+                if (registration.users == 0) episodeDownloadRegistrations.remove(key)
+            }
+            onResult(result)
+        }
+    }
+
     fun downloadCurrent() {
         val owner = active ?: run { notice("请先打开要保存的剧集。"); return }
         if (owner.localMedia != null) { notice("当前播放来自已保存的离线剧集。"); return }
+        enqueueCurrentDownload(owner)
+    }
+
+    private fun enqueueCurrentDownload(owner: ActivePlayback) {
         mutate {
-            enhancements // Observe new completed originals for the user's after-download policy.
-            downloads.setPlaybackBusy(playbackBusy())
-            val file = owner.asset.driveFile
-            val input = when {
-                file == null -> owner.asset
-                owner.asset.driveTranscoded -> {
-                    val item = MediaAsset(file, owner.episode.id, Confidence.HIGH, MediaQuality(), owner.asset.driveSubtitles)
-                    requireNotNull(cloud).resolve(owner.detail, owner.episode, item, download = true).asset
-                }
-                else -> owner.asset.copy(subtitles = emptyList())
-            }
-            downloads.enqueue(owner.detail.subject, owner.episode, input, owner.option.sourceName)
+            saveEpisodeDownload(owner, null)
             notice("已加入离线下载，可在下载列表查看进度。")
         }
+    }
+
+    private suspend fun saveEpisodeDownload(owner: ActivePlayback, action: AnimeDownloadPostAction?): AnimeDownloadEnqueueResult {
+        enhancements // Observe new completed originals and the explicit durable choices.
+        downloads.setPlaybackBusy(playbackBusy())
+        val file = owner.asset.driveFile
+        val input = when {
+            file == null -> owner.asset
+            owner.asset.driveTranscoded -> {
+                val item = MediaAsset(file, owner.episode.id, Confidence.HIGH, MediaQuality(), owner.asset.driveSubtitles)
+                requireNotNull(cloud).resolve(owner.detail, owner.episode, item, download = true).asset
+            }
+            else -> owner.asset.copy(subtitles = emptyList())
+        }
+        return downloads.enqueueWithReceipt(owner.detail.subject, owner.episode, input, owner.option.sourceName, action)
     }
 
     fun pauseDownload(id: String) = mutate { downloads.pause(id) }

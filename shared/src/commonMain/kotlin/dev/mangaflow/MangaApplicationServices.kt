@@ -15,6 +15,7 @@ import dev.mangaflow.data.ReviewRepository
 import dev.mangaflow.data.SiteRankingsRepository
 import dev.mangaflow.data.SourceCheckController
 import dev.mangaflow.data.UnifiedMangaRepository
+import dev.mangaflow.enhancement.offlineMangaContent
 import dev.mangaflow.data.plugins.ScriptBodySource
 import dev.mangaflow.data.plugins.ScriptSourcePackage
 import dev.mangaflow.data.plugins.SourcePluginStore
@@ -184,7 +185,9 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
                 mangaTracking.setActive(active)
             }
         }
-        dev.mangaflow.enhancement.EnhancementCenter.get(application).chapters.attach(downloads) { entry ->
+        dev.mangaflow.enhancement.EnhancementCenter.get(application).chapters.attach(downloads, explicitContentFor = { entry ->
+            offlineMangaContent(entry, bodySources.entries.value)
+        }) { entry ->
             when {
                 entry.manga.sourceUrl == DownloadStore.LOCAL_SOURCE_URL -> dev.mangaflow.enhancement.EnhancementContent.MANGA
                 else -> bodySources.entries.value.firstOrNull { it.source.id == entry.manga.sourceId }?.let { source ->
@@ -202,6 +205,7 @@ internal class MangaApplicationServices private constructor(context: PlatformCon
         dev.mangaflow.anime.sources.AnimeMetadataCache.get(application)
         dev.mangaflow.storage.StorageCacheStore.get(application).apply {
             registerAuxiliaryOwner(browseCache.cacheOwner)
+            registerAuxiliaryOwner(copyShelfSync.displayCacheOwner)
             registerAuxiliaryOwner(metricsRepository.cacheOwner)
             registerAuxiliaryOwner(siteRankingsRepository.cacheOwner)
         }

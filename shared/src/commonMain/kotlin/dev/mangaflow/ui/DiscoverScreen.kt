@@ -163,6 +163,7 @@ import coil3.request.crossfade
 import dev.mangaflow.BrowseState
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
+import dev.mangaflow.data.UnifiedMangaRepository
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.data.DiscoveryMode
 import dev.mangaflow.data.RankPeriod
@@ -454,6 +455,7 @@ internal fun DiscoverySearchResults(
     }
     val tagPanel = tagsOnly && platformKind == PlatformKind.DESKTOP
     val desktopSearch = desktopMainContent || tagPanel
+    val windowsSearchRow = windowsPlatform && desktopMainContent && !tagsOnly && !adultProfile
     val phoneSearch = platformKind == PlatformKind.ANDROID && (scopeInToolbar || adultProfile) && !tagsOnly
     var retainedSearch by remember { mutableStateOf(state) }
     SideEffect { if (expanded) retainedSearch = state }
@@ -766,12 +768,19 @@ internal fun DiscoverySearchResults(
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
                                     val record = historyByWork[manga.sourceId to manga.id]
+                                    val compactPhoneResult = phoneSearch && !adultProfile
+                                    val shownRecord = if ((compactPhoneResult || windowsSearchRow) && record != null &&
+                                        repository is UnifiedMangaRepository) {
+                                        val caption = copyShelfChapterCaption(repository.copy, record.manga, record.chapterId, record.chapterTitle)
+                                        if (caption == record.chapterTitle) record else record.copy(chapterTitle = caption)
+                                    } else record
                                     val slot = if (resultClock != null) firstResults.indexOf(manga.id) else -1
                                     SearchResultRow(manga, repository, "search-$searchKey",
                                         modifier = rowFocus.mangaRowArrival(resultClock, slot, if (paired) 2 else 1, 0),
                                         lastSelected = selectedResultId == manga.id,
                                         resume = if (record != null && onContinue != null) {
-                                            { SearchResumeAction(record, contentActive, phoneSearch) {
+                                            { SearchResumeAction(shownRecord ?: record, contentActive, phoneSearch,
+                                                quietPhone = compactPhoneResult, backdrop = backdrop) {
                                                 selectedResultId = manga.id
                                                 returnResultId = manga.id.takeIf { keyboardNavigation() }
                                                 transition?.select?.invoke(null)
@@ -779,12 +788,12 @@ internal fun DiscoverySearchResults(
                                             } }
                                         } else null,
                                         desktop = desktopSearch, index = index, query = search.query, phone = phoneSearch,
-                        tagPanel = tagPanel,
+                                        tagPanel = tagPanel, windowsSearchRow = windowsSearchRow,
                                         onRatings = if (desktopSearch && !adultProfile) ({
                                             if (contentActive) ratingSelection = manga
                                         }) else null,
                                         fullRowActions = fullRowActions,
-                                        phoneRecord = record.takeIf { phoneSearch && onContinue != null },
+                                        phoneRecord = shownRecord.takeIf { phoneSearch && onContinue != null },
                                         horizontalInset = if (tagsOnly) 0.dp else 6.dp,
                                         adultProfile = adultProfile,
                                         bodySources = direct, alignedSources = aligned,
@@ -1862,8 +1871,13 @@ private fun searchMatchText(value: String, term: String, accent: Color): Annotat
     }
 
 @Composable
-private fun SearchResumeAction(record: ReadingProgress, active: Boolean, phone: Boolean, onResume: () -> Unit) {
+private fun SearchResumeAction(record: ReadingProgress, active: Boolean, phone: Boolean,
+    quietPhone: Boolean, backdrop: HazeState?, onResume: () -> Unit) {
     val location = recentReadingLocation(record)
+    if (quietPhone) {
+        CompactSearchResumeButton(location, record.manga.title, active, backdrop, onResume)
+        return
+    }
     if (phone) {
         Button(onClick = onResume, enabled = active, modifier = Modifier.heightIn(min = 48.dp)
             .semantics(mergeDescendants = true) { contentDescription = "继续阅读${record.manga.title}，$location" },
@@ -1892,7 +1906,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     alignedSources: List<Manga> = emptyList(), tagSearch: Boolean = false,
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "", phone: Boolean = false,
-    tagPanel: Boolean = false, onRatings: (() -> Unit)? = null,
+    tagPanel: Boolean = false, windowsSearchRow: Boolean = false, onRatings: (() -> Unit)? = null,
     phoneRecord: ReadingProgress? = null, fullRowActions: Boolean = false, lastSelected: Boolean = false,
     resume: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
@@ -1909,7 +1923,8 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         .motionPress(interaction, pressedScale = if (desktop) .996f else .985f)
     val secondary = browseNoteColor()
     val cover: @Composable () -> Unit = {
-        MangaCover(manga, repository, (if (phone) PhoneSearchCoverFrame else SearchResultCoverFrame)
+        MangaCover(manga, repository, (if (phone && !adultProfile) Modifier.size(64.dp, 92.dp)
+            else if (phone) PhoneSearchCoverFrame else SearchResultCoverFrame)
             .mangaSharedCover(manga.id, placement)
             .desktopGlyphMotion(interaction, desktop, GlyphMotion.Cover)
             .mangaCoverCard(if (desktop) 5.dp else 8.dp, shadowRadius = if (desktop) 3.dp else 6.dp))
@@ -1940,22 +1955,35 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
         val sources: @Composable () -> Unit = {
             if (!index && adultProfile && bodySources.size <= 1) MangaBrowseSource(manga, foreground = secondary)
             else if (bodySources.isNotEmpty()) SearchSourceMarks(bodySources, Modifier.fillMaxWidth(), onSource,
-                alignedSources, tagSearch, showNames = index || tagPanel)
-            else if (index || tagPanel) MangaBrowseSource(manga, foreground = secondary)
+                alignedSources, tagSearch, showNames = index || tagPanel,
+                labelEachSource = windowsSearchRow && !index)
+            else if (index || tagPanel || windowsSearchRow) MangaBrowseSource(manga, foreground = secondary)
         }
         val metrics: @Composable () -> Unit = {
             MangaMetricBadges(manga, foreground = secondary, compact = true, plain = true,
-                maxScores = if (tagPanel) 1 else 2, onExpand = onRatings)
+                maxScores = if (tagPanel) 1 else 2, protectSearchHeat = windowsSearchRow, onExpand = onRatings)
         }
         val geometry = target.padding(vertical = 8.dp)
         if (index) DesktopIndexColumns(geometry, work = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(if (windowsSearchRow) 12.dp else 14.dp)) {
                 cover()
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) { identity() }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (windowsSearchRow) 4.dp else 3.dp)) {
+                    identity()
+                }
             }
         }, detail = sources, figure = if (adultProfile) null else metrics)
-        else Row(geometry.padding(start = 8.dp, end = if (tagPanel) 8.dp else 40.dp),
+        else if (windowsSearchRow) Row(geometry.padding(start = 8.dp, end = 40.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            cover()
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { identity() }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    sources()
+                    metrics()
+                }
+            }
+        } else Row(geometry.padding(start = 8.dp, end = if (tagPanel) 8.dp else 40.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             cover()
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -1975,6 +2003,16 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
                 }
             }
         }
+        return
+    }
+    if (phone && !adultProfile) {
+        CompactGlobalSearchRow(target.padding(horizontal = horizontalInset, vertical = 8.dp), identity = identity,
+            cover = cover, progress = phoneRecord, resume = resume,
+            metrics = { MangaMetricBadges(manga, foreground = secondary, compact = true,
+                plain = true, showMore = false, wrapSearchValues = true) },
+            sourceCount = (bodySources + alignedSources).distinctBy { it.sourceId }.size,
+            sources = { PhoneSearchActions(manga, bodySources, alignedSources, tagSearch, onSource,
+                resume = null, namedSearchSources = true) })
         return
     }
     if (phone) {

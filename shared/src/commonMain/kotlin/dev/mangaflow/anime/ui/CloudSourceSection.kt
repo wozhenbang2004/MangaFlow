@@ -30,16 +30,32 @@ internal class CloudNavigation {
     var website by mutableStateOf<CloudShareWebsite?>(null)
     var hint by mutableStateOf<ShareHint?>(null)
     var quark by mutableStateOf<QuarkShareVisit?>(null)
+    private var signInFromResults: QuarkShareVisit? = null
     var transfer by mutableStateOf<ShareHint?>(null)
     var folder by mutableStateOf<DriveFolder?>(null)
     val resources = LazyListState()
 
     val atRoot get() = selected == null && folder == null && transfer == null && website == null
 
-    fun open(hint: ShareHint, website: CloudShareWebsite) {
+    fun open(hint: ShareHint, website: CloudShareWebsite, signInOnly: Boolean = false) {
+        val visit = hint.quarkLink()?.let(::QuarkShareVisit)
+        if (signInOnly && visit == null) return
         this.hint = hint
         this.website = website
-        quark = hint.quarkLink()?.let(::QuarkShareVisit)
+        quark = visit
+        signInFromResults = visit?.takeIf { signInOnly }
+        signInFromResults?.login = QuarkSignIn.QR
+    }
+
+    fun completeQuarkSignIn(visit: QuarkShareVisit) {
+        if (quark === visit && signInFromResults === visit) closeShare()
+    }
+
+    fun closeShare() {
+        quark = null
+        signInFromResults = null
+        website = null
+        hint = null
     }
 
     fun back(): Boolean {
@@ -48,10 +64,8 @@ internal class CloudNavigation {
             folder != null -> folder = folder?.parent
             transfer != null -> transfer = null
             website != null -> {
-                if (quark?.back() == true) return true
-                quark = null
-                website = null
-                hint = null
+                if (quark !== signInFromResults && quark?.back() == true) return true
+                closeShare()
             }
             else -> return false
         }
@@ -122,11 +136,20 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     fun showMatches() {
         navigation.folder = null
         navigation.transfer = null
-        navigation.quark = null
-        navigation.website = null
-        navigation.hint = null
+        navigation.closeShare()
     }
     val root = navigation.atRoot
+    val currentVisible by rememberUpdatedState(visible)
+    val hasNativeQuark = remember(index.rows) { index.rows.any(::isQuarkShare) }
+    val quarkAuth = if (quark != null || root && hasNativeQuark) media.quarkShares.auth else null
+    val quarkStatus = if (quarkAuth != null) quarkAuth.loginStatus.collectAsStateWithLifecycle().value else null
+    LaunchedEffect(visible, quarkAuth) {
+        if (visible) quarkAuth?.restoreLoginStatus()
+    }
+    fun canOpenQuarkSignIn(): Boolean {
+        val status = quarkAuth?.loginStatus?.value ?: return false
+        return currentVisible && status !is QuarkLoginStatus.Verified && status != QuarkLoginStatus.Checking
+    }
     val clock = rememberSceneArrival(navigation, visible)
     // A cold lookup can outlive the sheet transition. Reveal its first batch once, then
     // keep the user's list and position as other channels arrive or a share closes.
@@ -145,7 +168,13 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     } else episode
     CloudResultHeading(title, status, clock, close, back = back.takeUnless { root && direct },
         refresh = if (root) ({ controller.refreshDrives() }) else null,
-        busy = index.busy || snapshot.running.isNotEmpty(), active = visible)
+        busy = index.busy || snapshot.running.isNotEmpty(), active = visible,
+        accountBadge = if (quark != null && website != null && quark.login == null && quarkStatus != null) ({
+            QuarkAccountBadge(quarkStatus, enabled = visible && quark.pending == null) {
+                if (navigation.quark === quark && navigation.website === website && quark.login == null &&
+                    quark.pending == null && canOpenQuarkSignIn()) quark.login = QuarkSignIn.QR
+            }
+        }) else null)
     Column(Modifier.fillMaxWidth().weight(1f, fill = website != null || folder != null || transfer != null)
         .padding(horizontal = 12.dp)
         .mediaSettingsPage(selected?.file?.key ?: folder ?: transfer ?: website ?: "resources", true)) {
@@ -163,13 +192,16 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     controller.playDrive(episode, file)
                 })
             quark != null && website != null -> QuarkSharePane(controller, detail, focus, media.quarkShares,
-                quark, website, visible, dismiss)
+                quark, website, visible, dismiss, onSignedIn = { navigation.completeQuarkSignIn(quark) })
             website != null -> CloudSharePane(controller, detail, focus, website, back, dismiss,
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }
                 })
             else -> CloudResources(detail, focus, snapshot, index, enabled, navigation, resultsClock,
-                retry = { controller.refreshDrives(it) },
+                quarkStatus = quarkStatus, active = visible, quarkSignIn = { share, site ->
+                    if (navigation.atRoot && canOpenQuarkSignIn()) navigation.open(share, site, signInOnly = true)
+                }, retryShares = { if (visible && navigation.atRoot) controller.retryShareIndex(detail.subject.id) },
+                retryDrive = { controller.refreshDrives(it) },
                 play = { episode, file ->
                     dismiss()
                     controller.playDrive(episode, file, allowAutomaticCopy = false)

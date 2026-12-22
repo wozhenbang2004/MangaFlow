@@ -50,6 +50,7 @@ import dev.mangaflow.ui.rememberPagerItems
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.captionBar
@@ -126,6 +127,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
@@ -269,6 +271,8 @@ import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.Page
 import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.storage.DownloadEntry
+import dev.mangaflow.storage.BodySourceRegistry
+import dev.mangaflow.storage.DownloadStorageException
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore
 import dev.mangaflow.storage.DownloadProgress
@@ -417,6 +421,8 @@ fun ReaderScreen(
     onCancelSourceStandbys: () -> Unit = {},
     desktopFindRequest: Int = 0,
     onDesktopFindHandled: (Int) -> Unit = {},
+    downloadedRead: DownloadedMangaReadTarget? = null,
+    offlineSourceRegistry: BodySourceRegistry? = null,
 ) {
     val libraryReady by libraryStore.ready.collectAsStateWithLifecycle()
     val adultImageContext = LocalContext.current
@@ -470,6 +476,15 @@ fun ReaderScreen(
         chapters.firstOrNull { it.id == chapterId }
             ?: Chapter(chapterId, libraryStore.progressFor(manga.id)?.takeIf { it.chapterId == chapterId }?.chapterTitle ?: "正在阅读", 0)
     }
+    val chapterRead = downloadedRead?.takeIf { it.appliesTo(manga, chapter) }
+    val latestChapterRead by rememberUpdatedState(chapterRead)
+    val chapterDownload = remember(downloadStore, manga.id, chapterId) { downloadStore.observeChapter(manga.id, chapterId) }
+    val initialDownload = remember(downloadStore, manga.id, chapterId) {
+        downloadStore.entries.value.firstOrNull { it.manga.id == manga.id && it.chapter.id == chapterId }
+    }
+    val activeDownload by chapterDownload.collectAsStateWithLifecycle(initialValue = initialDownload)
+    val exactDownload = chapterRead?.let { read -> activeDownload?.takeIf(read::matches) }
+    val lostExactDownload = chapterRead != null && exactDownload == null
     val localImport = manga.sourceUrl == LOCAL_SOURCE_URL
     val discussionState = if (!adultProfile) rememberChapterDiscussionState(manga, chapter, communityRepository, reviewRepository) else null
     val privateDiscussionKey = if (adultProfile && !localImport) remember(manga.id, chapter, adultSourceIds) {
@@ -486,11 +501,11 @@ fun ReaderScreen(
     var retry by remember(chapterId) { mutableIntStateOf(0) }
     var currentPageRetrySerial by remember(chapterId) { mutableIntStateOf(0) }
     var currentPageRetryIndex by remember(chapterId) { mutableIntStateOf(-1) }
-    var pages by remember(chapterId) { mutableStateOf<List<Page>>(emptyList()) }
-    var loading by remember(chapterId) { mutableStateOf(true) }
-    var error by remember(chapterId) { mutableStateOf<String?>(null) }
+    var pages by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf<List<Page>>(emptyList()) }
+    var loading by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf(true) }
+    var error by remember(chapterId, chapterRead, lostExactDownload) { mutableStateOf<String?>(null) }
     val chapterLoadAttempt = remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId,
-        retry, initialCollection?.key, initialPageIndex) { ReaderLoadAttempt() }
+        retry, initialCollection?.key, initialPageIndex, chapterRead, lostExactDownload) { ReaderLoadAttempt() }
     val latestChapterLoadAttempt by rememberUpdatedState(chapterLoadAttempt)
     var chapterLoadStage by remember(chapterLoadAttempt) { mutableStateOf("检查本机章节") }
     var chapterSlowLoading by remember(chapterLoadAttempt) { mutableStateOf(false) }
@@ -519,6 +534,7 @@ fun ReaderScreen(
     val alternativeSources = remember(chapter.id, chapter.variants) {
         chapter.variants.filterNot { it.storageId == chapter.id }.distinctBy { it.storageId }
     }
+    val pageRecoverySources = if (chapterRead == null) alternativeSources else emptyList()
     val currentSourceName = chapter.variants.firstOrNull { it.storageId == chapter.id }?.sourceName
     val sourceSwitchWait = remember(sourceLoading, sourceSwitchName) { ReaderLoadAttempt() }
     var controlsVisible by rememberSaveable { mutableStateOf(false) }
@@ -605,7 +621,7 @@ fun ReaderScreen(
     val nextTarget = remember(nextChapter?.id, nextChapter?.sourceId, nextChapter?.sourceMangaId) {
         nextChapter?.let { ReaderNextChapterTarget(it.id, it.sourceId, it.sourceMangaId) }
     }
-    val prefetchTarget = nextTarget.takeIf { experienceBudget.crossChapter && chapterVisibilityReported }
+    val prefetchTarget = nextTarget.takeIf { chapterRead == null && experienceBudget.crossChapter && chapterVisibilityReported }
     val nextChapterPages = if (prefetchTarget != null) experienceBudget.nextChapterPages else 0
     var nextChapterPrefetched by remember(manga.id, chapterId, nextTarget) { mutableStateOf(false) }
     val previousChapter = siblings.getOrNull(chapterIndex - 1).takeIf { chapterIndex > 0 }
@@ -633,21 +649,34 @@ fun ReaderScreen(
     val scope = rememberCoroutineScope()
     val sourceIdentity = chapter.readerSourceIdentity()
     val enhancementContent = if (adultProfile) EnhancementContent.ADULT_MANGA else EnhancementContent.MANGA
+    // A catalogue projection can refresh the selected work's source metadata in this same session.
+    // Only exact local ownership authorizes cached pixels; losing it must not start live inference.
+    val registry = offlineSourceRegistry?.takeIf { chapterRead?.preparedTask != null }
+    val sourceEntries = if (registry != null) registry.entries.collectAsStateWithLifecycle().value else emptyList()
+    val preparedRead = exactDownload?.takeIf { registry != null && offlineMangaContent(it, sourceEntries) == enhancementContent }?.let { current ->
+        chapterRead?.takeIf { it.ownsChapter(manga, chapter) }?.preparedFor(current, enhancementContent)
+    }
     val enhancementCenter = remember(adultImageContext) { EnhancementCenter.get(adultImageContext) }
-    val enhancement = remember(manga.id, sourceIdentity, enhancementContent, scope) {
+    val enhancement = remember(manga.id, sourceIdentity, enhancementContent, scope, chapterRead, preparedRead) {
         ReaderEnhancementController(adultImageContext, enhancementContent, manga.id, chapterId, chapter.sourceId, scope,
-            workSourceId = manga.sourceId)
+            workSourceId = manga.sourceId,
+            preparedChapter = preparedRead?.let {
+                PreparedMangaReaderSource(downloadStore, it, chapter.sourceId, checkNotNull(exactDownload), checkNotNull(registry))
+            })
     }
     DisposableEffect(enhancement) { onDispose { enhancement.close() } }
     val enhancementDefaults by enhancementCenter.settings.state.collectAsStateWithLifecycle()
     val enhancementOverrides by enhancementCenter.settings.sessions.collectAsStateWithLifecycle()
-    val enhancementPolicy = remember(enhancementDefaults, enhancementOverrides, enhancement.sessionKey, enhancementContent) {
-        enhancementCenter.settings.policy(enhancementContent, enhancement.sessionKey)
+    val enhancementPolicy = remember(enhancementDefaults, enhancementOverrides, enhancement.sessionKey, enhancementContent,
+        chapterRead, preparedRead) {
+        if (chapterRead != null) preparedRead?.policy?.copy(preparation = setOf(PreparationMode.COMPLETE)) ?: EnhancementPolicy()
+        else enhancementCenter.settings.policy(enhancementContent, enhancement.sessionKey)
     }
     val enhancementState by enhancement.state.collectAsStateWithLifecycle()
     val originalPeek = remember(enhancement, pageIndex, enhancementPolicy) { mutableStateOf(false) }
     val originalFocused = remember(enhancement) { mutableStateOf(false) }
     val latestComparisonOwner by rememberUpdatedState(enhancement to pageIndex)
+    val latestScopedComparisonPolicy by rememberUpdatedState(enhancementPolicy.takeIf { chapterRead != null })
     val compareEnhancement = comparisonTarget?.matches(enhancement, pageIndex,
         enhancementState.assets[pageIndex], enhancementPolicy) == true
     val readerToolsVisible = controlsVisible && !readerStatusInspecting && !readerStatusOpen && !panelBlocksReading &&
@@ -661,14 +690,14 @@ fun ReaderScreen(
     val readySourceVariants = remember(currentSourceStandbys) {
         currentSourceStandbys.filter { it.targetPageIndex != null && it.targetPrepared }.associateBy { it.variantId }
     }
-    val standbyActive = readerForeground && !leavingReader && !chapterChangeRequested
+    val standbyActive = chapterRead == null && readerForeground && !leavingReader && !chapterChangeRequested
     DisposableEffect(sourceIdentity, standbyActive) {
         if (!standbyActive) cancelSourceStandbys()
         onDispose { cancelSourceStandbys() }
     }
     val latestReadingIdentity by rememberUpdatedState(manga.id to sourceIdentity)
-    var headers by remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId, repository, localImport) {
-        mutableStateOf(if (localImport) emptyMap() else
+    var headers by remember(manga.id, chapterId, chapter.sourceId, chapter.sourceMangaId, repository, localImport, chapterRead) {
+        mutableStateOf(if (localImport || chapterRead != null) emptyMap() else
             repository.imageHeaders(chapterSourceMangaId(manga.id, chapter), chapterId).toMap())
     }
     val modeHandoff = remember(manga.id, sourceIdentity, pages, headers) { ReaderModeHandoff(pages, headers) }
@@ -703,11 +732,6 @@ fun ReaderScreen(
         if (standbyAttached && !sourcePickerBlocking) delay(90L)
         warmSourceStandbys(chapter, pageIndex.coerceIn(pages.indices), pages.size, preparationWindow.direction)
     }
-    val chapterDownload = remember(downloadStore, manga.id, chapterId) { downloadStore.observeChapter(manga.id, chapterId) }
-    val initialDownload = remember(downloadStore, manga.id, chapterId) {
-        downloadStore.entries.value.firstOrNull { it.manga.id == manga.id && it.chapter.id == chapterId }
-    }
-    val activeDownload by chapterDownload.collectAsStateWithLifecycle(initialValue = initialDownload)
     val storageCache = remember(adultImageContext) { dev.mangaflow.storage.StorageCacheStore.get(adultImageContext) }
     val cacheRangeOwner = remember(storageCache, manga.id, sourceIdentity, pages, headers) { Any() }
     // The retained reader owns this chapter even while settings are overlaid or the app is paused.
@@ -726,8 +750,10 @@ fun ReaderScreen(
     val readerBackdrop = key(manga.id) { rememberHazeState() }
     val readingChapterId = chapterId
     val resolvePage: ReaderPageResolver = remember(manga.id, chapterId, chapter.sourceId,
-        chapter.sourceMangaId, downloadStore, adultImageContext) {
-        { page, onBytes ->
+        chapter.sourceMangaId, downloadStore, adultImageContext, chapterRead) {
+        resolve@{ page, onBytes ->
+            if (chapterRead != null) return@resolve downloadStore.pageForOfflineRead(chapterRead.owner, page)
+                ?: throw DownloadStorageException(LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE)
             val work = currentCoroutineContext()[ReaderPreparationWorkContext]?.work
             val local = if (work == null) downloadStore.resolveReaderPage(manga.id, readingChapterId, page)
                 else work.during(PrefetchStage.RESOLVING) {
@@ -745,8 +771,9 @@ fun ReaderScreen(
             }
         }
     }
-    val observePageTransfer: (Page) -> Flow<DownloadProgress?> = remember(downloadStore, manga.id, readingChapterId) {
-        { page -> downloadStore.observePageTransfer(manga.id, readingChapterId, page.index, expectedPage = page) }
+    val observePageTransfer: (Page) -> Flow<DownloadProgress?> = remember(downloadStore, manga.id, readingChapterId, chapterRead) {
+        { page -> if (chapterRead != null) flowOf(null)
+            else downloadStore.observePageTransfer(manga.id, readingChapterId, page.index, expectedPage = page) }
     }
     val prefetchPage: suspend (Page) -> Page? = remember(manga.id, sourceIdentity, downloadStore, adultImageContext) {
         val owner = chapterSourceMangaId(manga.id, chapter)
@@ -777,8 +804,10 @@ fun ReaderScreen(
                 }
             }
         }
-    val retryPage: ReaderPageResolver = remember(manga.id, chapterId, sourceIdentity, repository, downloadStore, adultImageContext) {
-        { sourcePage, onBytes ->
+    val retryPage: ReaderPageResolver = remember(manga.id, chapterId, sourceIdentity, repository, downloadStore, adultImageContext, chapterRead) {
+        retryPage@{ sourcePage, onBytes ->
+            if (chapterRead != null) return@retryPage downloadStore.pageForOfflineRead(chapterRead.owner, sourcePage)
+                ?: throw DownloadStorageException(LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE)
             val work = currentCoroutineContext()[ReaderPreparationWorkContext]?.work
             val requestedIdentity = manga.id to sourceIdentity
             if (localImport) throw IllegalStateException("本地文件已损坏，请删除后重新导入")
@@ -814,7 +843,7 @@ fun ReaderScreen(
             }
         }
     }
-    val latestRepairActive by rememberUpdatedState(readerForeground && !leavingReader && !chapterChangeRequested)
+    val latestRepairActive by rememberUpdatedState(chapterRead == null && readerForeground && !leavingReader && !chapterChangeRequested)
     val latestPrimaryPages by rememberUpdatedState(pages)
     val repairDensity = LocalDensity.current
     val repairViewportWidth = with(repairDensity) { readerWindow.width.roundToPx() }
@@ -830,12 +859,12 @@ fun ReaderScreen(
     SideEffect { repairs.updatePresentation(chapter, repairViewportWidth, repairViewportHeight) }
     val repairState by repairs.state.collectAsStateWithLifecycle()
     val preferredRepairVariants by rememberUpdatedState(readySourceVariants)
-    val openPageRepair: (Int) -> Unit = remember(repairs, alternativeSources) {
+    val openPageRepair: (Int) -> Unit = remember(repairs, pageRecoverySources) {
         { index ->
             val variant = repairs.state.value.replacements[index]?.variant
-                ?.takeIf { selected -> alternativeSources.any { it.storageId == selected.storageId } }
-                ?: alternativeSources.firstOrNull { it.storageId in preferredRepairVariants }
-                ?: alternativeSources.firstOrNull()
+                ?.takeIf { selected -> pageRecoverySources.any { it.storageId == selected.storageId } }
+                ?: pageRecoverySources.firstOrNull { it.storageId in preferredRepairVariants }
+                ?: pageRecoverySources.firstOrNull()
             if (variant != null) repairs.select(index, variant)
         }
     }
@@ -855,8 +884,8 @@ fun ReaderScreen(
         if (experienceBudget.recovery.sourceLocked || !experienceBudget.recovery.autoRepair && !experienceBudget.recovery.autoSwitch)
             repairs.suspendAutomatic()
     }
-    LaunchedEffect(repairs, repairState.busy, repairState.selection, visibleRepairPages, readerForeground, experienceBudget.recovery) {
-        if (readerForeground && !repairState.busy && repairState.selection == null) repairs.recoverVisible(visibleRepairPages)
+    LaunchedEffect(repairs, repairState.busy, repairState.selection, visibleRepairPages, readerForeground, experienceBudget.recovery, chapterRead) {
+        if (chapterRead == null && readerForeground && !repairState.busy && repairState.selection == null) repairs.recoverVisible(visibleRepairPages)
     }
     LaunchedEffect(repairs, readerForeground) {
         if (!readerForeground) return@LaunchedEffect
@@ -874,13 +903,13 @@ fun ReaderScreen(
             verifiedSourceSwitch(chapter, ready.variant, ready.alignment.targetIndex, ready.alignment.targetManifest)
         }
     }
-    LaunchedEffect(rescuePages.keys.toList(), readerForeground, sourceIdentity, standbyAvailability, sourceStandbys.isNotEmpty()) {
-        rescueStandbys(chapter, readerForeground && rescuePages.isNotEmpty())
+    LaunchedEffect(rescuePages.keys.toList(), readerForeground, sourceIdentity, standbyAvailability, sourceStandbys.isNotEmpty(), chapterRead) {
+        rescueStandbys(chapter, chapterRead == null && readerForeground && rescuePages.isNotEmpty())
     }
     DisposableEffect(sourceIdentity) { onDispose { rescueStandbys(chapter, false) } }
-    val reportPrefetchFailure = remember(manga.id, sourceIdentity, repairs) {
+    val reportPrefetchFailure = remember(manga.id, sourceIdentity, repairs, chapterRead) {
         { page: Page ->
-            if (latestReadingIdentity == (manga.id to sourceIdentity) && pages.any { it == page }) {
+            if (chapterRead == null && latestReadingIdentity == (manga.id to sourceIdentity) && pages.any { it == page }) {
                 prefetchedPageFailed(chapter, page)
                 repairs.failed(page.index)
                 repairs.recoverVisible(latestVisibleRepairPages)
@@ -1199,7 +1228,7 @@ fun ReaderScreen(
     }
 
     LaunchedEffect(chapterId, chapter.sourceId, chapter.sourceMangaId, retry, initialCollection?.key, initialPageIndex,
-        chapterLoadAttempt.stopped) {
+        chapterLoadAttempt, chapterLoadAttempt.stopped) {
         if (!chapterLoadAttempt.acceptsResult) return@LaunchedEffect
         val requestedAttempt = chapterLoadAttempt
         val requestedManga = manga
@@ -1208,14 +1237,18 @@ fun ReaderScreen(
         loading = true
         error = null
         try {
-            // A stable source manifest represents the chapter, even when only some pages are saved.
-            // File selection belongs to each image request and never creates a separate offline mode.
-            val stored = downloadStore.storedPages(requestedManga.id, requestedChapterId)
-            val loaded = stored ?: if (localImport) {
-                throw IllegalStateException("本地章节不存在，请重新导入")
-            } else dev.mangaflow.data.foregroundRequest("章节图片") {
-                chapterLoadStage = "获取图片目录"
-                repository.readerPages(chapterSourceMangaId(requestedManga.id, requestedChapter), requestedChapterId, forceRefresh = retry > 0)
+            val loaded = if (chapterRead != null) {
+                // A new exact download view cannot substitute a remote manifest or a replacement generation.
+                downloadStore.chapterManifestForOfflineRead(chapterRead.owner)
+                    ?: throw DownloadStorageException(LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE)
+            } else {
+                val stored = downloadStore.storedPages(requestedManga.id, requestedChapterId)
+                stored ?: if (localImport) {
+                    throw IllegalStateException("本地章节不存在，请重新导入")
+                } else dev.mangaflow.data.foregroundRequest("章节图片") {
+                    chapterLoadStage = "获取图片目录"
+                    repository.readerPages(chapterSourceMangaId(requestedManga.id, requestedChapter), requestedChapterId, forceRefresh = retry > 0)
+                }
             }
             currentCoroutineContext().ensureActive()
             if (chapterId != requestedChapterId || latestChapterLoadAttempt !== requestedAttempt ||
@@ -1282,8 +1315,9 @@ fun ReaderScreen(
         catch (_: Exception) { actionReceipt = ReaderCommandReceipt(ReaderCommandKind.ISSUE, "旧画面收藏暂未迁移，原记录已保留") }
     }
 
-    LaunchedEffect(chapterId, pageIndex, pages.isNotEmpty()) {
-        if (pages.isNotEmpty()) downloadStore.prioritizeReadingPage(manga.id, chapterId, pageIndex)
+    LaunchedEffect(chapterId, pageIndex, pages.isNotEmpty(), chapterRead) {
+        if (chapterRead == null && latestChapterRead == null && pages.isNotEmpty())
+            downloadStore.prioritizeReadingPage(manga.id, chapterId, pageIndex)
     }
 
     val toolsMayRetreat = readerToolsVisible && readerForeground && !leavingReader && !inspectorOpen &&
@@ -1516,7 +1550,7 @@ fun ReaderScreen(
                     sourceName = currentSourceName.orEmpty(), attempt = chapterLoadAttempt,
                     startedAt = chapterWaitClock ?: chapterLoadAttempt.startedAt,
                     foreground = preferences.theme.foreground(), modifier = Modifier.align(Alignment.Center),
-                    alternatives = alternativeSources,
+                    alternatives = pageRecoverySources,
                     readySourceVariants = readySourceVariants,
                     onRetry = { chapterLoadAttempt.stopped = true; retry++ },
                     onSwitch = { variant -> onReadVariant(chapter, variant, pageIndex, pages.size) },
@@ -1537,7 +1571,7 @@ fun ReaderScreen(
                         pages = pages, headers = headers, resolvePage = resolvePage, retryPage = retryPage,
                         observePageTransfer = observePageTransfer,
                         sourceId = chapter.sourceId, prefetchRequests = sharedPrefetchRequests, prefetchFailures = sharedPrefetchFailures,
-                        sourceName = currentSourceName.orEmpty(), sourceAlternatives = alternativeSources,
+                        sourceName = currentSourceName.orEmpty(), sourceAlternatives = pageRecoverySources,
                         readySourceVariants = readySourceVariants, onPrefetchFailure = reportPrefetchFailure,
                         externalRetrySerial = currentPageRetrySerial,
                         onShowControls = { controlsVisible = true },
@@ -1562,7 +1596,7 @@ fun ReaderScreen(
                         },
                         onNearEnd = {
                             val next = nextChapter
-                            if (experienceBudget.crossChapter && readerForeground && !leavingReader && !sourcePickerBlocking && chapterId == chapter.id && !nextChapterPrefetched && next != null) {
+                            if (chapterRead == null && experienceBudget.crossChapter && readerForeground && !leavingReader && !sourcePickerBlocking && chapterId == chapter.id && !nextChapterPrefetched && next != null) {
                                 nextChapterPrefetched = true
                                 nearChapterEnd(manga, next)
                             }
@@ -1584,7 +1618,7 @@ fun ReaderScreen(
                         resolvePage = resolvePage,
                         retryPage = retryPage,
                         observePageTransfer = observePageTransfer,
-                        sourceAlternatives = alternativeSources,
+                        sourceAlternatives = pageRecoverySources,
                         readySourceVariants = readySourceVariants, onPrefetchFailure = reportPrefetchFailure,
                         sourceName = currentSourceName.orEmpty(),
                         onShowControls = { controlsVisible = true },
@@ -1672,7 +1706,7 @@ fun ReaderScreen(
                         },
                         onNearEnd = {
                             val next = nextChapter
-                            if (experienceBudget.crossChapter && readerForeground && !leavingReader && !sourcePickerBlocking && chapterId == chapter.id && !nextChapterPrefetched && next != null) {
+                            if (chapterRead == null && experienceBudget.crossChapter && readerForeground && !leavingReader && !sourcePickerBlocking && chapterId == chapter.id && !nextChapterPrefetched && next != null) {
                                 nextChapterPrefetched = true
                                 nearChapterEnd(manga, next)
                             }
@@ -1768,7 +1802,7 @@ fun ReaderScreen(
                         nextVisiblePages = window.next, aheadWindow = window.ahead)
                 }
             }
-            preparationViewport?.let { viewport ->
+            preparationViewport?.takeIf { chapterRead == null }?.let { viewport ->
                 AdjacentPagePrefetch(pages, headers, preferences.mode, viewport.composed, viewport.loaded,
                     sharedPrefetchRequests, prefetchPage, scriptPrefetch = scriptPrefetch,
                     enabled = viewport.active, foregroundActive = viewport.active, sourceId = chapter.sourceId,
@@ -1847,10 +1881,20 @@ fun ReaderScreen(
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
                     .padding(14.dp))
         }
-        val statusButton: @Composable () -> Unit = {
+        // Give both status slots their own room. In very short/split windows or at large text sizes
+        // the familiar single rows keep their original dimensions and actions.
+        val copyDock = platformKind == PlatformKind.ANDROID && manga.sourceId == "copy" &&
+            readerPaneWidth >= 330.dp * readerFontScale && readerWindow.height >= 350.dp
+        val windowsCopyDock = windowsPlatform && manga.sourceId == "copy" && readerPaneWidth >= 360.dp * readerFontScale
+        val windowsPrefetchWidth = (72.dp * readerFontScale).coerceAtMost(104.dp)
+        val statusButton: @Composable (ReaderPrefetchTreatment) -> Unit = { treatment ->
+            val bounds = when (treatment) {
+                ReaderPrefetchTreatment.COPY_TOUCH -> Modifier.width(64.dp * readerFontScale)
+                ReaderPrefetchTreatment.WINDOWS_DOCK -> Modifier.width(windowsPrefetchWidth)
+                ReaderPrefetchTreatment.STANDARD -> Modifier.widthIn(min = 48.dp, max = (68.dp * readerFontScale).coerceAtMost(100.dp))
+            }
             ReaderPrefetchButton(preparationTracker.state, enabled = readerToolsVisible && statusAvailable,
-                modifier = Modifier.widthIn(min = 48.dp, max = (68.dp * readerFontScale).coerceAtMost(100.dp))
-                    .focusRequester(statusControlFocus)) {
+                modifier = bounds.focusRequester(statusControlFocus), treatment = treatment) {
                 restoreStatusFocus = false
                 readerStatusOpen = true
             }
@@ -1864,11 +1908,12 @@ fun ReaderScreen(
             keyboardFocusRestore++
         }
         val openQuality: () -> Unit = { showEnhancement = true; controlsVisible = true }
-        val repairActions = statusPlacement == ReaderStatusPlacement.HIDDEN && repairState.replacements.containsKey(pageIndex)
-        // Keep the title, chapter and enhancement shortcut intact. Rare editing tools
-        // use the existing overflow on phones, including when the font is enlarged.
+        val repairActions = chapterRead == null && statusPlacement == ReaderStatusPlacement.HIDDEN &&
+            repairState.replacements.containsKey(pageIndex)
+        // Compact Android already exposes the same spread setting in Reader Settings.
+        // Don't reserve an overflow slot for it; that slot can fit the chapter discussion.
         val compactPhone = platformKind == PlatformKind.ANDROID && readerPaneWidth < 460.dp * readerFontScale
-        val moreReadingTools = compactPhone && (canToggleSpread || repairActions)
+        val moreReadingTools = compactPhone && repairActions
         ReaderToolPresence(toolsPresence, top = true, modifier = Modifier.align(Alignment.TopCenter)
             .onSizeChanged { topControlsHeightPx = it.height }) { interactive ->
             ReaderHeadingBar(desktop, readerBackdrop, interactive, titleInteraction, toolsInteraction, chromeContacts,
@@ -1878,7 +1923,8 @@ fun ReaderScreen(
                     .then(if (desktop) Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = readerDockWidth).fillMaxWidth()
                         else Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)),
                 identity = {
-                    ReaderIcon(Icons.AutoMirrored.Rounded.ArrowBack, "返回漫画详情", interactive = readerToolsVisible,
+                    ReaderIcon(Icons.AutoMirrored.Rounded.ArrowBack,
+                        if (downloadedRead != null) "返回下载" else "返回漫画详情", interactive = readerToolsVisible,
                         buttonSize = ReaderDockActionSize, onClick = leaveReader)
                     val headingText = chapter.title.ifBlank { manga.title }
                     val pageSource = repairState.replacements[pageIndex]?.let {
@@ -1913,7 +1959,7 @@ fun ReaderScreen(
                         ReaderIcon(Icons.Rounded.Tune, "调整本页备用来源与对齐", interactive = readerToolsVisible,
                             onClick = { openPageRepair(pageIndex) })
                     }
-                    if (statusPlacement == ReaderStatusPlacement.TOP) statusButton()
+                    if (statusPlacement == ReaderStatusPlacement.TOP) statusButton(ReaderPrefetchTreatment.STANDARD)
                     if (wideReaderChrome) {
                         TextButton(onClick = ::toggleReaderChapters, enabled = readerToolsVisible,
                             modifier = Modifier.clip(RoundedCornerShape(12.dp))
@@ -1966,16 +2012,27 @@ fun ReaderScreen(
                 ) {
                     Column(Modifier.fillMaxWidth().motionInputGate(interactive).readerControlContact(chromeContacts)
                         .hoverable(bottomChromeInteraction, enabled = desktop && interactive)) {
-                    if (enhancementPolicy.tier != QualityTier.ORIGINAL && pages.isNotEmpty()) {
+                    val quality: (@Composable () -> Unit)? = if (enhancementPolicy.tier != QualityTier.ORIGINAL && pages.isNotEmpty()) ({
                         ReaderEnhancementReceipt(enhancementPolicy, enhancementState, pageIndex,
                             peek = originalPeek, focused = originalFocused, onDetails = openQuality,
+                            compactDock = copyDock, windowsDock = windowsCopyDock,
                             interactive = interactive && readerToolsVisible && statusAvailable && !sourceLoading)
-                    }
+                    }) else null
+                    if (copyDock) AndroidCopyReaderDockStatus(quality,
+                        if (statusPlacement == ReaderStatusPlacement.BOTTOM) ({ statusButton(ReaderPrefetchTreatment.COPY_TOUCH) }) else null)
+                    else quality?.invoke()
                     ReaderDockGroups(desktop, Modifier, progress = {
                         if (pages.isNotEmpty()) key(manga.id, sourceIdentity, pages.size) {
                             val canSeek = readerToolsVisible && readerForeground && !leavingReader &&
                                 (!desktop || LocalWindowInfo.current.isWindowFocused) &&
                                 !chapterChangeRequested && !sourcePickerBlocking && !sourceLoading && chapterId == chapter.id
+                            val showPageSteps = wideReaderChrome && preferences.panelEngine == PanelEngine.OFF
+                            val showSourceControl = canChooseSource || sourceLoading
+                            // Reserve real rail width after the current controls, not after the outer dock estimate.
+                            val windowsAuxAfterCounter = if (windowsCopyDock && statusPlacement == ReaderStatusPlacement.BOTTOM)
+                                windowsPrefetchWidth + 5.dp + (if (showPageSteps) ReaderDockActionSize * 2 else 0.dp) +
+                                    (if (showSourceControl) 44.dp else 0.dp) + 12.dp + 84.dp * readerFontScale
+                            else null
                             ReaderProgressSlider(
                                 pageIndex = pageIndex, pages = pages, pendingPage = targetPage, currentSpread = currentSpread,
                                 collections = collectedPictures,
@@ -2007,11 +2064,18 @@ fun ReaderScreen(
                                     progressInteracting = engaged
                                     if (desktop && !engaged) keyboardFocusRestore++
                                 },
-                                statusContent = if (statusPlacement == ReaderStatusPlacement.BOTTOM) statusButton else null,
+                                compactDock = copyDock, windowsAuxAfterCounter = windowsAuxAfterCounter,
+                                statusContent = if (!copyDock && statusPlacement == ReaderStatusPlacement.BOTTOM) ({ fixed ->
+                                    if (fixed) Row(verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Box(Modifier.width(1.dp).height(24.dp).background(colors.onSurface.copy(alpha = .12f)))
+                                        statusButton(ReaderPrefetchTreatment.WINDOWS_DOCK)
+                                    } else statusButton(ReaderPrefetchTreatment.STANDARD)
+                                }) else null,
                                 pageControls = { counter ->
                                     val mayTurn = readerToolsVisible && keyboardTurnOwned
                                     ReaderPageStepButtons(
-                                        showSteps = wideReaderChrome && preferences.panelEngine == PanelEngine.OFF,
+                                        showSteps = showPageSteps,
                                         forwardOnLeft = preferences.mode != ReadingMode.VERTICAL && preferences.swipeRightForNext(desktop = true),
                                         previousEnabled = mayTurn && (currentSpread?.first ?: pageIndex) > 0,
                                         nextEnabled = mayTurn && (waitingAtVerticalEnd ||
@@ -2021,7 +2085,7 @@ fun ReaderScreen(
                                     ) { action -> requestTurn(action) }
                                 },
                                 sourceContent = {
-                                    if (canChooseSource || sourceLoading) Box(
+                                    if (showSourceControl) Box(
                                         Modifier.width(44.dp).heightIn(min = 44.dp)
                                             .onGloballyPositioned { coordinates ->
                                                 val origin = coordinates.localToScreen(Offset.Zero)
@@ -2043,8 +2107,10 @@ fun ReaderScreen(
                                 },
                             )
                         }
-                        if (pages.isEmpty() && statusPlacement == ReaderStatusPlacement.BOTTOM) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { statusButton() }
+                        if (pages.isEmpty() && !copyDock && statusPlacement == ReaderStatusPlacement.BOTTOM) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                statusButton(if (windowsCopyDock) ReaderPrefetchTreatment.WINDOWS_DOCK else ReaderPrefetchTreatment.STANDARD)
+                            }
                         }
                     }, actions = {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -2200,7 +2266,7 @@ fun ReaderScreen(
                                                     fullscreen.setActive(!immersive)
                                                 }
                                             }
-                                            if ((desktop || compactPhone) && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
+                                            if (desktop && canToggleSpread) CompactMenuAction(Icons.AutoMirrored.Outlined.MenuBook,
                                                 if (preferences.doublePage) "切换到单页" else "切换到双页", enabled = showReaderActions) {
                                                 showReaderActions = false
                                                 toggleSpread()
@@ -2297,7 +2363,8 @@ fun ReaderScreen(
                 readerStatusOpen = false
             },
             sessionKey = sourceIdentity, store = experience,
-            standbys = currentSourceStandbys, alternativeCount = alternativeSources.size, backdrop = readerBackdrop,
+            standbys = if (chapterRead == null) currentSourceStandbys else emptyList(),
+            alternativeCount = alternativeSources.size, backdrop = readerBackdrop,
             preparationUpdates = preparationTracker.state,
             enhancement = enhancementState, enhancementPolicy = enhancementPolicy,
             enhancementSettings = enhancementCenter.settings, enhancementContent = enhancementContent,
@@ -2307,11 +2374,12 @@ fun ReaderScreen(
             imageVisible = imageVisible, localChapter = localImport,
             downloadedChapter = activeDownload?.status == DownloadStatus.COMPLETED,
             repairedPages = repairState.replacements.size, repairBusy = repairState.busy, repairReason = repairState.reason,
-            onAlignPage = if (alternativeSources.isNotEmpty() && pageIndex in pages.indices)
-                ({ openPageRepair(pageIndex) }) else null,
-            onUndoPage = repairState.replacements[pageIndex]?.let { { repairs.undo(pageIndex) } },
+            onAlignPage = if (pageRecoverySources.isNotEmpty() && pageIndex in pages.indices)
+                ({ if (latestChapterRead == null) openPageRepair(pageIndex) }) else null,
+            onUndoPage = repairState.replacements[pageIndex]?.takeIf { chapterRead == null }
+                ?.let { { if (latestChapterRead == null) repairs.undo(pageIndex) } },
             onUndoSourceSwitch = onUndoSourceSwitch.takeIf { canUndoSourceSwitch },
-            standbyAvailability = standbyAvailability.takeIf { it.workId == manga.id && it.chapterId == chapter.id }
+            standbyAvailability = standbyAvailability.takeIf { chapterRead == null && it.workId == manga.id && it.chapterId == chapter.id }
                 ?: dev.mangaflow.data.ReaderSourceStandbyAvailability(),
             nextChapterPreparation = nextChapterPreparation?.takeIf {
                 it.workId == manga.id && it.currentChapterId == chapter.id && it.chapterId == nextChapter?.id
@@ -2321,17 +2389,17 @@ fun ReaderScreen(
                 sourceTriggerAnchor = null
                 sourceCloseRequested = false; sourcePickerRequest = ReaderSourcePickerRequest(chapter); controlsVisible = true
             }),
-            onRetryStandby = { variantId ->
+            onRetryStandby = if (chapterRead == null) ({ variantId: String ->
                 val failed = currentSourceStandbys.any { it.variantId == variantId &&
                     !it.manifestQueued && !it.manifestActive &&
                     (it.phase in setOf(ReaderSourceStandbyPhase.FAILED, ReaderSourceStandbyPhase.DEFERRED) ||
                         it.failedPages > 0 || it.deferredPages > 0) }
-                if (latestReadingIdentity == (manga.id to sourceIdentity) && readerForeground &&
+                if (latestChapterRead == null && latestReadingIdentity == (manga.id to sourceIdentity) && readerForeground &&
                     failed && chapter.variants.any { it.storageId == variantId && it.storageId != chapter.id })
                     onRetryStandby(chapter, variantId)
-            },
-            onUseStandby = { variantId ->
-                if (latestReadingIdentity == (manga.id to sourceIdentity) && readerForeground) {
+            }) else null,
+            onUseStandby = if (chapterRead == null) ({ variantId: String ->
+                if (latestChapterRead == null && latestReadingIdentity == (manga.id to sourceIdentity) && readerForeground) {
                     val prepared = currentSourceStandbys.firstOrNull { row ->
                         row.variantId == variantId && row.targetOriginalPresent && row.totalPages?.let { count ->
                             count > 0 && row.targetPageIndex == dev.mangaflow.data.approximateReaderPage(pageIndex, pages.size, count)
@@ -2341,7 +2409,7 @@ fun ReaderScreen(
                     if (prepared != null && variant != null)
                         repairs.select(pageIndex, variant)
                 }
-            },
+            }) else null,
         )
 
         if (compareEnhancement && enhancementState.assets[pageIndex] != null) {
@@ -2378,7 +2446,8 @@ fun ReaderScreen(
             val target = ReaderComparisonTarget(enhancement, pageIndex, result, enhancementPolicy)
             return@let {
                 val (owner, index) = latestComparisonOwner
-                val selected = enhancementCenter.settings.policy(enhancementContent, owner.sessionKey)
+                val selected = latestScopedComparisonPolicy
+                    ?: enhancementCenter.settings.policy(enhancementContent, owner.sessionKey)
                 if (target.matches(owner, index, owner.state.value.assets[index], selected)) {
                     comparisonTarget = target
                     enhancementDivider.floatValue = .5f
@@ -5211,6 +5280,9 @@ private fun ReaderPageImage(
                             error = "本页资源等待超时，请重试"
                             preparationTicket?.let { preparationTracker?.end(page.index, it,
                                 PrefetchStage.CHECKING, ReaderPreparationPhase.DEFERRED, error) }
+                        } else if (requested.localArtifactGeneration.isNotBlank()) {
+                            loading = false
+                            error = LOCAL_DOWNLOADED_IMAGE_UNAVAILABLE
                         } else if (requested.url.startsWith("file:") &&
                             (page.url.startsWith("https:") || page.sourceImageToken.isNotEmpty()) && !fileRecoveryAttempted) {
                             // Files can be removed by the download screen while this image is visible.
@@ -5796,7 +5868,8 @@ private fun displayedEnhancement(state: ReaderEnhancementState, page: Int): Stri
 @Composable
 private fun ReaderEnhancementReceipt(
     policy: EnhancementPolicy, state: ReaderEnhancementState, page: Int, peek: MutableState<Boolean>,
-    focused: MutableState<Boolean>, interactive: Boolean, onDetails: () -> Unit,
+    focused: MutableState<Boolean>, interactive: Boolean, onDetails: () -> Unit, compactDock: Boolean = false,
+    windowsDock: Boolean = false,
 ) {
     val current = page == state.currentPage || page in state.visiblePages
     val signal = visibleEnhancementSignal(policy, state, page)
@@ -5832,9 +5905,10 @@ private fun ReaderEnhancementReceipt(
         else -> colors.onSurfaceVariant
     }
     DisposableEffect(focused, canCompare) { onDispose { focused.value = false } }
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 15.dp, end = 10.dp, top = 4.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().then(if (compactDock) Modifier
+        else Modifier.padding(start = 15.dp, end = 10.dp, top = 4.dp))) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val holdWidth = minOf((if (desktop) 96.dp else 116.dp) * fontScale, maxWidth * .50f)
+        val holdWidth = minOf((if (desktop || compactDock) 96.dp else 116.dp) * fontScale, maxWidth * .50f)
         val receiptHeight = if (desktop) 34.dp else ReaderDockActionSize
         val dimension = state.assets[page]?.takeIf {
             signal == EnhancementSignal.SHOWN && state.visiblePages.size <= 1 &&
@@ -5846,13 +5920,19 @@ private fun ReaderEnhancementReceipt(
                 .then(if (!canCompare) Modifier else Modifier.clickable(
                     interactionSource = detailInteraction, indication = null, enabled = interactive,
                     role = Role.Button, onClickLabel = "查看画质与性能", onClick = onDetails)
-                    .motionPress(detailInteraction, enabled = interactive, pressedScale = .985f)),
+                    .then(if (compactDock) Modifier.androidCopyDockPress(detailInteraction, interactive)
+                        else Modifier.motionPress(detailInteraction, enabled = interactive, pressedScale = .985f))),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Box(Modifier.size(19.dp).desktopGlyphMotion(detailInteraction, interactive && canCompare),
                     contentAlignment = Alignment.Center) {
-                    EnhancementSignalMark(signal)
+                    if (compactDock && failure) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = colors.error)
+                    else EnhancementSignalMark(signal)
                 }
-                MotionSwap(label, modifier = Modifier.weight(1f, fill = false), scaleContent = false) { text ->
+                if (compactDock || windowsDock) Text(label, Modifier.weight(1f, fill = false),
+                    color = if (compactDock && failure) colors.onSurface else signalInk,
+                    style = if (windowsDock) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                else MotionSwap(label, modifier = Modifier.weight(1f, fill = false), scaleContent = false) { text ->
                     Text(text, color = signalInk, style = if (desktop) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -5877,6 +5957,16 @@ private fun ReaderEnhancementReceipt(
                             color = if (holding) colors.inverseOnSurface else colors.primary,
                             style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
+                }
+            } else if (compactDock) {
+                val reasonPress = remember { MutableInteractionSource() }
+                val ink = if (failure) colors.error else colors.primary
+                Box(Modifier.heightIn(min = ReaderDockActionSize).widthIn(min = 48.dp)
+                    .androidCopyDockPress(reasonPress, interactive, ink = ink)
+                    .clickable(enabled = interactive, role = Role.Button, interactionSource = reasonPress,
+                        indication = null, onClick = onDetails).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                    Text(if (failure) "查看原因" else "画质设置", color = if (interactive) ink else colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium)
                 }
             } else TextButton(enabled = interactive, onClick = onDetails, contentPadding = PaddingValues(horizontal = 8.dp)) {
                 Text(if (failure) "查看原因" else "画质设置", style = MaterialTheme.typography.labelMedium)
@@ -5951,7 +6041,8 @@ private fun ReaderProgressSlider(
     onInteractionChanged: (Boolean) -> Unit,
     pageControls: @Composable (@Composable () -> Unit) -> Unit,
     sourceContent: (@Composable () -> Unit)? = null,
-    statusContent: (@Composable () -> Unit)? = null,
+    statusContent: (@Composable (Boolean) -> Unit)? = null,
+    compactDock: Boolean = false, windowsAuxAfterCounter: Dp? = null,
 ) = BoxWithConstraints(Modifier.fillMaxWidth()) {
     var cancelRevision by remember { mutableIntStateOf(0) }
     val interactions = remember(cancelRevision) { MutableInteractionSource() }
@@ -6024,15 +6115,17 @@ private fun ReaderProgressSlider(
         val adjusting = pendingPage != null || preview != null
         val counterFill = when {
             adjusting -> colors.primary.copy(alpha = .13f)
-            desktop -> colors.onSurface.copy(alpha = .055f)
+            desktop || compactDock -> colors.onSurface.copy(alpha = .055f)
             else -> Color.Transparent
         }
+        val counterEnabled = enabled && pageCount > 0
         Box(Modifier.width(labelWidth).heightIn(min = ReaderDockActionSize)
-            .clip(RoundedCornerShape(10.dp)).background(counterFill)
-            .clickable(enabled = enabled && pageCount > 0, role = Role.Button, interactionSource = counterInteraction,
+            .then(if (compactDock) Modifier.androidCopyDockPress(counterInteraction, counterEnabled, fill = counterFill)
+                else Modifier.clip(RoundedCornerShape(10.dp)).background(counterFill))
+            .clickable(enabled = counterEnabled, role = Role.Button, interactionSource = counterInteraction,
                 indication = null,
                 onClickLabel = "打开页面导航", onClick = onOpenNavigator)
-            .motionPress(counterInteraction, enabled = enabled && pageCount > 0, pressedScale = .97f)
+            .then(if (compactDock) Modifier else Modifier.motionPress(counterInteraction, enabled = counterEnabled, pressedScale = .97f))
             .semantics { contentDescription = position }
             .padding(horizontal = 4.dp, vertical = 5.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -6047,34 +6140,38 @@ private fun ReaderProgressSlider(
             if (desktop) DesktopIconTooltip("定位书页", counterInteraction, enabled && pageCount > 0)
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (desktop) pageControls(counter) else sourceContent?.invoke()
-        key(cancelRevision) { ReaderSeekBar(
-            value = shown,
-            onValueChange = { if (enabled) preview = it },
-            onValueChangeFinished = {
-                preview?.let {
-                    val destination = it.roundToInt().coerceIn(0, lastPage)
-                    val changed = if (pendingPage != null) destination != pendingPage
-                        else destination != pageIndex && currentSpread?.contains(destination) != true
-                    if (enabled && pageCount > 1 && changed) {
-                        feedback.perform(FeelEvent.Selection)
-                        onSeek(destination)
+    // Keep the native slider mounted when only the window changes across the compact threshold.
+    Column {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (desktop) pageControls(counter) else if (compactDock) counter() else sourceContent?.invoke()
+            key(cancelRevision) { ReaderSeekBar(
+                value = shown,
+                onValueChange = { if (enabled) preview = it },
+                onValueChangeFinished = {
+                    preview?.let {
+                        val destination = it.roundToInt().coerceIn(0, lastPage)
+                        val changed = if (pendingPage != null) destination != pendingPage
+                            else destination != pageIndex && currentSpread?.contains(destination) != true
+                        if (enabled && pageCount > 1 && changed) {
+                            feedback.perform(FeelEvent.Selection)
+                            onSeek(destination)
+                        }
                     }
-                }
-                preview = null
-            },
-            valueRange = 0f..lastPage.coerceAtLeast(1).toFloat(),
-            modifier = Modifier.weight(1f).padding(start = if (desktop) 6.dp else 0.dp, end = 4.dp),
-            enabled = enabled && pageCount > 1,
-            interactions = interactions,
-            pageCount = pageCount,
-            currentPage = pageIndex,
-            collections = collections,
-            label = "阅读进度，$position",
-        ) }
-        if (desktop) sourceContent?.invoke() else counter()
-        statusContent?.invoke()
+                    preview = null
+                },
+                valueRange = 0f..lastPage.coerceAtLeast(1).toFloat(),
+                modifier = Modifier.weight(1f).padding(start = if (compactDock) 8.dp else if (desktop) 6.dp else 0.dp, end = 4.dp),
+                enabled = enabled && pageCount > 1,
+                interactions = interactions,
+                pageCount = pageCount,
+                currentPage = pageIndex,
+                collections = collections,
+                label = "阅读进度，$position",
+            ) }
+            if (desktop || compactDock) sourceContent?.invoke() else counter()
+            statusContent?.invoke(windowsAuxAfterCounter?.let { maxWidth >= labelWidth + it } == true)
+        }
+        if (compactDock) AndroidCopyReaderDockDivider()
     }
 }
 

@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -74,6 +75,7 @@ internal fun SearchSourceMarks(
     alignedSources: List<Manga> = emptyList(),
     tagSearch: Boolean = false,
     showNames: Boolean = false,
+    labelEachSource: Boolean = false,
 ) {
     val grouped = remember(matches, alignedSources) {
         (matches + alignedSources).distinctBy(::federatedMangaIdentity).groupBy { it.sourceId }.values.toList()
@@ -138,6 +140,9 @@ internal fun SearchSourceMarks(
                         horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically) {
                         ChapterSourceLogo(source.sourceId, name, Modifier.size(14.dp), muted = true)
+                        if (labelEachSource) Text(name,
+                            Modifier.widthIn(max = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)),
+                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (linkedOnly) Icon(Icons.Outlined.Link, null,
                             Modifier.size(11.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -564,6 +564,7 @@ class StorageCacheStore private constructor(context: PlatformContext) {
             .sumOf { it.bytes }).coerceAtLeast(0L)
         // Count each family's remainder independently: enhancement bytes cannot offset data bytes.
         val auxiliary = mapOf("browse-cache" to "browse", "metadata-cache" to "metadata",
+            BrowseCachePartition.COPY_SHELF_DISPLAY.folder to BrowseCachePartition.COPY_SHELF_DISPLAY.owner,
             "site-rankings" to "rankings", "anime-metadata" to "anime-metadata").entries.sumOf { (folder, ownerId) ->
             val measured = StorageFile(root, folder).listFiles().orEmpty().sumOf { if (it.isFile) it.length() else 0L }
             (measured - items.filter { it.resource.auxiliaryOwnerId == ownerId }.sumOf { it.bytes }).coerceAtLeast(0L)
@@ -707,7 +708,12 @@ class StorageCacheStore private constructor(context: PlatformContext) {
                     remaining.items.none { it.resource.backend == CacheBackend.COIL } &&
                     synchronized(lock) { windows.isEmpty() && leases.isEmpty() } &&
                     !DownloadStore.get(app).loading.value && DownloadStore.get(app).entries.value.none { it.status != DownloadStatus.COMPLETED }) {
-                    freed += disk.clearWhenIdle { synchronized(lock) { maintenanceAllowed(maintenanceFence) && windows.isEmpty() && leases.isEmpty() && revision == version } }
+                    // A manual cancellation may arrive while the image owner measures its files.
+                    val clearJob = if (maintenanceFence == null) currentCoroutineContext()[Job] else null
+                    val beforeRemoval: (() -> Unit)? = clearJob?.let { job -> { job.ensureActive() } }
+                    freed += disk.clearWhenIdle(beforeRemoval = beforeRemoval) {
+                        synchronized(lock) { maintenanceAllowed(maintenanceFence) && windows.isEmpty() && leases.isEmpty() && revision == version }
+                    }
                 } else skipped++
             }
             scan()

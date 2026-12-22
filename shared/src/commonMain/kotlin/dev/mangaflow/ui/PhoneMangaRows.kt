@@ -5,6 +5,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material3.Icon
@@ -31,8 +34,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -43,6 +51,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.federatedMangaIdentity
@@ -50,13 +61,19 @@ import dev.mangaflow.data.sourceDisplayName
 import dev.mangaflow.storage.ReadingProgress
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
+import dev.mangaflow.ui.motion.LocalTouchExplorationEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionSwap
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
 import kotlin.math.abs
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal val PhoneSearchCoverHeight = 102.dp
 internal val PhoneSearchCoverFrame = Modifier.size(70.dp, PhoneSearchCoverHeight)
@@ -84,6 +101,7 @@ internal fun PhoneSearchWait(show: Boolean, modifier: Modifier) {
 internal fun PhoneSearchActions(
     manga: Manga, direct: List<Manga>, aligned: List<Manga>, tagSearch: Boolean,
     onSource: ((List<Manga>) -> Unit)?, resume: (@Composable () -> Unit)?,
+    namedSearchSources: Boolean = false,
 ) {
     val groups = remember(direct, aligned) {
         (direct + aligned).distinctBy(::federatedMangaIdentity).groupBy { it.sourceId }
@@ -110,10 +128,10 @@ internal fun PhoneSearchActions(
                         onClickLabel = action, onClick = { onSource(entries) })
                     .motionPress(touch, pressedScale = .96f)
                     .semantics(mergeDescendants = true) { contentDescription = action }
-                    .padding(end = 10.dp),
+                    .padding(end = if (namedSearchSources) 8.dp else 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChapterSourceLogo(source, name, Modifier.size(17.dp), muted = true)
-                    if (groups.size <= 2) Text(name, Modifier.widthIn(max = 78.dp), maxLines = 1,
+                    ChapterSourceLogo(source, name, Modifier.size(if (namedSearchSources) 14.dp else 17.dp), muted = true)
+                    if (namedSearchSources || groups.size <= 2) Text(name, Modifier.widthIn(max = 78.dp), maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (linked) Icon(Icons.Outlined.Link, null, Modifier.size(12.dp),
@@ -174,12 +192,16 @@ internal fun PhoneHistoryDate(label: String, count: Int) {
     }
 }
 
+private const val PhoneResumeRotationMillis = 6_000L
+private data class ResumeCarouselReceipt(val index: Int, val key: String, val contact: Long)
+
 /** Opens on the latest record, then keeps the selected work across updates to the recent list. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PhoneResumeShelf(
     recent: List<ReadingProgress>, repository: MangaRepository, active: Boolean, onAll: () -> Unit,
     onContinue: (ReadingProgress) -> Unit, onHistory: (Manga) -> Unit,
+    rotationPaused: Boolean, onRotationPaused: (Boolean) -> Unit, rotationViewportReady: () -> Boolean,
 ) {
     if (recent.isEmpty()) return
     val records = remember(recent) { recent.map(ReadingProgress::historyBookKey) }
@@ -188,72 +210,164 @@ internal fun PhoneResumeShelf(
     // Cancel pending next-page animations when their target index belongs to the old list.
     val scope = key(records) { rememberCoroutineScope() }
     val motion = LocalMotionEnabled.current
-    val accent = MaterialTheme.colorScheme.primary
-    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 286.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("继续阅读", Modifier.weight(1f).semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (recent.size > 1) {
-                val index = pager.settledPage.coerceIn(recent.indices)
-                val next = (index + 1) % recent.size
-                val label = "第 ${index + 1} 部，共 ${recent.size} 部。切换到${recent[next].manga.title}"
-                MotionTextButton(onClick = {
-                    if (active && !pager.isScrollInProgress) scope.launch {
-                        if (motion) pager.animateScrollToPage(next, animationSpec =
-                            spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
-                        else pager.scrollToPage(next)
-                    }
-                }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).drawBehind {
-                    // Both ends follow the actual swipe, including a reversal before the page settles.
-                    val inset = 7.dp.toPx()
-                    val track = (size.width - 2f * inset).coerceAtLeast(1f)
-                    val slot = track / recent.size
-                    val at = if (motion) (pager.currentPage + pager.currentPageOffsetFraction)
-                        .coerceIn(0f, recent.lastIndex.toFloat()) else index.toFloat()
-                    val position = if (rtl) recent.lastIndex - at else at
-                    val stretch = .55f * slot * abs(position - kotlin.math.round(position))
-                    val h = 3.dp.toPx()
-                    val y = size.height - h - 3.dp.toPx()
-                    val ends = CornerRadius(h / 2f)
-                    drawRoundRect(accent.copy(alpha = .15f), Offset(inset, y), Size(track, h), ends)
-                    drawRoundRect(accent, Offset(inset + slot * position - stretch, y), Size(slot + 2f * stretch, h), ends)
-                }.semantics(mergeDescendants = true) {
-                    contentDescription = label
-                }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                    if (!compact) MotionSwap(index, scaleContent = false) { shown ->
-                        Text(mangaNumberText("${shown + 1}/${recent.size}"), style = mangaMetricValueStyle())
-                    }
-                    Icon(Icons.Outlined.SkipNext, null, Modifier.padding(start = 3.dp).size(18.dp))
+    val touchExploration = LocalTouchExplorationEnabled.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
+    val window = LocalWindowInfo.current
+    val input = LocalInputModeManager.current
+    val showRotation = recent.size > 1 && motion && !touchExploration
+    val rotationEnabled by rememberUpdatedState(active && showRotation && !rotationPaused)
+    val latestViewport by rememberUpdatedState(rotationViewportReady)
+    val latestRecords by rememberUpdatedState(records)
+    var touched by remember { mutableStateOf(false) }
+    var contact by remember { mutableLongStateOf(0L) }
+    var automaticMove by remember(pager) { mutableStateOf<Job?>(null) }
+    fun canRotate() = rotationEnabled && latestRecords == records && latestViewport() &&
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && window.isWindowFocused &&
+        input.inputMode != InputMode.Keyboard && !touched
+    LaunchedEffect(pager, records, lifecycle, window, input) {
+        if (records.size < 2) return@LaunchedEffect
+        fun receipt(): ResumeCarouselReceipt? {
+            if (!canRotate() || pager.isScrollInProgress) return null
+            val index = pager.settledPage
+            val key = records.getOrNull(index) ?: return null
+            // A list refresh may preserve the work at a different index on the next measure.
+            if (pager.layoutInfo.visiblePagesInfo.none { it.index == index && it.key == key }) return null
+            return ResumeCarouselReceipt(index, key, contact)
+        }
+        val idle = snapshotFlow { receipt() }
+        while (true) {
+            val settled = idle.first { it != null } ?: continue
+            val interrupted = withTimeoutOrNull(PhoneResumeRotationMillis) {
+                idle.first { it != settled }
+                true
+            } == true
+            if (interrupted || receipt() != settled) continue
+            supervisorScope {
+                // A user's Pager mutation may cancel this movement without cancelling future idle cycles.
+                val move = launch(start = CoroutineStart.UNDISPATCHED) {
+                    pager.animateScrollToPage((settled.index + 1) % records.size,
+                        animationSpec = spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
                 }
-            }
-            if (compact) MotionIconButton(onClick = onAll, enabled = active, modifier = Modifier.size(48.dp),
-                tooltip = "全部阅读记录") {
-                Icon(Icons.Outlined.History, "全部阅读记录", Modifier.size(20.dp))
-            } else MotionTextButton(onClick = onAll, enabled = active, contentPadding = PaddingValues(horizontal = 3.dp)) {
-                Text("阅读记录", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 5.dp).size(15.dp))
+                automaticMove = move
+                val guard = launch {
+                    snapshotFlow { canRotate() && contact == settled.contact }.first { !it }
+                    move.cancel()
+                }
+                try { move.join() } finally {
+                    guard.cancel()
+                    if (automaticMove === move) automaticMove = null
+                }
             }
         }
     }
-    HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), pageSpacing = 14.dp,
-        userScrollEnabled = active && recent.size > 1, key = { records[it] }) { index ->
-        val progress = recent[index]
-        Box(Modifier.fillMaxWidth().graphicsLayer {
-            if (motion && active) {
-                val offset = (index - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
-                val distance = abs(offset)
-                cameraDistance = 18.dp.toPx()
-                rotationY = (if (rtl) -12f else 12f) * offset
-                scaleX = 1f - .065f * distance
-                scaleY = scaleX
-                alpha = 1f - .25f * distance
+    val observeTouch = if (recent.size > 1) Modifier.pointerInput(pager) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            touched = true
+            automaticMove?.cancel()
+            try {
+                do { val event = awaitPointerEvent(PointerEventPass.Final) }
+                while (event.changes.any { it.pressed })
+            } finally {
+                // Also reset on a short press that starts and ends between flow snapshots.
+                contact++
+                touched = false
             }
-        }) {
-            PhoneReadingRow(progress, repository, prominent = true, active = active && !pager.isScrollInProgress,
-                onContinue = onContinue, onHistory = { onHistory(progress.manga) })
+        }
+    } else Modifier
+    val accent = MaterialTheme.colorScheme.primary
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    Column(Modifier.fillMaxWidth().then(observeTouch)) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = maxWidth < 286.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val separateControls = showRotation && maxWidth < 236.dp
+            val controls: @Composable () -> Unit = {
+                if (recent.size > 1) {
+                    if (showRotation) {
+                        val action = if (rotationPaused) "开启继续阅读自动轮换" else "暂停继续阅读自动轮换"
+                        MotionIconButton(onClick = {
+                            contact++
+                            onRotationPaused(!rotationPaused)
+                        }, enabled = active, modifier = Modifier.size(48.dp), tooltip = action) {
+                            Icon(if (rotationPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                                action, Modifier.size(18.dp))
+                        }
+                    }
+                    val index = pager.settledPage.coerceIn(recent.indices)
+                    val next = (index + 1) % recent.size
+                    val label = "第 ${index + 1} 部，共 ${recent.size} 部。切换到${recent[next].manga.title}"
+                    MotionTextButton(onClick = {
+                        val previousAutoMove = automaticMove
+                        if (active && (!pager.isScrollInProgress || previousAutoMove != null)) {
+                            contact++
+                            previousAutoMove?.cancel()
+                            scope.launch {
+                                previousAutoMove?.join()
+                                if (motion) pager.animateScrollToPage(next, animationSpec =
+                                    spring(MangaMotion.GestureDamping, MangaMotion.GestureStiffness))
+                                else pager.scrollToPage(next)
+                            }
+                        }
+                    }, enabled = active, modifier = Modifier.heightIn(min = 48.dp).drawBehind {
+                        // Both ends follow the actual swipe, including a reversal before the page settles.
+                        val inset = 7.dp.toPx()
+                        val track = (size.width - 2f * inset).coerceAtLeast(1f)
+                        val slot = track / recent.size
+                        val at = if (motion) (pager.currentPage + pager.currentPageOffsetFraction)
+                            .coerceIn(0f, recent.lastIndex.toFloat()) else index.toFloat()
+                        val position = if (rtl) recent.lastIndex - at else at
+                        val stretch = .55f * slot * abs(position - kotlin.math.round(position))
+                        val h = 3.dp.toPx()
+                        val y = size.height - h - 3.dp.toPx()
+                        val ends = CornerRadius(h / 2f)
+                        drawRoundRect(accent.copy(alpha = .15f), Offset(inset, y), Size(track, h), ends)
+                        drawRoundRect(accent, Offset(inset + slot * position - stretch, y), Size(slot + 2f * stretch, h), ends)
+                    }.semantics(mergeDescendants = true) {
+                        contentDescription = label
+                    }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        if (!compact) MotionSwap(index, scaleContent = false) { shown ->
+                            Text(mangaNumberText("${shown + 1}/${recent.size}"), style = mangaMetricValueStyle())
+                        }
+                        Icon(Icons.Outlined.SkipNext, null, Modifier.padding(start = 3.dp).size(18.dp))
+                    }
+                }
+            }
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("继续阅读", Modifier.weight(1f).semantics { heading() }, style = browseTitleStyle(20.sp, 26.sp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!separateControls) controls()
+                    if (compact) MotionIconButton(onClick = onAll, enabled = active, modifier = Modifier.size(48.dp),
+                        tooltip = "全部阅读记录") {
+                        Icon(Icons.Outlined.History, "全部阅读记录", Modifier.size(20.dp))
+                    } else MotionTextButton(onClick = onAll, enabled = active, contentPadding = PaddingValues(horizontal = 3.dp)) {
+                        Text("阅读记录", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.padding(start = 5.dp).size(15.dp))
+                    }
+                }
+                if (separateControls) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically) { controls() }
+            }
+        }
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth(), pageSpacing = 14.dp,
+            userScrollEnabled = active && recent.size > 1, key = { records[it] }) { index ->
+            val progress = recent[index]
+            Box(Modifier.fillMaxWidth().graphicsLayer {
+                if (motion && active) {
+                    val offset = (index - pager.currentPage - pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+                    val distance = abs(offset)
+                    cameraDistance = 18.dp.toPx()
+                    rotationY = (if (rtl) -12f else 12f) * offset
+                    scaleX = 1f - .065f * distance
+                    scaleY = scaleX
+                    alpha = 1f - .25f * distance
+                }
+            }) {
+                PhoneReadingRow(progress, repository, prominent = true, active = active && !pager.isScrollInProgress,
+                    onContinue = onContinue, onHistory = { onHistory(progress.manga) })
+            }
         }
     }
 }

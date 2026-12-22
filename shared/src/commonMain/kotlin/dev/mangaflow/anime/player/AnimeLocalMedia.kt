@@ -17,8 +17,13 @@ class AnimeLocalMedia internal constructor(
     private val sessionEpoch: Long,
     private val edition: String,
     val enhancedVersion: Boolean = false,
+    private val completedDownloadGeneration: String? = null,
+    private val downloadRecipeReceipt: String? = null,
     private val opener: () -> AnimeLocalMediaLease,
 ) {
+    internal fun matchesDownloadHandoff(receipt: String, generation: String): Boolean =
+        downloadRecipeReceipt == receipt && completedDownloadGeneration == generation
+
     internal fun acquire(asset: AnimePlaybackAsset): AnimeLocalMediaLease {
         require(asset.id == assetId && asset.episodeId == episodeId && asset.sourceId == sourceId &&
             asset.sourceEpisodeId == sourceEpisodeId && asset.sourceRevision == sourceRevision &&

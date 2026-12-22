@@ -7,6 +7,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -77,26 +78,34 @@ internal class EnhancementNavigation(initial: EnhancementPage = EnhancementPage.
 }
 
 @Composable
-internal fun EnhancementScope(content: EnhancementContent, editSession: Boolean, onSelect: (Boolean) -> Unit) {
-    val sessionLabel = if (content == EnhancementContent.ANIME) "这部番剧" else "整本漫画"
+internal fun EnhancementScope(content: EnhancementContent, editSession: Boolean, compactPlayer: Boolean = false,
+    readerEditor: Boolean = false, onSelect: (Boolean) -> Unit) {
+    val scopeLabel = if (readerEditor) "编辑范围" else "应用范围"
+    val sessionLabel = when {
+        readerEditor -> "本作"
+        compactPlayer -> "本番"
+        content == EnhancementContent.ANIME -> "这部番剧"
+        else -> "整本漫画"
+    }
+    val defaultLabel = if (compactPlayer || readerEditor) "全局默认" else "默认设置"
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val stacked = maxWidth < 280.dp * scale
         if (stacked) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            EnhancementQuiet("应用范围")
-            ScopeChoices(sessionLabel, editSession, onSelect)
+            EnhancementQuiet(scopeLabel)
+            ScopeChoices(sessionLabel, defaultLabel, editSession, onSelect)
         } else Row(verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("应用范围", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+            Text(scopeLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Box(Modifier.width(188.dp * scale)) { ScopeChoices(sessionLabel, editSession, onSelect) }
+            Box(Modifier.width(188.dp * scale)) { ScopeChoices(sessionLabel, defaultLabel, editSession, onSelect) }
         }
     }
 }
 
 @Composable
-private fun ScopeChoices(sessionLabel: String, editSession: Boolean, onSelect: (Boolean) -> Unit) {
-    MotionTabs(if (editSession) 0 else 1, listOf(sessionLabel, "默认设置"),
+private fun ScopeChoices(sessionLabel: String, defaultLabel: String, editSession: Boolean, onSelect: (Boolean) -> Unit) {
+    MotionTabs(if (editSession) 0 else 1, listOf(sessionLabel, defaultLabel),
         onSelect = { onSelect(it == 0) }, modifier = Modifier.fillMaxWidth(), controlHeight = 44.dp,
         treatment = MotionTabTreatment.Soft, fullWidthIndicator = true,
         track = MaterialTheme.colorScheme.onSurface.copy(alpha = .035f), role = Role.RadioButton)
@@ -124,7 +133,7 @@ internal fun AnimeEnhancementNavigation(icon: ImageVector, title: String, value:
 @Composable
 internal fun EnhancementQuality(content: EnhancementContent, policy: EnhancementPolicy, inventory: EngineInventory,
     onChange: (EnhancementPolicy) -> Unit, onOpenModels: () -> Unit, onOpenOptions: () -> Unit,
-    modelArrival: Modifier = Modifier,
+    modelArrival: Modifier = Modifier, compactPlayer: Boolean = false,
     onEditPreset: (QualityTier) -> Unit) {
     val anime = content == EnhancementContent.ANIME
     val model = inventory.models.firstOrNull { it.id == policy.modelId }
@@ -150,7 +159,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
             AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型",
                 selectedTitle ?: "所选模型不可用 · 点此检查", onClick = onOpenModels)
         }
-        EnhancementQuiet("按固定模型处理兼容的内容，倍率在下方调整。")
+        if (!compactPlayer) EnhancementQuiet("按固定模型处理兼容的内容，倍率在下方调整。")
         SettingsToggle(if (anime) "播放时画质增强" else "阅读时画质增强",
             policy.tier != QualityTier.ORIGINAL && (!anime || policy.realtimeEnhancementEnabled),
             Icons.Outlined.AutoAwesome, onCheckedChange = { enabled ->
@@ -161,7 +170,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                     preparation = if (anime && enabled) policy.preparation + PreparationMode.IMMEDIATE else policy.preparation,
                 ))
             })
-        EnhancementQuiet(if (anime) "关闭后显示原画，保留模型、倍率和已备结果。补帧独立设置。"
+        if (!compactPlayer) EnhancementQuiet(if (anime) "关闭后显示原画，保留模型、倍率和已备结果。补帧独立设置。"
             else "关闭后显示原图，模型、倍率与已完成的增强结果保留。")
         if (!anime && policy.tier != QualityTier.ORIGINAL &&
             PreparationMode.IMMEDIATE !in policy.preparation && PreparationMode.SMART !in policy.preparation)
@@ -208,8 +217,8 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
                 else -> "所选模型暂不可用 · 备用方案 ${preset.algorithm}"
             }
             PresetModelRow(policy, currentModel, preset.detail.takeUnless { usesPresetModel }, modifier = modelArrival,
-                showReason = preset.unavailable || (platformKind == PlatformKind.ANDROID &&
-                    (policy.tier == QualityTier.FINE || policy.tier == QualityTier.ULTRA)),
+                showReason = !compactPlayer && (preset.unavailable || (platformKind == PlatformKind.ANDROID &&
+                    (policy.tier == QualityTier.FINE || policy.tier == QualityTier.ULTRA))),
                 onEdit = onEditPreset)
         } else if (!anime && policy.tier != QualityTier.ORIGINAL) {
             val overrides = policy.activeMangaModels.size
@@ -220,7 +229,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
             }
             PresetModelRow(policy, summary, preset.detail, modifier = modelArrival, algorithm = preset.algorithm.takeUnless { it == summary },
                 showReason = preset.unavailable || '\n' in preset.detail, onEdit = onEditPreset)
-        } else EnhancementQuiet(preset.detail)
+        } else if (!compactPlayer) EnhancementQuiet(preset.detail)
         if (preset.unavailable && !usesPresetModel) {
             if (anime && platformKind == PlatformKind.DESKTOP && policy.scale !in supportedScales && supportedScales.isNotEmpty()) {
                 val scales = supportedScales.joinToString(" / ") { "${it}×" }
@@ -235,7 +244,7 @@ internal fun EnhancementQuality(content: EnhancementContent, policy: Enhancement
         SettingsToggle("播放时画质增强", policy.realtimeEnhancementEnabled, Icons.Outlined.AutoAwesome,
             onCheckedChange = { onChange(policy.copy(realtimeEnhancementEnabled = it,
                 preparation = if (it) policy.preparation + PreparationMode.IMMEDIATE else policy.preparation)) })
-        EnhancementQuiet("只控制画质，补帧独立设置。关闭后显示原画，已备结果保留。")
+        if (!compactPlayer) EnhancementQuiet("只控制画质，补帧独立设置。关闭后显示原画，已备结果保留。")
     }
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "输出与策略",
         listOfNotNull(when {
@@ -317,7 +326,7 @@ internal fun EnhancementQualityOptions(content: EnhancementContent, policy: Enha
 internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: EngineInventory,
     progress: Map<String, EngineProgress>, onChange: (EnhancementPolicy) -> Unit,
     onInstallEngine: (String) -> Unit, onOpenEngines: () -> Unit, onOpenQuality: () -> Unit,
-    customFps: @Composable () -> Unit) {
+    compactPlayer: Boolean = false, customFps: @Composable () -> Unit) {
     Text("目标帧率", style = MaterialTheme.typography.titleSmall)
     EnhancementChoices(FrameMode.entries, policy.frameMode,
         label = { if (it == FrameMode.ORIGINAL) "原始帧率" else it.label },
@@ -332,7 +341,7 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     val androidRife = inventory.engines.firstOrNull { it.id == EnhancementEngineIds.ANDROID_RIFE_VULKAN }
     val missingRuntime = desktopRife?.canInstall == true || androidRife?.canInstall == true
     val realtimeModel = inventory.realtimePlaybackFrameModel(policy.frameQuality)
-    EnhancementQuiet(when {
+    val guidance = when {
         policy.frameMode == FrameMode.ORIGINAL -> "按文件原始帧率播放。"
         missingRuntime && policy.frameQuality.supportsRealtimePlayback() && realtimeModel == null ->
             "当前档位的实时补帧模型尚未就绪，目标已保留。"
@@ -345,18 +354,19 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
         !policy.realtimeInterpolationEnabled -> "播放时补帧已关闭，目标帧率保留。"
         policy.frameMode == FrameMode.AUTO -> "按屏幕刷新率与片源帧率选择目标。"
         else -> "目标已保存，当前输出帧率可在观看时显示。"
-    })
+    }
+    if (!compactPlayer) EnhancementQuiet(guidance)
     if (policy.frameMode != FrameMode.ORIGINAL) {
         SettingsToggle("播放时补帧", policy.realtimeInterpolationEnabled, Icons.Outlined.SlowMotionVideo,
             onCheckedChange = { onChange(policy.copy(realtimeInterpolationEnabled = it,
                 preparation = if (it) policy.preparation + PreparationMode.IMMEDIATE else policy.preparation)) })
-        EnhancementQuiet("只控制帧率，不改画质；关闭后按原始帧率播放。")
+        if (!compactPlayer) EnhancementQuiet("只控制帧率，不改画质；关闭后按原始帧率播放。")
     }
     Spacer(Modifier.height(8.dp))
     AnimeEnhancementNavigation(Icons.Outlined.Tune, "补帧质量", policy.frameQuality.label,
         onClick = onOpenQuality)
     if (androidRife != null && androidRife.canInstall) {
-        EnhancementQuiet(androidRife.detail)
+        if (!compactPlayer) EnhancementQuiet(androidRife.detail)
         EnhancementEngineInstall(androidRife, progress[androidRife.id], "准备实时补帧组件") { onInstallEngine(androidRife.id) }
     }
     if (platformKind == PlatformKind.ANDROID && policy.frameMode != FrameMode.ORIGINAL &&
@@ -377,6 +387,14 @@ internal fun AnimeEnhancementFrames(policy: EnhancementPolicy, inventory: Engine
     AnimeEnhancementNavigation(Icons.Outlined.Memory, "补帧组件",
         if (ready.isEmpty() || missingRuntime) "查看安装与支持情况" else ready.joinToString(" · ") { it.title },
         onClick = onOpenEngines)
+    if (compactPlayer) {
+        var expanded by rememberSaveable { mutableStateOf(false) }
+        EnhancementDetailToggle(expanded, { expanded = !expanded }, "补帧方式说明")
+        if (expanded) {
+            EnhancementQuiet(guidance)
+            if (androidRife?.canInstall == true) EnhancementQuiet(androidRife.detail)
+        }
+    }
 }
 
 @Composable
@@ -407,7 +425,8 @@ internal fun desktopFrameModelGuidance(quality: FrameQuality): FrameModelGuidanc
 
 @Composable
 internal fun EnhancementPreparation(content: EnhancementContent, policy: EnhancementPolicy,
-    inventory: EngineInventory, onChange: (EnhancementPolicy) -> Unit, currentIssue: String? = null) {
+    inventory: EngineInventory, onChange: (EnhancementPolicy) -> Unit, currentIssue: String? = null,
+    compactPlayer: Boolean = false) {
     val anime = content == EnhancementContent.ANIME
     fun setMode(mode: PreparationMode, enabled: Boolean) {
         onChange(policy.copy(preparation = if (enabled) policy.preparation + mode else policy.preparation - mode))
@@ -437,18 +456,19 @@ internal fun EnhancementPreparation(content: EnhancementContent, policy: Enhance
         return
     }
 
-    Text("当前播放", style = MaterialTheme.typography.titleSmall)
+    if (!compactPlayer) Text("当前播放", style = MaterialTheme.typography.titleSmall)
     if (platformKind !in setOf(PlatformKind.ANDROID, PlatformKind.DESKTOP)) {
         EnhancementQuiet("当前平台尚未接入播放时增强与提前处理。")
         return
     }
-    EnhancementValue("画质增强", if (policy.realtimeEnhancementEnabled && policy.tier != QualityTier.ORIGINAL)
-        "${policy.tier.label} · ${policy.scale}×" else "已关闭")
-    EnhancementValue("补帧", if (policy.realtimeInterpolationEnabled && policy.frameMode != FrameMode.ORIGINAL)
-        policy.frameMode.label else "已关闭")
-    EnhancementQuiet("画质与补帧在各自页面独立开关。原片缓冲只准备可播放内容，不代表已增强。")
-
-    Spacer(Modifier.height(12.dp))
+    if (!compactPlayer) {
+        EnhancementValue("画质增强", if (policy.realtimeEnhancementEnabled && policy.tier != QualityTier.ORIGINAL)
+            "${policy.tier.label} · ${policy.scale}×" else "已关闭")
+        EnhancementValue("补帧", if (policy.realtimeInterpolationEnabled && policy.frameMode != FrameMode.ORIGINAL)
+            policy.frameMode.label else "已关闭")
+        EnhancementQuiet("画质与补帧在各自页面独立开关。原片缓冲只准备可播放内容，不代表已增强。")
+        Spacer(Modifier.height(12.dp))
+    }
     Text("接下来要看的片段", style = MaterialTheme.typography.titleSmall)
     val onlineEngines = if (platformKind == PlatformKind.ANDROID)
         setOf(EnhancementEngineIds.ANDROID_CUGAN_VIDEO, EnhancementEngineIds.ANDROID_VIDEO_ONNX)
@@ -495,5 +515,13 @@ internal fun EnhancementPreparation(content: EnhancementContent, policy: Enhance
         !requested -> "已关闭提前增强；当前画面仍按画质页选择处理。"
         else -> "后台准备后续画面，当前播放优先；负载高或缓冲不足时等待，不保证同时运行。"
     })
-    EnhancementQuiet("同一画面优先使用已备增强结果，不重复增强；未备好时使用可用的实时增强或原画。原片和增强结果分别缓存，关闭效果不会清空缓存。")
+    val cacheNote = "同一画面优先使用已备增强结果，不重复增强；未备好时使用可用的实时增强或原画。原片和增强结果分别缓存，关闭效果不会清空缓存。"
+    if (compactPlayer) {
+        var expanded by rememberSaveable { mutableStateOf(false) }
+        EnhancementDetailToggle(expanded, { expanded = !expanded }, "提前准备说明")
+        if (expanded) {
+            EnhancementQuiet("原片缓冲只准备可播放内容，不代表已增强。画质与补帧在各自页面独立开关。")
+            EnhancementQuiet(cacheNote)
+        }
+    } else EnhancementQuiet(cacheNote)
 }

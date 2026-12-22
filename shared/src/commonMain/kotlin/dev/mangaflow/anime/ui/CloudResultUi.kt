@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Cloud
@@ -65,7 +66,7 @@ internal fun IndexState.cloudStatus(files: Int = 0, scanning: Boolean = false, a
 internal fun CloudResultHeading(
     title: String, subtitle: String?, clock: State<Float>?, close: () -> Unit,
     back: (() -> Unit)? = null, refresh: (() -> Unit)? = null, busy: Boolean = false,
-    active: Boolean = true,
+    active: Boolean = true, accountBadge: (@Composable () -> Unit)? = null,
 ) {
     val size = if (LocalCompactCommands.current) 36.dp else 48.dp
     val receipt = rememberSearchReceipt(title, subtitle.takeIf { !busy && refresh != null }, active)
@@ -90,10 +91,37 @@ internal fun CloudResultHeading(
                 Icon(Icons.Outlined.Refresh, "重新查找网盘资源", Modifier.size(20.dp))
             }
         }
+        accountBadge?.invoke()
         MotionIconButton(close, Modifier.size(size), tooltip = "关闭网盘") {
             Icon(Icons.Outlined.Close, "关闭网盘", Modifier.size(20.dp))
         }
     }
+}
+
+/** Account state belongs only to Quark's native share route, not to a public directory response. */
+@Composable
+internal fun QuarkAccountBadge(status: QuarkLoginStatus, enabled: Boolean, onSignIn: () -> Unit) {
+    val text = when (status) {
+        QuarkLoginStatus.Unknown -> "登录状态未知"
+        QuarkLoginStatus.Checking -> "正在核对登录"
+        QuarkLoginStatus.SignedOut -> "点击登录"
+        QuarkLoginStatus.Restored -> "登录待核验"
+        is QuarkLoginStatus.Verified -> status.nickname.takeIf(String::isNotBlank)?.let { "已登录 · $it" } ?: "已登录"
+        QuarkLoginStatus.Expired -> "过期 · 重新登录"
+    }
+    val passive = status is QuarkLoginStatus.Verified || status == QuarkLoginStatus.Checking
+    val color = MaterialTheme.colorScheme.run { if (passive) onSurfaceVariant else primary }
+    val label: @Composable () -> Unit = {
+        Icon(Icons.Outlined.AccountCircle, null, Modifier.size(17.dp), tint = color)
+        Text(text, Modifier.widthIn(max = 116.dp).padding(start = 4.dp),
+            style = MaterialTheme.typography.labelSmall, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (passive) {
+        Row(Modifier.padding(horizontal = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically) { label() }
+    } else MotionTextButton(onSignIn, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp).semantics {
+        contentDescription = "夸克网盘：$text；点击进入登录"
+    }, contentPadding = PaddingValues(horizontal = 8.dp)) { label() }
 }
 
 /** Errors and good rows may coexist. An in-flight retry must not remove the usable rows. */

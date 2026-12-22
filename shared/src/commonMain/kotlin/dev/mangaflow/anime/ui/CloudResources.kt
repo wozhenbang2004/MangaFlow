@@ -43,7 +43,9 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode?, snapshot: SearchSnapshot,
     index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation,
-    clock: State<Float>?, retry: (String?) -> Unit, play: (AnimeEpisode, MediaAsset) -> Unit) {
+    clock: State<Float>?, quarkStatus: QuarkLoginStatus?, active: Boolean,
+    quarkSignIn: (ShareHint, CloudShareWebsite) -> Unit, retryShares: () -> Unit, retryDrive: (String) -> Unit,
+    play: (AnimeEpisode, MediaAsset) -> Unit) {
     val owners = remember(accounts) { accounts.associateBy { it.id } }
     val episodes = detail.episodesById
     val shares = remember(index.rows) { index.rows.mapNotNull { hint -> hint.website?.let { hint to it } } }
@@ -105,10 +107,10 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
         contentPadding = PaddingValues(bottom = 16.dp)) {
         // Keep partial failures visible even when another provider already has results.
         index.error?.let { issue ->
-            item(key = "lookup-error") { CloudSearchIssue(issue, { retry(null) }, enabled = !index.busy) }
+            item(key = "lookup-error") { CloudSearchIssue(issue, retryShares, enabled = !index.busy) }
         }
         items(failures, key = { "retry-" + it.first.id }) { (owner, message) ->
-            CloudSearchIssue(owner.label.ifBlank { owner.kind.label } + " · " + message, { retry(owner.id) },
+            CloudSearchIssue(owner.label.ifBlank { owner.kind.label } + " · " + message, { retryDrive(owner.id) },
                 enabled = owner.id !in snapshot.running)
         }
         if (empty && failures.isEmpty() && index.error == null) item(key = "empty") {
@@ -127,8 +129,12 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
             }
             itemsIndexed(visibleShares, key = { _, share -> "share-" + animeHash(share.second.identity) },
                 contentType = { _, _ -> "share" }) { position, (hint, website) ->
+                val nativeQuark = remember(hint) { isQuarkShare(hint) }
                 CloudShareRow(hint, website, detail.subject.title, "查看分享", active = true,
-                    single = visibleShares.size == 1, modifier = Modifier.sceneArrival(clock, 2 + (matches.size + position).coerceAtMost(3))) {
+                    single = visibleShares.size == 1, modifier = Modifier.sceneArrival(clock, 2 + (matches.size + position).coerceAtMost(3)),
+                    trailing = if (nativeQuark && quarkStatus != null) ({
+                        QuarkAccountBadge(quarkStatus, enabled = active) { quarkSignIn(hint, website) }
+                    }) else null) {
                     navigation.open(hint, website)
                 }
             }
