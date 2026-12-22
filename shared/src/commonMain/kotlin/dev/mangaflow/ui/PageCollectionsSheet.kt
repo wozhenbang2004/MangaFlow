@@ -76,10 +76,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import coil3.request.CachePolicy
 import coil3.request.crossfade
 import dev.mangaflow.data.MangaRepository
 import dev.mangaflow.data.Page
@@ -188,7 +190,8 @@ internal fun PageCollectionsSheet(
             }
         } else {
             val terms = remember(query) { readingTerms(query) }
-            val results = if (searching) rememberPageMatches(collections, terms, kind) else collections
+            val results = if (searching) rememberPageMatches(collections, terms, kind,
+                compactPageTerms = platformKind == PlatformKind.ANDROID) else collections
             val allPages = rememberLazyListState()
             val position = if (terms.isEmpty() && kind == GalleryPageKind.ALL) allPages
                 else key(terms, kind) { rememberLazyListState() }
@@ -223,14 +226,36 @@ internal fun PageCollectionsSheet(
 }
 
 private enum class GalleryPageKind(val label: String) { ALL("全部"), SINGLE("单页"), SPREAD("跨页") }
+private val compactGalleryPage = Regex("第([0-9]+)页")
 
 private fun List<PageCollection>.hasBothPageKinds() = any { it.spread } && any { !it.spread }
 
 @Composable
+private fun rememberCompactGalleryPageMatcher(terms: List<String>): ((PageCollection, String) -> Boolean)? {
+    // The usual Chinese spelling has no spaces; use only the exact saved page endpoints.
+    val pageTerms = remember(terms) {
+        buildMap {
+            for (term in terms) {
+                val number = compactGalleryPage.matchEntire(term)?.groupValues?.get(1)?.toIntOrNull()
+                if (number != null && number > 0) put(term, number - 1)
+            }
+        }
+    }
+    return if (pageTerms.isEmpty()) null else remember(pageTerms) {
+        { entry, term ->
+            val page = pageTerms[term]
+            page != null && (page == entry.firstPage || page == entry.lastPage)
+        }
+    }
+}
+
+@Composable
 private fun rememberPageMatches(
     collections: List<PageCollection>, terms: List<String>, kind: GalleryPageKind,
+    compactPageTerms: Boolean = false,
 ): List<PageCollection>? {
-    val matches = rememberReadingMatches(collections, terms) { entry ->
+    val pageMatcher = if (compactPageTerms) rememberCompactGalleryPageMatcher(terms) else null
+    val matches = rememberReadingMatches(collections, terms, matchExtraTerm = pageMatcher) { entry ->
         entry.manga.readingSearchText(entry.chapter.title + " " + pageCollectionLocation(entry))
     } ?: return null
     return remember(matches, kind) {
@@ -261,7 +286,7 @@ private fun DesktopPageGallery(collections: List<PageCollection>, repository: Ma
     val grid = if (filtering) key(terms, kind) { rememberLazyGridState() } else allPages
     val placement = if (LocalMotionEnabled.current && !filtering)
         spring<IntOffset>(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null
-    val matches = rememberPageMatches(collections, terms, kind)
+    val matches = rememberPageMatches(collections, terms, kind, compactPageTerms = true)
     val hasBothKinds = remember(collections) { collections.hasBothPageKinds() }
     val boundedHeight = (window.height - 70.dp).coerceIn(1.dp, 780.dp)
     val pinFilters = boundedHeight >= 330.dp * window.fontScale
@@ -404,6 +429,18 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
         else repository.imageHeaders(dev.mangaflow.data.chapterSourceMangaId(collection.manga.id, collection.chapter), collection.chapter.id)
     }
     val slots = if (collection.spread) listOf(0, 1) else listOf(0)
+    val offlinePreviewStore = if (!script && collection.manga.sourceId == "copy" &&
+        (platformKind == PlatformKind.ANDROID || platformKind == PlatformKind.DESKTOP) &&
+        slots.any { collection.previewUrls.getOrNull(it).isNullOrBlank() }) {
+        // The application owns this store already; this view only observes its published entry.
+        remember(context) { DownloadStore.get(context) }
+    } else null
+    val offlineGeneration = if (offlinePreviewStore != null) {
+        val generations = remember(offlinePreviewStore, collection.manga, collection.chapter) {
+            offlinePreviewStore.observePicturePreviewGeneration(collection.manga, collection.chapter)
+        }
+        generations.collectAsStateWithLifecycle(initialValue = null).value
+    } else null
     val order = if (collection.spread && collection.mode == ReadingMode.RIGHT_TO_LEFT) slots.reversed() else slots
     Row(modifier, horizontalArrangement = Arrangement.Absolute.Left, verticalAlignment = Alignment.CenterVertically) {
         order.forEach { slot ->
@@ -428,8 +465,28 @@ private fun CollectionPreview(collection: PageCollection, repository: MangaRepos
                 }
                 else -> savedUrl
             }
-            val pageNumber = collection.firstPage + slot + 1
-            val request = remember(context, url, headers, resolved?.headers) {
+            val index = collection.firstPage + slot
+            val offlineUrl = if (url == null && offlinePreviewStore != null && offlineGeneration != null) {
+                var local by remember(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration) {
+                    mutableStateOf<String?>(null)
+                }
+                LaunchedEffect(offlinePreviewStore, collection.manga, collection.chapter, index, offlineGeneration) {
+                    local = try {
+                        offlinePreviewStore.downloadedPicturePreviewUri(collection.manga, collection.chapter, index, offlineGeneration)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null }
+                }
+                local
+            } else null
+            val pageNumber = index + 1
+            val request = if (offlineUrl != null) {
+                remember(context, offlineUrl, offlineGeneration) {
+                    ImageRequest.Builder(imagePlatformContext(context)).data(offlineUrl)
+                        .memoryCacheKey("gallery-download:$offlineGeneration:$offlineUrl")
+                        .diskCachePolicy(CachePolicy.DISABLED).networkCachePolicy(CachePolicy.DISABLED)
+                        .crossfade(0).build()
+                }
+            } else remember(context, url, headers, resolved?.headers) {
                 url?.let {
                     ImageRequest.Builder(imagePlatformContext(context)).data(it)
                         .sourceNetwork(dev.mangaflow.data.SourceKeys.decodeChapter(dev.mangaflow.data.chapterSourceMangaId(collection.manga.id, collection.chapter), collection.chapter.id).sourceId)

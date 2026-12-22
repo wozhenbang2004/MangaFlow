@@ -39,6 +39,7 @@ actual fun formatInstantMillis(value: Long, pattern: String): String =
 actual fun formatProtocolInstantMillis(value: Long, pattern: String): String =
     DateTimeFormatter.ofPattern(pattern, Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(value))
 actual val platformKind: PlatformKind = PlatformKind.DESKTOP
+internal actual val windowsPlatform: Boolean = System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
 actual fun platformVersion(context: PlatformContext): String =
     System.getProperty("mangaflow.version") ?: PlatformContext::class.java.`package`.implementationVersion ?: "0.1.0"
 actual fun openPlatformUrl(context: PlatformContext, url: String): Boolean = runCatching {

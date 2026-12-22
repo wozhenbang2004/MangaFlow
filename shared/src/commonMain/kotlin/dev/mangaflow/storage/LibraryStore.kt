@@ -794,8 +794,21 @@ class LibraryStore(context: Context) {
                     .mapTo(mutableSetOf()) { it.mangaId }
                 val incomingRecent = next.values.filter { it.kind == LanReadingKind.RECENT }
                 recentIds += incomingRecent.map { it.mangaId }
+                val localRecent = _history.value.associateBy { it.manga.id }
                 val history = (_history.value.filterNot { it.manga.id in recentIds } + incomingRecent.map { value ->
-                    ReadingProgress(manga(value.mangaId), value.chapterId, value.chapterTitle, value.page,
+                    // RECENT has one register per work, so a different chapter must keep its own title.
+                    val captured = expected.items[value.key]
+                    val recent = localRecent[value.mangaId]
+                    val title = if (captured != null && captured.chapterId == value.chapterId &&
+                        captured.chapterTitle == value.chapterTitle)
+                        recent?.takeIf { it.chapterId == value.chapterId }?.chapterTitle ?: value.chapterTitle
+                    else value.chapterTitle
+                    // Reapplying an unchanged row must not replace its work details with an older picture's.
+                    val recentManga = recent?.manga?.takeIf {
+                        captured == value && expected.books[value.mangaId] == books[value.mangaId] &&
+                            it.sourceUrl != DownloadStore.LOCAL_SOURCE_URL && LanReadingBook.from(it).allowed(sources)
+                    }
+                    ReadingProgress(recentManga ?: manga(value.mangaId), value.chapterId, title, value.page,
                         value.pages, value.offset, value.at, value.panel, value.panelLayout)
                 }).sortedByDescending { it.updatedAt }
                 if (history != _history.value) {
@@ -803,11 +816,15 @@ class LibraryStore(context: Context) {
                     _history.value = history
                     write.history = history
                 }
-                val bookmarkGroups = (expected.items.values + next.values)
-                    .filter { it.kind == LanReadingKind.BOOKMARK }.map { it.mangaId to it.chapterId }.distinct()
-                bookmarkGroups.forEach { (id, chapter) ->
-                    val values = next.values.filter { it.kind == LanReadingKind.BOOKMARK && it.mangaId == id && it.chapterId == chapter }
-                        .map { ReaderBookmark(it.page, it.note, it.at) }.sortedBy { it.pageIndex }
+                val bookmarksByChapter = next.values.asSequence().filter { it.kind == LanReadingKind.BOOKMARK }
+                    .groupBy({ it.mangaId to it.chapterId }, { ReaderBookmark(it.page, it.note, it.at) })
+                // An old chapter absent from the projection must still lose its last removed bookmark.
+                val bookmarkGroups = expected.items.values.asSequence().filter { it.kind == LanReadingKind.BOOKMARK }
+                    .mapTo(linkedSetOf()) { it.mangaId to it.chapterId }
+                bookmarkGroups.addAll(bookmarksByChapter.keys)
+                bookmarkGroups.forEach { key ->
+                    val (id, chapter) = key
+                    val values = bookmarksByChapter[key].orEmpty().sortedBy { it.pageIndex }
                     if (values != bookmarksFor(id, chapter)) persistBookmarks(id, chapter, values)
                 }
                 val managedPictures = (expected.items.values + next.values).filter { it.kind == LanReadingKind.PICTURE }
@@ -818,7 +835,10 @@ class LibraryStore(context: Context) {
                 val pictures = _pageCollections.value.filterNot { pictureKey(it) in managedPictures } +
                     next.values.filter { it.kind == LanReadingKind.PICTURE }.map { value ->
                         existingPictures[value.key]?.let { existing ->
-                            existing.copy(chapter = existing.chapter.copy(title = value.chapterTitle), savedAt = value.at)
+                            // The LAN snapshot has only the projected title. Its echo is not a local rename.
+                            val chapter = if (value.chapterTitle == expected.items[value.key]?.chapterTitle) existing.chapter
+                                else existing.chapter.copy(title = value.chapterTitle)
+                            existing.copy(chapter = chapter, savedAt = value.at)
                         } ?: run {
                             val ref = SourceKeys.decodeChapter(value.mangaId, value.chapterId)
                             val preferences = _mangaPreferences.value[value.mangaId] ?: _preferences.value
@@ -995,8 +1015,9 @@ class LibraryStore(context: Context) {
         val (encoded, pending, recent) = synchronized(lock) {
             val stored = if (ignoreStoredProgress || manga.id in pendingProgressRemovals) emptyMap() else
                 disk.all.mapNotNull { (key, value) ->
-                    if (key.startsWith(prefix) && key.length > prefix.length && value is String)
-                        key.removePrefix(prefix) to value else null
+                    // A LAN chapter deletion is visible at its revision, before its disk commit.
+                    if (key.startsWith(prefix) && key.length > prefix.length && value is String &&
+                        key !in pendingLibraryValues) key.removePrefix(prefix) to value else null
                 }.toMap()
             Triple(stored, pendingChapterPositions.filterKeys { it.startsWith(prefix) && it.length > prefix.length }
                 .mapKeys { it.key.removePrefix(prefix) }, progressFor(manga.id))
@@ -1384,7 +1405,39 @@ class LibraryStore(context: Context) {
 
     fun saveSpreadSingles(mangaId: String, chapterId: String, pages: Set<Int>): Unit = synchronized(lock) {
         if (deferUntilReady { saveSpreadSingles(mangaId, chapterId, pages) }) return@synchronized
-        val key = spreadKey(mangaId, chapterId)
+        writeSpreadSingles(spreadKey(mangaId, chapterId), pages)
+    }
+
+    /** A collection can show an old layout; change only the one page chosen in that preview. */
+    internal fun setSpreadSinglePage(mangaId: String, chapterId: String, page: Int, single: Boolean): Boolean =
+        synchronized(lock) {
+            if (!stateRestored || page < 0) return@synchronized false
+            val key = spreadKey(mangaId, chapterId)
+            try {
+                val encoded = disk.getString(key)
+                val saved = if (encoded == null) {
+                    // A wrong preference type must not be mistaken for an empty chapter.
+                    if (disk.contains(key)) return@synchronized false
+                    emptySet()
+                } else {
+                    val json = JSONArray(encoded)
+                    buildSet {
+                        repeat(json.length()) { index ->
+                            val value = json.opt(index)?.toString()?.toIntOrNull()
+                            if (value == null || value < 0) return@synchronized false
+                            add(value)
+                        }
+                    }
+                }
+                val updated = if (single) saved + page else saved - page
+                if (updated != saved) writeSpreadSingles(key, updated)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+    private fun writeSpreadSingles(key: String, pages: Set<Int>) {
         val cleaned = pages.filter { it >= 0 }.sorted()
         val editor = disk.edit()
         if (cleaned.isEmpty()) editor.remove(key)

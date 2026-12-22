@@ -80,7 +80,6 @@ import dev.mangaflow.data.SourceDiscoveryResult
 import dev.mangaflow.data.SourceDiscoveryStatus
 import dev.mangaflow.data.FederatedSearchSource
 import dev.mangaflow.data.FederatedSearchPage
-import dev.mangaflow.data.FederatedSearchGroup
 import dev.mangaflow.data.FederatedSearchGrouper
 import dev.mangaflow.data.MangaGenreDirectory
 import dev.mangaflow.data.MangaTagKind
@@ -376,6 +375,11 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private var confirmedCopyGroupKey: String? = null
     private var retainedBrowse: BrowseState? = null
     private var knownSearchTags = CopySearchTags
+    private class SearchTagProjection(
+        val copyTags: List<MangaTag>, val genres: List<MangaTag>, val copyEnabled: Boolean,
+        val genreScope: String?, val tags: List<MangaTag>,
+    )
+    private var searchTagProjection: SearchTagProjection? = null
     private var genreDirectory = MangaGenreDirectory(emptyList())
     private var genreDirectoryScope = ""
     private var genreDirectoryUpdatedAt = 0L
@@ -454,7 +458,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     private var libraryOpenRetry: (() -> Unit)? = null
     private var libraryOpenRequestId = 0L
     private var chapterPrefetchJob: Job? = null
-    private var chapterPrefetchKey: String? = null
+    private var chapterPrefetchKey: NextChapterIntent? = null
     private var chapterPrefetchRequest = 0L
     private data class NextChapterIntent(val epoch: Long, val workId: String, val currentId: String,
         val currentOwner: String, val targetId: String, val targetOwner: String)
@@ -796,10 +800,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         val directory = copyExplore.state.value
         val ownsStatus = searchTarget == SearchTarget.TAG && pendingTagLookup == null
         val copyEnabled = "copy" in repository.enabledSources()
-        val ownsGenres = genreDirectoryScope.isNotBlank() && genreDirectoryScope == repository.ordinaryGenreScope()
+        val genreScope = genreDirectoryScope.takeIf { it.isNotBlank() && it == repository.ordinaryGenreScope() }
+        val ownsGenres = genreScope != null
         val genres = genreDirectory.tags.takeIf { ownsGenres }.orEmpty()
+        val copyTags = knownSearchTags
+        // Typing and status changes do not require regrouping the same directory snapshots.
+        val projection = searchTagProjection?.takeIf {
+            it.copyTags === copyTags && it.genres === genres && it.copyEnabled == copyEnabled && it.genreScope == genreScope
+        } ?: SearchTagProjection(copyTags, genres, copyEnabled, genreScope,
+            combineOrdinarySearchTags(copyTags, genres, copyEnabled)).also { searchTagProjection = it }
         val directoryErrors = listOfNotNull(directory.themeError.takeIf { copyEnabled }, genreDirectoryError.takeIf { ownsGenres })
-        return copy(availableTags = combineOrdinarySearchTags(knownSearchTags, genres, copyEnabled),
+        return copy(availableTags = projection.tags,
             tagsLoading = if (ownsStatus) (ownsGenres && genreDirectoryLoading) ||
                 (copyEnabled && directory.directoryLoading) else tagsLoading,
             tagsError = if (ownsStatus) directoryErrors.takeIf { it.isNotEmpty() }?.joinToString(" · ") else tagsError)
@@ -1200,9 +1211,10 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     // visible until the previously loaded range (or the new source end) is ready.
                     while (loadedPage < state.page && result.hasMore) {
                         if (requestId != browseRequestId || generation != browseCache.generation) throw CancellationException("Superseded browse")
-                        val nextPage = ++loadedPage
+                        val nextPage = loadedPage + 1
                         result = if (!state.isSearch) community.browse(state.mode, state.period, state.audience, nextPage)
                             else repository.search(query, state.searchTarget, state.selectedTags, nextPage)
+                        loadedPage = result.nextPage?.minus(1) ?: nextPage
                         replacement += result.items
                     }
                 }
@@ -1267,7 +1279,9 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 FederatedSearchGrouper(state.searchKeyword, exactTitleFirst = state.searchTarget == SearchTarget.TITLE)
         }
         var groupedHits: List<Manga>? = null
-        var groups: List<FederatedSearchGroup> = emptyList()
+        var groupedItems: List<Manga> = emptyList()
+        var groupedMatches: Map<String, List<Manga>> = emptyMap()
+        var choiceIds: Set<String> = emptySet()
         try {
             fun publish(partial: FederatedSearchPage) {
                 if (requestId != browseRequestId || generation != browseCache.generation) return
@@ -1295,14 +1309,15 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                     it.sourceId in held && partial.sources[it.sourceId]?.error != null
                 }
                 val hits = held.values.flatten() + fresh
-                // Only one consumer owns the grouper. Never regroup inside StateFlow.update.
+                // One consumer owns grouping and its projection. A status-only snapshot
+                // still publishes below without rebuilding identical results.
                 if (hits != groupedHits) {
-                    groups = grouper.group(hits, _browse.value.sourceMatches)
+                    val groups = grouper.group(hits, _browse.value.sourceMatches)
+                    groupedItems = groups.map { it.manga }
+                    groupedMatches = groups.associate { it.manga.id to it.matches }
+                    choiceIds = groups.filter { it.needsChoice }.map { it.manga.id }.toSet()
                     groupedHits = hits
                 }
-                val groupedItems = groups.map { it.manga }
-                val groupedMatches = groups.associate { it.manga.id to it.matches }
-                val choiceIds = groups.filter { it.needsChoice }.map { it.manga.id }.toSet()
                 val noHits = groupedItems.isEmpty()
                 val next = statuses.values.filter { it.error == null && it.hasMore && it.nextPage != null }
                     .associate { it.sourceId to it.nextPage!! }
@@ -1667,10 +1682,12 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         search(alias, 8_000L - primaryMillis - (monotonicTimeMillis() - fallbackStarted))
                     }
                     if (!current()) return@async null
-                    val candidates = collected.distinctBy(Manga::id)
+                    // Group by the one Boolean sort key without normalizing a title on every comparison.
+                    val (matchingTitles, otherTitles) = collected.distinctBy(Manga::id)
                         .filter { siteRankingsRepository.acceptsSource(work, it) }
-                        .sortedByDescending { SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles) }
-                        .take(12).map { it.copy(sourceName = source.source.name) }
+                        .partition { SourceDiscoveryIdentity.titleMatches(work.manga, it, work.manga.alternativeTitles) }
+                    val candidates = (matchingTitles.asSequence() + otherTitles.asSequence()).take(12)
+                        .map { it.copy(sourceName = source.source.name) }.toList()
                     val exact = candidates.filter {
                         SourceDiscoveryIdentity.workMatches(work.manga, it, work.manga.alternativeTitles, sameChapterSystem = false)
                     }
@@ -3011,7 +3028,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
     }
 
     fun continueReading(progress: ReadingProgress) {
-        openSavedChapter(progress.manga, progress.chapterId, progress.chapterTitle)
+        openSavedChapter(progress.manga, progress.chapterId, progress.chapterTitle, restoreHistorySource = true)
     }
 
     fun openPageCollection(collection: PageCollection) {
@@ -3117,23 +3134,93 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
     }
 
+    /** A raw Copy history key cannot name its linked owner without an exact local directory entry. */
+    private suspend fun savedPublicCopyVariant(manga: Manga, chapterId: String): ChapterVariant? =
+        withContext(Dispatchers.Default) {
+            val linked = repository.confirmedLinkedWorks(manga).filter { it.sourceId == "copy" }
+            if (linked.isEmpty()) return@withContext null
+            val primary = SourceKeys.decodeManga(manga.id)
+            val saved = readerCatalogs.read(manga.id)?.takeIf {
+                it.manga.id == manga.id && it.manga.sourceId == primary.sourceId &&
+                    it.manga.sourceUrl != LOCAL_SOURCE_URL &&
+                    (it.manga.sourceMangaId.isBlank() || it.manga.sourceMangaId == primary.mangaId)
+            } ?: return@withContext null
+            val variant = saved.chapters.asSequence().flatMap { it.variants.asSequence() }
+                .filter { it.sourceId == "copy" && it.chapterId == chapterId }.singleOrNull()
+                ?: return@withContext null
+            variant.takeIf { exact ->
+                linked.any { it.id == exact.mangaId } &&
+                    repository.copy.isExactPublicChapterKey(exact.mangaId, chapterId)
+            }
+        }
+
     private fun openSavedChapter(
         manga: Manga, chapterId: String, chapterTitle: String, fallback: Chapter? = null,
-        collection: PageCollection? = null,
+        collection: PageCollection? = null, adoptedCopyTarget: SavedResumeTarget? = null,
+        restoreHistorySource: Boolean = false,
     ) {
         cancelLibraryReading()
         val requestId = libraryOpenRequestId
+        val accountRequest = accountRequestId
+        val accountVersion = accountRepository.sessionVersion
         _libraryOpening.value = LibraryOpenState(manga)
-        libraryOpenRetry = { openSavedChapter(manga, chapterId, chapterTitle, fallback, collection) }
+        libraryOpenRetry = {
+            openSavedChapter(manga, chapterId, chapterTitle, fallback, collection, adoptedCopyTarget, restoreHistorySource)
+        }
         val request = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val local = manga.sourceUrl == LOCAL_SOURCE_URL
-                val offline = if (local) downloadedChapters(manga.id) else knownDownloadChapters(manga.id)
-                // Reuse the directory already merged and ordered off Main, including saved chapters.
-                val prepared = if (local) null else cachedDetailForDisplay(manga.id, null, offline)
+                val openingDownloads = downloads.entries.value
+                val offline = if (local) downloadedChapters(manga.id) else knownDownloadChapters(manga.id, openingDownloads)
+                var prepared = if (local) null else cachedDetailForDisplay(manga.id, null, offline)
+                if (requestId != libraryOpenRequestId) return@launch
+                var offlineChapter = offline.firstOrNull { it.id == chapterId }
+                val recoveredCopy = if (restoreHistorySource && !local && prepared?.first == null &&
+                    SourceKeys.isEncoded(manga.id) && manga.sourceId != "copy" &&
+                    chapterId.isNotBlank() && !SourceKeys.isEncoded(chapterId) && offlineChapter == null) {
+                    val registration = bodySources.entries.value
+                    val associationRevision = unifiedChapters.revision.value
+                    fun ordinaryInstalled(source: String): Boolean = registration.any {
+                        it.source.id == source && it.isInstalled && !it.removed && !it.adult && !it.source.adult
+                    }
+                    fun sameOpenContext(): Boolean = accountRequest == accountRequestId &&
+                        accountVersion == accountRepository.sessionVersion && bodySources.entries.value === registration &&
+                        unifiedChapters.revision.value == associationRevision
+                    // Search/auto-match enablement is not a gate for an installed public reader.
+                    try {
+                        val variant = if (sameOpenContext() && ordinaryInstalled(manga.sourceId) &&
+                            ordinaryInstalled("copy") && repository.sharesSourceProfile(manga.sourceId, "copy"))
+                            savedPublicCopyVariant(manga, chapterId) else null
+                        if (requestId != libraryOpenRequestId) return@launch
+                        if (variant == null || !sameOpenContext()) null else {
+                            // A warm directory or a download may have arrived while disk IO was suspended.
+                            val snapshotDownloads = downloads.entries.value
+                            val currentOffline = if (snapshotDownloads === openingDownloads) offline else
+                                withContext(Dispatchers.Default) { knownDownloadChapters(manga.id, snapshotDownloads) }
+                            prepared = cachedDetailForDisplay(manga.id, null, currentOffline)
+                            if (requestId != libraryOpenRequestId) return@launch
+                            // Only the requested download is needed if the list changed again while preparing the view.
+                            offlineChapter = downloads.entries.value
+                                .firstOrNull { it.manga.id == manga.id && it.chapter.id == chapterId }?.chapter
+                            variant.takeIf {
+                                // An unrelated warm primary catalogue is context, not a veto or proof of this chapter.
+                                repository.copy.cachedDetail(variant.mangaId)?.chapters?.none { it.id == chapterId } != true &&
+                                    repository.confirmedLinkedWorks(manga).any { it.sourceId == "copy" && it.id == variant.mangaId } &&
+                                    sameOpenContext()
+                            }
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        null // An optional saved catalogue cannot block the old route.
+                    }
+                } else null
                 val snapshot = prepared?.first
                 val cached = snapshot?.detail
                 if (requestId != libraryOpenRequestId) return@launch
+                val adoptedChapter = adoptedCopyTarget?.let { target ->
+                    currentAdoptedCopyVariant(target) ?: run { cancelLibraryReading(); return@launch }
+                }
                 fun savedFallback(): Chapter {
                     val title = chapterTitle.ifBlank { "继续阅读" }
                     if (!SourceKeys.isEncoded(chapterId)) return Chapter(chapterId, title, 0)
@@ -3150,9 +3237,13 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         sourceId = ref.sourceId, sourceMangaId = ref.mangaId, sourceChapterId = ref.chapterId)
                 }
                 val catalogChapter = cached?.chapters?.let { findSourceChapter(it, chapterId) }
-                val chapter = catalogChapter
-                    ?: offline.firstOrNull { it.id == chapterId }
+                val chapter = adoptedChapter ?: catalogChapter
+                    ?: offlineChapter
                     ?: fallback
+                    ?: recoveredCopy?.let { variant ->
+                        // Carry only the proven version and keep the original canonical history key.
+                        resolveChapter(savedFallback().copy(variants = listOf(variant.copy(url = ""))), variant)
+                    }
                     ?: savedFallback()
                 val chapters = selectedChapters(prepared?.third ?: retainedChapters(emptyList(), offline), chapter)
                 val hasCurrentCatalog = catalogChapter != null && snapshot?.fresh == true
@@ -3161,7 +3252,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                 libraryOpenJob = null
                 _libraryOpening.value = null
                 closeDetail()
-                // Image requests do not await download-store or catalogue restoration.
+                // Full catalogue and download-store restoration stay independent of the first image request.
                 beginReading(ReadingSession(cached?.manga ?: manga, chapters, chapter.id,
                     chaptersLoading = needsCatalog, collection = collection))
                 if (needsCatalog) loadReadingCatalog()
@@ -3432,7 +3523,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
         chapterPrefetchIntent = accepted
         chapterPrefetchImageRevision = imageRevision
-        val key = "${manga.id}/${chapter.id}"
+        val key = accepted
         if (chapterPrefetchKey == key && chapterPrefetchJob?.isActive == true) return
         retireNextChapterJob()
         val retiring = retiringChapterPrefetches.toList()
@@ -3910,6 +4001,31 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
                         error = accountError(failure, "拷贝书架记录暂未读取，可重试")) }
             }
         }
+    }
+
+    /** The projected row may represent another source; only the exact native Copy entry owns this target. */
+    internal fun adoptedCopyVariant(detail: DetailState, target: SavedResumeTarget): Chapter? {
+        val manga = detail.manga
+        if (manga.id != target.mangaId || manga.sourceId != "copy" || manga.sourceUrl == LOCAL_SOURCE_URL ||
+            SourceKeys.isEncoded(manga.id) || target.chapterId.isBlank() || SourceKeys.isEncoded(target.chapterId)) return null
+        val nativeId = manga.sourceMangaId.ifBlank { manga.id }
+        return detail.detail?.takeIf { it.manga.id == manga.id }?.chapters?.asSequence()?.flatMap { chapter ->
+            chapter.variants.asSequence().filter { it.sourceId == "copy" && it.mangaId == nativeId &&
+                it.chapterId == target.chapterId }.map { resolveChapter(chapter, it) }
+        }?.singleOrNull()
+    }
+
+    private fun currentAdoptedCopyVariant(target: SavedResumeTarget): Chapter? {
+        val owner = _account.value.profile?.username ?: return null
+        if (owner != target.accountOwner || library.resumeTargetFor(target.mangaId, owner)?.chapterId != target.chapterId)
+            return null
+        return _detail.value?.let { adoptedCopyVariant(it, target) }
+    }
+
+    internal fun continueAdoptedCopyVariant(target: SavedResumeTarget) {
+        val current = _detail.value ?: return
+        val chapter = currentAdoptedCopyVariant(target) ?: return
+        openSavedChapter(current.manga, chapter.id, chapter.title, adoptedCopyTarget = target)
     }
 
     /** The chosen cloud chapter is a resume target, never a fabricated local reading event. */
@@ -4402,7 +4518,7 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         .filter { it.manga.id == mangaId && it.status == DownloadStatus.COMPLETED }
         .map(DownloadEntry::chapter).distinctBy(Chapter::id).sortedBy(Chapter::index)
 
-    private fun knownDownloadChapters(mangaId: String): List<Chapter> = downloads.entries.value
+    private fun knownDownloadChapters(mangaId: String, entries: List<DownloadEntry> = downloads.entries.value): List<Chapter> = entries
         .filter { it.manga.id == mangaId }
         .map(DownloadEntry::chapter).distinctBy(Chapter::id).sortedBy(Chapter::index)
 

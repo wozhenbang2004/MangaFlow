@@ -38,7 +38,12 @@ internal data class NovelComment(
     val parentAuthor: String = "",
 )
 
-internal data class NovelPage(val books: List<NovelBook> = emptyList(), val hasMore: Boolean = false)
+internal data class NovelPage(
+    val books: List<NovelBook> = emptyList(),
+    val hasMore: Boolean = false,
+    /** Zero-based cursor from a verified next link, not an inference from row count. */
+    val confirmedNextPage: Int? = null,
+)
 internal data class NovelDetail(val book: NovelBook, val volumes: List<NovelVolume>)
 internal data class NovelVolume(val id: String, val title: String, val chapters: List<NovelChapter>)
 internal data class NovelChapter(val id: String, val title: String, val locator: String = id, val locked: Boolean = false)
@@ -70,4 +75,5 @@ internal data class NovelBrowseState(
     val pending: Set<String> = emptySet(),
     val errors: Map<String, String> = emptyMap(),
     val hasMore: Boolean = false,
+    val canLoadOnScroll: Boolean = false,
 )

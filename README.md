@@ -145,7 +145,7 @@ MangaBaka 的别名和跨站编号沿用评论资料的缓存及清理规则，�
 
 ## 构建
 
-环境：JDK 17、Android SDK 35、Build Tools 35.0.0。Gradle 8.9 Wrapper 已包含在仓库中；Android Studio 可直接打开根目录。
+Android 构建使用 JDK 17、Android SDK Platform 37.2（`platforms;android-37.2`）和 Build Tools 36.0.0。使用仓库自带的 Gradle Wrapper（当前 9.8.2），无需单独安装 Gradle；Android Studio 可直接打开根目录。Windows 桌面构建使用 JDK 21，见下方本机渠道。
 
 ```bash
 ./gradlew :app:assembleDebug

@@ -45,7 +45,7 @@ internal class LinovelSource : NovelSource {
                     link.queryParameter("sort") == "updates" && link.queryParameter("page")?.toIntOrNull() == page + 2
             } == true
         }
-        return result.copy(hasMore = next)
+        return result.copy(hasMore = next, confirmedNextPage = (page + 1).takeIf { next && it <= 999 })
     }
 
     private fun list(doc: Document, origin: HttpUrl, selector: String, allowEmpty: Boolean = false): NovelPage {

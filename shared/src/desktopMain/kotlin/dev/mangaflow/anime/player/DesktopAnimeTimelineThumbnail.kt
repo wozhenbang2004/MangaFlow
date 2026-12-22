@@ -22,8 +22,8 @@ internal suspend fun readDesktopTimelineThumbnail(
     owner: AnimePlayerRequest,
     localUrl: String?,
     scope: CoroutineScope,
-    cache: AnimeStreamCache?,
     positionMs: Long,
+    streamCache: () -> AnimeStreamCache?,
 ): ImageBitmap? = withContext(Dispatchers.IO) {
     // Use a separate bridge for online previews so transport errors and buffering stay isolated.
     val runtime = DesktopEngineRuntime(File(context.dataRoot, "enhancement/engines"))
@@ -32,6 +32,13 @@ internal suspend fun readDesktopTimelineThumbnail(
     var bridge: AnimeStreamBridge? = null
     var output: File? = null
     try {
+        // Like playback, an online preview can use the same bridge without its optional disk
+        // cache. A local media lease already has its own bridge; do not initialize the cache.
+        val cache = if (localUrl != null || owner.bypassMediaCache) null else try {
+            streamCache()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { null }
         val mediaUrl = localUrl ?: AnimeStreamBridge.create(
             owner.asset, scope, startupByteLimit = 32L * 1024L * 1024L, cache = cache,
         ).also { bridge = it }.mediaUrl

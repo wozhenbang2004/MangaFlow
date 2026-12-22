@@ -283,7 +283,8 @@ class CopyShelfSyncController(
             reconcileSubmittedAdds(snapshot)
         }
         if (progress) {
-            verifiedProgressIds = if (remote.progressReady) remote.progress.keys else emptySet()
+            // Detach the incoming keys view once. Published evidence is replaced, never mutated.
+            verifiedProgressIds = if (remote.progressReady) remote.progress.keys.toSet() else emptySet()
             if (remote.progressReady) remoteProgress = observedProgress + remote.progress
         }
         mutableState.value = mutableState.value.copy(
@@ -804,14 +805,16 @@ class CopyShelfSyncController(
 
     private fun projectionInput() = ProjectionInput(owner, session, library.favorites.value,
         library.history.value, library.resumeTargets.value, snapshot,
-        remoteProgress.toMap(), verifiedProgressIds.toSet(), hasImportedAuthority,
+        remoteProgress, verifiedProgressIds, hasImportedAuthority,
         baseline.intents.toMap(), baseline.managed.toSet(), baseline.reviewedProgress.toMap(),
         mutableState.value.favoritesReady)
 
-    private fun localReading(mangaId: String, input: ProjectionInput,
-        history: Map<String, ReadingProgress>): ReadingSide {
+    private fun differingLocalReading(mangaId: String, cloudChapterId: String, input: ProjectionInput,
+        history: Map<String, ReadingProgress>): ReadingSide? {
         val target = input.targets[mangaId]?.takeIf { it.accountOwner == input.owner }
         val recent = history[mangaId]
+        // Comparison is chapter-based; page evidence is needed only for an actual difference.
+        if ((target?.chapterId ?: recent?.chapterId.orEmpty()) == cloudChapterId) return null
         val snapshot = JSONObject()
         if (target != null) {
             snapshot.put("target", target.chapterId).put("title", target.chapterTitle).put("owner", target.accountOwner)
@@ -856,10 +859,13 @@ class CopyShelfSyncController(
         val cloud = input.cloud.filter(::nativeCopy).associateBy(Manga::id)
         val history = input.history.asReversed().filter { nativeCopy(it.manga) }.associateBy { it.manga.id }
         val result = mutableListOf<DifferenceEvidence>()
-        if (checked && input.favoritesReady) (local.keys + cloud.keys).sorted().forEach { id ->
-            val inLocal = id in local
-            val inCloud = id in cloud
-            if (inLocal != inCloud) {
+        if (checked && input.favoritesReady) {
+            val changed = local.keys.filterNotTo(mutableListOf(), cloud::containsKey)
+            cloud.keys.filterNotTo(changed, local::containsKey)
+            changed.sort()
+            changed.forEach { id ->
+                val inLocal = id in local
+                val inCloud = !inLocal
                 val manga = local[id] ?: cloud.getValue(id)
                 val fingerprint = differenceFingerprint("favorite", id, inLocal.toString(), inCloud.toString())
                 val row = CopySyncDifference(differenceKey("favorite", id, input), CopySyncDifferenceKind.FAVORITE, manga,
@@ -874,8 +880,7 @@ class CopyShelfSyncController(
         }
         input.progress.entries.sortedBy { it.key }.forEach { (id, entry) ->
             if (!nativeCopy(entry.manga) || !nativeChapter(entry.chapterId)) return@forEach
-            val reading = localReading(id, input, history)
-            if (reading.chapterId == entry.chapterId) return@forEach
+            val reading = differingLocalReading(id, entry.chapterId, input, history) ?: return@forEach
             val cloudLabel = entry.chapterTitle.ifBlank { "拷贝已保存章节" }
             val fingerprint = differenceFingerprint("progress", id, reading.chapterId, entry.chapterId)
             if (!includeReviewed && input.reviewed[id] == fingerprint) return@forEach

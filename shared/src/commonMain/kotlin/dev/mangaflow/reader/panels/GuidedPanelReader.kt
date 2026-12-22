@@ -68,6 +68,7 @@ import dev.mangaflow.reader.LocalReaderPageRepair
 import dev.mangaflow.reader.ReaderPreparationWorkContext
 import dev.mangaflow.reader.ReaderPreparationPhase
 import dev.mangaflow.reader.readerPageErrorLabel
+import dev.mangaflow.reader.ReaderNextChapterTarget
 import dev.mangaflow.reader.ReaderPrefetchViewport
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.reader.isReaderPrefetchFailure
@@ -118,6 +119,7 @@ internal fun GuidedPanelReader(
     onReadingNavigation: () -> Unit,
     onVisibleImageChanged: (Boolean) -> Unit,
     onNearEnd: () -> Unit,
+    nextChapterTarget: ReaderNextChapterTarget?,
     nextChapterPages: Int,
     onAtEndChanged: (Boolean) -> Unit,
     onTap: () -> Unit,
@@ -439,7 +441,7 @@ internal fun GuidedPanelReader(
         }
     }
     // Re-evaluate a stationary final page when next-chapter preparation is enabled again.
-    LaunchedEffect(pageIndex, detection, imageReady, active, nextChapterPages) {
+    LaunchedEffect(pageIndex, detection, imageReady, active, nextChapterTarget, nextChapterPages) {
         if (detection != null && imageReady && active && nextChapterPages > 0 &&
             pageIndex.toLong() >= pages.lastIndex.toLong() - nextChapterPages.toLong()) nearEnd()
     }

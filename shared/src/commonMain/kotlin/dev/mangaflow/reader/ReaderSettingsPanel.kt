@@ -88,6 +88,7 @@ internal fun ReaderSettingsDialog(
     preferences: ReaderPreferences,
     backdrop: HazeState,
     onDimPreview: (Float) -> Unit,
+    onPageTurnGestureChange: (PageTurnGesture) -> Unit,
     update: (ReaderPreferences) -> Unit,
     onModels: () -> Unit,
     sourceResumePolicy: String = "ask",
@@ -100,6 +101,7 @@ internal fun ReaderSettingsDialog(
     val colors = MaterialTheme.colorScheme
     val motion = LocalMotionEnabled.current
     val desktop = platformKind == PlatformKind.DESKTOP
+    val android = platformKind == PlatformKind.ANDROID
     var desktopPage by rememberSaveable { mutableStateOf(DesktopReaderSettings.READING) }
     val pageScrolls = remember { mutableMapOf<DesktopReaderSettings, ScrollState>() }
     val modes = listOf(ReadingMode.VERTICAL to "纵向",
@@ -118,7 +120,7 @@ internal fun ReaderSettingsDialog(
             else Modifier.padding(horizontal = 16.dp).widthIn(max = 520.dp).fillMaxWidth()
         ReaderDialogSurface(surface, backdrop, dialogWindow = !embedded) {
             Column((if (embedded) Modifier.fillMaxSize() else Modifier.heightIn(max = availableHeight))
-                .padding(horizontal = if (embedded) 14.dp else 18.dp)) {
+                .padding(horizontal = if (embedded) 14.dp else if (android) 16.dp else 18.dp)) {
                 if (!embedded) ReaderPanelHeading("阅读设置", "关闭设置", onDismiss)
                 if (desktop) {
                     MotionTabs(desktopPage.ordinal, DesktopReaderSettings.entries.map { it.title },
@@ -133,8 +135,9 @@ internal fun ReaderSettingsDialog(
                     else rememberScrollState()
                 Box(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().verticalScroll(scroll)
-                    .padding(start = if (desktop) 2.dp else 0.dp, end = if (desktop) 10.dp else 0.dp, bottom = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (desktop) 20.dp else 22.dp)) {
+                    .padding(start = if (desktop) 2.dp else 0.dp, end = if (desktop) 10.dp else 0.dp,
+                        bottom = if (desktop || android) 16.dp else 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (desktop || android) 24.dp else 22.dp)) {
                     if (!desktop || page == DesktopReaderSettings.READING) ReaderSettingsSection(if (desktop) "阅读布局" else "阅读顺序") {
                         if (desktop) DesktopReadingLayoutChoice(layout) { index ->
                             val pagedMode = if (vertical) preferences.lastPagedMode else preferences.mode
@@ -178,7 +181,7 @@ internal fun ReaderSettingsDialog(
                             } else gestures.indexOf(preferences.pageTurnGesture)
                             MotionTabs(selected = selected,
                                 labels = if (desktop) listOf("左滑前进", "右滑前进") else listOf("跟随顺序", "左滑下一页", "右滑下一页"),
-                                onSelect = { update(preferences.copy(pageTurnGesture = gestures[it])) },
+                                onSelect = { onPageTurnGestureChange(gestures[it]) },
                                 foreground = colors.onSurface, muted = colors.onSurfaceVariant,
                                 track = colors.onSurface.copy(alpha = .04f), indicator = colors.surface,
                                 fullWidthIndicator = true, treatment = MotionTabTreatment.Soft,

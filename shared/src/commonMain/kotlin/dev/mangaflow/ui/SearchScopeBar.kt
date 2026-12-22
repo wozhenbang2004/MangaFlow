@@ -337,7 +337,7 @@ private fun searchConventionTag(tag: MangaTag): Boolean =
 
 // Search aliases for the traditional characters in the source's archived theme names.
 // Only display-name matching changes; selected values always retain the original path.
-private fun simplifiedTagQuery(value: String): String = value.map { character ->
+internal fun simplifiedTagQuery(value: String): String = value.map { character ->
     when (character) {
         '愛' -> '爱'; '歡' -> '欢'; '樂' -> '乐'; '險' -> '险'; '東' -> '东'
         '鬥' -> '斗'; '長' -> '长'; '條' -> '条'; '後' -> '后'; '宮' -> '宫'; '無' -> '无'

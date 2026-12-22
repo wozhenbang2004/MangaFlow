@@ -883,6 +883,22 @@ fun DownloadsScreen(
         haptics.perform(dev.mangaflow.ui.motion.FeelEvent.Selection)
     }
 
+    val renderedWorkQuery = workQuery
+    fun selectFromChapterContext(expected: DownloadEntry, shownFilter: DownloadFilter) {
+        if (!active || currentDownloadScope !== downloadScope || shownFilter != filter || workQuery != renderedWorkQuery) return
+        val current = store.queue.value.find(expected.id)?.takeIf {
+            matchesSelection(expected, it) && sourceIncluded(it.manga.sourceId) &&
+                filter.includes(it.status) && !isRemoving(it) && (!searching || it.manga.id in matchingBooks)
+        } ?: return
+        if (!managing) {
+            managing = true
+            selectTasks(listOf(current))
+        } else if (selectedTasks[current.id]?.let { matchesSelection(it, current) } != true) {
+            // Context menu means "select this chapter", not replace or toggle the batch.
+            selectedTasks = selectedTasks + (current.id to current)
+        }
+    }
+
     fun removeWithUndo(request: DownloadDeletionRequest) {
         if (!active || currentDownloadScope !== downloadScope || request.targets.isEmpty()) return
         val admitted = resolveDeletion(request)
@@ -1285,6 +1301,8 @@ fun DownloadsScreen(
                             val expanded = if (desktopSplit) mangaId == inspectedBook
                                 else mangaId in expandedBooks && chapterIds.size > 1
                             val finding = pageFilter == paneFilter && inlineBook == mangaId
+                            val compactMatchBelowSearch = android && pageFilter == DownloadFilter.ACTIVE && finding &&
+                                chapterIds.size == 1 && inlineMatches.singleOrNull()?.id == chapterIds.first()
                             item(key = "work:$mangaId", contentType = "download-work") {
                                 // Resolve live samples only when this work is composed, including lazy prefetch.
                                 val captured = remember(chapterIds, entriesById) { chapterIds.mapNotNull(entriesById::get) }
@@ -1294,72 +1312,81 @@ fun DownloadsScreen(
                                     placementSpec = if (motion) spring(MangaMotion.NavigationDamping, MangaMotion.NavigationStiffness) else null,
                                     fadeOutSpec = if (motion) tween(MangaMotion.Quick) else null)
                                 Column(if (order <= 6) placement.sceneArrival(queueScene, order) else placement) {
-                                    val selectedCount = if (managing) chapters.count { it.id in selectedIds } else 0
-                                    DownloadRemovalSwipe(chapters, pageFilter, downloadScope,
-                                        enabled = active && pageFilter == filter && !managing && !desktop && !finding,
-                                        label = "删除这部作品的 ${chapters.size} 话下载", onRemove = ::removeWithUndo) {
-                                        DownloadBookRow(chapters, repository, expanded, managing,
-                                            selected = selectedCount == chapters.size, refreshingIds = refreshingIds,
-                                            onRead = {
-                                                downloadReadingTarget(chapters, historyById[mangaId]?.chapterId)?.let(onRead)
-                                            },
-                                            onSelect = { toggleSelection(chapters) },
-                                            onManage = { if (managing) toggleSelection(chapters) else { managing = true; selectTasks(chapters) } },
-                                            onExpand = {
-                                                if (active && currentDownloadScope === downloadScope && pageFilter == filter) {
-                                                    if (desktopSplit) {
-                                                        clearInspection()
-                                                        expandedBooks = listOf(mangaId)
-                                                    } else {
-                                                        if (expanded && inlineBook == mangaId) closeInlineSearch()
-                                                        expandedBooks = if (expanded) expandedBooks - mangaId else expandedBooks + mangaId
+                                    val workCard: @Composable () -> Unit = {
+                                        val selectedCount = if (managing) chapters.count { it.id in selectedIds } else 0
+                                        DownloadRemovalSwipe(chapters, pageFilter, downloadScope,
+                                            enabled = active && pageFilter == filter && !managing && !desktop && !finding,
+                                            label = "删除这部作品的 ${chapters.size} 话下载", onRemove = ::removeWithUndo) {
+                                            DownloadBookRow(chapters, repository, expanded, managing,
+                                                selected = selectedCount == chapters.size, refreshingIds = refreshingIds,
+                                                onRead = {
+                                                    downloadReadingTarget(chapters, historyById[mangaId]?.chapterId)?.let(onRead)
+                                                },
+                                                onSelect = { toggleSelection(chapters) },
+                                                onManage = { if (managing) toggleSelection(chapters) else { managing = true; selectTasks(chapters) } },
+                                                onExpand = {
+                                                    if (active && currentDownloadScope === downloadScope && pageFilter == filter) {
+                                                        if (desktopSplit) {
+                                                            clearInspection()
+                                                            expandedBooks = listOf(mangaId)
+                                                        } else {
+                                                            if (expanded && inlineBook == mangaId) closeInlineSearch()
+                                                            expandedBooks = if (expanded) expandedBooks - mangaId else expandedBooks + mangaId
+                                                        }
                                                     }
-                                                }
-                                            },
-                                            onPause = { group -> dispatchQueue(QueueCommand.PAUSE, group) },
-                                            onRetry = { group -> retrySelection(group) },
-                                            onDetails = onDetails?.let { open -> { open(chapters.first().manga) } },
-                                            onRemove = { pendingDeletion = DownloadDeletionRequest(chapters, visibleFilter = pageFilter) }, inspectMode = desktopSplit,
-                                            active = active && pageFilter == filter,
-                                            onInspect = { inspectDownload(it, pageFilter, selectWork = desktopSplit) },
-                                            enhancementTasks = enhancementTasks,
-                                            onFind = if (!desktopSplit && expanded && chapters.size >= 6 && !managing && !finding) {
-                                                {
-                                                    if (canUseChapters && pageFilter == filter && currentDownloadScope === downloadScope) {
-                                                        inlineSearch = DownloadChapterSearch(mangaId, chapters.first().manga.sourceId)
-                                                        requestInlineFocus()
+                                                },
+                                                onPause = { group -> dispatchQueue(QueueCommand.PAUSE, group) },
+                                                onRetry = { group -> retrySelection(group) },
+                                                onDetails = onDetails?.let { open -> { open(chapters.first().manga) } },
+                                                onRemove = { pendingDeletion = DownloadDeletionRequest(chapters, visibleFilter = pageFilter) }, inspectMode = desktopSplit,
+                                                active = active && pageFilter == filter,
+                                                onInspect = { inspectDownload(it, pageFilter, selectWork = desktopSplit) },
+                                                enhancementTasks = enhancementTasks,
+                                                onFind = if (!desktopSplit && expanded && chapters.size >= 6 && !managing && !finding) {
+                                                    {
+                                                        if (canUseChapters && pageFilter == filter && currentDownloadScope === downloadScope) {
+                                                            inlineSearch = DownloadChapterSearch(mangaId, chapters.first().manga.sourceId)
+                                                            requestInlineFocus()
+                                                        }
                                                     }
+                                                } else null)
+                                        }
+                                        if (managing && chapters.size > 1) {
+                                            if (selectedCount in 1 until chapters.size) Text(mangaNumberText("本部已选 $selectedCount / ${chapters.size} 话"),
+                                                Modifier.padding(start = if (desktopSplit) 63.dp else 65.dp, bottom = 6.dp),
+                                                color = colors.primary, style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    val chapterFind: @Composable () -> Unit = {
+                                        if (finding) {
+                                            DisposableEffect(mangaId) { onDispose { chapterFieldFocused = false } }
+                                            Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 4.dp, bottom = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically) {
+                                                ChapterSearchField(inlineQuery, { query ->
+                                                    inlineSearch?.takeIf { it.mangaId == mangaId }?.let { inlineSearch = it.copy(query = query) }
+                                                }, if (android) androidInlineFocusRequest else inlineFocusRequest,
+                                                    active = canUseChapters, modifier = Modifier.weight(1f)
+                                                        .onFocusChanged { chapterFieldFocused = it.hasFocus }.focusGroup(),
+                                                    showKeyboardOnOpen = !desktop,
+                                                    onOpenMatch = inlineMatches.firstOrNull()?.takeIf { inlineQuery.isNotBlank() }?.let { match -> {
+                                                        keyboard?.hide()
+                                                        inspectDownload(match, pageFilter, selectWork = false)
+                                                    } })
+                                                MotionIconButton(onClick = closeInlineSearch, enabled = canUseChapters,
+                                                    modifier = Modifier.size(48.dp), tooltip = "结束查找") {
+                                                    Icon(Icons.Outlined.Close, "结束查找", Modifier.size(18.dp))
                                                 }
-                                            } else null)
-                                    }
-                                    if (managing && chapters.size > 1) {
-                                        if (selectedCount in 1 until chapters.size) Text(mangaNumberText("本部已选 $selectedCount / ${chapters.size} 话"),
-                                            Modifier.padding(start = if (desktopSplit) 63.dp else 65.dp, bottom = 6.dp),
-                                            color = colors.primary, style = MaterialTheme.typography.labelMedium)
-                                    }
-                                    if (finding) {
-                                        DisposableEffect(mangaId) { onDispose { chapterFieldFocused = false } }
-                                        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 4.dp, bottom = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically) {
-                                            ChapterSearchField(inlineQuery, { query ->
-                                                inlineSearch?.takeIf { it.mangaId == mangaId }?.let { inlineSearch = it.copy(query = query) }
-                                            }, if (android) androidInlineFocusRequest else inlineFocusRequest,
-                                                active = canUseChapters, modifier = Modifier.weight(1f)
-                                                    .onFocusChanged { chapterFieldFocused = it.hasFocus }.focusGroup(),
-                                                showKeyboardOnOpen = !desktop,
-                                                onOpenMatch = inlineMatches.firstOrNull()?.takeIf { inlineQuery.isNotBlank() }?.let { match -> {
-                                                    keyboard?.hide()
-                                                    inspectDownload(match, pageFilter, selectWork = false)
-                                                } })
-                                            MotionIconButton(onClick = closeInlineSearch, enabled = canUseChapters,
-                                                modifier = Modifier.size(48.dp), tooltip = "结束查找") {
-                                                Icon(Icons.Outlined.Close, "结束查找", Modifier.size(18.dp))
+                                            }
+                                            if (inlineMatches.isEmpty() && inlineQuery.isNotBlank()) {
+                                                Text("没有匹配的章节", Modifier.padding(start = 26.dp, top = 4.dp, bottom = 8.dp),
+                                                    style = MaterialTheme.typography.bodySmall, color = secondary)
                                             }
                                         }
-                                        if (inlineMatches.isEmpty() && inlineQuery.isNotBlank()) {
-                                            Text("没有匹配的章节", Modifier.padding(start = 26.dp, top = 4.dp, bottom = 8.dp),
-                                                style = MaterialTheme.typography.bodySmall, color = secondary)
-                                        }
+                                    }
+                                    // A one-chapter work card already has the exact chapter and its actions.
+                                    repeat(2) { index ->
+                                        val searchSlot = (index == 0) == compactMatchBelowSearch
+                                        key(searchSlot) { if (searchSlot) chapterFind() else workCard() }
                                     }
                                 }
                             }
@@ -1417,6 +1444,7 @@ fun DownloadsScreen(
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         onRead = onRead, onSelect = { toggleSelection(listOf(it)) },
                         onManage = { managing = true; selectTasks(listOf(it)) },
+                        onContextSelect = { selectFromChapterContext(it, paneFilter) },
                         onRemove = { pendingDeletion = DownloadDeletionRequest(listOf(it), visibleFilter = paneFilter) },
                         onPause = { dispatchQueue(QueueCommand.PAUSE, listOf(it)) }, onRetry = { retrySelection(listOf(it)) },
                         onFindFocus = { chapterFieldFocused = it },
@@ -1792,6 +1820,7 @@ private fun DesktopDownloadChapterPane(
     onRead: (DownloadEntry) -> Unit,
     onSelect: (DownloadEntry) -> Unit,
     onManage: (DownloadEntry) -> Unit,
+    onContextSelect: (DownloadEntry) -> Unit,
     onRemove: (DownloadEntry) -> Unit,
     onPause: (DownloadEntry) -> Unit,
     onRetry: (DownloadEntry) -> Unit,
@@ -1896,7 +1925,8 @@ private fun DesktopDownloadChapterPane(
                             onManage = { onManage(entry) }, onPause = onPause, onRetry = onRetry,
                             onRemove = { onRemove(entry) }, active = active, onInspect = ::inspect,
                             statusFocus = statusFocus.takeIf { taskAnchor?.matches(entry) == true },
-                            enhancementTasks = enhancementTasks, alignedStatus = alignedColumns)
+                            enhancementTasks = enhancementTasks, alignedStatus = alignedColumns,
+                            onContextSelect = onContextSelect)
                     }
                 }
                 DesktopVerticalScrollbar(scroll, Modifier.align(Alignment.CenterEnd))

@@ -48,7 +48,13 @@ internal class WindowsVulkanVideoSurface private constructor(
     private var underlay: Underlay? = null
     private val followOwner = Timer(80) { positionUnderlay() }
     private var retired = false
-    val windowId: String = Pointer.nativeValue(destination.pointer).toUInt().toString()
+    val hostHwnd: Long = Pointer.nativeValue(destination.pointer)
+    val windowId: String = hostHwnd.toUInt().toString()
+
+    // The existing placement callback observes mpv's child. JFR reads the last placed handle
+    // on the same EDT; no window enumeration or extra native calls on the rendering path.
+    val lastPlacedChildHwnd: Long
+        get() = underlay?.placedChild?.let { Pointer.nativeValue(it.pointer) } ?: 0L
 
     @Composable
     fun Display(modifier: Modifier) {
@@ -94,6 +100,7 @@ internal class WindowsVulkanVideoSurface private constructor(
     private class Underlay(val owner: Window) {
         var bounds = Rect.Zero
         var placed: Placement? = null
+        var placedChild: HWND? = null
         val ready = mutableStateOf(false)
         var placementFailures = 0
         var missingChildSince: Long? = null
@@ -115,7 +122,8 @@ internal class WindowsVulkanVideoSurface private constructor(
             hide(binding)
             return
         }
-        if (user32.GetWindow(destination, firstChild) == null) {
+        val child = user32.GetWindow(destination, firstChild)
+        if (child == null) {
             hide(binding)
             if (!expectsVideo()) {
                 binding.missingChildSince = null
@@ -152,6 +160,7 @@ internal class WindowsVulkanVideoSurface private constructor(
             return
         }
         binding.placed = next
+        binding.placedChild = child
         binding.ready.value = true
         binding.placementFailures = 0
     }
@@ -166,6 +175,7 @@ internal class WindowsVulkanVideoSurface private constructor(
         binding.ready.value = false
         if (binding.placed != null) user32.ShowWindow(parking, SW_HIDE)
         binding.placed = null
+        binding.placedChild = null
     }
 
     private fun placementFailed(binding: Underlay) {

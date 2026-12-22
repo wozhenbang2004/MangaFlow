@@ -27,6 +27,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import dev.mangaflow.anime.*
 import dev.mangaflow.anime.player.*
@@ -42,10 +46,12 @@ import dev.mangaflow.enhancement.ui.titleFor
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.platform.wallTimeMillis
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.DesktopGlassMaterialSettings
 import dev.mangaflow.ui.glass.LocalDesktopGlassAppearance
 import dev.mangaflow.ui.motion.*
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 internal enum class AnimePlayerPanel {
@@ -78,6 +84,7 @@ internal fun AnimePlayerSettings(
     visible: Boolean,
     initialSection: AnimePlayerPanel,
     controller: AnimeController,
+    player: AnimePlayer,
     state: AnimeScreenState,
     playback: AnimePlayerState,
     backdrop: HazeState,
@@ -90,6 +97,7 @@ internal fun AnimePlayerSettings(
     onSources: (AnimeEpisode) -> Unit,
     initialEnhancementPage: EnhancementPage = EnhancementPage.QUALITY,
     onStorage: () -> Unit = {},
+    countdownPaneActive: Boolean = false,
     readingsVisible: Boolean = false,
     onReadingsVisible: (Boolean) -> Unit = {},
 ) {
@@ -149,6 +157,13 @@ internal fun AnimePlayerSettings(
     val currentMedia = playback.takeIf {
         target == null && state.selectedEpisodeId != null && it.episodeId == state.selectedEpisodeId && it.assetKey != null
     }
+    val trackChoices = if ((section == AnimePlayerPanel.VIDEO_SOURCE || section == AnimePlayerPanel.AUDIO) &&
+        currentMedia != null) {
+        val choices = (player as? AnimeTrackMenuChoiceSource)?.trackMenuChoices
+        val receipt = choices?.collectAsStateWithLifecycle()?.value
+        // A queued composition cannot reuse a receipt invalidated by a replacement engine.
+        receipt?.takeIf { it === choices?.value }?.forSnapshot(currentMedia)
+    } else null
     var showVideoInfo by remember(currentMedia?.assetKey) { mutableStateOf(false) }
     val episode = target?.episode ?: state.detail?.episodes?.firstOrNull { it.id == state.selectedEpisodeId }
     val enhancementSessionKey = currentMedia?.let(::animeEnhancementSessionKey)
@@ -395,11 +410,10 @@ internal fun AnimePlayerSettings(
                         }
                         AnimePlayerPanel.ADVANCED -> {
                             item { AnimePlayerSettingsSection("观看习惯") }
-                            item { AnimePlayerSettingLink(Icons.Outlined.Bedtime, "睡眠计时", when {
-                                state.sleepAtEpisodeEnd -> "本集结束"
-                                state.sleepDeadlineMs != null -> animeTime((state.sleepDeadlineMs - wallTimeMillis()).coerceAtLeast(0L))
-                                else -> "关闭"
-                            }) { show(AnimePlayerPanel.SLEEP) } }
+                            item(key = SleepTimerSettingKey.takeIf { windowsPlatform }) {
+                                AnimeSleepTimerSetting(state.sleepDeadlineMs, state.sleepAtEpisodeEnd,
+                                    visible && countdownPaneActive, sectionScroll) { show(AnimePlayerPanel.SLEEP) }
+                            }
                             item { AnimePlayerSettingLink(Icons.Outlined.SkipNext, "片头与片尾",
                                 state.settings.skipOpeningSeconds.toString() + " / " + state.settings.skipEndingSeconds + " 秒") { show(AnimePlayerPanel.SKIP) } }
                             item { AnimePlayerSettingLink(Icons.Outlined.FastForward, "快进／快退步长",
@@ -494,10 +508,11 @@ internal fun AnimePlayerSettings(
                             val videoTracks = currentMedia?.tracks.orEmpty().filter { it.kind == AnimeTrackKind.VIDEO }
                             if (currentMedia != null && videoTracks.isNotEmpty() && AnimePlayerCapability.VIDEO_TRACKS in capabilities) {
                                 item { AnimeSectionTitle("当前媒体的视频轨道") }
-                                item { AnimeSelection("自动选择", selected = videoTracks.none { it.selected },
+                                item { AnimeSelection("自动选择", selected = trackChoices?.video == AnimeTrackMenuChoice.Automatic,
                                     onClick = { controller.player.selectTrack(AnimeTrackKind.VIDEO, null) }) }
+                                val fixedTrack = (trackChoices?.video as? AnimeTrackMenuChoice.Fixed)?.trackId
                                 items(videoTracks, key = { "video:" + it.id }) { track ->
-                                    AnimeSelection(track.label, selected = track.selected,
+                                    AnimeSelection(track.label, selected = fixedTrack == track.id,
                                         onClick = { controller.player.selectTrack(track.kind, track.id) })
                                 }
                             }
@@ -564,13 +579,19 @@ internal fun AnimePlayerSettings(
                             val supportsTracks = if (kind == AnimeTrackKind.AUDIO)
                                 AnimePlayerCapability.AUDIO_TRACKS in capabilities else AnimePlayerCapability.SUBTITLE_TRACKS in capabilities
                             if (supportsTracks) {
+                                val automaticAudio = kind == AnimeTrackKind.AUDIO &&
+                                    AnimePlayerCapability.AUTOMATIC_AUDIO_TRACK in capabilities
                                 if (kind == AnimeTrackKind.AUDIO) item { AnimeSectionTitle("音轨") }
-                                if (kind == AnimeTrackKind.SUBTITLE || AnimePlayerCapability.AUTOMATIC_AUDIO_TRACK in capabilities) item {
+                                if (kind == AnimeTrackKind.SUBTITLE || automaticAudio) item {
                                     AnimeSelection(if (kind == AnimeTrackKind.SUBTITLE) "关闭字幕" else "自动选择",
-                                        selected = tracks.none { it.selected }, onClick = { controller.player.selectTrack(kind, null) })
+                                        selected = if (automaticAudio) trackChoices?.audio == AnimeTrackMenuChoice.Automatic
+                                            else tracks.none { it.selected },
+                                        onClick = { controller.player.selectTrack(kind, null) })
                                 }
+                                val fixedAudio = (trackChoices?.audio as? AnimeTrackMenuChoice.Fixed)?.trackId
                                 items(tracks, key = { it.id }) { track ->
-                                    AnimeSelection(track.label, track.language, track.selected,
+                                    AnimeSelection(track.label, track.language,
+                                        selected = if (automaticAudio) fixedAudio == track.id else track.selected,
                                         onClick = { controller.player.selectTrack(kind, track.id) })
                                 }
                                 if (tracks.isEmpty()) item { AnimeQuietLabel("当前资源尚未提供可选择的轨道。") }
@@ -863,6 +884,50 @@ private fun AnimePlayerSettingsSection(title: String) {
     Text(title, Modifier.padding(start = 8.dp, top = 14.dp, bottom = 3.dp).semantics { heading() },
         style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
         color = MaterialTheme.colorScheme.onSurface)
+}
+
+private const val SleepTimerSettingKey = "sleep-timer-summary"
+
+@Composable
+private fun AnimeSleepTimerSetting(
+    deadlineMs: Long?, atEpisodeEnd: Boolean, panelActive: Boolean, scroll: LazyListState, onClick: () -> Unit,
+) {
+    val summary = when {
+        atEpisodeEnd -> "本集结束"
+        deadlineMs == null -> "关闭"
+        else -> {
+            val refresh = if (windowsPlatform && panelActive) {
+                // A visible window need not be focused; minimizing moves its lifecycle below STARTED.
+                val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value
+                    .isAtLeast(Lifecycle.State.STARTED)
+                val inViewport by remember(scroll) { derivedStateOf {
+                    val layout = scroll.layoutInfo
+                    layout.visibleItemsInfo.any {
+                        it.key == SleepTimerSettingKey && it.offset < layout.viewportEndOffset &&
+                            it.offset + it.size > layout.viewportStartOffset
+                    }
+                } }
+                started && inViewport
+            } else false
+            val remaining = if (refresh) {
+                var left by remember(deadlineMs) {
+                    mutableLongStateOf((deadlineMs - wallTimeMillis()).coerceAtLeast(0L))
+                }
+                LaunchedEffect(deadlineMs) {
+                    while (true) {
+                        val current = (deadlineMs - wallTimeMillis()).coerceAtLeast(0L)
+                        left = current
+                        // Keep animeTime's floor-to-seconds formatting and stop on its displayed zero.
+                        if (current < 1_000L) break
+                        delay(current % 1_000L + 1L)
+                    }
+                }
+                left
+            } else (deadlineMs - wallTimeMillis()).coerceAtLeast(0L)
+            animeTime(remaining)
+        }
+    }
+    AnimePlayerSettingLink(Icons.Outlined.Bedtime, "睡眠计时", summary, onClick)
 }
 
 @Composable

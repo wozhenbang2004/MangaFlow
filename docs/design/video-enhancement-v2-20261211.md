@@ -96,6 +96,8 @@ Windows 可选组件沿用现有模型目录。解包官方 [LGPL Win64 制品](
 
 Windows 诊断采集可记录 `dev.mangaflow.AnimeVideoSample` JFR 事件。该事件复用播放时的原生采样，附带时间轴、两个阶段的丢帧计数、渲染器发布计数及 mpv 报告的音画时钟偏差。滤镜速率和渲染器发布速率独立记录。Android 现有 AHB 路线增加 CPU 墙钟阶段观测，输出回调节奏独立于设备呈现。
 
+采样中的 `playbackSpeed` 是该时刻的播放倍速，`targetFps` 是媒体时间轴目标，不是实测 FPS。原生 Vulkan 模式还记录 mpv 的宿主窗口 `videoHostHwnd` 和最近一次成功放置的子窗口 `lastPlacedChildHwnd`；0 表示缺测或不适用。这两个 Win32 HWND **不是** PresentMon 的 `SwapChainAddress`。应仅在相同进程、时间段与原生会话内，利用带窗口关联的 ETW 事件独立识别视频交换链。没有这种映射时，即使滤镜估算接近目标，屏幕 FPS 也保持缺测。
+
 ```mermaid
 flowchart LR
     A["Windows NVDEC"] --> B["原生 CUDA RIFE"]

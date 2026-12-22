@@ -27,6 +27,7 @@ import okio.use as useOkio
 import dev.mangaflow.data.Chapter
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.Page
+import dev.mangaflow.data.SourceKeys
 import dev.mangaflow.data.plugins.resolveScriptPage
 import dev.mangaflow.data.plugins.materializeScriptPage
 import dev.mangaflow.data.plugins.protectScriptPageHeaders
@@ -62,6 +63,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -298,7 +300,8 @@ class DownloadStore private constructor(context: Context) {
             synchronized(lock) {
                 restoredMetadata += id
                 if (restored != null && id !in records) {
-                    records[id] = restored.copy(entry = restored.entry.copy(
+                    // Explicit source refresh and reader retry validate the published entry by reference.
+                    records[id] = restored.copy(entry = restored.publishedEntry().copy(
                         completedPages = present.size, downloadedBytes = bytes))
                     availablePages[id] = present
                     if (publishRestored) publish()
@@ -801,6 +804,45 @@ class DownloadStore private constructor(context: Context) {
             val current = synchronized(lock) { records[id]?.generation == snapshot.generation }
             if (current) file.toURI() else null
         }
+
+    /** Gallery fallback observes only the existing owner of a complete native Copy download. */
+    internal fun observePicturePreviewGeneration(manga: Manga, chapter: Chapter): Flow<String?> {
+        if (!nativeCopyPicture(manga, chapter)) return flowOf(null)
+        return observeChapter(manga.id, chapter.id).map { entry ->
+            entry?.takeIf { it.ownsCopyPicture(manga, chapter) }?.progress?.generation
+        }.distinctUntilChanged()
+    }
+
+    /** Read the one requested file, without restoring manifests, repairing records or requesting a source. */
+    internal suspend fun downloadedPicturePreviewUri(
+        manga: Manga, chapter: Chapter, index: Int, generation: String,
+    ): String? = withContext(Dispatchers.IO) {
+        if (!nativeCopyPicture(manga, chapter)) return@withContext null
+        val id = chapterKey(manga.id, chapter.id)
+        fun stillOwnsPage(): Boolean = synchronized(lock) {
+            val record = records[id] ?: return@synchronized false
+            record.generation == generation && record.entry.ownsCopyPicture(manga, chapter) &&
+                record.pages.getOrNull(index)?.index == index
+        }
+        if (!stillOwnsPage()) return@withContext null
+        val file = pageFile(id, index)
+        val metadata = FileSystem.SYSTEM.metadataOrNull(file.nativePath)
+        if (metadata?.isRegularFile != true || (metadata.size ?: 0L) <= 0L || !stillOwnsPage()) return@withContext null
+        file.toURI()
+    }
+
+    private fun nativeCopyPicture(manga: Manga, chapter: Chapter): Boolean =
+        manga.sourceId == "copy" && manga.id.isNotBlank() && !SourceKeys.isEncoded(manga.id) &&
+            !manga.id.startsWith("local:") && manga.sourceUrl != LOCAL_SOURCE_URL &&
+            (manga.sourceMangaId.isBlank() || manga.sourceMangaId == manga.id) &&
+            chapter.sourceId == "copy" && chapter.id.isNotBlank() && !SourceKeys.isEncoded(chapter.id) &&
+            (chapter.sourceMangaId.isBlank() || chapter.sourceMangaId == manga.id) &&
+            (chapter.sourceChapterId.isBlank() || chapter.sourceChapterId == chapter.id)
+
+    private fun DownloadEntry.ownsCopyPicture(work: Manga, savedChapter: Chapter): Boolean =
+        status == DownloadStatus.COMPLETED && manga.id == work.id && chapter.id == savedChapter.id &&
+            nativeCopyPicture(manga, chapter) &&
+            (manga.sourceUuid.isBlank() || work.sourceUuid.isBlank() || manga.sourceUuid == work.sourceUuid)
 
     /** Keep the original page order and remote URLs, even when only some images are saved. */
     suspend fun storedPages(mangaId: String, chapterId: String): List<Page>? = withContext(Dispatchers.IO) {

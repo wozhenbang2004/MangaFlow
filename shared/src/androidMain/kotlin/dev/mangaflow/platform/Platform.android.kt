@@ -41,6 +41,7 @@ actual fun formatInstantMillis(value: Long, pattern: String): String =
 actual fun formatProtocolInstantMillis(value: Long, pattern: String): String =
     DateTimeFormatter.ofPattern(pattern, Locale.US).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(value))
 actual val platformKind: PlatformKind = PlatformKind.ANDROID
+internal actual val windowsPlatform: Boolean = false
 actual fun platformVersion(context: PlatformContext): String = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
 actual fun openPlatformUrl(context: PlatformContext, url: String): Boolean = runCatching {
     require(url.startsWith("https://"))

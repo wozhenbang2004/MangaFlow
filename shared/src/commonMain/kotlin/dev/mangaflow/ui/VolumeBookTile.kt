@@ -103,6 +103,7 @@ internal fun VolumeBookTile(
     sourcesEnabled: Boolean,
     onCoverError: () -> Unit,
     onRetryCover: () -> Unit,
+    alternateDownload: String? = null,
     sourceMarks: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -178,7 +179,7 @@ internal fun VolumeBookTile(
                     stateDescription = listOfNotNull(
                         "续读章节".takeIf { current },
                         chapterReadingStatus(progress, progressKnown),
-                        chapterStatus(entry, null, preparation),
+                        chapterStatus(entry, null, preparation, alternateDownload),
                         "封面加载中".takeIf { quietLoading && busy && cover.error == null },
                     ).filter(String::isNotBlank).joinToString("，")
                 },
@@ -210,7 +211,8 @@ internal fun VolumeBookTile(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { sourceMarks() }
                     ChapterReadMark(progress, progressKnown, size = 12.dp)
-                    ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation)
+                    ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation,
+                        alternateDownload = alternateDownload)
                     if (desktop) Box(Modifier.size(32.dp)) {
                         DesktopMoreButton(desktopActions, label = chapter.title + "的操作")
                     }

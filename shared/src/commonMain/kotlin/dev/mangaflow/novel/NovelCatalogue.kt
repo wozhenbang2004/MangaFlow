@@ -25,7 +25,7 @@ internal class NovelCatalogue(
 ) {
     private val searchFragments by lazy { titleFragments(query).take(3) }
     private data class SourcePage(val rows: List<Candidate>, val next: Int?, val lastPage: Int,
-        val loadedAt: Long, val term: String)
+        val loadedAt: Long, val term: String, val manualOnly: Boolean)
     private data class Failure(val page: Int, val message: String, val failedAt: Long)
     private data class Request(val owner: Any, val job: Job)
 
@@ -63,9 +63,10 @@ internal class NovelCatalogue(
         load(sources.map { it to 0 })
     }
 
-    suspend fun more() {
+    suspend fun more(manual: Boolean) {
         load(sources.mapNotNull { source ->
-            pages[source.id]?.next?.takeIf { source.id !in failures }?.let { source to it }
+            pages[source.id]?.takeIf { source.id !in failures && (manual || !it.manualOnly) }
+                ?.next?.let { source to it }
         })
     }
 
@@ -115,13 +116,24 @@ internal class NovelCatalogue(
                                 it.sourceId == id && it.id.isNotBlank() && it.title.isNotBlank() && existing.add(it.key)
                             }?.let(::Candidate)
                         }
-                        SourcePage(prior + appended, (page + 1).takeIf { result.hasMore && appended.isNotEmpty() },
-                            page, monotonicTimeMillis(), term)
+                        val next = when {
+                            !result.hasMore -> null
+                            appended.isNotEmpty() -> page + 1
+                            // Only a known book from this source plus a real advancing link can
+                            // keep the manual action alive after a wholly overlapping page.
+                            else -> result.confirmedNextPage?.takeIf { cursor ->
+                                cursor > page && result.books.any { it.title.isNotBlank() && it.key in existing }
+                            }
+                        }
+                        val rows = if (appended.isEmpty()) prior else prior + appended
+                        SourcePage(rows, next, page, monotonicTimeMillis(), term,
+                            manualOnly = next != null && appended.isEmpty())
                     }
                     if (requests[id]?.owner === owner) {
-                        pages[id] = accepted
+                        val previous = pages.put(id, accepted)
                         failures.remove(id)
-                        rowRevision++
+                        // Cursor and retry state still publish in finally; unchanged rows need no new grouping.
+                        if (previous?.rows !== accepted.rows) rowRevision++
                         projectRows()
                     }
                 } catch (cancelled: CancellationException) {
@@ -164,9 +176,10 @@ internal class NovelCatalogue(
     }
 
     private fun publish(groups: List<List<NovelBook>> = state.groups) {
+        val available = pages.filter { (id, page) -> page.next != null && id !in requests && id !in failures }.values
         state = NovelBrowseState(
             groups, requests.keys.toSet(), failures.mapValues { it.value.message },
-            pages.any { (id, page) -> page.next != null && id !in requests && id !in failures },
+            hasMore = available.isNotEmpty(), canLoadOnScroll = available.any { !it.manualOnly },
         )
     }
 }

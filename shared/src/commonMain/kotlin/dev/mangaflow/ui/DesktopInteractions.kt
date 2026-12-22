@@ -81,6 +81,7 @@ internal fun desktopShelfAction(favorite: Boolean, addLabel: String = "加入书
 internal fun DesktopContextMenuArea(
     actions: List<DesktopMenuAction>,
     backdrop: HazeState? = null,
+    onMenuOpened: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     if (platformKind != PlatformKind.DESKTOP || actions.isEmpty()) {
@@ -90,10 +91,12 @@ internal fun DesktopContextMenuArea(
     var visible by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<IntOffset?>(null) }
     val latestActions by rememberUpdatedState(actions)
+    val latestOnMenuOpened by rememberUpdatedState(onMenuOpened)
     Box(Modifier
         .onPreviewKeyEvent { event ->
             if (event.type == KeyEventType.KeyDown && latestActions.isNotEmpty() &&
                 (event.key == Key.Menu || event.key == Key.F10 && event.isShiftPressed)) {
+                if (!visible) latestOnMenuOpened?.invoke()
                 anchor = null
                 visible = true
                 true
@@ -106,6 +109,7 @@ internal fun DesktopContextMenuArea(
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed &&
                         latestActions.isNotEmpty()) {
+                        if (!visible) latestOnMenuOpened?.invoke()
                         val point = event.changes.firstOrNull()?.position
                         anchor = point?.let { IntOffset(it.x.roundToInt(), it.y.roundToInt()) }
                         visible = true

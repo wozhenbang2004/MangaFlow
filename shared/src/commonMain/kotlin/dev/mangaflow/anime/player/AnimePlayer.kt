@@ -132,6 +132,30 @@ data class AnimePlayerTrack(
     val selected: Boolean = false,
 )
 
+/** Menu intent only, kept out of the playback controller's observation stream. */
+internal sealed interface AnimeTrackMenuChoice {
+    data object Automatic : AnimeTrackMenuChoice
+    data class Fixed(val trackId: String) : AnimeTrackMenuChoice
+}
+
+internal data class AnimeTrackMenuChoices(val video: AnimeTrackMenuChoice?, val audio: AnimeTrackMenuChoice?)
+
+internal class AnimeTrackMenuChoiceReceipt(snapshot: AnimePlayerState, private val choices: AnimeTrackMenuChoices) {
+    private val session = snapshot.sessionGeneration
+    private val asset = snapshot.assetKey
+    private val episode = snapshot.episodeId
+    private val tracks = snapshot.tracks
+
+    fun forSnapshot(snapshot: AnimePlayerState): AnimeTrackMenuChoices? = choices.takeIf {
+        session == snapshot.sessionGeneration && asset == snapshot.assetKey &&
+            episode == snapshot.episodeId && tracks === snapshot.tracks
+    }
+}
+
+internal interface AnimeTrackMenuChoiceSource {
+    val trackMenuChoices: StateFlow<AnimeTrackMenuChoiceReceipt?>
+}
+
 data class AnimeRealtimeFrameRequest(val model: EngineModel, val targetFps: Double?, val automatic: Boolean = false)
 
 /** Observed CPU wall times for the native submission/hand-off stages. */
@@ -326,6 +350,8 @@ data class AnimePlayerState(
     val videoDecoder: AnimeVideoDecoderEvidence? = null,
     /** The last explicit replay from EOF whose native playhead left the end, within this media session. */
     val completedReplayTimeline: Long? = null,
+    /** Last accepted explicit seek target; a native backend rebuild is not a user seek. */
+    internal val lastUserSeekPositionMs: Long? = null,
 ) {
     val ended: Boolean get() = phase == AnimePlayerPhase.ENDED
     val isPlaying: Boolean get() = phase == AnimePlayerPhase.READY && playWhenReady && !isBuffering
@@ -351,7 +377,7 @@ interface AnimePlayer {
     fun open(request: AnimePlayerRequest)
     fun play()
     fun pause()
-    fun seekTo(positionMs: Long)
+    fun seekTo(positionMs: Long, userInitiated: Boolean = true)
     fun setSpeed(speed: Float)
     fun configure(options: AnimePlayerOptions)
     fun setVideoScale(scale: AnimeVideoScale)
@@ -391,6 +417,8 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     private data class EndReplay(val generation: Long, val timeline: Long, val endPosition: Long, val duration: Long,
         var routedLanding: Long? = null)
     private var endReplay: EndReplay? = null
+    private class HeldPlaybackSpeed(val gesture: Any, val resumeSpeed: Float)
+    private var heldPlaybackSpeed: HeldPlaybackSpeed? = null
     private var closed = false
     /** Native attempts may be replaced without changing the controller's media-session identity. */
     protected var nativeGeneration = 0L
@@ -431,13 +459,14 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         openNow(request.copy(asset = asset, positionMs = request.positionMs.coerceAtLeast(0L)))
     }
 
-    private fun openNow(next: AnimePlayerRequest, sameSession: Boolean = false) {
+    private fun openNow(next: AnimePlayerRequest, sameSession: Boolean = false, rendererVolume: Float? = null) {
         val previous = mutableState.value
         val generation = ++nativeGeneration
         endReplay = null
         opening?.cancel()
         onPlaybackEnding(next)
         releaseNative()
+        val speed = finishHeldPlaybackSpeed(previous.speed)
         request = next
         val session = previous.sessionGeneration + if (sameSession) 0 else 1
         val viewing = options.takeIf { it.enhancementSessionGeneration == session }
@@ -448,10 +477,10 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
             episodeId = next.asset.episodeId, phase = AnimePlayerPhase.OPENING,
             playWhenReady = next.playWhenReady && (foreground || previous.inPictureInPicture || options.backgroundAudio),
             positionMs = next.positionMs,
-            speed = previous.speed, isBuffering = true,
+            speed = speed, isBuffering = true,
             firstFrameRendered = if (reportsFirstFrame) false else null,
             capabilities = previous.capabilities,
-            videoScale = previous.videoScale, volume = previous.volume,
+            videoScale = previous.videoScale, volume = rendererVolume?.takeIf { sameSession } ?: previous.volume,
             inPictureInPicture = previous.inPictureInPicture,
             preEnhanced = next.localMedia?.enhancedVersion == true,
             enhancementProtection = viewing?.enhancementProtection.takeUnless { next.localMedia?.enhancedVersion == true },
@@ -461,6 +490,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
                 else AnimeVideoEnhancementPhase.WAITING),
             visibleWatchMillis = previous.visibleWatchMillis.takeIf { sameSession },
             completedReplayTimeline = previous.completedReplayTimeline.takeIf { sameSession },
+            lastUserSeekPositionMs = previous.lastUserSeekPositionMs.takeIf { sameSession },
         )
         opening = playerScope.launch(Dispatchers.Main.immediate) {
             try {
@@ -480,11 +510,11 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
     }
 
     /** Rebuild the native renderer within the current episode and source. */
-    protected fun reopenForRendererChange() {
+    protected fun reopenForRendererChange(rendererVolume: Float? = null) {
         val current = state.value
         val media = request ?: return
         openNow(media.copy(positionMs = current.positionMs, playWhenReady = current.playWhenReady,
-            onStartupWaitExpired = null), sameSession = true)
+            onStartupWaitExpired = null), sameSession = true, rendererVolume = rendererVolume)
     }
 
     /** A truncated online stream gets one uncached reopen at its last observed position. */
@@ -542,35 +572,92 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         setPlayingNative(false)
     }
 
-    final override fun seekTo(positionMs: Long) = command {
+    final override fun seekTo(positionMs: Long, userInitiated: Boolean) = command {
         if (request == null) return@command
-        val duration = state.value.durationMs
+        val current = state.value
+        val duration = current.durationMs
         val target = if (duration > 0L) positionMs.coerceIn(0L, duration) else positionMs.coerceAtLeast(0L)
+        val generation = nativeGeneration
+        val timeline = current.timelineGeneration + 1
         beginPlaybackSeek(target)
         seekNative(target)
+        if (userInitiated && (current.phase == AnimePlayerPhase.READY || current.ended)) publish(generation) {
+            if (it.timelineGeneration == timeline && it.phase != AnimePlayerPhase.ERROR)
+                it.copy(lastUserSeekPositionMs = target) else it
+        }
     }
 
     /** Application and native media controls start the same timeline before consuming its frames. */
-    protected fun beginPlaybackSeek(positionMs: Long, playWhenReady: Boolean = state.value.playWhenReady) {
+    protected fun beginPlaybackSeek(positionMs: Long, playWhenReady: Boolean = state.value.playWhenReady,
+        confirmedUserSeek: Boolean = false) {
         val current = state.value
         mutableState.value = current.copy(
             positionMs = positionMs, playWhenReady = playWhenReady,
             timelineGeneration = current.timelineGeneration + 1,
+            lastUserSeekPositionMs = if (confirmedUserSeek) positionMs else current.lastUserSeekPositionMs,
             bufferedMs = -1L, bufferMetrics = null, nativeVideoStatistics = null,
             sourceFps = null, decoderOutputFrames = null, droppedFrames = null,
             presentedFps = null, presentedFrames = null, frameMetrics = null,
             preparedVideoWindow = null, preparedVideoIssue = null,
             videoEnhancement = current.videoEnhancement.copy(observation = null),
-            realtimeMotion = current.realtimeMotion?.withoutTimelineSamples(),
+            realtimeMotion = current.realtimeMotion?.withoutTimelineSamples()?.let { motion ->
+                // Active details can include the previous timeline's measured rate. Keep the
+                // engine phase and failure reasons, but wait for this timeline's new detail.
+                if (motion.phase == AnimeVideoEnhancementPhase.ACTIVE)
+                    motion.copy(detail = "进度已变更，等待新的补帧输出") else motion
+            },
             phase = if (current.ended) AnimePlayerPhase.READY else current.phase,
         )
     }
 
     final override fun setSpeed(speed: Float) = command(fatal = false) {
+        setAndPublishSpeed(speed) { heldPlaybackSpeed = null }
+    }
+
+    internal fun beginHeldPlaybackSpeed(gesture: Any, owner: AnimePlayerState, speed: Float) = command(fatal = false) {
+        val live = state.value
+        if (!live.isPlaying || live.playbackSuppressed || live.sessionGeneration != owner.sessionGeneration ||
+            live.timelineGeneration != owner.timelineGeneration || live.assetKey != owner.assetKey ||
+            live.episodeId != owner.episodeId) return@command
+        val previous = heldPlaybackSpeed
+        val hold = HeldPlaybackSpeed(gesture, previous?.resumeSpeed ?: live.speed)
+        heldPlaybackSpeed = hold
+        try {
+            setAndPublishSpeed(speed) {}
+        } catch (failure: Throwable) {
+            if (heldPlaybackSpeed === hold) heldPlaybackSpeed = previous
+            throw failure
+        }
+    }
+
+    internal fun endHeldPlaybackSpeed(gesture: Any) = command(fatal = false) {
+        val hold = heldPlaybackSpeed?.takeIf { it.gesture === gesture } ?: return@command
+        setAndPublishSpeed(hold.resumeSpeed) {
+            if (heldPlaybackSpeed === hold) heldPlaybackSpeed = null
+        }
+    }
+
+    protected fun acceptControllerPlaybackSpeed(generation: Long, speed: Float) {
+        if (heldPlaybackSpeed == null || !isCurrent(generation) || !speed.isFinite() || speed <= 0f) return
+        heldPlaybackSpeed = null
+        publish(generation) { if (it.speed == speed) it else it.copy(speed = speed, frameMetrics = null) }
+    }
+
+    private fun finishHeldPlaybackSpeed(liveSpeed: Float): Float {
+        // The outgoing decoder may still be at the held rate while the new episode starts.
+        val resumeSpeed = heldPlaybackSpeed?.resumeSpeed ?: liveSpeed
+        heldPlaybackSpeed = null
+        return resumeSpeed
+    }
+
+    private fun setAndPublishSpeed(speed: Float, onAccepted: () -> Unit) {
         require(speed.isFinite() && speed > 0f) { "播放速度必须大于零" }
+        val generation = nativeGeneration
         val accepted = setSpeedNative(speed)
         check(accepted.isFinite() && accepted > 0f) { "播放器没有接受这个倍速，请选择其他速度" }
-        mutableState.value = mutableState.value.copy(speed = accepted, frameMetrics = null)
+        if (!isCurrent(generation)) return
+        onAccepted()
+        publish(generation) { it.copy(speed = accepted, frameMetrics = null) }
     }
 
     final override fun configure(options: AnimePlayerOptions) {
@@ -687,7 +774,7 @@ internal abstract class SessionAnimePlayer(applicationScope: CoroutineScope) : A
         request = null
         mutableState.value = AnimePlayerState(
             sessionGeneration = mutableState.value.sessionGeneration + 1,
-            speed = mutableState.value.speed,
+            speed = finishHeldPlaybackSpeed(mutableState.value.speed),
             capabilities = mutableState.value.capabilities,
             videoScale = mutableState.value.videoScale, volume = mutableState.value.volume,
             inPictureInPicture = mutableState.value.inPictureInPicture,

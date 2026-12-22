@@ -768,7 +768,10 @@ internal abstract class RoutedNativeAnimePlayer(scope: CoroutineScope) : Session
         })
     }
     override fun setVolumeNative(volume: Float) {
-        checkNotNull(engine.value?.features?.get(AudioLevelController)) { "当前播放器不支持调整音量" }.setVolume(volume)
+        val native = engine.value
+        // openNative applies state.volume when the replacement backend is attached.
+        if (native == null && state.value.phase == AnimePlayerPhase.OPENING) return
+        checkNotNull(native?.features?.get(AudioLevelController)) { "当前播放器不支持调整音量" }.setVolume(volume)
     }
     override fun selectTrackNative(kind: AnimeTrackKind, id: String?) {
         val metadata = checkNotNull(engine.value?.features?.get(MediaMetadata)) { "当前播放器未提供可选轨道" }

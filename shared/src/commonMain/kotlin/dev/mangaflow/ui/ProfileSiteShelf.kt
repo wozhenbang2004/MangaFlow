@@ -106,7 +106,8 @@ internal class ProfileSiteShelf(
                     val result = repository.sourceFavorites(source.id, selectedRequest.folder, selectedRequest.page)
                     requireCurrent(current)
                     val merged = (books + validatedBooks(result)).distinctBy(Manga::id)
-                    nextPage = if (merged.size > books.size) result.validNextPage(selectedRequest.page) else null
+                    // A duplicate-only or empty page can still lead to new favorites on the next manual request.
+                    nextPage = result.validNextPage(selectedRequest.page)
                     books = merged
                 }
             }

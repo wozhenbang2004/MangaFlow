@@ -12,6 +12,8 @@ data class AnimeAssociationProgress(
     val phase: AnimeAssociationPhase,
     val message: String? = null,
     val candidateChecks: List<AnimeAssociationCandidateCheck> = emptyList(),
+    /** The selected source changed before its old directory attempt could finish. */
+    val superseded: Boolean = false,
 )
 
 data class AnimeAssociationCandidateCheck(

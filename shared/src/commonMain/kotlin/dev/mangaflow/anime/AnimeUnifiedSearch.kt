@@ -38,6 +38,7 @@ internal data class AnimeSearchIndex(
     val hasMore: Boolean = false,
     val loading: Boolean = false,
     val error: String? = null,
+    val failedPage: Int? = null,
     /** Stable completed prefix; a retried partial page replaces its own rows in remote order. */
     val completedItems: List<AnimeSubject> = emptyList(),
     /** Confirmed rows from a page still being checked cannot establish a unique alias for source searches. */
@@ -213,9 +214,13 @@ internal class AnimeUnifiedSearch(
         if (state.query.isBlank() || state.index.loading) return
         val owner = generation
         val previous = state.index
-        val page = if (forceRefresh && previous.displayedItems.isEmpty()) 1 else nextPage(previous.page) ?: return
+        val page = when {
+            forceRefresh && previous.failedPage != null -> previous.failedPage
+            forceRefresh && previous.displayedItems.isEmpty() -> 1
+            else -> nextPage(previous.page) ?: return
+        }
         val prefix = previous.completedItems
-        publish(state.copy(index = previous.copy(loading = true, error = null)))
+        publish(state.copy(index = previous.copy(loading = true, error = null, failedPage = null)))
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val requestOwner = coroutineContext[Job]
             val cacheGeneration = metadata.cacheGeneration
@@ -266,7 +271,7 @@ internal class AnimeUnifiedSearch(
                 publish(live.copy(index = AnimeSearchIndex(
                     items = shown, searchTerms = aliases?.second ?: previous.searchTerms,
                     page = if (result.error == null) page else previous.page,
-                    hasMore = result.hasMore, error = result.error,
+                    hasMore = result.hasMore, error = result.error, failedPage = page.takeIf { result.error != null },
                     completedItems = if (result.error == null) shown else prefix)),
                     regroup = shown != live.index.displayedItems, replacesItems = live.index.displayedItems.isNotEmpty())
                 if (page == 1) firstPageAttempts.keys.toList().forEach { sourceId ->
@@ -277,7 +282,7 @@ internal class AnimeUnifiedSearch(
             } catch (failure: Exception) {
                 if (current()) {
                     val live = mutableState.value
-                    publish(live.copy(index = live.index.copy(loading = false,
+                    publish(live.copy(index = live.index.copy(loading = false, failedPage = page,
                         error = failure.message ?: "番剧资料未能更新。")))
                 }
             }
@@ -620,9 +625,16 @@ private fun groupAnimeWorks(
     }
     if (!keepPreviousOrder) return retained
     val exactQuery = normalized(query)
-    return retained.sortedWith(compareByDescending<AnimeSearchGroup> { group ->
-        exactQuery.isNotBlank() && (group.subject?.let {
-            normalized(it.title) == exactQuery || normalized(it.originalTitle) == exactQuery
-        } == true || group.sources.any { normalized(it.title) == exactQuery })
-    }.thenBy { order[it.key] ?: Int.MAX_VALUE })
+    val matchRank = retained.associate { group ->
+        val subject = group.subject
+        group.key to when {
+            exactQuery.isBlank() -> 0
+            subject != null && (normalized(subject.title) == exactQuery || normalized(subject.originalTitle) == exactQuery) -> 2
+            group.sources.any { normalized(it.title) == exactQuery } -> 2
+            subject?.aliases?.any { normalized(it) == exactQuery } == true -> 1
+            else -> 0
+        }
+    }
+    return retained.sortedWith(compareByDescending<AnimeSearchGroup> { matchRank.getValue(it.key) }
+        .thenBy { order[it.key] ?: Int.MAX_VALUE })
 }

@@ -74,6 +74,7 @@ actual fun formatProtocolInstantMillis(value: Long, pattern: String): String = N
     stringFromDate(NSDate.dateWithTimeIntervalSince1970(value / 1_000.0))
 }
 actual val platformKind: PlatformKind = PlatformKind.IOS
+internal actual val windowsPlatform: Boolean = false
 actual fun platformVersion(context: PlatformContext): String =
     NSBundle.mainBundle.objectForInfoDictionaryKey("CFBundleShortVersionString") as? String ?: "0.1.0"
 actual fun openPlatformUrl(context: PlatformContext, url: String): Boolean {

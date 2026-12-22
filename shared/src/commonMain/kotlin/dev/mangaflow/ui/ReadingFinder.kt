@@ -59,7 +59,8 @@ internal fun Manga.readingSearchText(chapter: String): String = buildString {
 /** The index belongs to one immutable, already scoped list. Never pair old offsets with new books. */
 @Composable
 internal fun <T> rememberReadingMatches(
-    records: List<T>, terms: List<String>, vararg indexKeys: Any?, text: (T) -> String,
+    records: List<T>, terms: List<String>, vararg indexKeys: Any?,
+    matchExtraTerm: ((T, String) -> Boolean)? = null, text: (T) -> String,
 ): List<T>? {
     if (records.isEmpty()) return records
     val index = remember(records, *indexKeys) { mutableStateOf<List<String>?>(null) }
@@ -73,17 +74,20 @@ internal fun <T> rememberReadingMatches(
     }
     if (terms.isEmpty()) return records
     val entries = index.value ?: return null
-    if (records.size < 256) return remember(index, terms) {
-        records.filterIndexed { i, _ -> terms.all { it in entries[i] } }
+    fun matchesTerms(i: Int, record: T) = terms.all { term ->
+        term in entries[i] || matchExtraTerm?.invoke(record, term) == true
+    }
+    if (records.size < 256) return remember(index, terms, matchExtraTerm) {
+        records.filterIndexed(::matchesTerms)
     }
     // Keep the last complete results mounted while the next keystroke is processed.
     // Replacing the shelf or search index always retires the old results.
     var matches by remember(index) { mutableStateOf<List<T>?>(null) }
-    LaunchedEffect(index, terms) {
+    LaunchedEffect(index, terms, matchExtraTerm) {
         matches = withContext(Dispatchers.Default) {
-            records.filterIndexed { i, _ ->
+            records.filterIndexed { i, record ->
                 if (i % 64 == 0) ensureActive()
-                terms.all { it in entries[i] }
+                matchesTerms(i, record)
             }
         }
     }

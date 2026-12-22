@@ -280,8 +280,8 @@ class CopyExploreController(
                     return@launch
                 }
                 _state.update { current -> current.copy(topic = loaded.topic,
-                    items = (if (page == 0) loaded.items else current.items + loaded.items).distinctBy(Manga::id),
-                    topics = (if (page == 0) loaded.topics else current.topics + loaded.topics).distinctBy(CopyTopic::path),
+                    items = if (page == 0) loaded.items else appendCatalogueRows(current.items, loaded.items, Manga::id),
+                    topics = if (page == 0) loaded.topics else appendCatalogueRows(current.topics, loaded.topics, CopyTopic::path),
                     page = loaded.page, hasMore = loaded.hasMore, loading = false, loadingMore = false,
                     refreshing = false, error = null, failedPage = null,
                     updatedAt = if (page == 0) wallTimeMillis() else current.updatedAt) }
@@ -293,6 +293,15 @@ class CopyExploreController(
                     error = failure.message ?: "内容暂时无法读取，请重试。", failedPage = page) }
             }
         }
+    }
+
+    /** The retained prefix and loaded range already contain only their first row per native key. */
+    private inline fun <T, K> appendCatalogueRows(current: List<T>, incoming: List<T>, key: (T) -> K): List<T> {
+        if (incoming.isEmpty()) return current
+        if (current.isEmpty()) return incoming
+        val seen = current.mapTo(HashSet<K>(current.size), key)
+        val additions = incoming.filter { seen.add(key(it)) }
+        return if (additions.isEmpty()) current else current + additions
     }
 
     fun clearCache() {

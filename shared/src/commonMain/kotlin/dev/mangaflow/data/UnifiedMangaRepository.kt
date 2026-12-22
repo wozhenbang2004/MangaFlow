@@ -745,6 +745,7 @@ class UnifiedMangaRepository(
         val titleKey = spelling.key
         var chosen: Pair<String, MangaPage>? = null
         var empty: MangaPage? = null
+        var emptyWithNext: Pair<String, MangaPage>? = null
         var failure: Exception? = null
         for ((index, term) in spelling.terms.withIndex()) {
             currentCoroutineContext().ensureActive()
@@ -766,6 +767,8 @@ class UnifiedMangaRepository(
                 continue
             }
             if (result.items.isEmpty()) {
+                // A source may advertise another page before yielding its first work.
+                if (result.hasMore && emptyWithNext == null) emptyWithNext = term to result
                 empty = result
                 continue
             }
@@ -784,7 +787,7 @@ class UnifiedMangaRepository(
             chosen = if (preferred == null) term to result else preferred.first to preferred.second.copy(
                 items = (preferred.second.items + result.items).distinctBy(::federatedMangaIdentity))
         }
-        val match = chosen ?: run {
+        val match = chosen ?: emptyWithNext ?: run {
             empty?.let { return it }
             failure?.let { throw it }
             return MangaPage(emptyList(), false)

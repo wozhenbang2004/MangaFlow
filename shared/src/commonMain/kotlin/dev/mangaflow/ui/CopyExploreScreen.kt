@@ -539,10 +539,18 @@ private fun CopyDirectoryDialog(
         if (visible && query.isBlank()) group = if (state.selection.theme?.let(::copyConventionNumber) != null) 1 else 0
     }
     val all = if (group == 1) conventions else ordinary
-    val matches = remember(all, query) {
+    val themeLookup = group != 1 && query.isNotBlank()
+    val simplifiedNames = remember(all, themeLookup) {
+        if (themeLookup) all.map { simplifiedTagQuery(it.name) } else emptyList()
+    }
+    val matches = remember(all, query, themeLookup) {
         val text = query.trim()
+        val simplified = simplifiedTagQuery(text)
         val resolved = copyTagForName(text, all)?.path
-        all.filter { text.isEmpty() || it.name.contains(text, true) || it.path.contains(text, true) || it.path == resolved }
+        all.filterIndexed { index, tag ->
+            text.isEmpty() || tag.name.contains(text, true) || tag.path.contains(text, true) || tag.path == resolved ||
+                (themeLookup && simplifiedNames[index].contains(simplified, ignoreCase = true))
+        }
     }
     val desktop = fitsDesktopIndex(LocalMangaWindow.current.width, 850.dp)
     val positions = rememberSaveable(saver = CopyExplorePositionsSaver) { LinkedHashMap<String, LazyGridState>() }
@@ -572,45 +580,62 @@ private fun CopyDirectoryDialog(
                     state.directoryError?.let { message ->
                         CopyExploreNotice("目录更新失败", message, visible && !state.directoryLoading, onRetry)
                     }
-                    val key = "${group}:${query.trim()}"
-                    val grid = if (desktop) remember(positions, key) { positions.positionFor(key) } else rememberLazyGridState()
+                    val keyword = query.trim()
+                    val compactAndroid = !desktop && platformKind == PlatformKind.ANDROID
+                    val grid = when {
+                        desktop -> {
+                            val positionKey = "$group:$keyword"
+                            remember(positions, positionKey) { positions.positionFor(positionKey) }
+                        }
+                        compactAndroid -> {
+                            val themesGrid = remember { LazyGridState() }
+                            val conventionsGrid = remember { LazyGridState() }
+                            if (keyword.isEmpty()) {
+                                if (group == 1) conventionsGrid else themesGrid
+                            } else remember(group, keyword) { LazyGridState() }
+                        }
+                        else -> rememberLazyGridState()
+                    }
                     val columnCount = if (desktop) MangaLayout.columns(directoryWidth, 5,
                         140.dp * LocalDensity.current.fontScale.coerceAtLeast(1f), 4.dp, 14.dp)
                         else if (directoryWidth >= 440.dp) 3 else 2
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                    LazyVerticalGrid(columns = GridCells.Fixed(columnCount),
-                        state = grid, modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        contentPadding = PaddingValues(end = if (desktop) 8.dp else 0.dp, bottom = 10.dp)) {
-                        if (state.selection.theme != null || state.selection.original != null) item(
-                            key = "current-selection", span = { GridItemSpan(maxLineSpan) }) {
-                            SelectionContainer {
-                                Text(listOfNotNull(state.selection.original?.let { "原作：${it.name}" },
-                                    state.selection.theme?.let { "已选：${it.name}" }).joinToString("\n"),
-                                    Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        // Retire the previous grid's scroll scope when its Android position owner changes.
+                        key(if (compactAndroid) grid else Unit) {
+                            LazyVerticalGrid(columns = GridCells.Fixed(columnCount),
+                                state = grid, modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                contentPadding = PaddingValues(end = if (desktop) 8.dp else 0.dp, bottom = 10.dp)) {
+                                if (state.selection.theme != null || state.selection.original != null) item(
+                                    key = "current-selection", span = { GridItemSpan(maxLineSpan) }) {
+                                    SelectionContainer {
+                                        Text(listOfNotNull(state.selection.original?.let { "原作：${it.name}" },
+                                            state.selection.theme?.let { "已选：${it.name}" }).joinToString("\n"),
+                                            Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                item(key = "all") {
+                                    CopyDirectoryChoice("不限题材", null, state.selection.theme == null, visible) { onChoose(null) }
+                                }
+                                items(matches, key = { "tag:" + it.path }) { tag ->
+                                    CopyDirectoryChoice(tag.name, tag.count, state.selection.theme?.path == tag.path, visible) {
+                                        onChoose(tag)
+                                    }
+                                }
+                                if (matches.isEmpty()) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(when {
+                                        state.directoryLoading -> "正在读取…"
+                                        query.isNotBlank() -> "没有匹配的名称"
+                                        state.directoryError != null -> "目录未能读取，请重试"
+                                        else -> "当前目录没有这一类标签"
+                                    }, Modifier.padding(vertical = 24.dp), style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
+                            if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(6.dp))
                         }
-                        item(key = "all") {
-                            CopyDirectoryChoice("不限题材", null, state.selection.theme == null, visible) { onChoose(null) }
-                        }
-                        items(matches, key = { "tag:" + it.path }) { tag ->
-                            CopyDirectoryChoice(tag.name, tag.count, state.selection.theme?.path == tag.path, visible) {
-                                onChoose(tag)
-                            }
-                        }
-                        if (matches.isEmpty()) item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
-                            Text(when {
-                                state.directoryLoading -> "正在读取…"
-                                query.isNotBlank() -> "没有匹配的名称"
-                                state.directoryError != null -> "目录未能读取，请重试"
-                                else -> "当前目录没有这一类标签"
-                            }, Modifier.padding(vertical = 24.dp), style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(6.dp))
                     }
                 }
             }

@@ -36,6 +36,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.Format
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -44,6 +45,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Util
@@ -100,6 +102,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -122,8 +125,10 @@ actual fun initializeAnimeStorage(context: PlatformContext) {
 internal class AndroidAnimePlayer(
     private val context: PlatformContext,
     scope: CoroutineScope,
-) : SessionAnimePlayer(scope) {
+) : SessionAnimePlayer(scope), AnimeTrackMenuChoiceSource {
     val engine = MutableStateFlow<ExoPlayer?>(null)
+    private val mutableTrackMenuChoices = MutableStateFlow<AnimeTrackMenuChoiceReceipt?>(null)
+    override val trackMenuChoices = mutableTrackMenuChoices.asStateFlow()
     private val loadControls = WeakHashMap<ExoPlayer, AndroidAnimeLoadControl>()
     private val videoDecoders = WeakHashMap<ExoPlayer, AnimeVideoDecoderEvidence>()
     private var lastAcceptedForwardBytes = AnimePlayerOptions().bufferForwardBytes
@@ -233,6 +238,7 @@ internal class AndroidAnimePlayer(
     private var lastEnhancementSubmissionAt: Long? = null
     private var enhancementRecoveryUsed = false
     private var nativeVideoRecoveryPending = false
+    private var recoveryControllerPlayWhenReady: Boolean? = null
     private var nativeVideoRecoveryFailed = false
     private var nativeVideoOnly = false
     private var nativeVideoRestored = false
@@ -260,6 +266,10 @@ internal class AndroidAnimePlayer(
     private val videoHosts = mutableSetOf<Any>()
     private val trackBindings = mutableMapOf<String, Pair<TrackGroup, Int>>()
     private var trackGroups = emptyList<TrackGroup>()
+    private class TrackMenuChoiceOwner(val engine: ExoPlayer) {
+        var publishedTracks: List<AnimePlayerTrack>? = null
+    }
+    private var trackMenuChoiceOwner: TrackMenuChoiceOwner? = null
     private var trackRevision = 0L
     private var activity: Activity? = null
     private var activityHost: Any? = null
@@ -669,7 +679,7 @@ internal class AndroidAnimePlayer(
             return false
         }
         preparedMedia = owner.media
-        publishTracks(generation, exo.currentTracks)
+        publishTracks(generation, exo, exo.currentTracks)
         reportUnsupportedSubtitles(generation, owner.resources.unsupportedSubtitle)
         applyVideoEnhancement(generation, exo)
         configureActiveMedia(exo)
@@ -970,7 +980,7 @@ internal class AndroidAnimePlayer(
                         newPosition.positionMs >= 0L && oldPosition.positionMs != newPosition.positionMs
                     if (systemSeek) {
                         // A lock-screen or notification command goes directly to the MediaSession's ExoPlayer.
-                        beginPlaybackSeek(newPosition.positionMs)
+                        beginPlaybackSeek(newPosition.positionMs, confirmedUserSeek = true)
                         resetAfterPlaybackSeek()
                     }
                     if (seek) {
@@ -1008,9 +1018,13 @@ internal class AndroidAnimePlayer(
                     else it.videoEnhancement,
                 ) }
             }
+            override fun onTrackSelectionParametersChanged(trackSelectionParameters: TrackSelectionParameters) {
+                // Selecting the same rendition explicitly need not change the selected track set.
+                publishTrackMenuChoices(generation, exo)
+            }
             override fun onTracksChanged(tracks: Tracks) {
                 if (!isCurrent(generation) || engine.value !== exo || nativeVideoRecoveryFailed || bufferingTimedOut) return
-                publishTracks(generation, tracks)
+                publishTracks(generation, exo, tracks)
                 if (!nativeVideoOnly && tracks.groups.any { group ->
                     group.type == C.TRACK_TYPE_VIDEO && (0 until group.length).any { index ->
                         group.isTrackSelected(index) && group.getTrackFormat(index).drmInitData != null
@@ -1024,16 +1038,58 @@ internal class AndroidAnimePlayer(
             }
         }
         exo.addListener(observer)
+        // Only MediaSession uses this facade. In-app commands and renderer callbacks keep the raw player.
+        val controllerPlayer = object : ForwardingPlayer(exo) {
+            override fun play() = reportRecoveryTransport(true) { exo.play() }
+
+            override fun pause() = reportRecoveryTransport(false) { exo.pause() }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) =
+                reportRecoveryTransport(playWhenReady) { exo.playWhenReady = playWhenReady }
+
+            private fun reportRecoveryTransport(playing: Boolean, apply: () -> Unit) {
+                val owner = session
+                val fromController = owner != null && owner.player === this &&
+                    owner.controllerForCurrentRequest != null && exo.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)
+                apply()
+                if (!fromController || !nativeVideoRecoveryPending || !isCurrent(generation) ||
+                    owner !== session || owner?.player !== this || engine.value !== exo || reportingEngine !== exo) return
+                // Recovery ignores general reports from the outgoing player, but still owns this explicit command.
+                // Do not treat a natural end (or a rejected Play) as a new request to start the replacement.
+                if (exo.playWhenReady != playing ||
+                    playing && (exo.playbackState == Player.STATE_ENDED || !canCarryControllerPlay())) return
+                recoveryControllerPlayWhenReady = playing
+            }
+
+            override fun setPlaybackSpeed(speed: Float) = reportControllerSpeed { exo.setPlaybackSpeed(speed) }
+
+            override fun setPlaybackParameters(playbackParameters: PlaybackParameters) =
+                reportControllerSpeed { exo.playbackParameters = playbackParameters }
+
+            private fun reportControllerSpeed(apply: () -> Unit) {
+                val owner = session
+                val fromController = owner != null && owner.player === this &&
+                    owner.controllerForCurrentRequest != null && exo.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH)
+                apply()
+                if (!fromController || !isCurrent(generation) || owner !== session ||
+                    owner?.player !== this || engine.value !== exo || reportingEngine !== exo ||
+                    nativeVideoRecoveryPending || nativeVideoRecoveryFailed || bufferingTimedOut ||
+                    exo.playerError != null) return
+                // An explicit choice equal to the held speed is still a choice; Media3 emits no event for it.
+                acceptControllerPlaybackSpeed(generation, exo.playbackParameters.speed)
+            }
+        }
         val existingSession = session
+        clearTrackMenuChoices()
         try {
             if (existingSession == null) {
-                session = MediaSession.Builder(context, exo).setId("mangaflow-anime").build().also {
+                session = MediaSession.Builder(context, controllerPlayer).setId("mangaflow-anime").build().also {
                     AnimePlaybackSessions.attach(context, this, it)
                 }
             } else {
                 // A failed GL backend can change without replacing the app's session/token, route,
                 // asset identity, offline lease, playback-history owner or media-service attachment.
-                existingSession.setPlayer(exo)
+                existingSession.setPlayer(controllerPlayer)
             }
         } catch (failure: Throwable) {
             exo.removeListener(observer)
@@ -1041,6 +1097,7 @@ internal class AndroidAnimePlayer(
         }
         listener = observer
         submittedVideoEffects = false
+        trackMenuChoiceOwner = TrackMenuChoiceOwner(exo)
         engine.value = exo
     }
 
@@ -1546,6 +1603,9 @@ internal class AndroidAnimePlayer(
         }
     }
 
+    private fun canCarryControllerPlay(): Boolean =
+        foreground || state.value.inPictureInPicture || options.backgroundAudio
+
     private fun recoverNativeVideo(
         generation: Long,
         exo: ExoPlayer,
@@ -1555,6 +1615,7 @@ internal class AndroidAnimePlayer(
         if (!isCurrent(generation) || engine.value !== exo || nativeVideoOnly || enhancementRecoveryUsed || bufferingTimedOut) return false
         retainInterruptedPlayhead(generation, exo)
         enhancementRecoveryUsed = true
+        recoveryControllerPlayWhenReady = null
         nativeVideoRecoveryPending = true
         nativeVideoRestored = false
         enhancementRevision++
@@ -1582,7 +1643,7 @@ internal class AndroidAnimePlayer(
             try {
                 val media = requireNotNull(preparedMedia)
                 val position = state.value.positionMs
-                val playing = state.value.playWhenReady
+                val previousPlayWhenReady = state.value.playWhenReady
                 val parameters = exo.trackSelectionParameters
                 val speed = state.value.speed
                 val volume = state.value.volume
@@ -1593,9 +1654,17 @@ internal class AndroidAnimePlayer(
                 listener?.let { exo.removeListener(it) }
                 nativeVideoOnly = true
                 connectEngine(generation, fresh)
+                // The retiring player can still receive a later native pause (e.g. headphones unplugged).
+                // Revoke only the added Play receipt; this is not a new source of playback intent.
+                if (recoveryControllerPlayWhenReady == true &&
+                    (!exo.playWhenReady || exo.playbackState == Player.STATE_ENDED)) recoveryControllerPlayWhenReady = null
                 runCatching { exo.release() }
                 lastPlaybackError = null
                 fresh.trackSelectionParameters = parameters
+                // Only the new controller intent is gated here; preserve the existing handoff otherwise.
+                val playing = recoveryControllerPlayWhenReady?.takeIf { !it || canCarryControllerPlay() }
+                    ?: previousPlayWhenReady
+                recoveryControllerPlayWhenReady = null
                 publish(generation) { it.copy(positionMs = position, playWhenReady = playing,
                     speed = speed, volume = volume, firstFrameRendered = false) }
                 nativeVideoRecoveryPending = false
@@ -1613,6 +1682,7 @@ internal class AndroidAnimePlayer(
         message: String = "原生画面未能恢复，请重试当前媒体") {
         if (!isCurrent(generation)) return
         nativeVideoRecoveryPending = false
+        recoveryControllerPlayWhenReady = null
         nativeVideoRecoveryFailed = true
         nativeVideoFallbackPhase = AnimeVideoEnhancementPhase.FAILED
         nativeVideoFallbackDetail = message
@@ -1880,6 +1950,7 @@ internal class AndroidAnimePlayer(
                 bufferedMs = exo.bufferedPosition.takeIf { it != C.TIME_UNSET && it >= 0 } ?: -1L,
                 bufferMetrics = loadControls[exo]?.metrics(wallTimeMillis(), exo.isLoading, exo.playbackParameters.speed),
                 speed = exo.playbackParameters.speed,
+                volume = exo.volume.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: previous.volume,
                 isBuffering = exo.playbackState == Player.STATE_BUFFERING,
                 playbackSuppressed = exo.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
                 error = null,
@@ -2119,7 +2190,7 @@ internal class AndroidAnimePlayer(
         remoteMediaPlan != null && state.value.firstFrameRendered != true && state.value.hasVideoTracks != false &&
             isStartupFormatError(error) && error.errorCode != PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
 
-    private fun publishTracks(generation: Long, tracks: Tracks) {
+    private fun publishTracks(generation: Long, exo: ExoPlayer, tracks: Tracks) {
         if (!isCurrent(generation)) return
         val nextGroups = tracks.groups.map { it.mediaTrackGroup }
         if (trackGroups != nextGroups) {
@@ -2158,6 +2229,56 @@ internal class AndroidAnimePlayer(
             else -> null
         }
         publish(generation) { it.copy(tracks = choices, hasVideoTracks = hasVideo) }
+        if (!isCurrent(generation) || engine.value !== exo) return
+        val owner = trackMenuChoiceOwner?.takeIf { it.engine === exo } ?: return
+        // StateFlow can keep the old list instance when the new track list is equal.
+        owner.publishedTracks = state.value.tracks
+        publishTrackMenuChoices(generation, exo)
+    }
+
+    private fun publishTrackMenuChoices(generation: Long, exo: ExoPlayer) {
+        if (!isCurrent(generation) || engine.value !== exo) return
+        val owner = trackMenuChoiceOwner?.takeIf { it.engine === exo } ?: return
+        val snapshot = state.value
+        if (owner.publishedTracks !== snapshot.tracks) return
+        val currentGroups = exo.currentTracks.groups
+        if (currentGroups.size != trackGroups.size ||
+            currentGroups.indices.any { currentGroups[it].mediaTrackGroup != trackGroups[it] }) {
+            mutableTrackMenuChoices.value = null
+            return
+        }
+        // Read menu intent from native overrides, not the automatically selected decoder track.
+        val parameters = exo.trackSelectionParameters
+        val video = readTrackMenuChoice(C.TRACK_TYPE_VIDEO, currentGroups, parameters)
+        val audio = if (C.TRACK_TYPE_AUDIO in parameters.disabledTrackTypes) null
+            else readTrackMenuChoice(C.TRACK_TYPE_AUDIO, currentGroups, parameters)
+        if (video == null && audio == null) mutableTrackMenuChoices.value = null
+        else {
+            val choices = AnimeTrackMenuChoices(video, audio)
+            if (mutableTrackMenuChoices.value?.forSnapshot(snapshot) != choices)
+                mutableTrackMenuChoices.value = AnimeTrackMenuChoiceReceipt(snapshot, choices)
+        }
+    }
+
+    private fun readTrackMenuChoice(
+        type: Int, currentGroups: List<Tracks.Group>, parameters: TrackSelectionParameters,
+    ): AnimeTrackMenuChoice? {
+        if (trackBindings.values.none { it.first.type == type }) return null
+        val overrides = parameters.overrides.values.filter { it.type == type }
+        if (overrides.isEmpty()) return AnimeTrackMenuChoice.Automatic
+        val locked = overrides.singleOrNull() ?: return null
+        val index = locked.trackIndices.singleOrNull() ?: return null
+        val group = currentGroups.singleOrNull { it.mediaTrackGroup == locked.mediaTrackGroup } ?: return null
+        if (!group.isTrackSupported(index)) return null
+        val id = trackBindings.entries.singleOrNull { (_, binding) ->
+            binding.first == locked.mediaTrackGroup && binding.second == index
+        }?.key ?: return null
+        return AnimeTrackMenuChoice.Fixed(id)
+    }
+
+    private fun clearTrackMenuChoices() {
+        trackMenuChoiceOwner = null
+        mutableTrackMenuChoices.value = null
     }
 
     override fun selectTrackNative(kind: AnimeTrackKind, id: String?) {
@@ -2279,6 +2400,7 @@ internal class AndroidAnimePlayer(
     }
 
     override fun setPlayingNative(playing: Boolean) {
+        recoveryControllerPlayWhenReady = null
         if (!playing) { clearLiveEnhancement(); frameWindow.reset(); resetMotionProgress() }
         engine.value?.playWhenReady = playing
     }
@@ -2326,6 +2448,7 @@ internal class AndroidAnimePlayer(
         return exo.playbackParameters.speed
     }
     override fun releaseNative() {
+        clearTrackMenuChoices()
         reportingEngine = null
         visibleWatchSample = null
         frameWindow.reset()
@@ -2351,6 +2474,7 @@ internal class AndroidAnimePlayer(
         enhancementRecoveryUsed = false
         limitedScaleIntent = null
         nativeVideoRecoveryPending = false
+        recoveryControllerPlayWhenReady = null
         nativeVideoRecoveryFailed = false
         nativeVideoOnly = false
         nativeVideoRestored = false

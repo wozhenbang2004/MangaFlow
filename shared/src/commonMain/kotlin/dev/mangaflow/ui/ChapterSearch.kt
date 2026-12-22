@@ -138,6 +138,7 @@ internal fun ChapterSearchField(
     showKeyboardOnOpen: Boolean = false,
     showFindShortcut: Boolean = false,
     placeholder: String = if (showKeyboardOnOpen) "输入卷号、话号或标题" else "查找章节",
+    acceptNumpadEnter: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val keyboard = LocalSoftwareKeyboardController.current
@@ -173,7 +174,9 @@ internal fun ChapterSearchField(
                 .padding(horizontal = 8.dp, vertical = 8.dp)
                 .focusRequester(requester).onFocusChanged { focused = it.isFocused }
                 .onPreviewKeyEvent { event ->
-                    if (!active || event.key != Key.Enter || onOpenMatch == null) false
+                    val opensMatch = event.key == Key.Enter ||
+                        (desktop && acceptNumpadEnter && event.key == Key.NumPadEnter)
+                    if (!active || !opensMatch || onOpenMatch == null) false
                     else {
                         if (event.type == KeyEventType.KeyUp) onOpenMatch()
                         true

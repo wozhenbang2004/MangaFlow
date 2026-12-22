@@ -81,8 +81,8 @@ private class DesktopAnimePlayer(
         val localUrl = localPlaybackUrl
         if (owner.localMedia != null && localUrl == null) return@withLock null
         val frame = readDesktopTimelineThumbnail(
-            context, owner, localUrl, playerScope, if (owner.bypassMediaCache) null else streamCache, positionMs,
-        ) ?: return@withLock null
+            context, owner, localUrl, playerScope, positionMs,
+        ) { streamCache } ?: return@withLock null
         if (!isCurrent(generation) || request !== owner) return@withLock null
         if (thumbnails.size >= 32) thumbnails.remove(thumbnails.keys.first())
         thumbnails[positionMs] = frame
@@ -370,8 +370,13 @@ private class DesktopAnimePlayer(
     fun returnVulkanSurfaceToWindow(surface: WindowsVulkanVideoSurface) = command(fatal = false) {
         val direct = engine.value as? WindowsVulkanMpvPlayer ?: return@command
         if (direct.surface !== surface || context.fullscreenVideoOutput) return@command
-        rememberRendererTracks(direct.impl as MPVHandle)
-        reopenForRendererChange()
+        val generation = nativeGeneration
+        val handle = direct.impl as MPVHandle
+        rememberRendererTracks(handle)
+        // A queued volume observation can trail a mute. Read this handle before replacing it.
+        val volume = try { handle.getPropertyDoubleOrNull("volume") } catch (_: IllegalStateException) { null }
+        if (!isCurrent(generation) || engine.value !== direct || context.fullscreenVideoOutput) return@command
+        reopenForRendererChange(volume?.takeIf(Double::isFinite)?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() })
     }
 
     private fun rememberRendererTracks(handle: MPVHandle) {
@@ -553,7 +558,11 @@ private class DesktopAnimePlayer(
                             event.timelineGeneration = timeline
                             event.nativeGeneration = generation
                             event.statisticsRevision = revision
-                            event.outputBackend = if (backend is WindowsVulkanMpvPlayer) "windows-native-vulkan" else "mediamp-embedded"
+                            val surface = (backend as? WindowsVulkanMpvPlayer)?.surface
+                            event.outputBackend = if (surface != null) "windows-native-vulkan" else "mediamp-embedded"
+                            event.videoHostHwnd = surface?.hostHwnd ?: 0L
+                            event.lastPlacedChildHwnd = surface?.lastPlacedChildHwnd ?: 0L
+                            event.playbackSpeed = playback.speed
                             event.publishedFrames = if (frame != null) publishedFrameCount else -1
                             event.decoderDrops = drops.decoderDroppedFrames ?: -1
                             event.outputDrops = drops.outputDroppedFrames ?: -1
@@ -758,6 +767,10 @@ private class AnimeVideoSample : Event() {
     @JvmField var nativeGeneration = 0L
     @JvmField var statisticsRevision = 0L
     @JvmField var outputBackend: String? = null
+    // Win32 window identifiers, not swapchain addresses. Zero is unknown/not applicable.
+    @JvmField var videoHostHwnd = 0L
+    @JvmField var lastPlacedChildHwnd = 0L
+    @JvmField var playbackSpeed = Float.NaN
     @JvmField var publishedFrames = -1L
     @JvmField var decoderDrops = -1L
     @JvmField var outputDrops = -1L

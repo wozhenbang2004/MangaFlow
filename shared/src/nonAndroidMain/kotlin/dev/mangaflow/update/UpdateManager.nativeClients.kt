@@ -54,12 +54,8 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 }
             if (retained != null) {
                 retainedRoute = retained.route
-                val file = releaseAssetSuffixes().firstOrNull { retained.release.url.substringBefore('?').endsWith(it, true) }
-                    ?.let { StorageFile(root, retained.release.sha256 + it) }
                 _state.value = _state.value.copy(phase = UpdatePhase.VERIFYING, message = "正在恢复更新任务…")
-                val complete = withContext(Dispatchers.IO) {
-                    file != null && file.isFile && file.length() == retained.release.bytes && sha256File(file.path) == retained.release.sha256
-                }
+                val complete = withContext(Dispatchers.IO) { hasCompleteInstaller(retained.release) }
                 _state.value = UpdateState(if (complete) UpdatePhase.READY else UpdatePhase.AVAILABLE, retained.release,
                     downloaded = if (complete) retained.release.bytes else 0L, total = retained.release.bytes,
                     message = previousInstallMessage ?: if (complete) "安装包已下载，可继续安装"
@@ -99,6 +95,8 @@ actual class UpdateManager private constructor(private val context: PlatformCont
         _state.value = before.copy(phase = UpdatePhase.CHECKING, message = "正在检查新版本…")
         job = scope.launch {
             var taskClient: NetworkClient? = null
+            // Preserve a complete installer only while the remote candidate is still unknown.
+            var previousInstaller = before.release.takeIf { before.phase == UpdatePhase.READY && incrementalPlan == null }
             try {
                 val route = DownloadRoutingStore.get(context).snapshot(DownloadCategory.UPDATES)
                 val client = NetworkClient(callTimeoutMillis = 20L * 60 * 1_000, route = route)
@@ -128,7 +126,7 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     AppRelease(code, version, notes, checkedUrl(asset.optString("browser_download_url")),
                         digest, asset.optLong("size"), 0, commit)
                 }
-                retainedRoute = null
+                previousInstaller = null
                 val now = wallTimeMillis()
                 prefs.edit().putLong("last_check", now).apply()
                 _state.value = if (release.versionCode <= versionOrder(platformVersion(context))) {
@@ -144,9 +142,19 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                     UpdateState(UpdatePhase.AVAILABLE, release, total = delta?.bytes ?: release.bytes,
                         message = if (delta != null) "发现新版本 ${release.versionName} · 跨版本增量（只下载变动文件）" else "发现新版本 ${release.versionName}", lastChecked = now)
                 }
+                retainedRoute = null
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (failure: Exception) {
-                _state.value = before.copy(phase = if (before.release != null) UpdatePhase.AVAILABLE else UpdatePhase.ERROR,
+                val complete = previousInstaller?.let { installer ->
+                    try { withContext(Dispatchers.IO) { hasCompleteInstaller(installer) } }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { false }
+                } == true
+                _state.value = before.copy(phase = when {
+                    complete -> UpdatePhase.READY
+                    before.release != null -> UpdatePhase.AVAILABLE
+                    else -> UpdatePhase.ERROR
+                },
                     message = failure.message ?: "检查失败，请稍后重试")
             } finally {
                 if (activeClient === taskClient) activeClient = null
@@ -154,6 +162,12 @@ actual class UpdateManager private constructor(private val context: PlatformCont
                 onComplete?.invoke()
             }
         }
+    }
+
+    private fun hasCompleteInstaller(release: AppRelease): Boolean {
+        val suffix = releaseAssetSuffixes().firstOrNull { release.url.substringBefore('?').endsWith(it, true) } ?: return false
+        val file = StorageFile(root, release.sha256 + suffix)
+        return file.isFile && file.length() == release.bytes && sha256File(file.path) == release.sha256
     }
 
     private suspend fun fetchReleaseMetadata(client: NetworkClient, url: String): String {

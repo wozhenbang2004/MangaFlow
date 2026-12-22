@@ -2545,6 +2545,16 @@ private fun MangaFlowContent(
                             }
                             loaded.filter { (it.manga to it.source) in candidates }
                         } else emptyList()
+                        val adoptedResume = adoptedResumeTargets[workId]
+                            ?.takeIf { it.accountOwner == account.profile?.username }
+                        val primaryAdoptedChapter = adoptedResume?.let { target ->
+                            current.state.detail?.chapters?.firstOrNull { it.id == target.chapterId }
+                        }
+                        val desktopAdoptedVariant = remember(model, desktop, adoptedResume, primaryAdoptedChapter,
+                            current.state.manga, current.state.detail) {
+                            adoptedResume?.takeIf { desktop && primaryAdoptedChapter == null }
+                                ?.let { model.adoptedCopyVariant(current.state, it) }
+                        }
                         CompositionLocalProvider(LocalWallpaperActive provides hasWallpaper) {
                             DetailScreen(
                                 manga = current.state.manga, detail = current.state.detail,
@@ -2572,10 +2582,13 @@ private fun MangaFlowContent(
                                         current.state.detail?.chapters.orEmpty())
                                     mangaTrackingOpen = true
                                 }) else null,
-                                preferredResumeChapter = adoptedResumeTargets[current.state.manga.id]
-                                    ?.takeIf { it.accountOwner == account.profile?.username }
-                                    ?.let { target -> current.state.detail?.chapters?.firstOrNull { it.id == target.chapterId } },
-                                onContinuePreferred = { model.continuePreferredResume(current.state.manga) },
+                                preferredResumeChapter = primaryAdoptedChapter ?: desktopAdoptedVariant,
+                                preferredResumeRowKey = desktopAdoptedVariant?.logicalId,
+                                onContinuePreferred = {
+                                    if (desktopAdoptedVariant != null && adoptedResume != null)
+                                        model.continueAdoptedCopyVariant(adoptedResume)
+                                    else model.continuePreferredResume(current.state.manga)
+                                },
                                 downloadEntries = downloads,
                                 downloadPreparations = chapterPreparations,
                                 loadVolumeCover = { chapter, refresh -> model.volumeCover(current.state.manga.id, chapter, refresh) },

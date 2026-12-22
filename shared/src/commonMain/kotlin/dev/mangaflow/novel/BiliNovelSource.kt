@@ -60,7 +60,7 @@ internal class BiliNovelSource : NovelSource {
         val hasMore = books.isNotEmpty() && document.select("a[href]").any {
             ownedLink(url, it.attr("href"))?.encodedPath == nextPath
         }
-        NovelPage(books, hasMore)
+        NovelPage(books, hasMore, confirmedNextPage = (page + 1).takeIf { hasMore && it < Int.MAX_VALUE - 1 })
     }
 
     override suspend fun detail(bookId: String): NovelDetail = withContext(Dispatchers.Default) {

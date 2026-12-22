@@ -663,7 +663,7 @@ internal fun NovelWorkspace(
                         state = if (catalogueVisible) catalogue.state else NovelBrowseState(pending = scopeKey.sourceIds.toSet()),
                         resultQuery = catalogue.query, onOpen = { book, alternatives -> open(book, alternatives) },
                         onRetry = { id -> scope.launch { catalogue.retry(id) } },
-                        onLoadMore = { scope.launch { catalogue.more() } },
+                        onLoadMore = { manual -> scope.launch { catalogue.more(manual) } },
                         onRefresh = { scope.launch { catalogue.refresh() } },
                         onNavigation = navigation, searchRequest = pendingBrowseSearch,
                         onSearchRequestHandled = { request -> if (pendingBrowseSearch == request) pendingBrowseSearch = 0 },

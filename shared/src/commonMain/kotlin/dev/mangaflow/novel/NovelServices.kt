@@ -10,6 +10,7 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -120,20 +121,29 @@ internal class NovelServices(context: PlatformContext, private val scope: Corout
                     }
                     val update = book.latest.isNotBlank() && fresh.latest.isNotBlank() && book.latest != fresh.latest
                     library.refreshSavedBook(fresh.copy(latest = fresh.latest.ifBlank { book.latest }))
-                    mutableFollowing.value += book.key to NovelFollowResult(updated = update || previous?.updated == true)
+                    finishFollowingCheck(book.key, hasUpdate = update)
                 } catch (cancelled: CancellationException) {
                     mutableFollowing.value -= book.key
                     throw cancelled
                 } catch (failure: Exception) {
-                    mutableFollowing.value += book.key to NovelFollowResult(updated = previous?.updated == true,
-                        problem = failure.novelMessage("检查更新失败"))
+                    finishFollowingCheck(book.key, problem = failure.novelMessage("检查更新失败"))
                 }
             }
         }
     }
 
+    private fun finishFollowingCheck(key: NovelBookKey, hasUpdate: Boolean = false, problem: String? = null) {
+        // Opening the work while its check is running may already have cleared its old badge.
+        mutableFollowing.update { current ->
+            current + (key to NovelFollowResult(updated = hasUpdate || current[key]?.updated == true, problem = problem))
+        }
+    }
+
     fun acknowledgeUpdate(key: NovelBookKey) {
-        mutableFollowing.value[key]?.let { mutableFollowing.value += key to it.copy(updated = false) }
+        mutableFollowing.update { current ->
+            val result = current[key] ?: return@update current
+            current + (key to result.copy(updated = false))
+        }
     }
 
     fun dismissFailure(key: NovelChapterKey) = downloadQueue.remove(key, onlyFailed = true)

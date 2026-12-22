@@ -40,6 +40,10 @@ import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
 
+internal const val ANDROID_COMBINED_MOTION_HELP =
+    "组合处理规则：未配置预处理模型且画质按 1× 处理时，Anime4K 或原尺寸实时修复先做画质、再补帧；其他组合先补帧。" +
+        "实时补帧最高支持 1080p SDR 输入，实际速度取决于设备与组合负载。"
+
 @Composable
 internal fun EnhancementLiveStatus(
     content: EnhancementContent,
@@ -334,8 +338,7 @@ private fun AnimeEnhancementStatus(
                     AnimeMetricRow("实时补帧 · ${motion.modelName}", motion.detail)
                     dimensions(motion.inputWidth, motion.inputHeight)?.let {
                         AnimeMetricRow("补帧输入", it)
-                        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(
-                            "同时开启时先按原分辨率补帧，再做画质增强。1080p 是补帧输入范围，实际速度取决于设备与组合负载。")
+                        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(ANDROID_COMBINED_MOTION_HELP)
                     }
                     motion.targetFps?.let { AnimeMetricRow("本次处理目标", animeFps(it)) }
                     AnimeMetricGrid(listOf(

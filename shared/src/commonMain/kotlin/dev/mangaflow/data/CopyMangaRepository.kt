@@ -436,6 +436,12 @@ class CopyMangaRepository(
         }
     }
 
+    /** Routing shape only; the public response still has to prove access and chapter ownership. */
+    internal fun isExactPublicChapterKey(mangaId: String, chapterId: String): Boolean = runCatching {
+        segment(mangaId)
+        uuid(chapterId, "章节") == chapterId
+    }.getOrDefault(false)
+
     override suspend fun pages(mangaId: String, chapterId: String, forceRefresh: Boolean): List<Page> {
         currentCoroutineContext().ensureActive()
         segment(mangaId)

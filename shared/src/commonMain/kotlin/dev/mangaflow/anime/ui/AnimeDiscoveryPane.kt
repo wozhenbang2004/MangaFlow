@@ -687,13 +687,16 @@ private fun AnimeDiscoveryFeedGrid(key: String, feed: AnimeDiscoveryFeed?, prefe
                 }
             } else if (fullWeek) {
                 var offset = 0
-                calendarDays.forEach { (day, shows) ->
+                calendarDays.forEachIndexed { sectionIndex, (day, shows) ->
                     val start = offset
                     offset += shows.size
                     item(key = "weekday:$day", span = { GridItemSpan(maxLineSpan) }) {
-                        AnimeDiscoverySectionHeading(
-                            if (day in 1..7) animeBroadcastDateLabel(day, calendarDate) else "放送日期待定",
-                            if (day == calendarDate?.dayOfWeek?.isoDayNumber) "今天 · ${shows.size} 部" else "${shows.size} 部")
+                        // A date heading belongs to the works below it, not the end of the previous day.
+                        Box(Modifier.fillMaxWidth().padding(top = if (sectionIndex == 0) 0.dp else 8.dp)) {
+                            AnimeDiscoverySectionHeading(
+                                if (day in 1..7) animeBroadcastDateLabel(day, calendarDate) else "放送日期待定",
+                                if (day == calendarDate?.dayOfWeek?.isoDayNumber) "今天 · ${shows.size} 部" else "${shows.size} 部")
+                        }
                     }
                     itemsIndexed(shows, key = { _, it -> it.key }, contentType = { _, _ -> "anime-work" }) { index, item ->
                         AnimeDiscoveryCard(item, feed.query, modifier = enterWork(start + index),

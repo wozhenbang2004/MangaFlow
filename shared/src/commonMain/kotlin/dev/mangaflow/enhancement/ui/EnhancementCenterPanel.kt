@@ -459,8 +459,7 @@ internal fun EnhancementSettingsContent(
                     if (motion?.inputWidth != null && motion.inputHeight != null) {
                         EnhancementValue("补帧输入", "${motion.inputWidth} × ${motion.inputHeight}")
                         current.currentPictureSubmission()?.dimensions?.let { EnhancementValue("画质提交尺寸", it) }
-                        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(
-                            "1× 先修复原帧再补帧。2× 先按原尺寸补帧再放大。实时补帧支持最高 1080p SDR 输入。")
+                        if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(ANDROID_COMBINED_MOTION_HELP)
                     }
                     motion?.targetFps?.takeIf { it.isFinite() && it > 0.0 }?.let {
                         EnhancementValue("补帧目标", formatDecimal(it, 1) + " FPS")

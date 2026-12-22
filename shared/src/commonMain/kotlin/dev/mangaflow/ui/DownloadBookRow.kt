@@ -286,17 +286,25 @@ internal fun DownloadChapterRow(
     enhancementTasks: DownloadEnhancements = emptyMap(),
     alignedStatus: Boolean = false,
     statusFocus: FocusRequester? = null,
+    onContextSelect: ((DownloadEntry) -> Unit)? = null,
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
+    val selectAction = DesktopMenuAction("选择这一话", icon = Icons.Outlined.CheckBox, onClick = onManage)
     val actions = buildList {
         add(DesktopMenuAction("阅读这一话", icon = Icons.Outlined.AutoStories, onClick = onRead))
         if (onInspect != null) add(DesktopMenuAction("下载状态与线路", icon = Icons.Outlined.Timeline, onClick = { onInspect(entry) }))
-        add(DesktopMenuAction("选择这一话", icon = Icons.Outlined.CheckBox, onClick = onManage))
+        add(selectAction)
         onRemove?.let { add(DesktopMenuAction("删除这一话", icon = Icons.Outlined.DeleteOutline, destructive = true, onClick = it)) }
+    }
+    // A refreshed row can have the same ID but no longer be the task shown at menu opening.
+    val menuTarget = if (onContextSelect != null) remember { mutableStateOf<DownloadEntry?>(null) } else null
+    val contextActions = if (onContextSelect == null || menuTarget == null) actions else actions.map { action ->
+        if (action === selectAction) action.copy(onClick = { menuTarget.value?.let(onContextSelect) }) else action
     }
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    DesktopContextMenuArea(if (active) actions else emptyList()) {
+    DesktopContextMenuArea(if (active) contextActions else emptyList(),
+        onMenuOpened = menuTarget?.let { target -> { target.value = entry } }) {
     Column(Modifier.fillMaxWidth().motionInputGate(active).combinedClickable(enabled = active, interactionSource = interaction, indication = null,
         onClickLabel = if (managing) "选择 ${entry.chapter.title}" else "阅读 ${entry.chapter.title}",
         onClick = if (managing) onSelect else onRead,
@@ -506,7 +514,8 @@ private fun downloadPageProgress(entries: List<DownloadEntry>): String {
     val total = entries.sumOf { it.totalPages.toLong() }
     return when {
         entries.any { it.totalPages <= 0 } -> if (completed > 0) "已保存 $completed 页" else "页数待获取"
-        entries.all { it.status == DownloadStatus.COMPLETED } -> "$total 页"
+        // Restored file counts can arrive before the stored completion status is reconciled.
+        entries.all { it.status == DownloadStatus.COMPLETED && it.completedPages >= it.totalPages } -> "$total 页"
         else -> "$completed/$total 页"
     }
 }

@@ -890,6 +890,8 @@ internal fun AnimePlayerPane(
                             if (!canControl || !pointerMedia.sameMedia(current) || !expected.owns(current) ||
                                 !current.isPlaying || current.playbackSuppressed) return@press
                             val originalSpeed = current.speed
+                            val heldSpeedOwner = if (platformKind == PlatformKind.ANDROID) player as? SessionAnimePlayer else null
+                            val gesture = Any()
                             coroutineScope {
                                 val fast = launch {
                                     delay(viewConfiguration.longPressTimeoutMillis)
@@ -897,14 +899,19 @@ internal fun AnimePlayerPane(
                                     if (expected.owns(live) && live.isPlaying && !live.playbackSuppressed) {
                                         accelerated = true
                                         holdingFast = true
-                                        player.setSpeed(state.settings.longPressSpeed)
+                                        if (heldSpeedOwner != null) heldSpeedOwner.beginHeldPlaybackSpeed(
+                                            gesture, live, state.settings.longPressSpeed)
+                                        else player.setSpeed(state.settings.longPressSpeed)
                                         if (state.settings.longPressSpeed != originalSpeed) touchFeedback.perform(FeelEvent.Threshold)
                                     }
                                 }
                                 try { tryAwaitRelease() }
                                 finally {
                                     fast.cancel()
-                                    if (accelerated && expected.sameMedia(player.state.value)) player.setSpeed(originalSpeed)
+                                    if (accelerated) {
+                                        if (heldSpeedOwner != null) heldSpeedOwner.endHeldPlaybackSpeed(gesture)
+                                        else if (expected.sameMedia(player.state.value)) player.setSpeed(originalSpeed)
+                                    }
                                     holdingFast = false
                                 }
                             }
@@ -1316,12 +1323,13 @@ internal fun AnimePlayerPane(
             }
         }
         if (settingsPresent && !playback.inPictureInPicture) AnimePlaybackObservation(observations) { current ->
-            AnimePlayerSettings(settingsVisible, settingsStart, controller, state, current, backdrop,
+            AnimePlayerSettings(settingsVisible, settingsStart, controller, player, state, current, backdrop,
                 artwork = controlBackdrop.takeIf { headerOverVideo }, overVideo = headerOverVideo,
                 pictureInPictureFullscreen = fullscreen.takeIf { active && !obscured },
                 onDismiss = { settingsVisible = false; interact() }, onClosed = { settingsPresent = false },
                 onPlayDownload = onPlayDownload, onSources = onSources,
-                onStorage = onStorage, readingsVisible = readingsVisible, onReadingsVisible = { readingsVisible = it })
+                onStorage = onStorage, countdownPaneActive = active && !obscured,
+                readingsVisible = readingsVisible, onReadingsVisible = { readingsVisible = it })
         }
         if (watchPanelPresent && !playback.inPictureInPicture) AnimePlaybackPanel(watchPanelOpen, headerOverVideo,
             controlBackdrop.takeIf { headerOverVideo }, onDismiss = { watchPanelOpen = false; interact() }, onClosed = {

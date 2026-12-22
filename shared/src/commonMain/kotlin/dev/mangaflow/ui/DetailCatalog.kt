@@ -62,6 +62,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.DownloadDone
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Pause
@@ -217,21 +218,25 @@ internal fun DetailCatalog(
     onCancelSourceSelection: () -> Unit = {},
     repository: MangaRepository? = null,
     locateRevision: Int = 0,
+    liveLocateRevision: () -> Int = { locateRevision },
     onLocate: () -> Unit = {},
     onLocateSources: (() -> Unit)? = null,
     desktopFindRequest: Int = 0,
     onOpenMobileSearch: () -> Unit = {},
     onBatchDownload: ((List<Chapter>) -> Unit)? = null,
     preferredChapterId: String? = null,
+    preferredResumeRowKey: String? = null,
     preparations: Map<String, ChapterPreparationState> = emptyMap(),
 ) {
     val desktop = platformKind == PlatformKind.DESKTOP
+    val android = platformKind == PlatformKind.ANDROID
     val groups = remember(chapters) { chapters.groupingBy(Chapter::group).eachCount() }
     val emptyCatalog = chapters.isEmpty()
     val catalogFailure = error?.let(::detailCatalogFailureLabel)
     var chosenGroup by rememberSaveable(mangaId) { mutableStateOf<String?>(null) }
     var groupVisit by rememberSaveable(mangaId) { mutableIntStateOf(0) }
     var appliedLocate by rememberSaveable(mangaId) { mutableIntStateOf(0) }
+    var locateSupersededBySearch by rememberSaveable(mangaId) { mutableStateOf<Int?>(null) }
     var chapterQuery by rememberSaveable(mangaId) { mutableStateOf("") }
     var mobileSearch by rememberSaveable(mangaId) { mutableStateOf(false) }
     var mobileFindRequest by rememberSaveable(mangaId) { mutableIntStateOf(0) }
@@ -278,12 +283,18 @@ internal fun DetailCatalog(
     // An explicitly adopted chapter can be a resume destination without any local read pages.
     val resumeId = preferredChapterId ?: progress?.chapterId
     val locateLabel = if (preferredChapterId != null) "续读章节" else "上次阅读"
-    val locatePending = locateRevision != appliedLocate && resumeId != null
-    LaunchedEffect(locateRevision, locatePending) { if (locatePending && (searching || mobileSearch)) closeSearch() }
-    val locateChapter = remember(chapters, resumeId, locatePending) {
-        if (locatePending && resumeId != null) chapters.firstOrNull { it.id == resumeId }
+    fun ownsLocate() = !android ||
+        (locateRevision == liveLocateRevision() && locateSupersededBySearch != locateRevision)
+    val locatePending = locateRevision != appliedLocate && resumeId != null && ownsLocate()
+    LaunchedEffect(locateRevision, locatePending) {
+        if (locatePending && ownsLocate() && (searching || mobileSearch)) closeSearch()
+    }
+    val locateChapter = remember(chapters, resumeId, locatePending, preferredResumeRowKey) {
+        if (!locatePending || resumeId == null) null
+        else if (preferredResumeRowKey != null)
+            chapters.firstOrNull { it.logicalId.ifBlank { it.id } == preferredResumeRowKey }
+        else chapters.firstOrNull { it.id == resumeId }
             ?: chapters.firstOrNull { chapter -> chapter.variants.any { it.storageId == resumeId } }
-        else null
     }
     // A temporarily empty directory must not clear a restored group or its scroll position.
     val group = locateChapter?.group ?: chosenGroup?.takeIf { groups.isEmpty() || it in groups }
@@ -381,6 +392,8 @@ internal fun DetailCatalog(
                     style = MaterialTheme.typography.labelSmall)
             } else {
                 val openSearch: () -> Unit = {
+                    // Read the live request in case Locate was tapped before recomposition.
+                    if (android) locateSupersededBySearch = liveLocateRevision()
                     onOpenMobileSearch()
                     mobileSearch = true
                     mobileFindRequest++
@@ -588,7 +601,7 @@ internal fun DetailCatalog(
                 }
                 LaunchedEffect(paneActive, groupVisit, locateRevision, locateIndex, searching) {
                     if (!paneActive || searching) return@LaunchedEffect
-                    if (locateIndex != null && locateChapter != null && appliedLocate != locateRevision) {
+                    if (locateIndex != null && locateChapter != null && appliedLocate != locateRevision && ownsLocate()) {
                         landing = ChapterLanding(locateIndex, locateChapter.id, locateRevision)
                         chosenGroup = targetGroup
                         appliedVisit = groupVisit
@@ -668,10 +681,12 @@ internal fun DetailCatalog(
                                             cornerRadius = CornerRadius(10.dp.toPx()))
                                     })
                                 val keys = remember(chapter) { ChapterKeys(chapter) }
-                                val current = if (preferredChapterId != null) chapter.id == preferredChapterId else keys.contains(progress)
+                                val current = if (preferredResumeRowKey != null) rowKey == preferredResumeRowKey
+                                    else if (preferredChapterId != null) chapter.id == preferredChapterId else keys.contains(progress)
                                 val saved = keys.progress(chapterPositions, progress)
                                 val entry = keys.download(downloaded)
                                 val preparation = keys.preparation(preparations, entry)
+                                val alternateDownload = keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode)
                                 if (block.volume) {
                                     val coverState = remember(mangaId, chapter.id) {
                                         val retained = volumeCovers.remove(chapter.id) ?: mutableStateOf(VolumeCoverState())
@@ -705,7 +720,7 @@ internal fun DetailCatalog(
                                             mangaId = mangaId, chapter = chapter, cover = cover,
                                             imageHeaders = { volumeImageHeaders(chapter) },
                                             entry = entry, preparation = preparation,
-                                            progress = saved,
+                                            alternateDownload = alternateDownload, progress = saved,
                                             progressKnown = chapterPositions != null,
                                             current = current,
                                             downloadMode = downloadMode,
@@ -742,7 +757,7 @@ internal fun DetailCatalog(
                                 } else ChapterTile(
                                     chapter = chapter,
                                     entry = entry, preparation = preparation,
-                                    progress = saved,
+                                    alternateDownload = alternateDownload, progress = saved,
                                     current = current,
                                     searchResult = searching,
                                     longTitles = longTitles,
@@ -811,6 +826,7 @@ internal fun DetailCatalog(
     (selectedChapter ?: closingChapter)?.let { chapter ->
         val keys = remember(chapter) { ChapterKeys(chapter) }
         val entry = keys.download(downloaded)
+        val alternateDownload = keys.alternateDownloadLabel(downloaded, preparations, entry, downloadMode)
         MotionBottomSheet(
             onDismissRequest = {
                 selectedChapterId = null
@@ -835,7 +851,7 @@ internal fun DetailCatalog(
                 Text(chapter.title, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, lineHeight = 26.sp)
                 Text(
                     listOf(chapter.group.takeUnless(::isDefaultChapterGroup).orEmpty(), chapterStatus(entry,
-                        keys.progress(chapterPositions, progress), keys.preparation(preparations, entry)))
+                        keys.progress(chapterPositions, progress), keys.preparation(preparations, entry), alternateDownload))
                         .filter(String::isNotBlank).joinToString(" · "),
                     color = DetailMuted, fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 10.dp),
@@ -1033,6 +1049,7 @@ private fun ChapterTile(
     chapter: Chapter,
     entry: DownloadEntry?,
     preparation: ChapterPreparationState?,
+    alternateDownload: String?,
     progress: ReadingProgress?,
     current: Boolean,
     searchResult: Boolean,
@@ -1097,7 +1114,7 @@ private fun ChapterTile(
                 .motionPress(interaction, enabled, pressedScale = .99f).semantics {
                     contentDescription = chapter.title
                     stateDescription = listOf(if (current) "续读章节" else "",
-                        chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation))
+                        chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation, alternateDownload))
                         .filter(String::isNotBlank).joinToString("，")
                 }.padding(start = 12.dp, end = 3.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -1122,10 +1139,11 @@ private fun ChapterTile(
                         if (hasDownloadMark) Row(Modifier.align(Alignment.CenterVertically),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation)
+                            ChapterDownloadMark(entry, downloadMode, size = 12.dp, preparation = preparation,
+                                alternateDownload = alternateDownload)
                             val failed = preparation?.phase == ChapterPreparationPhase.FAILED ||
                                 (preparation == null && entry?.status == DownloadStatus.FAILED)
-                            val label = if (failed && !downloadMode) "下载未完成"
+                            val label = alternateDownload ?: if (failed && !downloadMode) "下载未完成"
                                 else chapterDownloadLabel(entry, preparation)
                             if (label.isNotBlank()) Text(mangaNumberText(label),
                                 color = if (failed) colors.error else DetailSecondary,
@@ -1153,7 +1171,7 @@ private fun ChapterTile(
                     .semantics {
                         contentDescription = chapter.title
                         stateDescription = listOf(if (current) "续读章节" else "",
-                            chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation))
+                            chapterReadingStatus(progress, progressKnown), chapterStatus(entry, null, preparation, alternateDownload))
                             .filter(String::isNotBlank).joinToString("，")
                     },
             ) {
@@ -1202,7 +1220,8 @@ private fun ChapterTile(
                                 if (progress != null) ChapterReadMark(progress, progressKnown, size = markSize)
                             }
                             Box(Modifier.size(markSize), contentAlignment = Alignment.Center) {
-                                if (hasDownloadMark) ChapterDownloadMark(entry, downloadMode, size = markSize, preparation = preparation)
+                                if (hasDownloadMark) ChapterDownloadMark(entry, downloadMode, size = markSize,
+                                    preparation = preparation, alternateDownload = alternateDownload)
                             }
                         }
                     }
@@ -1258,7 +1277,7 @@ private fun CatalogSourceEntry(chapter: Chapter, modifier: Modifier = Modifier,
 }
 
 /** Share encoded variant IDs between the visible row's reading, preparation and transfer states. */
-private class ChapterKeys(chapter: Chapter) {
+private class ChapterKeys(private val chapter: Chapter) {
     private val primary = chapter.id
     private val variants = chapter.variants.map { it.storageId }
 
@@ -1289,6 +1308,19 @@ private class ChapterKeys(chapter: Chapter) {
         return first
     }
 
+    /** The ordinary catalogue still opens the default variant when it borrows this badge. */
+    fun alternateDownloadLabel(entries: Map<String, DownloadEntry>, preparations: Map<String, ChapterPreparationState>,
+        entry: DownloadEntry?, downloadMode: Boolean): String? {
+        if (platformKind != PlatformKind.ANDROID || downloadMode || entry == null ||
+            entry.status != DownloadStatus.COMPLETED || entry.chapter.id == primary ||
+            primary in entries || primary in preparations) return null
+        val defaultSource = chapter.variants.firstOrNull { it.storageId == primary }?.sourceId
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return "其他来源已下载".takeIf {
+            chapter.variants.any { it.storageId == entry.chapter.id && it.sourceId.isNotBlank() && it.sourceId != defaultSource }
+        }
+    }
+
     fun preparation(records: Map<String, ChapterPreparationState>, entry: DownloadEntry?): ChapterPreparationState? {
         if (records.isEmpty()) return null
         // An active transfer owns its own progress. Only a retry of the same version may replace
@@ -1303,7 +1335,7 @@ private class ChapterKeys(chapter: Chapter) {
 
 @Composable
 internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, size: Dp = 14.dp,
-    preparation: ChapterPreparationState? = null) {
+    preparation: ChapterPreparationState? = null, alternateDownload: String? = null) {
     if (preparation != null) {
         val failed = preparation.phase == ChapterPreparationPhase.FAILED
         Icon(if (failed) Icons.Outlined.Refresh else Icons.Outlined.Schedule, chapterDownloadLabel(entry, preparation),
@@ -1320,7 +1352,7 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
     val downloadProgress by animateFloatAsState(fraction ?: 0f,
         animationSpec = if (LocalMotionEnabled.current) tween(MangaMotion.Content) else snap(),
         label = "chapter-download-mark")
-    MotionSwap(entry?.status to showDownload, Modifier.size(size)) { (status, showDownload) ->
+    MotionSwap(Triple(entry?.status, showDownload, alternateDownload), Modifier.size(size)) { (status, showDownload, alternate) ->
         when (status) {
             DownloadStatus.RUNNING -> if (fraction == null) {
                 MotionBusyIndicator(Modifier.size(size).semantics { contentDescription = "正在下载" },
@@ -1334,8 +1366,9 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
             }
             DownloadStatus.QUEUED -> Icon(Icons.Outlined.Schedule, "等待下载",
                 tint = DetailMuted, modifier = Modifier.size(size))
-            DownloadStatus.COMPLETED -> Icon(Icons.Outlined.DownloadDone, "已下载",
-                tint = DetailForeground, modifier = Modifier.size(size))
+            DownloadStatus.COMPLETED -> Icon(
+                if (alternate == null) Icons.Outlined.DownloadDone else Icons.Outlined.DownloadForOffline,
+                alternate ?: "已下载", tint = DetailForeground, modifier = Modifier.size(size))
             DownloadStatus.PAUSED -> Icon(Icons.Outlined.Pause, "下载暂停", tint = DetailMuted, modifier = Modifier.size(size))
             DownloadStatus.WAITING -> Icon(Icons.Outlined.Schedule, "等待恢复下载", tint = DetailMuted, modifier = Modifier.size(size))
             DownloadStatus.FAILED -> Icon(Icons.Outlined.Refresh, "下载失败",
@@ -1347,7 +1380,7 @@ internal fun ChapterDownloadMark(entry: DownloadEntry?, showDownload: Boolean, s
 }
 
 internal fun chapterStatus(entry: DownloadEntry?, progress: ReadingProgress?,
-    preparation: ChapterPreparationState? = null): String = listOfNotNull(
+    preparation: ChapterPreparationState? = null, alternateDownload: String? = null): String = listOfNotNull(
     progress?.let { chapterReadingStatus(it) },
     if (preparation != null) chapterDownloadLabel(entry, preparation) else when (entry?.status) {
         DownloadStatus.RUNNING -> if (entry.totalPages > 0) "正在下载 ${entry.completedPages}/${entry.totalPages}" else "正在下载"
@@ -1355,7 +1388,7 @@ internal fun chapterStatus(entry: DownloadEntry?, progress: ReadingProgress?,
         DownloadStatus.WAITING -> "等待恢复下载"
         DownloadStatus.PAUSED -> "下载已暂停"
         DownloadStatus.FAILED -> "下载未完成，可重试"
-        DownloadStatus.COMPLETED -> "已下载"
+        DownloadStatus.COMPLETED -> alternateDownload ?: "已下载"
         else -> null
     },
 ).joinToString("，")

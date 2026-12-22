@@ -733,8 +733,11 @@ class SiteRankingsRepository(context: PlatformContext) {
             if (!policy.enabled || !policy.storeOnDisk) return@withLock null
             runCatching {
                 val file = cacheFile(selection)
-                if (!file.isFile || file.length() !in 1..MAX_CACHE_BYTES) return@runCatching null
-                if (StorageFile(file.path + ".bak").isFile) ownedFiles.changed(file.name)
+                val legacy = StorageFile(file.path + ".bak")
+                // An interrupted legacy Android write can leave only the backup that openRead restores.
+                val stored = if (file.exists()) file else legacy
+                if (!stored.isFile || stored.length() !in 1..MAX_CACHE_BYTES) return@runCatching null
+                if (legacy.isFile) ownedFiles.changed(file.name)
                 val root = JSONObject(StorageAtomicFile(file).openRead().bufferedReader().use { it.readText() })
                 if (root.optInt("version") != 1 || root.getString("key") != selection.key) return@runCatching null
                 val fetchedAt = root.getLong("fetchedAt")

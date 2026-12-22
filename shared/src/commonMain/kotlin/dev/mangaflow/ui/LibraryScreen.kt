@@ -559,10 +559,23 @@ fun LibraryScreen(
             else if (!preparingMatches) CompositionLocalProvider(LocalMangaCoverFade provides !ordinaryCovers) {
             MotionTabContent(if (showHistory) 1 else 0, Modifier.fillMaxSize()) { tab ->
                 if (tab == 1 && splitHistory) {
+                    val selectionAtRender = desktopHistoryBook
                     DesktopReadingHistory(visibleHistory, repository, libraryStore, historyPosition, collectionActive && showHistory,
                         onContinue, ::removeHistoryWithUndo, Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp,
                             top = headerPadding + 8.dp, bottom = 16.dp + bottomInset).sceneArrival(scene, 1, 8.dp), desktopHistoryBook,
                         { desktopHistoryBook = it }, onDetails, warmCovers = warmCovers && showHistory,
+                        onSelectedDetails = if (adultProfile || findHistory) null else { manga ->
+                            // Retain the work explicitly opened after a committed removal, not while undo is available.
+                            if (active && showHistory && !finding && selectionAtRender != null &&
+                                desktopHistoryBook == selectionAtRender && manga.id !in historyRemoval.pending) {
+                                val currentHistory = libraryStore.history.value
+                                val opened = currentHistory.firstOrNull { it.manga.sourceId == manga.sourceId &&
+                                    it.manga.id == manga.id }
+                                if (opened != null && currentHistory.none { it.historyBookKey() == selectionAtRender })
+                                    desktopHistoryBook = opened.historyBookKey()
+                            }
+                            onDetails(manga)
+                        },
                         header = if (copyNotice != null && importCopy != null) ({
                             CopyShelfImportHint(copyNotice, active && showHistory, importCopy)
                         }) else null)

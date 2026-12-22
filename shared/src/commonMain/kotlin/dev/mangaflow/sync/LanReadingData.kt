@@ -83,7 +83,11 @@ internal data class LanReadingItem(
             }
     }
 
-    fun sameContent(other: LanReadingItem?): Boolean = other != null && copy(at = 0L) == other.copy(at = 0L)
+    fun sameContent(other: LanReadingItem?): Boolean = when {
+        other == null -> false
+        at == other.at -> this == other
+        else -> this == other.copy(at = at)
+    }
 
     fun allowed(books: Map<String, LanReadingBook>, sources: Set<String>): Boolean = runCatching {
         val book = books[mangaId] ?: return false

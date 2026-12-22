@@ -690,6 +690,7 @@ internal fun AnimeSourcesPanel(
                                 current != null && recovering -> "上次使用"
                                 lines.size > 1 -> "本集 ${lines.size} 条线路 · 自动选线"
                                 lines.size == 1 -> "已对应本集"
+                                association?.superseded == true -> "来源设置已变更"
                                 error != null -> if (catalog == null) "目录读取失败" else "目录更新失败"
                                 association?.phase == AnimeAssociationPhase.QUEUED && catalog == null -> "等待目录"
                                 reading && catalog == null -> "正在读取目录"
@@ -953,10 +954,18 @@ internal fun AnimeSourcesPanel(
                             }
                         }
                         if (overview && state.sourceAggregationTotal > 0) item(key = "source-coverage") {
-                            val failed = state.sourceAggregation.values.count { it.phase == AnimeAssociationPhase.UNAVAILABLE }
+                            val outcomes = state.sourceAggregation.values
+                            val changed = outcomes.count { it.superseded }
+                            val failed = outcomes.count { it.phase == AnimeAssociationPhase.UNAVAILABLE && !it.superseded }
                             val counts = "${state.sourceAggregationCompleted}/${state.sourceAggregationTotal}"
-                            val label = if (state.sourceAggregationRunning) "正在查找来源 · $counts" else "来源已核对 · $counts"
-                            AnimeSourceDisclosure(coverageExpanded, if (failed > 0) "$label · $failed 个暂未响应" else label) {
+                            val label = when {
+                                state.sourceAggregationRunning -> "正在查找来源 · $counts"
+                                changed > 0 -> "本次来源核对结束 · $counts"
+                                else -> "来源已核对 · $counts"
+                            }
+                            val summary = listOfNotNull(label, "$failed 个暂未响应".takeIf { failed > 0 },
+                                "$changed 个来源设置已变更".takeIf { changed > 0 }).joinToString(" · ")
+                            AnimeSourceDisclosure(coverageExpanded, summary) {
                                 coverageExpanded = !coverageExpanded
                             }
                         }

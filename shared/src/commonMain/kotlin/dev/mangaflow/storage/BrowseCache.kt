@@ -99,8 +99,11 @@ class BrowseCache(context: Context) {
                 if (generation != epoch.get()) return@withLock null
                 val file = fileFor(key)
                 val snapshot = runCatching {
-                    if (!file.isFile || file.length() !in 1..MAX_FILE_BYTES) return@runCatching null
-                    if (File(file.path + ".bak").isFile) ownedFiles.changed(file.name)
+                    val legacy = File(file.path + ".bak")
+                    // An interrupted legacy Android write may leave only the backup that openRead restores.
+                    val stored = if (file.exists()) file else legacy
+                    if (!stored.isFile || stored.length() !in 1..MAX_FILE_BYTES) return@runCatching null
+                    if (legacy.isFile) ownedFiles.changed(file.name)
                     val json = JSONObject(AtomicFile(file).openRead().bufferedReader().use { it.readText() })
                     if (json.optInt("version") != VERSION || json.getString("key") != key) return@runCatching null
                     val updatedAt = json.getLong("updatedAt")

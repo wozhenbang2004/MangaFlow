@@ -459,7 +459,14 @@ private fun ReadingHeatmap(
                         Key.DirectionDown -> selectedDay.plusDays(if (compactCalendar) 7L else 1L)
                         else -> null
                     }
-                    if (date == null) false else { selectDay(date.coerceIn(firstDay, today)); true }
+                    if (date == null) false else {
+                        val destination = date.coerceIn(firstDay, today)
+                        val explicitBoundary = event.key == Key.MoveHome || event.key == Key.MoveEnd
+                        // A blocked arrow moves nothing; it must not drill the overview into that day.
+                        if (explicitBoundary || destination != selectedDay) selectDay(destination)
+                        else previewDay = null
+                        true
+                    }
                 }
             }.focusable()
         Row(Modifier.fillMaxWidth()) {

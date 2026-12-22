@@ -79,6 +79,18 @@ internal class AndroidLiveRifeProgram(
     private val stageProbe = AndroidLiveRifeStageProbe()
 
     override fun setInputListener(listener: GlShaderProgram.InputListener) {
+        // Media3 can retain this first effect across streams with the same effects.
+        // The replacement input is connected after the old stream has drained.
+        if (listener !== inputListener && ended && !failed) {
+            val generation = seekGeneration()
+            val fallback = detachReason.takeIf { inputGeneration == generation }
+            endRequested = false
+            ended = false
+            previousTimelinePts = NONE
+            resetHistory(generation)
+            detachReason = fallback
+            sourceOnly = fallback != null
+        }
         inputListener = listener
         listener.onReadyToAcceptInputFrame()
     }
@@ -92,6 +104,8 @@ internal class AndroidLiveRifeProgram(
 
     override fun queueInputFrame(provider: GlObjectsProvider, input: GlTextureInfo, presentationTimeUs: Long) = guard {
         check(!inFlight && !pairPending && !endRequested)
+        // Size changes may (re)bind GPU output. Keep the entering input's seek owner.
+        val generation = seekGeneration()
         if (input.width != width || input.height != height) {
             releaseOutput()
             width = input.width
@@ -110,7 +124,6 @@ internal class AndroidLiveRifeProgram(
                     ?: "本机未能建立共享视频纹理，已保留源帧率"
             }
         }
-        val generation = seekGeneration()
         if (inputGeneration != generation) {
             // A retained shader is not guaranteed a flush before frames from the new position.
             previousTimelinePts = maxOf(previousTimelinePts, currentPts, lastPts)
@@ -303,7 +316,8 @@ internal class AndroidLiveRifeProgram(
         } finally {
             pairWorkNanos += System.nanoTime() - start
         }
-        return true
+        // Capturing on the GPU can outlive a seek, just like interpolation.
+        return !retireRevokedInput()
     }
 
     private fun drain() {
@@ -403,7 +417,17 @@ internal class AndroidLiveRifeProgram(
         inputListener.onInputFrameProcessed(texture)
     }
 
+    // A seek can land during a native call. The current GL input still belongs to
+    // Media3: finish it through the normal drain (including EOS), without emitting it.
+    private fun retireRevokedInput(): Boolean {
+        if (inputGeneration == seekGeneration()) return false
+        pairPending = false
+        drain()
+        return true
+    }
+
     private fun fallback(reason: String) {
+        if (retireRevokedInput()) return
         sourceOnly = true
         detachReason = reason
         commitInput()
@@ -424,11 +448,22 @@ internal class AndroidLiveRifeProgram(
             else -> {
                 // EOS can arrive after the decoder has reclaimed the original.
                 // Copy the retained GPU slot without reporting a generated frame.
-                model.render(owner, previousSlot, 0f)
+                if (retireRevokedInput()) return
+                try {
+                    model.render(owner, previousSlot, 0f)
+                } catch (failure: Exception) {
+                    if (retireRevokedInput()) return
+                    throw failure
+                } catch (failure: LinkageError) {
+                    if (retireRevokedInput()) return
+                    throw failure
+                }
                 stageProbe.output(successful = true)
                 checkNotNull(output)
             }
         }
+        // Includes source passthrough, fallback and a retained original copied at EOS.
+        if (retireRevokedInput()) return
         lastPts = pts
         outstanding = texture
         val now = System.nanoTime()

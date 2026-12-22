@@ -379,8 +379,8 @@ class CopyAccountRepository(context: Context) {
 
     private suspend fun completeFavoriteRows(): List<FavoriteRow> {
         val expected = sessionVersion
-        suspend fun scan(): List<FavoriteRow> {
-            val result = mutableListOf<FavoriteRow>()
+        suspend fun <T> scan(project: (FavoriteRow) -> T): List<T> {
+            val result = mutableListOf<T>()
             val seen = mutableSetOf<String>()
             for (page in 0..1200) {
                 ensureVersion(expected)
@@ -388,15 +388,16 @@ class CopyAccountRepository(context: Context) {
                 ensureVersion(expected)
                 for (row in next.items) {
                     if (!seen.add(row.manga.id)) throw SourceException("拷贝收藏在读取期间发生变化，请重新检查。")
-                    result += row
+                    result.add(project(row))
                 }
                 if (!next.hasMore) return result
             }
             throw SourceException("拷贝收藏尚未完整读取，请稍后重试。")
         }
-        val first = scan()
-        val second = scan()
-        if (first.map { it.manga.id } != second.map { it.manga.id }) {
+        // The first scan proves membership and order; only the second scan supplies full records.
+        val first = scan { it.manga.id }
+        val second = scan { it }
+        if (first.size != second.size || first.indices.any { first[it] != second[it].manga.id }) {
             throw SourceException("拷贝收藏在读取期间发生变化，请重新检查后同步。")
         }
         ensureVersion(expected)
@@ -432,8 +433,8 @@ class CopyAccountRepository(context: Context) {
             val history = async(Dispatchers.Default) {
                 val read: AccountDomainRead<List<CloudHistoryEntry>> = if (!includeProgress) AccountDomainRead(emptyList<CloudHistoryEntry>(), false, null)
                 else try {
-                    suspend fun scanHistory(): List<CloudHistoryEntry> {
-                        val result = mutableListOf<CloudHistoryEntry>()
+                    suspend fun <T> scanHistory(project: (CloudHistoryEntry) -> T): List<T> {
+                        val result = mutableListOf<T>()
                         val seen = mutableSetOf<String>()
                         for (page in 0..500) {
                             ensureVersion(expected)
@@ -441,15 +442,19 @@ class CopyAccountRepository(context: Context) {
                             ensureVersion(expected)
                             for (entry in next.items) {
                                 if (!seen.add(entry.manga.id)) throw SourceException("拷贝阅读记录在读取期间发生变化，请重新检查。")
-                                result += entry
+                                result.add(project(entry))
                             }
                             if (!next.hasMore) return result
                         }
                         throw SourceException("拷贝阅读记录尚未完整读取，请稍后重试。")
                     }
-                    val first = scanHistory()
-                    val second = scanHistory()
-                    if (first.map { it.manga.id to it.chapterId } != second.map { it.manga.id to it.chapterId })
+                    val first = scanHistory { it.manga.id to it.chapterId }
+                    val second = scanHistory { it }
+                    if (first.size != second.size || first.indices.any { index ->
+                            val (id, chapter) = first[index]
+                            val entry = second[index]
+                            id != entry.manga.id || chapter != entry.chapterId
+                        })
                         throw SourceException("拷贝阅读记录在读取期间发生变化，请重新检查。")
                     AccountDomainRead(second, true, null)
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -524,13 +529,13 @@ class CopyAccountRepository(context: Context) {
             }
             throw SourceException("拷贝书架尚未完整读取，请稍后重试。")
         }
-        val joined = scan("-datetime_modifier")
-        val reading = scan("-datetime_browse")
-        if (joined.map { it.manga.id }.toSet() != reading.map { it.manga.id }.toSet()) {
-            throw SourceException("拷贝收藏在读取期间发生变化，请刷新后重试。")
-        }
-        val joinedById = joined.withIndex().associate { (index, row) ->
+        val joinedById = scan("-datetime_modifier").withIndex().associate { (index, row) ->
             row.manga.id to row.metadata.copy(joinedOrder = index)
+        }
+        val reading = scan("-datetime_browse")
+        // scan already rejected repeated IDs in either ordering.
+        if (joinedById.size != reading.size || reading.any { it.manga.id !in joinedById }) {
+            throw SourceException("拷贝收藏在读取期间发生变化，请刷新后重试。")
         }
         val result = reading.withIndex().associate { (index, row) ->
             val prior = joinedById.getValue(row.manga.id)

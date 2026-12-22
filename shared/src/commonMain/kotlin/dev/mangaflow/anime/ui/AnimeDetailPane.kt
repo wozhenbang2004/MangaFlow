@@ -1943,14 +1943,16 @@ private fun AnimeDetailDescription(subjectId: String, synopsis: AnimeSynopsisTex
         DetailTag(label, index, enabled = enabled, largeTouchTarget = true,
             onClickLabel = "搜索${label}番剧", onClick = tagOwner?.let { owner -> ({ onTag(owner, label) }) })
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 14.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 16.dp)) {
         val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val alongside = maxWidth >= 748.dp * scale && tags.isNotEmpty() && description.isNotBlank()
         val visibleTags = if (alongside || maxWidth >= 524.dp * scale) 8 else 5
         val summary: @Composable (Modifier) -> Unit = { placement ->
-            Column(placement, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(synopsis.heading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                synopsis.attribution?.let { AnimeQuietLabel(it) }
+            Column(placement, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(synopsis.heading, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                    synopsis.attribution?.let { AnimeQuietLabel(it) }
+                }
                 Text(description, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 24.sp),
                     color = MaterialTheme.colorScheme.onSurface)
             }
@@ -1981,7 +1983,7 @@ private fun AnimeDetailDescription(subjectId: String, synopsis: AnimeSynopsisTex
             summary(Modifier.weight(2f))
             topics(Modifier.weight(1f))
         } else Column(Modifier.widthIn(max = 760.dp * scale).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
             if (tags.isNotEmpty()) topics(Modifier.fillMaxWidth())
             if (description.isNotBlank()) summary(Modifier.fillMaxWidth())
         }

@@ -205,7 +205,7 @@ internal fun NovelBrowsePane(
     state: NovelBrowseState,
     onOpen: (NovelBook, List<NovelBook>) -> Unit,
     onRetry: (String) -> Unit,
-    onLoadMore: () -> Unit,
+    onLoadMore: (manual: Boolean) -> Unit,
     onRefresh: () -> Unit,
     onNavigation: @Composable () -> Unit,
     modifier: Modifier = Modifier,
@@ -442,7 +442,7 @@ private fun NovelBrowseResults(
     layout: Int,
     onOpen: (List<NovelBook>) -> Unit,
     onResume: (NovelBook) -> Unit,
-    onLoadMore: () -> Unit,
+    onLoadMore: (manual: Boolean) -> Unit,
     onSources: () -> Unit,
     onRefresh: () -> Unit,
     compact: Boolean = false,
@@ -493,7 +493,7 @@ private fun NovelBrowseResults(
     }
     if (searching || ranked || layout == 1) {
         val list = rememberLazyListState()
-        NovelLoadNearEnd(groups.size, state.hasMore && !compact, onLoadMore, { list.isScrollInProgress }) {
+        NovelLoadNearEnd(groups.size, state.canLoadOnScroll && !compact, { onLoadMore(false) }, { list.isScrollInProgress }) {
             list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
         val rowTargets = remember(list) { mutableMapOf<String, FocusRequester>() }
@@ -580,7 +580,7 @@ private fun NovelBrowseResults(
                     }
                 }
                 if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item {
-                    NovelPageAction(state.hasMore, state.pending.isNotEmpty(), onLoadMore)
+                    NovelPageAction(state.hasMore, state.pending.isNotEmpty()) { onLoadMore(true) }
                 }
             }
             if (desktop && !compact) DesktopVerticalScrollbar(list,
@@ -619,7 +619,7 @@ private fun NovelBrowseResults(
             if (keyboardInput()) gridTargets[returnFocus]?.requestFocus()
             onReturnFocusHandled()
         }
-        NovelLoadNearEnd(groups.size, state.hasMore, onLoadMore, { grid.isScrollInProgress }) {
+        NovelLoadNearEnd(groups.size, state.canLoadOnScroll, { onLoadMore(false) }, { grid.isScrollInProgress }) {
             val index = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             (index - (if (showStage) 1 else 0)).coerceAtLeast(-1)
         }
@@ -672,7 +672,7 @@ private fun NovelBrowseResults(
                 }
             }
             if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
-                NovelPageAction(state.hasMore, state.pending.isNotEmpty(), onLoadMore)
+                NovelPageAction(state.hasMore, state.pending.isNotEmpty()) { onLoadMore(true) }
             }
         }
         if (desktop) DesktopVerticalScrollbar(grid, Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(5.dp))

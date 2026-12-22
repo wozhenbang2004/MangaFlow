@@ -70,6 +70,8 @@ internal data class ReaderPageReplacement(
     val headers: Map<String, String>,
     val preparedPage: Page,
 )
+internal data class PendingReaderRepairTarget(val pageIndex: Int, val environment: String)
+
 internal data class ReaderRepairSelection(
     val primaryIndex: Int,
     val variant: ChapterVariant,
@@ -81,6 +83,7 @@ internal data class ReaderRepairSelection(
     val reason: String? = null,
     val expectedRevision: Long? = null,
     val environment: String = "",
+    val pendingTarget: PendingReaderRepairTarget? = null,
 )
 internal data class ReaderRepairState(
     val replacements: Map<Int, ReaderPageReplacement> = emptyMap(),
@@ -325,28 +328,43 @@ internal class ReaderPageRepairController(
         }
     }
 
-    fun select(index: Int, variant: ChapterVariant, forceRefresh: Boolean = false, preferredTarget: Int? = null) {
+    fun select(index: Int, variant: ChapterVariant) = select(index, variant, forceRefresh = false, preferredTarget = null)
+
+    private fun select(index: Int, variant: ChapterVariant, forceRefresh: Boolean,
+        preferredTarget: Int?, requiredTargetEnvironment: String? = null) {
         if (!valid() || index !in primaryPages.indices || chapter.variants.none { it.storageId == variant.storageId }) return
         val generation = ++revision
         job?.cancel()
         selectionLease?.invoke()
-        selectionLease = StorageCacheStore.get(context).protectReading(workId, variant.storageId,
-            SourceKeys.manga(variant.sourceId, variant.mangaId))
-        mutableState.value = mutableState.value.copy(selection = ReaderRepairSelection(index, variant), busy = false, reason = null)
+        val owner = SourceKeys.manga(variant.sourceId, variant.mangaId)
+        selectionLease = StorageCacheStore.get(context).protectReading(workId, variant.storageId, owner)
+        val pending = preferredTarget?.let { target ->
+            runCatching {
+                environment(variant.sourceId, owner, variant.storageId, repository.imageHeaders(owner, variant.storageId))
+            }.getOrNull()?.takeIf { requiredTargetEnvironment == null || it == requiredTargetEnvironment }
+                ?.let { PendingReaderRepairTarget(target, it) }
+        }
+        mutableState.value = mutableState.value.copy(
+            selection = ReaderRepairSelection(index, variant, pendingTarget = pending), busy = false, reason = null)
         job = scope.launch {
             try {
                 val saved = withContext(Dispatchers.IO) { store.read(workId, chapter.id, index) }
                 val pages = manifest(variant, forceRefresh)
                 require(pages.isNotEmpty()) { "这一版本没有返回图片" }
-                val owner = SourceKeys.manga(variant.sourceId, variant.mangaId)
                 val headers = repository.imageHeaders(owner, variant.storageId).toMap()
-                val target = preferredTarget?.coerceIn(pages.indices) ?: saved?.takeIf {
+                if (generation != revision || !valid()) return@launch
+                val resolvedEnvironment = requireNotNull(environment(variant.sourceId, owner, variant.storageId, headers)) { "线路配置不可用" }
+                // Check again after the network refresh. Only the new carry-over is pinned;
+                // the ordinary first retry still handles the page of its loaded selection.
+                val retainedTarget = preferredTarget?.takeIf {
+                    requiredTargetEnvironment == null || pending?.environment == resolvedEnvironment
+                }
+                val target = retainedTarget?.coerceIn(pages.indices) ?: saved?.takeIf {
                     it.targetVariantId == variant.storageId && it.targetManifest == readerManifestFingerprint(pages)
                 }?.targetIndex?.coerceIn(pages.indices) ?: approximateReaderPage(index, primaryPages.size, pages.size)
-                if (generation != revision || !valid()) return@launch
                 mutableState.value = mutableState.value.copy(selection = ReaderRepairSelection(index, variant,
                     ReaderRepairPhase.IMAGE, pages, target, headers, expectedRevision = saved?.revision,
-                    environment = requireNotNull(environment(variant.sourceId, owner, variant.storageId, headers)) { "线路配置不可用" }))
+                    environment = resolvedEnvironment))
                 loadSelection(generation, retryImage = forceRefresh)
             } catch (timeout: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive(); selectionFailure(generation, "备用目录准备超时", false)
@@ -357,8 +375,11 @@ internal class ReaderPageRepairController(
 
     fun retrySelection() {
         val selection = mutableState.value.selection ?: return
+        // Another failed directory refresh should not lose the already chosen backup page.
+        val loadedTarget = selection.targetIndex.takeIf { selection.pages.isNotEmpty() }
+        val pendingTarget = selection.pendingTarget.takeIf { loadedTarget == null }
         select(selection.primaryIndex, selection.variant, forceRefresh = true,
-            preferredTarget = selection.targetIndex.takeIf { selection.pages.isNotEmpty() })
+            preferredTarget = loadedTarget ?: pendingTarget?.pageIndex, requiredTargetEnvironment = pendingTarget?.environment)
     }
 
     fun moveTo(index: Int) {

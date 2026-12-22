@@ -209,6 +209,7 @@ internal fun DesktopReadingHistory(
     onDetails: ((Manga) -> Unit)? = null, warmCovers: Boolean = false, header: (@Composable () -> Unit)? = null,
     workbench: Boolean = false, emptyActions: (@Composable () -> Unit)? = null,
     query: String = "", onQuery: ((String) -> Unit)? = null,
+    onSelectedDetails: ((Manga) -> Unit)? = null,
 ) {
     val search = query.trim()
     val records = remember(history, search) {
@@ -393,7 +394,7 @@ internal fun DesktopReadingHistory(
                             Spacer(Modifier.height(18.dp))
                         })
                     else {
-                        ReadingShelfLead(selectedRecord, repository, active, onContinue, onDetails)
+                        ReadingShelfLead(selectedRecord, repository, active, onContinue, onSelectedDetails ?: onDetails)
                         Spacer(Modifier.height(15.dp))
                         ChapterHistoryContent(selectedRecord.manga, library, onContinue = continueReading, embedded = true,
                             preserveScrollWhileLoading = onDetails != null)

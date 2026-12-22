@@ -83,7 +83,8 @@ internal class FederatedSearchGrouper(
     fun group(hits: List<Manga>, previous: Map<String, List<Manga>> = emptyMap()): List<FederatedSearchGroup> {
         val previousOrder = previous.keys.withIndex().associate { it.value to it.index }
         val sourceOrder = mutableMapOf<Pair<String, String>, Int>()
-        val unique = hits.filterIndexed { index, manga -> sourceOrder.put(identity(manga), index) == null }
+        // Overlapping provider pages must retain both the first row and its first rank.
+        val unique = hits.filterIndexed { index, manga -> sourceOrder.getOrPut(identity(manga)) { index } == index }
         val titleBuckets = unique.groupBy { manga ->
             // Keep sequel symbols, numbers and edition words in the complete title.
             normalizedTitle(manga.title).ifBlank { "identity:${identity(manga)}" }

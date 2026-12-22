@@ -27,16 +27,25 @@ internal object SourceDiscoveryIdentity {
 
     enum class AuthorEvidence { MATCH, UNKNOWN, CONFLICT }
 
+    private object TitleMarkerPatterns {
+        val named = listOf(
+            Regex("小说|novel") to "novel",
+            Regex("公式书|公式集|公式fanbook|fanbook|officialguide") to "guide",
+            Regex("续作|续篇|续集|后传|続編|sequel") to "sequel",
+            Regex("外传|外傳|番外|外伝|spinoff") to "spinoff",
+            Regex("试作|試作|prototype") to "prototype",
+            Regex("短篇|短編|oneshot") to "one-shot",
+            Regex("选集|選集|anthology") to "anthology",
+        )
+        val numbered = Regex("第([0-9]+)(卷|部|季)")
+    }
+
     private fun titleMarkers(value: String): Set<String> = buildSet {
         value.filter { it in "≡∞×+" }.forEach { add("symbol:$it") }
-        if (Regex("小说|novel").containsMatchIn(value)) add("novel")
-        if (Regex("公式书|公式集|公式fanbook|fanbook|officialguide").containsMatchIn(value)) add("guide")
-        if (Regex("续作|续篇|续集|后传|続編|sequel").containsMatchIn(value)) add("sequel")
-        if (Regex("外传|外傳|番外|外伝|spinoff").containsMatchIn(value)) add("spinoff")
-        if (Regex("试作|試作|prototype").containsMatchIn(value)) add("prototype")
-        if (Regex("短篇|短編|oneshot").containsMatchIn(value)) add("one-shot")
-        if (Regex("选集|選集|anthology").containsMatchIn(value)) add("anthology")
-        Regex("第([0-9]+)(卷|部|季)").findAll(value).forEach { add(it.value) }
+        for ((pattern, marker) in TitleMarkerPatterns.named) {
+            if (pattern.containsMatchIn(value)) add(marker)
+        }
+        TitleMarkerPatterns.numbered.findAll(value).forEach { add(it.value) }
     }
 
     private fun titles(manga: Manga, aliases: List<String> = emptyList()): Set<String> =

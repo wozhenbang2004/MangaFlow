@@ -133,7 +133,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                 var sampleEpoch = observationEpoch()
                 var sampleSpeed = playbackState.value.speed
                 var viewport = playbackState.value.playbackViewportSize
-                var keepPictureOnly = false
+                var pictureOnlyReason: String? = null
                 var autoFactorAtAttach: Double? = null
                 suspend fun waitForInput(phase: AnimeVideoEnhancementPhase, detail: String) {
                     check(clearFilter()) { "旧滤镜移除未获确认" }
@@ -219,7 +219,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                         waitForInput(AnimeVideoEnhancementPhase.UNAVAILABLE, sizeIssue)
                         continue
                     }
-                    val autoFactor = if (frames?.automatic == true && liteSizeSupported && !keepPictureOnly) {
+                    val autoFactor = if (frames?.automatic == true && liteSizeSupported && pictureOnlyReason == null) {
                         val displayHz = (playback.displayRefreshHz ?: refreshHz())?.takeIf { it.isFinite() && it > 0 }
                         if (displayHz == null) 2.0 else
                             animeAutomaticCadence(sourceFps, playback.speed, displayHz, sourceFps * 2)
@@ -248,7 +248,7 @@ internal class DesktopAnimeJaNaiEnhancement(
                         val nativeCadence = cuda && next.vulkanOutput
                         val liteLimit = if (nativeCadence) maxOf(sourceFps * 2, 60.0) else sourceFps * 2
                         motionIssue = when {
-                            keepPictureOnly -> "组合处理持续丢帧，已暂停补帧并保留画质增强"
+                            pictureOnlyReason != null -> "$pictureOnlyReason，已暂停补帧并保留画质增强"
                             !liteSizeSupported -> sizeIssue
                             autoFactor != null && autoFactor <= 1.01 -> "当前屏幕节奏与模型预算下保留源帧"
                             lite && requestedFps != null && requestedFps > liteLimit ->
@@ -352,8 +352,8 @@ internal class DesktopAnimeJaNaiEnhancement(
                         if (overloadSamples >= threshold || lateSamples >= 2) {
                             val reason = if (lateSamples >= 2) "画面持续落后于音频" else "处理持续丢帧"
                             check(clearFilter()) { "旧滤镜未释放" }
-                            if (next.model != null && native.rifeCode != null && !keepPictureOnly) {
-                                keepPictureOnly = true
+                            if (next.model != null && native.rifeCode != null && pictureOnlyReason == null) {
+                                pictureOnlyReason = reason
                                 waitForInput(AnimeVideoEnhancementPhase.WAITING, "$reason，正在保留画质增强")
                                 continue
                             }

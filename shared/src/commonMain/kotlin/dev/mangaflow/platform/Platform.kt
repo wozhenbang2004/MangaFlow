@@ -32,6 +32,7 @@ expect fun formatProtocolInstantMillis(value: Long, pattern: String): String
 
 enum class PlatformKind { ANDROID, DESKTOP, IOS }
 expect val platformKind: PlatformKind
+internal expect val windowsPlatform: Boolean
 expect fun platformVersion(context: PlatformContext): String
 expect fun openPlatformUrl(context: PlatformContext, url: String): Boolean
 expect fun openDownloadedInstaller(context: PlatformContext, path: String): Boolean
