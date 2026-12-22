@@ -110,6 +110,7 @@ import dev.mangaflow.anime.sources.isRetiredAnimeSource
 import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.ui.ActionMenuEntry
 import dev.mangaflow.ui.AnchoredActionMenu
@@ -279,7 +280,19 @@ internal fun AnimeDetailPane(
     var reviewedMetadata by rememberSaveable(subject.id, "metadata-candidate") { mutableStateOf<String?>(null) }
     var unlinkMetadata by rememberSaveable(subject.id, "metadata-unlink") { mutableStateOf(false) }
     fun LazyListScope.metadataPicker(paneActive: Boolean, forComments: Boolean = false, forRelated: Boolean = false) {
-        nativeMetadataPicker(linkedMetadata.takeUnless { forComments }, metadataSearch, paneActive,
+        val linked = linkedMetadata.takeUnless { forComments }
+        val provenance = if (!forComments && !forRelated && (platformKind == PlatformKind.ANDROID || windowsPlatform)) {
+            linked?.canonicalBangumiId()?.let { id ->
+                val method = when {
+                    // A restore can leave the old detail visible until this work is reopened.
+                    !canReadRelated -> "详情参考"
+                    manual?.canonicalBangumiId() == id -> "手动确认"
+                    else -> "已关联"
+                }
+                "Bangumi #$id · $method"
+            }
+        } else null
+        nativeMetadataPicker(linked, provenance, metadataSearch, paneActive,
             metadataQuery, reviewedMetadata, unlinkMetadata && !forComments,
             onQueryChange = {
                 metadataQuery = it
@@ -1291,6 +1304,7 @@ private fun detailOfflineProgress(state: AnimeScreenState, subjectId: String, ep
 
 private fun LazyListScope.nativeMetadataPicker(
     linked: AnimeSubject?,
+    provenance: String?,
     search: AnimeNativeMetadataSearch?,
     active: Boolean,
     query: String,
@@ -1327,7 +1341,10 @@ private fun LazyListScope.nativeMetadataPicker(
                 when {
                     forComments -> "确认同一部番剧和季度后，可读取 Bangumi 等来源的作品评论。"
                     forRelated -> "确认同一季度的作品后，可查看前作、续集与番外。"
-                    else -> linked?.let { listOfNotNull(it.title, it.year?.toString()).joinToString(" · ") }
+                    else -> linked?.let {
+                        val work = listOfNotNull(it.title, it.year?.toString()).joinToString(" · ")
+                        if (provenance == null) work else listOfNotNull(work.takeIf(String::isNotBlank), provenance).joinToString("\n")
+                    }
                 },
             ) {
                 if (search == null) MotionTextButton(onClick = onSearch,

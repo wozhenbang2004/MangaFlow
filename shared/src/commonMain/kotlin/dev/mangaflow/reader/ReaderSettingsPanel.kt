@@ -4,6 +4,7 @@ import dev.mangaflow.ui.LocalMangaWindow
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -213,7 +214,8 @@ internal fun ReaderSettingsDialog(
                             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                                 onClickLabel = if (sourceResumeExpanded) "收起切源续读选项" else "展开切源续读选项",
                                 onClick = { sourceResumeExpanded = !sourceResumeExpanded })
-                            .motionPress(interaction, pressedScale = .99f)
+                            .motionPress(interaction, pressedScale = .99f,
+                                releaseAccent = platformKind != PlatformKind.ANDROID && !windowsPlatform)
                             .semantics {
                                 stateDescription = resumeLabels[selectedPolicy] +
                                     if (sourceResumeExpanded) "，已展开" else "，已收起"

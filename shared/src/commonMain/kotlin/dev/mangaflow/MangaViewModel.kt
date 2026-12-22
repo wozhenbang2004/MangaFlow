@@ -4565,8 +4565,8 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         else -> "未能准备本章下载，请检查下载线路或稍后重试。"
     }
 
-    private fun downloadedChapters(mangaId: String): List<Chapter> = downloads.entries.value
-        .filter { it.manga.id == mangaId && it.status == DownloadStatus.COMPLETED }
+    private fun downloadedChapters(mangaId: String): List<Chapter> = downloads.mangaEntries(mangaId)
+        .filter { it.status == DownloadStatus.COMPLETED }
         .map(DownloadEntry::chapter).distinctBy(Chapter::id).sortedBy(Chapter::index)
 
     private fun knownDownloadChapters(mangaId: String, entries: List<DownloadEntry> = downloads.entries.value): List<Chapter> = entries

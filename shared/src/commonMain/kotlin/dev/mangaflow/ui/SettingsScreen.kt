@@ -1383,7 +1383,8 @@ internal fun SettingsDisclosure(
                 }
                 .clickable(interactionSource = interaction, indication = null,
                     role = if (compact) Role.Button else null, onClick = onToggle)
-                .motionPress(interaction, pressedScale = .99f)
+                .motionPress(interaction, pressedScale = .99f,
+                    releaseAccent = platformKind != PlatformKind.ANDROID && !windowsPlatform)
                 .heightIn(min = if (desktop) 54.dp else if (compact) 44.dp else 52.dp)
                 .padding(horizontal = if (desktop) 10.dp else 0.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,

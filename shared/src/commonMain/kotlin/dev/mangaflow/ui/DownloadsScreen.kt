@@ -1360,6 +1360,20 @@ fun DownloadsScreen(
                                 onClick = { showImportSources = true }) { Text("重新导入") }
                         }
                     }
+                    if (pending.isNotEmpty()) item(key = "chapter-preparation-heading", contentType = "download-section") {
+                        Column(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) { heading() },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("下载准备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                Text(mangaNumberText("${pending.size} 项"), style = MaterialTheme.typography.labelMedium,
+                                    color = secondary)
+                            }
+                            Text("这里只准备图片列表，不计入下载进度。",
+                                style = MaterialTheme.typography.bodySmall, color = secondary)
+                        }
+                    }
                     items(pending,
                         key = { "preparation:" + it.id }, contentType = { "chapter-preparation" }) { preparation ->
                         ChapterPreparationRow(preparation, backdrop = backdrop, active = active && pageFilter == filter,
@@ -1777,6 +1791,7 @@ private fun ChapterPreparationRow(
 ) {
     val colors = MaterialTheme.colorScheme
     val failed = state.phase == ChapterPreparationPhase.FAILED
+    val missingOriginalRoute = failed && state.route == null
     val committing = state.phase == ChapterPreparationPhase.COMMITTING
     var retryMenu by remember(state.id, state.generation) { mutableStateOf(false) }
     var retryPresent by remember(state.id, state.generation) { mutableStateOf(false) }
@@ -1789,7 +1804,7 @@ private fun ChapterPreparationRow(
     val source = dev.mangaflow.data.sourceDisplayName(sourceId)
     val status = when (state.phase) {
         ChapterPreparationPhase.WAITING -> state.error.ifBlank { "等待准备" }
-        ChapterPreparationPhase.PREPARING -> "正在获取章节信息"
+        ChapterPreparationPhase.PREPARING -> "正在获取图片列表"
         ChapterPreparationPhase.COMMITTING -> "正在加入下载"
         ChapterPreparationPhase.FAILED -> "准备失败"
     }
@@ -1816,6 +1831,8 @@ private fun ChapterPreparationRow(
                 color = if (failed) colors.error else colors.onSurfaceVariant)
             if (failed && state.error.isNotBlank()) Text(state.error, style = MaterialTheme.typography.bodySmall,
                 color = colors.error)
+            if (missingOriginalRoute) Text("没有可重用的原线路。可选择「使用当前设置重试」。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
         Box(Modifier.width(if (failed || retryPresent) 44.dp else 0.dp).height(44.dp)) {
             if (!failed && !retryPresent && !retryMenu) return@Box
@@ -1832,7 +1849,8 @@ private fun ChapterPreparationRow(
             if (retryMenu || retryPresent) AnchoredActionMenu(
                 visible = retryMenu && failed && active,
                 actions = listOf(
-                    ActionMenuEntry("原线路重试", enabled = failed && active && state.route != null,
+                    ActionMenuEntry(if (missingOriginalRoute) "原线路未记录" else "原线路重试",
+                        enabled = failed && active && state.route != null,
                         icon = Icons.Outlined.Refresh, onClick = onRetry),
                     ActionMenuEntry("使用当前设置重试", enabled = failed && active,
                         icon = Icons.Outlined.Tune, onClick = onRetryUsingLatestRoute),

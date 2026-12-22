@@ -41,8 +41,27 @@ internal fun copyShelfChapterCaption(value: String, exactCatalogTitle: () -> Str
     } ?: "已保存章节"
 }
 
+private fun Manga.hasNativeCopyCaption(chapterId: String): Boolean =
+    sourceId == "copy" && !SourceKeys.isEncoded(id) && !SourceKeys.isEncoded(chapterId)
+
+/** Match the shown lossless caption as well as the original text, without consulting a catalog. */
+internal fun copyShelfChapterFindText(manga: Manga, chapterId: String, value: String): String {
+    if (chapterId.isBlank() || !manga.hasNativeCopyCaption(chapterId)) return value
+    val caption = copyShelfChapterCaption(value)
+    // A generic display fallback is not evidence of a chapter title.
+    return if (caption != value && CopyNumberedChapter.containsMatchIn(caption)) "$value\n$caption" else value
+}
+
+/** A visible native cloud label, without promoting a generic fallback or consulting the catalog. */
+internal fun copyShelfCloudCaptionAlias(manga: Manga, chapterId: String, value: String): String? {
+    if (chapterId.isBlank() || !manga.hasNativeCopyCaption(chapterId)) return null
+    return copyShelfChapterCaption(value).takeIf {
+        it.isNotBlank() && it != "已保存章节" && '\uFFFD' !in it && !it.trimStart().startsWith(CopyNumberedMojibakePrefix)
+    }
+}
+
 internal fun copyShelfChapterCaption(source: CopyMangaRepository, manga: Manga, chapterId: String, value: String): String {
-    if (manga.sourceId != "copy" || SourceKeys.isEncoded(manga.id) || SourceKeys.isEncoded(chapterId)) return value
+    if (!manga.hasNativeCopyCaption(chapterId)) return value
     return copyShelfChapterCaption(value) {
         // Memory-only, only after failed lossless repair. A title is not chapter evidence.
         if (!source.isExactPublicChapterKey(manga.id, chapterId)) null

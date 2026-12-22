@@ -37,8 +37,13 @@ internal fun downloadObservationTime(entries: List<DownloadEntry>, active: Boole
     return now
 }
 
+private fun DownloadEntry.hasObservedDownloadPage(): Boolean =
+    progress.activePages > 0 && downloadDisplayStatus(this) == DownloadStatus.RUNNING
+
 internal fun downloadObservedEntry(entries: List<DownloadEntry>): DownloadEntry? =
-    entries.firstOrNull { it.status == DownloadStatus.RUNNING && it.progress.activePages > 0 }
+    entries.firstOrNull { it.status == DownloadStatus.RUNNING && it.hasObservedDownloadPage() }
+        // A reader can be transferring a shared page before this chapter's worker starts.
+        ?: entries.firstOrNull { it.hasObservedDownloadPage() }
         ?: entries.firstOrNull { it.status == DownloadStatus.RUNNING }
         ?: entries.firstOrNull { it.status == DownloadStatus.WAITING }
         ?: entries.firstOrNull { it.status == DownloadStatus.FAILED }
@@ -145,7 +150,7 @@ internal fun downloadTransferByteLabel(entry: DownloadEntry, now: Long): String 
 
 /** Only one active page with a measured length can report a byte percentage. */
 internal fun downloadCurrentPageFraction(entries: List<DownloadEntry>): Float? {
-    val observed = entries.singleOrNull { it.status == DownloadStatus.RUNNING && it.progress.activePages > 0 }?.progress ?: return null
+    val observed = entries.singleOrNull { it.hasObservedDownloadPage() }?.progress ?: return null
     val total = observed.expectedBytes?.takeIf { it > 0L && observed.activePages == 1 } ?: return null
     return (observed.receivedBytes.toDouble() / total).toFloat().coerceIn(0f, 1f)
 }

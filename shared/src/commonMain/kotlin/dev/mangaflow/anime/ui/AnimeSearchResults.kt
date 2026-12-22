@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -59,7 +60,10 @@ import dev.mangaflow.anime.canLoadMoreSearch
 import dev.mangaflow.anime.cloud.IndexState
 import dev.mangaflow.anime.cloud.ShareHint
 import dev.mangaflow.platform.LocalMangaContext
+import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.openPlatformUrl
+import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.platform.copyText
 import dev.mangaflow.ui.DesktopContextMenuArea
 import dev.mangaflow.ui.rememberSearchReceipt
@@ -242,9 +246,14 @@ private fun SearchShareRow(hint: ShareHint, active: Boolean, modifier: Modifier 
 
 /** Keep the slot measured. While fading, draw the last reply count without stale semantics. */
 @Composable
-private fun AnimeSearchReceiptTrack(returned: Int, total: Int, failed: Int, tracking: Boolean, motion: Boolean) {
+private fun AnimeSearchReceiptTrack(
+    returned: Int, total: Int, failed: Int, tracking: Boolean, motion: Boolean, distinguishQueries: Boolean,
+) {
     val range = if (tracking) Modifier.semantics {
-        contentDescription = "已完成 $returned 个来源，共 $total 个，其中 $failed 个需重试"
+        contentDescription = if (distinguishQueries) {
+            val scope = if (total > 1) "番剧资料和播放片源" else "番剧资料"
+            "已结束 $returned 项查询，共 $total 项，含$scope，其中 $failed 项需重试"
+        } else "已完成 $returned 个来源，共 $total 个，其中 $failed 个需重试"
         progressBarRangeInfo = ProgressBarRangeInfo(returned.toFloat(), 0f..total.toFloat())
     } else Modifier
     val fraction = returned.toFloat() / total
@@ -268,6 +277,8 @@ internal fun LazyListScope.animeSearchResults(
 ) {
     val groups = search.groups
     val providerNames = search.sources.associate { it.providerId to it.name }
+    val splitVersionFacts = !matchingReference && !search.indexOnly &&
+        (platformKind == PlatformKind.ANDROID || windowsPlatform)
     // Results can already be opened while other providers are queued, checking or retrying.
     // Count finished requests separately from matched works and failed requests.
     val total = search.sources.size + 1
@@ -278,6 +289,8 @@ internal fun LazyListScope.animeSearchResults(
         if (!search.index.loading && (search.index.page > 0 || search.index.error != null)) 1 else 0
     val loading = pending > 0 || search.grouping
     val waiting = returned < total
+    val distinguishQueries = !matchingReference && !search.indexOnly &&
+        (platformKind == PlatformKind.ANDROID || windowsPlatform)
     item(key = "search-overview", contentType = "anime-search-overview") {
         val colors = MaterialTheme.colorScheme
         val owner = Triple(search.query, search.catalogProvider, search.indexOnly)
@@ -293,12 +306,13 @@ internal fun LazyListScope.animeSearchResults(
             failureCount > 0 || waiting -> "搜索未完成"
             else -> "搜索结果"
         }
+        val queryCount = if (distinguishQueries) "查询 $returned/$total" else "来源 $returned/$total"
         val progress = when {
             pending > 0 && search.searchLoadingMore -> "加载更多"
-            pending > 0 -> "来源 $returned/$total"
-            failureCount > 0 -> "$failureCount 个来源需重试"
-            waiting -> "来源 $returned/$total"
-            else -> "搜索来源"
+            pending > 0 -> queryCount
+            failureCount > 0 -> if (distinguishQueries) "$failureCount 项查询可重试" else "$failureCount 个来源需重试"
+            waiting -> queryCount
+            else -> if (distinguishQueries) "查看查询明细" else "搜索来源"
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
@@ -329,7 +343,8 @@ internal fun LazyListScope.animeSearchResults(
                 }
             }
             key(owner) {
-                AnimeSearchReceiptTrack(returned, total, failureCount, pending > 0 && !search.searchLoadingMore, motion)
+                AnimeSearchReceiptTrack(returned, total, failureCount, pending > 0 && !search.searchLoadingMore, motion,
+                    distinguishQueries)
             }
         }
     }
@@ -387,6 +402,7 @@ internal fun LazyListScope.animeSearchResults(
                     if (it.resume?.completed == true) action else action + " · " + animeWatchLocation(it)
                 },
                 onResume = entry?.let { saved -> { onResume(saved) } },
+                splitVersionFacts = splitVersionFacts,
                 onVersions = if (onBrowseVersions == null || versions.isEmpty()) null else ({ onBrowseVersions(group) }))
         }
     }
@@ -430,6 +446,7 @@ internal fun AnimeSearchWorkRow(
     catalogueResult: Boolean = false,
     resumeLabel: String? = null,
     onResume: (() -> Unit)? = null,
+    splitVersionFacts: Boolean = false,
     onVersions: (() -> Unit)? = null,
 ) {
     val interaction = remember(subject.id) { MutableInteractionSource() }
@@ -460,7 +477,9 @@ internal fun AnimeSearchWorkRow(
                 Text(resumeLabel, Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
             }
-            if (onVersions != null) {
+            if (onVersions != null && splitVersionFacts) {
+                AnimeSearchVersionTrigger(sources, versionCount, active, onVersions)
+            } else if (onVersions != null) {
                 val label = when {
                     sources.size == 1 && versionCount == 1 -> sources.single().second + " · 查看版本"
                     sources.size > 1 && sources.size != versionCount -> "${sources.size} 个来源 · $versionCount 个版本"
@@ -491,6 +510,47 @@ internal fun AnimeSearchWorkRow(
                     else if (sources.size > 3) AnimeQuietLabel("+${sources.size - 3}")
                 }
             }
+        }
+    }
+}
+
+/** The source is evidence about the result; the independent count describes the same existing action. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AnimeSearchVersionTrigger(
+    sources: List<Pair<String, String>>, versionCount: Int, active: Boolean, onVersions: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val known = remember(sources) { sources.filter { it.second.isNotBlank() } }
+    val first = known.firstOrNull()
+    val action = "查看 $versionCount 个版本"
+    val description = if (first == null) action else "$action。已识别来源：${known.joinToString("、") { it.second }}"
+    FlowRow(
+        Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = active, interactionSource = interaction, indication = null, role = Role.Button,
+                onClickLabel = "选择番剧版本", onClick = onVersions)
+            .motionPress(interaction, enabled = active, pressedScale = .985f)
+            .semantics(mergeDescendants = true) { contentDescription = description }
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (first != null) Row(Modifier.clearAndSetSemantics { },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AnimeSourceMark(first.first, first.second, size = 16.dp)
+            // Long names can wrap within the source group: never replace them with a different source.
+            val source = first.second + if (known.size > 1) " · +${known.size - 1}" else ""
+            Text(source, Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+        }
+        Row(Modifier.clearAndSetSemantics { }, verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(action, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
+                color = colors.primary)
+            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(16.dp), tint = colors.primary)
         }
     }
 }

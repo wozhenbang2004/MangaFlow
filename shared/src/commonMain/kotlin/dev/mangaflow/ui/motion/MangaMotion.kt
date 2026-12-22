@@ -183,8 +183,10 @@ internal fun Modifier.motionPress(
     showKeyboardFocus: Boolean = true,
     feedbackInk: Color = MaterialTheme.colorScheme.onSurface,
     command: Boolean = false,
+    releaseAccent: Boolean = true,
 ): Modifier = motionPressFeedback(interaction, enabled, pressedScale, icon = false,
-    showKeyboardFocus = showKeyboardFocus, feedbackColor = feedbackInk, command = command)
+    showKeyboardFocus = showKeyboardFocus, feedbackColor = feedbackInk, command = command,
+    releaseAccent = releaseAccent)
 
 /** A keyboard can deliver a genuine press and release between two draws. Hold its visual
  * briefly while Foundation retains sole ownership of activation and cancellation. */

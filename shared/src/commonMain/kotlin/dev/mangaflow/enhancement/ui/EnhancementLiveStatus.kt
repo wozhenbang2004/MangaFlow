@@ -36,6 +36,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.formatDecimal
 import dev.mangaflow.platform.monotonicTimeMillis
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.motion.MotionTabTreatment
 import dev.mangaflow.ui.motion.MotionTabs
 import dev.mangaflow.ui.motion.MotionTextButton
@@ -203,8 +204,9 @@ private fun AnimeEnhancementStatus(
         else -> "等待增强处理样本"
     }
     val frameMetrics = playback?.frameMetrics.takeIf { playing }
-    val currentFps = frameMetrics?.outputFps
+    val currentFps = frameMetrics?.outputFps?.takeIf { !windowsPlatform || it.isFinite() && it >= 0.0 }
     val presentedFps = playback?.presentedFps.takeIf { playing }
+        ?.takeIf { !windowsPlatform || it.isFinite() && it >= 0.0 }
     val estimatedFps = native?.estimatedFilterFps.takeIf { playing }
     val recentWindow = frameMetrics?.windowDurationMs?.takeIf { it < 4_500L }
         ?.let { "近 ${formatDecimal(it / 1000.0, 1)} 秒" } ?: "近 5 秒"
@@ -227,7 +229,31 @@ private fun AnimeEnhancementStatus(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stateLabel, style = MaterialTheme.typography.titleSmall)
                 val motionLabel = playback?.takeIf { desktop && hasSession &&
-                    (it.realtimeMotion != null || protection?.motion == true) }?.desktopMotionStatus()
+                    (it.realtimeMotion != null || protection?.motion == true) }?.let { current ->
+                    val motion = current.realtimeMotion
+                    when {
+                        !windowsPlatform || motion?.phase != AnimeVideoEnhancementPhase.ACTIVE ->
+                            current.desktopMotionStatus()
+                        protection?.motion == true -> "补帧暂缓"
+                        !playing -> "暂停测量"
+                        // A seek can reset the filter receipt before the renderer publishes new video FPS.
+                        motion.graphFps?.let { it.isFinite() && it > 0.0 } != true -> "暂无补帧滤镜回执"
+                        // The last filter receipt can outlive a pause; renderer output is a separate reading.
+                        currentFps != null -> {
+                            val source = current.sourceFps?.times(current.speed)?.takeIf { it.isFinite() && it > 0.0 }
+                            val target = motion.targetFps?.times(current.speed)?.takeIf { it.isFinite() && it > 0.0 }
+                            val comparison = when {
+                                source == null -> ""
+                                currentFps <= source * 1.07 -> "，未明显高于片源节奏"
+                                target == null -> "，高于片源节奏"
+                                currentFps < target * .94 -> "，高于片源节奏但未达目标"
+                                else -> "，接近或超过目标"
+                            }
+                            "滤镜已有回执 · 近期视频输出 ${animeFps(currentFps)}$comparison"
+                        }
+                        else -> "滤镜已有回执 · 视频输出未报告"
+                    }
+                }
                 EnhancementQuiet(listOfNotNull(processingLabel, motionLabel).joinToString(" · "))
             }
         }
@@ -266,6 +292,8 @@ private fun AnimeEnhancementStatus(
                     !hasSession -> "尚无本集数据。— 表示未采集，不代表数值为零。"
                     !playing -> "播放未在进行，当前帧率与近期丢帧暂停采样。"
                     presentedFps != null -> "屏幕呈现取自播放器实际呈现的帧。"
+                    windowsPlatform && currentFps != null -> "按渲染器发布的视频帧计数，不代表屏幕呈现。"
+                    windowsPlatform -> "暂无视频输出帧率读数，屏幕呈现未测。"
                     desktop && currentFps != null -> "按渲染器实际输出的画面计数。"
                     desktop -> "正在采集实时输出。"
                     currentFps != null -> "按播放器的视频输出回调计数。"
@@ -307,7 +335,7 @@ private fun AnimeEnhancementStatus(
                         AnimeMetricRow("解码器 / 视频输出", (native.hardwareDecoder ?: "—") + " / " + (native.videoOutput ?: "—"))
                         AnimeMetricRow("累计丢帧 · 解码 / 视频输出", animeCount(native.decoderDroppedFrames) + " / " +
                             animeCount(native.outputDroppedFrames))
-                        AnimeMetricRow("滤镜估计", animeFps(estimatedFps))
+                        AnimeMetricRow(if (windowsPlatform) "最近滤镜估计" else "滤镜估计", animeFps(estimatedFps))
                         AnimeMetricRow("输出延迟帧 · 估计", animeCount(native.estimatedDelayedFrames))
                         EnhancementQuiet("来源：mpv 原生属性。输出延迟帧是内核估计。")
                     }
@@ -335,20 +363,28 @@ private fun AnimeEnhancementStatus(
                 ))
                 effect?.filteredFps?.let { AnimeMetricRow("滤镜输出估计", formatDecimal(it, 1) + " FPS") }
                 playback?.realtimeMotion?.let { motion ->
-                    AnimeMetricRow("实时补帧 · ${motion.modelName}", motion.detail)
+                    val detailLabel = if (windowsPlatform) "最近补帧状态" else "实时补帧"
+                    AnimeMetricRow("$detailLabel · ${motion.modelName}", motion.detail)
                     dimensions(motion.inputWidth, motion.inputHeight)?.let {
                         AnimeMetricRow("补帧输入", it)
                         if (platformKind == PlatformKind.ANDROID) EnhancementQuiet(ANDROID_COMBINED_MOTION_HELP)
                     }
                     motion.targetFps?.let { AnimeMetricRow("本次处理目标", animeFps(it)) }
+                    val graphRate = if (windowsPlatform) animeFps(motion.graphFps?.takeIf {
+                        playing && protection?.motion != true && motion.phase == AnimeVideoEnhancementPhase.ACTIVE &&
+                            it.isFinite() && it > 0.0
+                    }) else motion.graphFps?.takeIf { playing }?.let { formatDecimal(it, 1) + " FPS" } ?: "—"
                     AnimeMetricGrid(listOf(
-                        "已生成插值帧 · 累计" to animeCount(motion.synthesizedFrames),
-                        "处理时间轴帧率" to (motion.graphFps?.takeIf { playing }?.let { formatDecimal(it, 1) + " FPS" } ?: "—"),
+                        "已生成插值帧 · 累计" to (if (windowsPlatform) "未报告" else animeCount(motion.synthesizedFrames)),
+                        (if (windowsPlatform) "上次滤镜时间轴估计" else "处理时间轴帧率") to graphRate,
                         "插值生成速度" to (motion.generationFps?.takeIf { playing }?.let { formatDecimal(it, 1) + " 帧/s" } ?: "—"),
                         "单次插值推理" to animeMillis(motion.inferenceNanos?.div(1_000_000.0)),
                     ))
-                    AnimeMetricRow("已送至视频输出的插值帧 · 累计", animeCount(motion.outputInterpolatedFrames))
-                    EnhancementQuiet("视频输出计数来自生成帧的输出释放回调，不是屏幕呈现回执。处理时间轴按帧时间戳计算；实测输出帧率见播放页，不能由累计生成数或目标值代替。")
+                    AnimeMetricRow("已送至视频输出的插值帧 · 累计",
+                        if (windowsPlatform) "未报告" else animeCount(motion.outputInterpolatedFrames))
+                    EnhancementQuiet(if (windowsPlatform)
+                        "Windows 未报告这两项累计。滤镜估计可能来自暂停前，不是实测视频输出或屏幕呈现帧率。"
+                    else "视频输出计数来自生成帧的输出释放回调，不是屏幕呈现回执。处理时间轴按帧时间戳计算；实测输出帧率见播放页，不能由累计生成数或目标值代替。")
                 }
                 if (prepared != null) {
                     AnimeMetricRow("预处理模型", prepared.modelName)

@@ -467,9 +467,17 @@ fun LibraryScreen(
     }
     val matchingBooks = if (findBooks) {
         rememberReadingMatches(books, terms, progressById, preferredResumeTargets, cloudMetadata, liveCloudKeys) { book ->
-            val chapter = resumeTarget(book)?.chapterTitle ?: savedProgress(book)?.chapterTitle
-                ?: cloudMetadata[book.id]?.chapterTitle?.takeIf { (book.sourceId to book.id) in liveCloudKeys }
-            book.readingSearchText(chapter.orEmpty())
+            val preferred = resumeTarget(book)
+            val saved = if (preferred == null) savedProgress(book) else null
+            val cloud = if (preferred == null && saved?.chapterId.isNullOrBlank())
+                cloudMetadata[book.id]?.takeIf { (book.sourceId to book.id) in liveCloudKeys } else null
+            val chapterId = preferred?.chapterId ?: saved?.chapterId ?: cloud?.chapterId.orEmpty()
+            val rawChapter = preferred?.chapterTitle ?: saved?.chapterTitle ?: cloud?.chapterTitle.orEmpty()
+            val indexed = copyShelfChapterFindText(book, chapterId, rawChapter)
+            // A legacy row without a chapter ID stays searchable, but does not hide the card's cloud label.
+            val alias = if (saved != null && cloud != null)
+                copyShelfCloudCaptionAlias(book, cloud.chapterId, cloud.chapterTitle) else null
+            book.readingSearchText(if (alias != null && alias != indexed) "$indexed\n$alias" else indexed)
         }
     } else books
     val visibleFavorites = remember(matchingBooks, findBooks, filter, progressById, preferredResumeTargets) {
