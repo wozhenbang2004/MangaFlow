@@ -42,6 +42,13 @@ import dev.mangaflow.ui.settingsInputColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+/** Saved connection configuration is not a receipt of a current online login. */
+internal fun driveConnectionSummary(accounts: List<CloudAccount>): String {
+    if (accounts.isEmpty()) return "尚未配置"
+    val enabled = accounts.count { it.enabled }
+    return "已配置 ${accounts.size} · 已启用 $enabled · 已停用 ${accounts.size - enabled}"
+}
+
 internal enum class DrivePage { HOME, ACCOUNT, INDEX, PREFERENCES }
 
 internal class DriveSettingsNavigation {
@@ -86,7 +93,8 @@ internal fun CloudAccountDialog(media: CloudMedia, onDismiss: () -> Unit) {
 /** Settings and the source picker share a single page. Do not stack a second dialog over the player. */
 @Composable
 internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveSettingsNavigation, visible: Boolean,
-    embedded: Boolean, back: () -> Unit, close: () -> Unit) {
+    embedded: Boolean, back: () -> Unit, close: () -> Unit, onAccountSaved: ((String) -> Unit)? = null,
+    canUseAccount: (() -> Boolean)? = null) {
     val accounts by media.accounts.accounts.collectAsStateWithLifecycle()
     val preference by media.discovery.preference.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -96,8 +104,11 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
     val enabled = visible && !navigation.pending
     val colors = MaterialTheme.colorScheme
     fun show(next: DrivePage, account: CloudAccount? = null) = navigation.show(next, account)
+    // The embedded editor may receive the last click before the host's next composition.
+    // Check ownership and input acceptance at the actual start of each operation.
+    fun canStartAccountAction() = canUseAccount == null || (!navigation.pending && canUseAccount())
     fun perform(action: suspend () -> Unit) {
-        if (!enabled || navigation.pending) return
+        if (!enabled || navigation.pending || !canStartAccountAction()) return
         navigation.pending = true
         navigation.error = null
         navigation.note = null
@@ -138,9 +149,12 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                 when (page) {
                     DrivePage.HOME -> {
                         if (accounts.isEmpty()) DriveHint("选中网盘资源后，可在对应网盘页面登录。")
+                        else DriveHint(driveConnectionSummary(accounts))
+                        SettingsLinkRow("连接自有网盘", "已部署的网盘服务 · 开放平台授权", Icons.Outlined.CloudSync,
+                            compact = true, enabled = enabled) { show(DrivePage.ACCOUNT) }
                         accounts.forEach { account ->
-                            val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认" else "已启用"
-                            SettingsLinkRow(account.label, "$status · ${account.kind.label}",
+                            val status = if (!account.enabled) "已停用" else if (account.id == defaultId) "默认启用" else "已启用"
+                            SettingsLinkRow(account.label, "${account.kind.label} · 已配置 · $status",
                                 Icons.Outlined.CloudSync, compact = true, enabled = enabled) {
                                 show(DrivePage.ACCOUNT, account)
                             }
@@ -148,8 +162,6 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                         SettingsLinkRow(if (advanced) "收起高级设置" else "高级设置", "",
                             Icons.Outlined.Tune, compact = true, enabled = enabled) { advanced = !advanced }
                         if (advanced) {
-                            SettingsLinkRow("连接自有网盘", "已部署的网盘服务", Icons.Outlined.CloudSync,
-                                compact = true, enabled = enabled) { show(DrivePage.ACCOUNT) }
                             SettingsLinkRow("片源偏好", if (preference.fast) "优先小文件" else "优先高清片源",
                                 Icons.Outlined.Tune, compact = true, enabled = enabled) { show(DrivePage.PREFERENCES) }
                             SettingsLinkRow("自定义网盘搜索", if (media.index.endpoint.isBlank()) "正在使用内置搜索" else "正在使用自定义服务",
@@ -159,7 +171,9 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                     DrivePage.ACCOUNT -> DriveForm(
                         media, editing, editing?.id == defaultId, enabled, ::perform,
                         cancelScan = { navigation.scan?.cancel() }, registerScan = { navigation.scan = it },
-                        onSaved = { show(DrivePage.HOME); navigation.note = it },
+                        onSaved = onAccountSaved ?: { show(DrivePage.HOME); navigation.note = it },
+                        canStartAccountAction = ::canStartAccountAction, canUseAccount = canUseAccount ?: { true },
+                        embeddedScan = canUseAccount?.let { { navigation.scan } },
                     )
                     DrivePage.INDEX -> IndexForm(media.index.endpoint, enabled) { address, token ->
                         perform {
@@ -168,9 +182,12 @@ internal fun ColumnScope.DriveSettingsPane(media: CloudMedia, navigation: DriveS
                             navigation.note = if (address.isBlank()) "已恢复内置搜索" else "已保存搜索设置"
                         }
                     }
-                    DrivePage.PREFERENCES -> PreferenceForm(preference, accounts.filter { it.enabled }) {
-                        media.discovery.setPreference(it)
-                        show(DrivePage.HOME)
+                    DrivePage.PREFERENCES -> PreferenceForm(preference, accounts.filter { it.enabled }, enabled) { value ->
+                        perform {
+                            media.discovery.setPreference(value)
+                            show(DrivePage.HOME)
+                            navigation.note = "已保存片源偏好"
+                        }
                     }
                 }
             }
@@ -183,6 +200,8 @@ private fun DriveForm(
     media: CloudMedia, account: CloudAccount?, isDefault: Boolean, active: Boolean,
     perform: (suspend () -> Unit) -> Unit, cancelScan: () -> Unit, registerScan: (Job?) -> Unit,
     onSaved: (String) -> Unit,
+    canStartAccountAction: () -> Boolean, canUseAccount: () -> Boolean,
+    embeddedScan: (() -> Job?)?,
 ) {
     val original = account ?: CloudAccount("", CloudKind.WEBDAV, "", "", "")
     var draft by remember { mutableStateOf(original) }
@@ -242,8 +261,16 @@ private fun DriveForm(
                 if (deviceCode && data.startsWith("https://")) {
                     val opener = androidx.compose.ui.platform.LocalUriHandler.current
                     var unavailable by remember(data) { mutableStateOf(false) }
+                    val renderedScan = embeddedScan?.invoke()
+                    val renderedUserCode = userCode
                     MotionTextButton({
-                        unavailable = runCatching { opener.openUri(data) }.isFailure
+                        // A canceled or restarted authorization may reuse the provider URL.
+                        // Only the still-running scan that displayed this code may open it.
+                        if (canUseAccount() && (embeddedScan == null ||
+                                renderedScan?.isActive == true && embeddedScan() === renderedScan &&
+                                scanning && code == data && userCode == renderedUserCode)) {
+                            unavailable = runCatching { opener.openUri(data) }.isFailure
+                        }
                     }) { Text("在本机打开官方授权页") }
                     if (unavailable) DriveHint("无法打开授权页，请使用其他设备扫码。")
                 }
@@ -259,10 +286,17 @@ private fun DriveForm(
             MotionButton({
                 perform {
                     media.accounts.remove(account.id)
-                    media.transfers.forget(account)
-                    val preference = media.discovery.preference.value
-                    if (preference.accountId == account.id) media.discovery.setPreference(preference.copy(accountId = ""))
-                    onSaved("已移除本机账号")
+                    // The account is already removed. Report cleanup failures separately
+                    // and clear only the removed account's preference, not a stale snapshot.
+                    val unfinished = mutableListOf<String>()
+                    try { media.transfers.forget(account) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) { unfinished += "转存记录" }
+                    try { media.discovery.clearPreferenceForRemovedAccount(account.id) }
+                    catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) { unfinished += "片源偏好" }
+                    onSaved(if (unfinished.isEmpty()) "已移除本机账号"
+                        else "已移除本机账号；" + unfinished.joinToString("、") + "清理未完成")
                 }
             }, enabled = active, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
                 Text("确认移除")
@@ -355,8 +389,10 @@ private fun DriveForm(
         }
         var approved by remember(account) { mutableStateOf(media.transfers.approvedForAnyLink(account)) }
         if (approved) MotionTextButton({
-            media.transfers.revoke(account)
-            approved = false
+            if (canStartAccountAction()) {
+                media.transfers.revoke(account)
+                approved = false
+            }
         }, enabled = active) { Text("取消分享自动转存授权") }
         SettingsToggle("启用此账号", draft.enabled, Icons.Outlined.CloudSync, active) { draft = draft.copy(enabled = it) }
     }
@@ -432,28 +468,29 @@ private fun IndexForm(current: String, enabled: Boolean, onSave: (String, String
 }
 
 @Composable
-private fun PreferenceForm(current: CloudPreference, accounts: List<CloudAccount>, onSave: (CloudPreference) -> Unit) {
+private fun PreferenceForm(current: CloudPreference, accounts: List<CloudAccount>, enabled: Boolean, onSave: (CloudPreference) -> Unit) {
     var value by remember(current) { mutableStateOf(current) }
     DriveHint("以下设置只影响排序。默认读取原文件，转码需要手动选择。")
     AnimeChoiceStrip(listOf("清晰度优先", "小文件优先"), if (value.fast) 1 else 0, {
         value = value.copy(fast = it == 1)
-    })
-    PreferenceStrip("字幕语言", listOf("简中", "繁中", "日文", "英文"), value.subtitle) { value = value.copy(subtitle = it) }
-    PreferenceStrip("视频编码", listOf("AVC", "HEVC", "AV1"), value.codec) { value = value.copy(codec = it) }
-    PreferenceStrip("发行版本", listOf("BD", "WEB"), value.release) { value = value.copy(release = it) }
+    }, active = enabled)
+    PreferenceStrip("字幕语言", listOf("简中", "繁中", "日文", "英文"), value.subtitle, enabled) { value = value.copy(subtitle = it) }
+    PreferenceStrip("视频编码", listOf("AVC", "HEVC", "AV1"), value.codec, enabled) { value = value.copy(codec = it) }
+    PreferenceStrip("发行版本", listOf("BD", "WEB"), value.release, enabled) { value = value.copy(release = it) }
     if (accounts.size > 1) {
         AnimeQuietLabel("优先网盘")
         val ids = listOf("") + accounts.map { it.id }
         AnimeChoiceStrip(listOf("跟随默认") + accounts.map { it.label }, ids.indexOf(value.accountId).coerceAtLeast(0),
-            { value = value.copy(accountId = ids[it]) })
+            { value = value.copy(accountId = ids[it]) }, active = enabled)
     }
-    MotionButton({ onSave(value) }, Modifier.fillMaxWidth()) { Text("保存偏好") }
+    MotionButton({ onSave(value) }, Modifier.fillMaxWidth(), enabled = enabled) { Text("保存偏好") }
 }
 
 @Composable
-private fun PreferenceStrip(label: String, options: List<String>, value: String, select: (String) -> Unit) {
+private fun PreferenceStrip(label: String, options: List<String>, value: String, enabled: Boolean, select: (String) -> Unit) {
     AnimeQuietLabel(label)
-    AnimeChoiceStrip(listOf("不限") + options, options.indexOf(value) + 1, { select(options.getOrNull(it - 1).orEmpty()) })
+    AnimeChoiceStrip(listOf("不限") + options, options.indexOf(value) + 1,
+        { select(options.getOrNull(it - 1).orEmpty()) }, active = enabled)
 }
 
 @Composable

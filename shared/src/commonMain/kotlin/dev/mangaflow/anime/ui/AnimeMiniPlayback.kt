@@ -55,6 +55,7 @@ import dev.mangaflow.ui.DesktopMoreButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /** The root keeps the content in one composition while adding or removing a dock beside it. */
 @Composable
@@ -65,6 +66,19 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
     }?.player
     val playback = player?.state?.collectAsStateWithLifecycle()
     val compact by remember(playback) { derivedStateOf { playback?.value?.let(::AnimeMiniSnapshot) } }
+    val pipFeedbackOwner = mode?.let { presentation ->
+        compact?.takeUnless { it.systemPip }?.let { panel ->
+            panel.assetKey?.let { asset ->
+                AnimeMiniPipOwner(AnimeMiniPipTarget(panel.sessionGeneration, asset), presentation)
+            }
+        }
+    }
+    var pipFeedback by remember(player, mode) { mutableStateOf<AnimeMiniPipFeedback?>(null) }
+    LaunchedEffect(pipFeedback, pipFeedbackOwner) {
+        val receipt = pipFeedback ?: return@LaunchedEffect
+        if (receipt.owner == pipFeedbackOwner) delay(3_200L)
+        if (pipFeedback === receipt) pipFeedback = null
+    }
     val window = LocalMangaContext.current
     val preferences = remember(window) { window.getSharedPreferences("mangaflow_anime_mini") }
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -136,13 +150,15 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                     Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().heightIn(min = 36.dp)
                         .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .78f), Color.Transparent)))
                         .then(drag).padding(horizontal = if (resizeCorners) 38.dp else 12.dp, vertical = 7.dp)) {
-                        Text(controller.state.collectAsStateWithLifecycle().value.detail?.subject?.title ?: "番剧播放",
-                            color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        val title = controller.state.collectAsStateWithLifecycle().value.detail?.subject?.title ?: "番剧播放"
+                        val message = pipFeedback?.takeIf { it.owner == pipFeedbackOwner }?.message
+                        Text(message ?: title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelSmall)
                     }
                     val alternate = mode == AnimePlaybackPresentation.DOCKED
                     val compactFloating = platformKind == PlatformKind.ANDROID && mode == AnimePlaybackPresentation.FLOATING
                     val windowsFloating = windowsPlatform && mode == AnimePlaybackPresentation.FLOATING
+                    val pipOwner = pipFeedbackOwner?.takeIf { it.target == panel.pipTarget }
                     fun changeWindowsMode(next: AnimePlaybackPresentation) {
                         val current = player.state.value
                         if (controller.playbackPresentation.value == AnimePlaybackPresentation.FLOATING &&
@@ -177,8 +193,31 @@ internal fun AnimeMiniPlaybackHost(controller: AnimeController?, reading: Boolea
                                 else AnimePlaybackPresentation.DOCKED) }) else null,
                         external = if (desktop && !windowsFloating) MiniPlaybackAction("独立置顶小窗", Icons.Outlined.PictureInPictureAlt,
                             { controller.setCompactPlaybackPresentation(AnimePlaybackPresentation.DETACHED) })
-                        else if (!desktop && !compactFloating && AnimePlayerCapability.PICTURE_IN_PICTURE in panel.capabilities)
-                            MiniPlaybackAction("系统画中画", Icons.Outlined.PictureInPictureAlt, player::enterPictureInPicture)
+                        else if (!desktop && !compactFloating && pipOwner != null)
+                            MiniPlaybackAction("系统画中画", Icons.Outlined.PictureInPictureAlt) {
+                                val current = player.state.value
+                                // An outdated tap must never start PiP or write feedback for a different
+                                // media or presentation. OPENING -> READY of the same request is valid.
+                                if (pipOwner.owns(current, controller.playbackPresentation.value)) {
+                                    if (pipFeedback?.owner == pipOwner) pipFeedback = null
+                                    if (!current.inPictureInPicture) {
+                                        if (current.miniPipTarget() != pipOwner.target) {
+                                            pipFeedback = AnimeMiniPipFeedback(pipOwner, "播放状态已变化，请重试画中画")
+                                        } else {
+                                            player.enterPictureInPicture()
+                                            // The Android command runs on Main.immediate and refusal publishes
+                                            // a non-fatal notice. Never attribute an older notice to this tap.
+                                            val result = player.state.value
+                                            if (pipOwner.owns(result, controller.playbackPresentation.value) &&
+                                                !result.inPictureInPicture) {
+                                                val message = result.notice?.takeUnless { it == current.notice }
+                                                    ?: "画中画未开启，请重试"
+                                                pipFeedback = AnimeMiniPipFeedback(pipOwner, message)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         else null,
                         compactControlHeight = compactControlHeight, windowModes = windowModes,
                     )
@@ -276,11 +315,30 @@ private fun MiniResizeCorner(
     }
 }
 
+private data class AnimeMiniPipTarget(val sessionGeneration: Long, val assetKey: String)
+
+private data class AnimeMiniPipOwner(
+    val target: AnimeMiniPipTarget,
+    val presentation: AnimePlaybackPresentation,
+) {
+    fun owns(state: AnimePlayerState, mode: AnimePlaybackPresentation): Boolean =
+        presentation == mode && target.sessionGeneration == state.sessionGeneration && target.assetKey == state.assetKey
+}
+
+private class AnimeMiniPipFeedback(val owner: AnimeMiniPipOwner, val message: String)
+
+/** OPENING and READY own a native request; openNow publishes its asset key with that state. */
+private fun AnimePlayerState.miniPipTarget(): AnimeMiniPipTarget? {
+    if (inPictureInPicture || AnimePlayerCapability.PICTURE_IN_PICTURE !in capabilities ||
+        (phase != AnimePlayerPhase.OPENING && phase != AnimePlayerPhase.READY)) return null
+    return assetKey?.let { AnimeMiniPipTarget(sessionGeneration, it) }
+}
+
 private data class AnimeMiniSnapshot(
     val phase: AnimePlayerPhase,
     val aspect: Float,
     val systemPip: Boolean,
-    val capabilities: Set<AnimePlayerCapability>,
+    val pipTarget: AnimeMiniPipTarget?,
     val sessionGeneration: Long,
     val assetKey: String?,
 ) {
@@ -289,9 +347,9 @@ private data class AnimeMiniSnapshot(
         ((state.videoWidth ?: 16).coerceAtLeast(1).toFloat() / (state.videoHeight ?: 9).coerceAtLeast(1))
             .coerceIn(1f, 2.4f),
         state.inPictureInPicture,
-        state.capabilities,
-        if (windowsPlatform) state.sessionGeneration else 0L,
-        state.assetKey.takeIf { windowsPlatform },
+        state.miniPipTarget(),
+        state.sessionGeneration,
+        state.assetKey,
     )
 }
 

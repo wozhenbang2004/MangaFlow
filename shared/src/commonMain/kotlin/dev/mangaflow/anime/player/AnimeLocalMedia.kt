@@ -24,6 +24,9 @@ class AnimeLocalMedia internal constructor(
     internal fun matchesDownloadHandoff(receipt: String, generation: String): Boolean =
         downloadRecipeReceipt == receipt && completedDownloadGeneration == generation
 
+    internal fun matchesManualOriginal(generation: String): Boolean =
+        completedDownloadGeneration == generation
+
     internal fun acquire(asset: AnimePlaybackAsset): AnimeLocalMediaLease {
         require(asset.id == assetId && asset.episodeId == episodeId && asset.sourceId == sourceId &&
             asset.sourceEpisodeId == sourceEpisodeId && asset.sourceRevision == sourceRevision &&

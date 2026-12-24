@@ -74,6 +74,7 @@ internal fun AnimeSourcesPanel(
     focusEpisode: AnimeEpisode?,
     overVideo: Boolean,
     recovering: Boolean,
+    isPickerCurrent: () -> Boolean,
     onDismiss: () -> Unit,
     onPlay: (String, AnimeEpisodeOption) -> Unit,
     onPlaySource: (String, String) -> Unit,
@@ -88,7 +89,7 @@ internal fun AnimeSourcesPanel(
     // Direct entry owns one sheet from the first frame. Inside the source picker and
     // over playback keep navigating in the existing host, without stacking a second sheet.
     if (visible && openCloud && !overVideo && state.detail != null && controller.cloud != null) {
-        CloudSourceSheet(controller, state.detail, focusEpisode, controller.cloud, backdrop, onDismiss)
+        CloudSourceSheet(controller, state.detail, focusEpisode, controller.cloud, backdrop, isPickerCurrent, onDismiss)
         return
     }
     val uriHandler = LocalUriHandler.current
@@ -333,13 +334,13 @@ internal fun AnimeSourcesPanel(
             if (page != null && state.detail != null && controller.cloud != null) {
                 val frame = when {
                     overVideo -> Modifier.height(window.height)
-                    page.website != null || page.folder != null || page.transfer != null -> Modifier.height(window.panelHeight)
+                    page.website != null || page.folder != null || page.transfer != null || page.accountSettings != null -> Modifier.height(window.panelHeight)
                     else -> Modifier.heightIn(max = minOf(540.dp, window.panelHeight))
                 }
                 Column(Modifier.fillMaxWidth().imePadding().then(frame)
                     .motionInputGate(visible)) {
                     CloudSourceBrowser(controller, state.detail, focusEpisode, controller.cloud, page, visible,
-                        back = ::goBack, dismiss = onDismiss, direct = openCloud)
+                        back = ::goBack, dismiss = onDismiss, direct = openCloud, isPickerCurrent = isPickerCurrent)
                 }
                 return@AnimeLinePanel
             }

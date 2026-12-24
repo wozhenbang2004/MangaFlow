@@ -61,6 +61,8 @@ data class VideoEnhancementVersion(
     val interpolatedFrames: Int? = null,
     val downloadHandoff: VideoDownloadHandoff? = null,
     internal val registeringHandoff: Boolean = false,
+    /** Optional exact completed original for new single-episode manual recipes only. */
+    internal val manualOriginalGeneration: String? = null,
 ) {
     val label: String get() = listOfNotNull(width?.let { w -> height?.let { "$w × $it" } },
         fps?.let { "${(it * 100).toInt() / 100.0} FPS" }, interpolatedFrames?.let { "推理 $it 帧" })
@@ -73,6 +75,8 @@ data class VideoEnhancementVersion(
 
     /** A derivative with an exact owner must not appear below a replacement original. */
     internal fun belongsToOriginal(entry: AnimeDownloadEntry): Boolean = downloadId == entry.id &&
+        (manualOriginalGeneration?.let { entry.status == AnimeDownloadStatus.COMPLETED &&
+            entry.completedGeneration == it } ?: true) &&
         (downloadHandoff?.let { handoff -> entry.status == AnimeDownloadStatus.COMPLETED &&
             entry.completedGeneration == handoff.completedGeneration &&
             (entry.postAction as? AnimeDownloadPostAction.Enhance)?.receipt == handoff.receipt } ?: true)
@@ -97,7 +101,10 @@ class VideoPreparationStore(
     private val records = linkedMapOf<String, VideoEnhancementVersion>()
     private val readers = mutableMapOf<String, Int>()
     private class HandoffRegistration(val generation: Long) { val cancelled = atomic(false) }
-    private val activeJobs = mutableSetOf<String>()
+    // A queue reservation and a physically running writer own separate references.
+    private val activeJobs = mutableMapOf<String, Int>()
+    // Scheduler history is in-memory and can outlive a deleted derivative.
+    private val attemptGenerations = mutableMapOf<String, Long>()
     private val registeringHandoffs = mutableMapOf<String, HandoffRegistration>()
     private val pendingHandoffs = mutableSetOf<Pair<String, VideoDownloadHandoff>>()
     private val verifiedOutputs = mutableMapOf<String, String>()
@@ -114,15 +121,20 @@ class VideoPreparationStore(
                 root.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(DIGEST) }.forEach { folder ->
                     runCatching {
                         val file = StorageFile(folder, "manifest.json")
-                        val old = decode(readAnimeManifest(file, 32_768L, "downloadHandoff", 512L) { file.readText() })
+                        val old = decode(readAnimeManifest(file, 32_768L, "downloadHandoff", 512L,
+                            alternativeMember = "manualOriginalGeneration") { file.readText() })
                         require(old.id == folder.name)
                         val output = output(old)
                         val valid = old.phase == EnhancementTaskPhase.COMPLETED && output.isFile && output.length() == old.bytes
-                        val explicitlyCancelled = old.downloadHandoff != null && old.phase == EnhancementTaskPhase.CANCELLED
+                        val explicitlyCancelled = (old.downloadHandoff != null || old.manualOriginalGeneration != null) &&
+                            old.phase == EnhancementTaskPhase.CANCELLED
                         val row = if (valid || explicitlyCancelled) old else old.copy(phase = EnhancementTaskPhase.PAUSED,
                             reason = if (old.container == EngineVideoContainer.MATROSKA) "上次处理已中断，点击继续可复用通过校验的片段"
                                 else "上次处理已中断，继续时将从原视频重新处理")
-                        synchronized(lock) { records[row.id] = row }
+                        synchronized(lock) {
+                            records[row.id] = row
+                            attemptGenerations[row.id] = row.generation
+                        }
                     }.onFailure { synchronized(lock) { publish("部分增强记录无法读取；原视频与已有文件已保留") } }
                 }
                 // Reconcile a saved version before cache operations can remove the evidence.
@@ -202,8 +214,12 @@ class VideoPreparationStore(
     fun enqueue(downloadId: String, policy: EnhancementPolicy = center.settings.policy(EnhancementContent.ANIME),
         automatic: Boolean = false): Job = enqueuePreparation(downloadId, policy, automatic)
 
+    internal fun enqueueManual(downloadId: String, completedGeneration: String, policy: EnhancementPolicy): Job =
+        enqueuePreparation(downloadId, policy, automatic = false, expectedOriginal = completedGeneration)
+
     private fun enqueuePreparation(downloadId: String, policy: EnhancementPolicy, automatic: Boolean,
-        handoff: VideoDownloadHandoff? = null, resume: VideoEnhancementVersion? = null): Job = scope.launch {
+        handoff: VideoDownloadHandoff? = null, resume: VideoEnhancementVersion? = null,
+        expectedOriginal: String? = null): Job = scope.launch {
         ready.await()
         suspend fun acknowledge(versionId: String) {
             if (handoff != null && !downloads.recordEnhancementOutcome(downloadId, handoff.receipt,
@@ -211,6 +227,9 @@ class VideoPreparationStore(
                 throw ExplicitDownloadPreparationSuperseded()
         }
         try {
+            if (expectedOriginal != null) require(HANDOFF_ID.matches(expectedOriginal)) {
+                "原下载代际无效，请重新选择原片"
+            }
             if (handoff != null && resume == null) {
                 val accepted = synchronized(lock) { records.values.firstOrNull {
                     it.downloadId == downloadId && it.downloadHandoff == handoff
@@ -262,6 +281,7 @@ class VideoPreparationStore(
                 handoff != null -> downloads.playbackForExplicitPreparation(downloadId, handoff.receipt,
                     handoff.completedGeneration).playback
                 automatic -> downloads.playbackForLegacyAutomaticPreparation(downloadId)
+                expectedOriginal != null -> downloads.playbackForManualPreparation(downloadId, expectedOriginal)
                 else -> downloads.playback(downloadId)
             }
             val original = explicitOriginal ?: openOriginal()
@@ -293,111 +313,146 @@ class VideoPreparationStore(
             val recipeId = EnhancedAssetIdentity.digest("${source.length}:$source|$digest|$parameters")
             // Two originals can have the same public ID and bytes. The explicit receipt owns a separate output.
             // A version already stored with the earlier recipe-only ID can still be explicitly continued.
-            val id = if (handoff == null || resume?.id == recipeId) recipeId else
-                EnhancedAssetIdentity.digest("explicit-download-video-v1:$recipeId:${handoff.completedGeneration}:${handoff.receipt}")
+            val id = when {
+                expectedOriginal != null -> EnhancedAssetIdentity.digest(
+                    "manual-download-video-v1:$recipeId:$downloadId:$expectedOriginal")
+                handoff == null || resume?.id == recipeId -> recipeId
+                else -> EnhancedAssetIdentity.digest("explicit-download-video-v1:$recipeId:${handoff.completedGeneration}:${handoff.receipt}")
+            }
             if (resume != null && (id != resume.id || inputStamp != resume.sourceStamp))
                 throw IncompatibleDownloadHandoff("原视频或增强组件已变化，请为当前原片重新选择增强")
-            val (row, start, registration) = synchronized(lock) {
+            fun register() = synchronized(lock) {
                 val old = records[id]
                 if (resume != null && (old == null || old.generation != resume.generation ||
-                        old.downloadHandoff != handoff || old.phase == EnhancementTaskPhase.CANCELLED ||
+                        old.downloadHandoff != handoff || old.manualOriginalGeneration != expectedOriginal ||
+                        old.phase == EnhancementTaskPhase.CANCELLED ||
                         old.phase == EnhancementTaskPhase.COMPLETED || id in activeJobs))
                     throw ExplicitDownloadPreparationSuperseded()
                 if (handoff != null && old != null && old.downloadId != downloadId)
                     throw IncompatibleDownloadHandoff("同一增强版本属于另一份下载，原视频仍可播放")
+                if (old != null && expectedOriginal != null) {
+                    check(old.downloadId == downloadId && old.manualOriginalGeneration == expectedOriginal && old.downloadHandoff == null) {
+                        "增强版本不属于所选原片"
+                    }
+                }
                 if (old != null && (id in activeJobs || old.phase == EnhancementTaskPhase.COMPLETED && output(old).isFile)) {
-                    if (handoff == null) return@launch
+                    if (expectedOriginal != null) check(old.sourceStamp == inputStamp) {
+                        "已有增强版本的原片校验信息已变化，请稍后清理旧增强版"
+                    }
+                    if (handoff == null) return@synchronized null
                     // An active version without this receipt has not proved it owns this completion.
                     if (id in activeJobs && old.downloadHandoff != handoff)
                         throw IncompatibleDownloadHandoff("已有同配方增强在处理，可从下载列表查看")
                     if (old.sourceStamp != inputStamp)
                         throw IncompatibleDownloadHandoff("已有增强版本来自之前的原文件，请从下载列表手动增强")
-                    val adopted = old.copy(downloadHandoff = handoff)
+                    // StateFlow may retain the equal completed snapshot already displayed by the menu.
+                    val adopted = if (old.downloadHandoff == handoff) old else old.copy(downloadHandoff = handoff)
                     save(adopted); records[id] = adopted; publish()
                     return@synchronized Triple(adopted, false, null)
                 }
                 val queued = VideoEnhancementVersion(id, downloadId, source, digest, inputStamp, model?.id, modelDigest, descriptor.version,
                     policy.tier, scale, policy.frameMode, policy.frameQuality, policy.customFps, true,
-                    EnhancementTaskPhase.QUEUED, (old?.generation ?: 0L) + 1,
+                    EnhancementTaskPhase.QUEUED, maxOf(old?.generation ?: 0L, attemptGenerations[id] ?: 0L) + 1,
                     old?.createdAt ?: wallTimeMillis(), wallTimeMillis(), container = container,
-                    downloadHandoff = handoff)
+                    downloadHandoff = handoff, manualOriginalGeneration = expectedOriginal)
                 check((readers[id] ?: 0) == 0) { "该增强版本正在播放" }
                 if (output(queued).exists()) check(output(queued).delete()) { "无法清理未发布的增强输出" }
-                val registering = handoff?.let { HandoffRegistration(queued.generation) }
-                save(queued); records[id] = queued; activeJobs += id
+                val registering = if (handoff != null || expectedOriginal != null)
+                    HandoffRegistration(queued.generation) else null
+                save(queued); records[id] = queued
+                attemptGenerations[id] = queued.generation
+                retainJobLocked(id)
                 registering?.let { registeringHandoffs[id] = it }
                 publish()
                 Triple(queued, true, registering)
             }
+            // Original-store -> derivative-store is the only cross-store lock order. No
+            // network, model work, hashing or scheduler call is inside this registration fence.
+            val (row, start, registration) = (if (expectedOriginal != null)
+                downloads.withCurrentManualOriginal(downloadId, expectedOriginal) { register() }
+                else register()) ?: return@launch
             if (!start) {
                 acknowledge(id)
                 return@launch
             }
             val superseded = atomic(false)
+            fun currentVersionLocked() = !superseded.value && registration?.cancelled?.value != true &&
+                records[id]?.generation == row.generation && records[id]?.phase != EnhancementTaskPhase.CANCELLED
             fun schedule() = center.scheduler.submit(PREFIX + id, EnhancementContent.ANIME,
                 if (automatic) EnhancementPriority.P3 else EnhancementPriority.P2,
                 generation = row.generation, estimatedBytes = 128L * 1024 * 1024,
-                isCurrent = { !superseded.value && registration?.cancelled?.value != true &&
-                    synchronized(lock) {
-                        records[id]?.generation == row.generation && records[id]?.phase != EnhancementTaskPhase.CANCELLED
-                    } },
+                isCurrent = { synchronized(lock) { currentVersionLocked() } },
                 title = "${original.subject.title} · ${original.episode.title}") { job ->
-                val leaseForWork = try {
-                    val current = openOriginal()
-                    check(sourceIdentity(current) == source) { "原视频的来源身份已改变" }
-                    current.localMedia.acquire(current.asset)
-                } catch (retired: CancellationException) {
-                    // These ownership changes are terminal, not a scheduler resource wait.
-                    if (retired is LegacyAutomaticPreparationSuperseded || retired is ExplicitDownloadPreparationSuperseded)
-                        superseded.value = true
-                    throw retired
+                currentCoroutineContext().ensureActive()
+                synchronized(lock) {
+                    if (!currentVersionLocked()) throw CancellationException("内容已切换")
+                    retainJobLocked(id)
                 }
-                leaseForWork.use { originalLease ->
-                    check(sourceDigest(originalLease) == digest) { "原视频内容已改变，请重新创建增强任务" }
-                    check(sourceStamp(originalLease) == inputStamp) { "原视频资源已更新，请重新创建增强任务" }
-                    job.checkpoint()
-                    val folder = directory(id)
-                    val temp = StorageFile(folder, "output-${randomUuid()}.${container.extension}")
-                    try {
-                        val result = center.engine.processVideo(EngineVideoRequest(
-                            sourcePath = originalLease.entry.file.path, destinationPath = temp.path,
-                            workDirectory = StorageFile(folder, "segments").path, model = model, scale = scale,
-                            targetFps = when (policy.frameMode) { FrameMode.FPS60 -> 60.0; FrameMode.FPS120 -> 120.0
-                                FrameMode.CUSTOM -> policy.customFps.toDouble(); else -> null },
-                            frameMultiplier = if (policy.frameMode == FrameMode.DOUBLE) 2 else null,
-                            rifeVersion = rifeVersion, rifeEnsemble = ensemble, expectedRifeSha256 = rife?.sha256,
-                            // Scene protection is mandatory. Threshold zero treats nearly every change as a cut.
-                            sceneThreshold = .15,
-                            segmentSeconds = if (container == EngineVideoContainer.MATROSKA) 60 else 0,
-                        ), job.progress)
+                try {
+                    val leaseForWork = try {
+                        val current = openOriginal()
+                        check(sourceIdentity(current) == source) { "原视频的来源身份已改变" }
+                        current.localMedia.acquire(current.asset)
+                    } catch (retired: CancellationException) {
+                        // These ownership changes are terminal, not a scheduler resource wait.
+                        if (retired is LegacyAutomaticPreparationSuperseded || retired is ExplicitDownloadPreparationSuperseded)
+                            superseded.value = true
+                        throw retired
+                    }
+                    leaseForWork.use { originalLease ->
+                        check(sourceDigest(originalLease) == digest) { "原视频内容已改变，请重新创建增强任务" }
+                        check(sourceStamp(originalLease) == inputStamp) { "原视频资源已更新，请重新创建增强任务" }
                         job.checkpoint()
-                        checkNotNull(result.video) { "视频输出缺少时间轴与音轨校验回执" }
-                        check(result.sha256 == sha256File(temp.path)) { "视频输出摘要不一致" }
-                        check(result.modelSha256 == row.modelDigest && result.engineVersion == row.engineVersion && result.engineId == descriptor.id) {
-                            "输出所用模型或引擎与任务身份不一致"
-                        }
-                        check(sourceStamp(originalLease) == inputStamp && sourceDigest(originalLease) == digest) {
-                            "处理期间原视频资源发生变化，结果不再发布"
-                        }
-                        synchronized(lock) {
-                            if (registration?.cancelled?.value == true) throw CancellationException("用户取消")
-                            check(records[id]?.generation == row.generation) { "处理任务已改变" }
-                            check((readers[id] ?: 0) == 0 && !output(row).exists()) { "已有增强版本仍在使用" }
-                            syncStorageFile(temp)
-                            check(temp.renameTo(output(row))) { "增强视频无法原子发布" }
-                            val done = row.copy(phase = EnhancementTaskPhase.COMPLETED,
-                                downloadHandoff = records.getValue(id).downloadHandoff, width = result.width,
-                                height = result.height, fps = result.video.fps, durationMillis = result.video.durationMillis,
-                                interpolatedFrames = result.video.interpolatedFrames,
-                                bytes = result.bytes, outputDigest = result.sha256,
-                                outputModifiedAt = output(row).lastModified(), updatedAt = wallTimeMillis())
-                            save(done); records[id] = done; publish()
-                            verifiedOutputs[id] = outputStamp(output(row), result.sha256)
-                        }
-                        StorageFile(folder, "segments").deleteRecursively()
-                        result.copy(path = output(row).path)
-                    } finally { temp.delete() }
-                }
+                        val folder = directory(id)
+                        val temp = StorageFile(folder, "output-${randomUuid()}.${container.extension}")
+                        try {
+                            val result = center.engine.processVideo(EngineVideoRequest(
+                                sourcePath = originalLease.entry.file.path, destinationPath = temp.path,
+                                workDirectory = StorageFile(folder, "segments").path, model = model, scale = scale,
+                                targetFps = when (policy.frameMode) { FrameMode.FPS60 -> 60.0; FrameMode.FPS120 -> 120.0
+                                    FrameMode.CUSTOM -> policy.customFps.toDouble(); else -> null },
+                                frameMultiplier = if (policy.frameMode == FrameMode.DOUBLE) 2 else null,
+                                rifeVersion = rifeVersion, rifeEnsemble = ensemble, expectedRifeSha256 = rife?.sha256,
+                                // Scene protection is mandatory. Threshold zero treats nearly every change as a cut.
+                                sceneThreshold = .15,
+                                segmentSeconds = if (container == EngineVideoContainer.MATROSKA) 60 else 0,
+                            ), job.progress)
+                            job.checkpoint()
+                            checkNotNull(result.video) { "视频输出缺少时间轴与音轨校验回执" }
+                            check(result.sha256 == sha256File(temp.path)) { "视频输出摘要不一致" }
+                            check(result.modelSha256 == row.modelDigest && result.engineVersion == row.engineVersion && result.engineId == descriptor.id) {
+                                "输出所用模型或引擎与任务身份不一致"
+                            }
+                            check(sourceStamp(originalLease) == inputStamp && sourceDigest(originalLease) == digest) {
+                                "处理期间原视频资源发生变化，结果不再发布"
+                            }
+                            // Sync the potentially large temporary output before taking both
+                            // locks. The manual fence only covers the current-generation check,
+                            // derivative rename and bounded manifest publication.
+                            if (expectedOriginal != null) syncStorageFile(temp)
+                            fun publishOutput() = synchronized(lock) {
+                                if (registration?.cancelled?.value == true) throw CancellationException("用户取消")
+                                check(records[id]?.generation == row.generation) { "处理任务已改变" }
+                                check((readers[id] ?: 0) == 0 && !output(row).exists()) { "已有增强版本仍在使用" }
+                                if (expectedOriginal == null) syncStorageFile(temp)
+                                check(temp.renameTo(output(row))) { "增强视频无法原子发布" }
+                                val done = row.copy(phase = EnhancementTaskPhase.COMPLETED,
+                                    downloadHandoff = records.getValue(id).downloadHandoff, width = result.width,
+                                    height = result.height, fps = result.video.fps, durationMillis = result.video.durationMillis,
+                                    interpolatedFrames = result.video.interpolatedFrames,
+                                    bytes = result.bytes, outputDigest = result.sha256,
+                                    outputModifiedAt = output(row).lastModified(), updatedAt = wallTimeMillis())
+                                save(done); records[id] = done; publish()
+                                verifiedOutputs[id] = outputStamp(output(row), result.sha256)
+                            }
+                            if (expectedOriginal != null)
+                                downloads.withCurrentManualOriginal(downloadId, expectedOriginal) { publishOutput() }
+                            else publishOutput()
+                            StorageFile(folder, "segments").deleteRecursively()
+                            result.copy(path = output(row).path)
+                        } finally { temp.delete() }
+                    }
+                } finally { releaseJob(id) }
             }
             var submitted = false
             try {
@@ -418,10 +473,10 @@ class VideoPreparationStore(
                 throw cancel
             } finally {
                 synchronized(lock) {
-                    activeJobs.remove(id)
+                    releaseJobLocked(id)
                     if (registration != null && registeringHandoffs[id] === registration)
                         registeringHandoffs.remove(id)
-                    if (!submitted && handoff != null) records[id]?.takeIf {
+                    if (!submitted && (handoff != null || expectedOriginal != null)) records[id]?.takeIf {
                         it.generation == row.generation && it.phase == EnhancementTaskPhase.QUEUED
                     }?.let { pending ->
                         val next = when {
@@ -429,7 +484,9 @@ class VideoPreparationStore(
                                 pending.copy(phase = EnhancementTaskPhase.CANCELLED, reason = "用户取消")
                             superseded.value ->
                                 pending.copy(phase = EnhancementTaskPhase.CANCELLED, reason = "原下载已变化")
-                            else -> pending.copy(phase = EnhancementTaskPhase.PAUSED, reason = "本次交接未启动，可手动继续")
+                            else -> pending.copy(phase = EnhancementTaskPhase.PAUSED,
+                                reason = if (expectedOriginal != null) "本次增强未启动，可手动继续"
+                                    else "本次交接未启动，可手动继续")
                         }
                         runCatching { save(next) }
                             .onFailure { publish("增强任务状态未能保存，原视频保留") }
@@ -442,7 +499,8 @@ class VideoPreparationStore(
             // A cold/manual continue never borrows a replacement original for the old version.
             if (resume != null) synchronized(lock) {
                 records[resume.id]?.takeIf { it.generation == resume.generation &&
-                    it.downloadHandoff == handoff && it.phase != EnhancementTaskPhase.CANCELLED &&
+                    it.downloadHandoff == handoff && it.manualOriginalGeneration == expectedOriginal &&
+                    it.phase != EnhancementTaskPhase.CANCELLED &&
                     it.phase != EnhancementTaskPhase.COMPLETED && resume.id !in activeJobs }?.let { old ->
                     val next = old.copy(reason = "这次增强对应的原下载已变化；可对当前原片重新选择增强")
                     runCatching { save(next) }.onFailure { publish("增强任务状态未能保存，原视频保留") }
@@ -467,53 +525,135 @@ class VideoPreparationStore(
         }
     }
 
+    private fun retainJobLocked(id: String) {
+        activeJobs[id] = (activeJobs[id] ?: 0) + 1
+    }
+
+    private fun releaseJobLocked(id: String) {
+        val count = checkNotNull(activeJobs[id])
+        if (count == 1) activeJobs.remove(id) else activeJobs[id] = count - 1
+    }
+
+    private fun releaseJob(id: String) {
+        synchronized(lock) { releaseJobLocked(id) }
+        storage.cacheWorkFinished()
+    }
+
+    /** Warm retry retains the scheduler's exact recipe, original owner and priority. */
+    internal fun retryTask(task: EnhancementTask): Boolean {
+        val id = taskVersionId(task) ?: return false
+        if (task.phase != EnhancementTaskPhase.FAILED) return false
+        val released = atomic(false)
+        fun releaseReservation() {
+            if (released.compareAndSet(false, true)) releaseJob(id)
+        }
+        val held = synchronized(lock) {
+            val row = records[id] ?: return@synchronized false
+            if (row.generation != task.generation || row.phase == EnhancementTaskPhase.CANCELLED ||
+                row.phase == EnhancementTaskPhase.COMPLETED) return@synchronized false
+            // Scheduler publication can precede our state collector, including the failed phase.
+            retainJobLocked(id)
+            true
+        }
+        if (!held) return false
+        var awaiting = false
+        try {
+            val result = center.scheduler.retryGeneration(task) ?: return false
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try { result.await() }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { /* The scheduler state publishes the retry failure. */ }
+                finally { releaseReservation() }
+            }
+            awaiting = true
+            return true
+        } finally {
+            if (!awaiting) releaseReservation()
+        }
+    }
+
     fun pause(id: String) = center.scheduler.pause(PREFIX + id)
     fun resume(id: String) {
         val (row, running) = synchronized(lock) { records[id]?.let { it to (id in activeJobs) } } ?: return
-        if (running) center.scheduler.resume(PREFIX + id)
+        if (row.manualOriginalGeneration != null) {
+            if (row.phase == EnhancementTaskPhase.CANCELLED || row.phase == EnhancementTaskPhase.COMPLETED) return
+            try { downloads.withCurrentManualOriginal(row.downloadId, row.manualOriginalGeneration) {} }
+            catch (error: IllegalStateException) { synchronized(lock) { publish(error.message) }; return }
+            if (running) center.scheduler.resume(PREFIX + id)
+            else enqueuePreparation(row.downloadId, row.policy(), automatic = false, resume = row,
+                expectedOriginal = row.manualOriginalGeneration)
+        } else if (running) center.scheduler.resume(PREFIX + id)
         else if (row.downloadHandoff == null) enqueue(row.downloadId, row.policy())
         else if (row.phase != EnhancementTaskPhase.CANCELLED && row.phase != EnhancementTaskPhase.COMPLETED)
             enqueuePreparation(row.downloadId, row.policy(), automatic = false, handoff = row.downloadHandoff, resume = row)
     }
     fun cancel(id: String) {
+        val manual = synchronized(lock) { records[id]?.takeIf { it.manualOriginalGeneration != null } }
+        if (manual != null) { cancelVersion(manual); return }
         if (synchronized(lock) { records[id]?.downloadHandoff != null }) return
         center.scheduler.cancel(PREFIX + id)
         scope.launch { ready.await(); synchronized(lock) { records[id]?.takeIf { it.downloadHandoff == null }?.let {
             val cancelled = it.copy(phase = EnhancementTaskPhase.CANCELLED, generation = it.generation + 1, reason = "用户取消")
-            save(cancelled); records[id] = cancelled; publish()
+            save(cancelled); records[id] = cancelled
+            attemptGenerations[id] = cancelled.generation
+            publish()
         } } }
     }
 
     internal fun cancelVersion(request: VideoEnhancementVersion) {
-        if (request.downloadHandoff == null) {
+        if (request.downloadHandoff == null && request.manualOriginalGeneration == null) {
             cancel(request.id)
             return
         }
-        if (!request.canCancel) return
-        fun current() = records[request.id]?.takeIf {
-            it.generation == request.generation && it.downloadHandoff == request.downloadHandoff && it.canCancel
+        if (!request.canCancel ||
+            !synchronized(lock) { cancellationCandidateLocked(request) != null }) return
+        scope.launch { cancelVersionExact(request) }
+    }
+
+    /** The task center waits for the actual cancellation receipt; leaving its UI does not abandon the write. */
+    internal fun cancelTask(task: EnhancementTask): Deferred<String?>? {
+        val id = taskVersionId(task) ?: return null
+        if (!activeTask(task.phase)) return null
+        val request = synchronized(lock) {
+            records[id]?.takeIf { it.generation == task.generation && cancellationCandidateLocked(it, task) != null }
+        } ?: return null
+        return scope.async { cancelVersionExact(request, task) }
+    }
+
+    private fun cancellationCandidateLocked(request: VideoEnhancementVersion, task: EnhancementTask? = null) =
+        records[request.id]?.takeIf {
+            it.generation == request.generation && it.downloadHandoff == request.downloadHandoff &&
+                it.manualOriginalGeneration == request.manualOriginalGeneration &&
+                (if (task == null) it.canCancel else {
+                    // A newly retried task may be active before its failed row is refreshed.
+                    (it.canCancel || (it.phase == EnhancementTaskPhase.FAILED && request.id in activeJobs)) &&
+                        center.scheduler.state.value.any { live -> live.sameSubmission(task) && activeTask(live.phase) }
+                })
         }
-        if (!synchronized(lock) { current() != null }) return
-        scope.launch {
-            ready.await()
-            val cancelled = synchronized(lock) {
-                // The same lock guards the final saved output. An already completed version wins.
-                val row = current() ?: return@synchronized false
-                val next = row.copy(phase = EnhancementTaskPhase.CANCELLED,
-                    generation = row.generation + 1, reason = "用户取消")
-                try { save(next) }
-                catch (_: Exception) {
-                    publish("取消未能保存，增强任务状态未改动")
-                    return@synchronized false
-                }
-                records[row.id] = next
-                registeringHandoffs[row.id]?.takeIf { it.generation == row.generation }?.cancelled?.value = true
-                publish()
-                true
+
+    private suspend fun cancelVersionExact(request: VideoEnhancementVersion, task: EnhancementTask? = null): String? {
+        ready.await()
+        val error = synchronized(lock) {
+            // The same lock guards the final saved output. An already completed version wins.
+            val row = cancellationCandidateLocked(request, task)
+                ?: return@synchronized "任务状态已变化，请查看当前处理状态。"
+            val next = row.copy(phase = EnhancementTaskPhase.CANCELLED,
+                generation = row.generation + 1, reason = "用户取消")
+            try { save(next) }
+            catch (_: Exception) {
+                val notice = "取消未能保存，增强任务状态未改动"
+                publish(notice)
+                return@synchronized notice
             }
-            // A pre-registration cancel already fenced the callback; a registered one also stops its exact scheduler attempt.
-            if (cancelled) center.scheduler.cancelGeneration(PREFIX + request.id, request.generation)
+            records[row.id] = next
+            attemptGenerations[row.id] = next.generation
+            registeringHandoffs[row.id]?.takeIf { it.generation == row.generation }?.cancelled?.value = true
+            publish()
+            null
         }
+        // A pre-registration cancel already fenced the callback; a registered one also stops its exact scheduler attempt.
+        if (error == null) center.scheduler.cancelGeneration(PREFIX + request.id, request.generation, task?.submissionToken)
+        return error
     }
 
     /** Read/verify before issuing a native capability; deletion and acquisition share the same lock. */
@@ -523,6 +663,7 @@ class VideoPreparationStore(
         val inventory = center.inventory.value
         val desired = (viewingPolicy ?: center.settings.policy(EnhancementContent.ANIME)).forAnimePlayback(inventory)
         val row = synchronized(lock) { records.values.filter { it.downloadId == original.localMedia.downloadId &&
+            (it.manualOriginalGeneration?.let(original.localMedia::matchesManualOriginal) ?: true) &&
             (it.downloadHandoff?.let { handoff ->
                 original.localMedia.matchesDownloadHandoff(handoff.receipt, handoff.completedGeneration)
             } ?: true) && it.phase == EnhancementTaskPhase.COMPLETED && if (versionId != null) it.id == versionId else {
@@ -552,9 +693,10 @@ class VideoPreparationStore(
         val asset = original.asset.copy(url = file.toURI(), mimeType = row.container.mimeType, subtitles = emptyList())
         val capability = AnimeLocalMedia(original.localMedia.downloadId, asset.id, asset.episodeId, asset.sourceId,
             asset.sourceEpisodeId, asset.sourceRevision, asset.sessionEpoch, asset.edition, enhancedVersion = true) {
-            synchronized(lock) {
+            fun acquireOutput() = synchronized(lock) {
                 check(records[row.id]?.outputDigest == row.outputDigest && file.isFile && file.length() == row.bytes &&
                     (row.downloadHandoff == null || records[row.id]?.downloadHandoff == row.downloadHandoff) &&
+                    (row.manualOriginalGeneration == null || records[row.id]?.manualOriginalGeneration == row.manualOriginalGeneration) &&
                     verifiedOutputs[row.id] == outputStamp(file, row.outputDigest.orEmpty())) {
                     "增强缓存已清理，请重新打开原视频"
                 }
@@ -563,6 +705,9 @@ class VideoPreparationStore(
                     synchronized(lock) { release(row.id) }
                 }
             }
+            if (row.manualOriginalGeneration != null)
+                downloads.withCurrentManualOriginal(row.downloadId, row.manualOriginalGeneration) { acquireOutput() }
+            else acquireOutput()
         }
         original.copy(asset = asset, localMedia = capability)
     }
@@ -602,11 +747,18 @@ class VideoPreparationStore(
             records.remove(row.id); verifiedOutputs.remove(row.id); publish(); storage.cacheWorkFinished(); freed
         }
     }
-    fun removeVersion(id: String): Job = scope.launch {
+    internal fun removeVersion(request: VideoEnhancementVersion): Job = scope.launch {
         ready.await()
-        val entry = synchronized(lock) { records[id]?.let(::cacheEntry) } ?: return@launch
+        val changed = "所选增强版本已变化，请重新选择要清理的版本"
+        fun currentLocked() = request.phase == EnhancementTaskPhase.COMPLETED && records[request.id] === request
+        val entry = synchronized(lock) {
+            if (currentLocked()) cacheEntry(request) else { publish(changed); null }
+        } ?: return@launch
         try {
-            if (remove(entry) { true } == null) synchronized(lock) { publish("该版本正在播放或处理，稍后再清理") }
+            // remove evaluates this predicate under the same lock as the directory deletion.
+            if (remove(entry, ::currentLocked) == null) synchronized(lock) {
+                publish(if (currentLocked()) "该版本正在播放或处理，稍后再清理" else changed)
+            }
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { synchronized(lock) { publish("增强版本未完全清理，请刷新用量后重试") } }
     }
@@ -697,7 +849,8 @@ class VideoPreparationStore(
         try { stream.write(encode(row).toString().encodeToByteArray()); atomic.finishWrite(stream) }
         catch (error: Exception) { atomic.failWrite(stream); throw error }
     }
-    private fun encode(r: VideoEnhancementVersion) = JSONObject().put("schema", 1).put("id", r.id).put("download", r.downloadId)
+    private fun encode(r: VideoEnhancementVersion) = JSONObject()
+        .put("schema", if (r.manualOriginalGeneration == null) 1 else 2).put("id", r.id).put("download", r.downloadId)
         .put("source", r.sourceIdentity).put("sourceDigest", r.sourceDigest).put("sourceStamp", r.sourceStamp).put("modelId", r.modelId ?: "")
         .put("modelDigest", r.modelDigest).put("engine", r.engineVersion).put("tier", r.tier.name).put("scale", r.scale)
         .put("frameMode", r.frameMode.name).put("frameQuality", r.frameQuality.name).put("customFps", r.customFps)
@@ -709,8 +862,22 @@ class VideoPreparationStore(
         .put("downloadHandoff", r.downloadHandoff?.let {
             JSONObject().put("receipt", it.receipt).put("completedGeneration", it.completedGeneration)
         })
+        .put("manualOriginalGeneration", r.manualOriginalGeneration)
     private fun decode(j: JSONObject): VideoEnhancementVersion {
-        require(j.optInt("schema") == 1)
+        val manualOriginal = when (j.optInt("schema")) {
+            1 -> {
+                require(!j.has("manualOriginalGeneration"))
+                null
+            }
+            2 -> {
+                // Older readers reject schema 2 rather than resuming it as an unowned recipe.
+                require(j.has("manualOriginalGeneration") && !j.isNull("manualOriginalGeneration") &&
+                    !j.has("downloadHandoff"))
+                (j.opt("manualOriginalGeneration") as? String)?.takeIf(HANDOFF_ID::matches)
+                    ?: error("手动增强原片代际无效")
+            }
+            else -> error("增强记录版本未知")
+        }
         return VideoEnhancementVersion(j.getString("id"), j.getString("download"), j.getString("source"), j.getString("sourceDigest"), j.optString("sourceStamp"),
             j.optString("modelId").takeIf { it.isNotBlank() }, j.getString("modelDigest"), j.getString("engine"),
             QualityTier.valueOf(j.getString("tier")), j.getInt("scale"), FrameMode.valueOf(j.getString("frameMode")),
@@ -725,11 +892,24 @@ class VideoPreparationStore(
                 val receipt = it.optString("receipt").takeIf(HANDOFF_ID::matches)
                 val generation = it.optString("completedGeneration").takeIf(HANDOFF_ID::matches)
                 if (receipt != null && generation != null) VideoDownloadHandoff(receipt, generation) else null
-            })
+            }, manualOriginalGeneration = manualOriginal)
     }
-    private companion object {
-        val DIGEST = Regex("[a-f0-9]{64}")
-        val HANDOFF_ID = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-        const val PREFIX = "video-enhance:"
+    companion object {
+        private val DIGEST = Regex("[a-f0-9]{64}")
+        private val HANDOFF_ID = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        private const val PREFIX = "video-enhance:"
+
+        internal fun isVideoTask(task: EnhancementTask): Boolean = taskVersionId(task) != null
+
+        private fun taskVersionId(task: EnhancementTask): String? =
+            task.id.removePrefix(PREFIX).takeIf {
+                task.content == EnhancementContent.ANIME && task.id.startsWith(PREFIX) && it.matches(DIGEST)
+            }
+
+        private fun activeTask(phase: EnhancementTaskPhase): Boolean = when (phase) {
+            EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING,
+            EnhancementTaskPhase.RUNNING, EnhancementTaskPhase.PAUSED -> true
+            else -> false
+        }
     }
 }

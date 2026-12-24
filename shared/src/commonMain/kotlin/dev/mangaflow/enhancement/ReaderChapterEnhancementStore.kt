@@ -16,6 +16,7 @@ import dev.mangaflow.storage.ChapterOfflineOwner
 import dev.mangaflow.storage.DownloadEntry
 import dev.mangaflow.storage.DownloadStatus
 import dev.mangaflow.storage.DownloadStore
+import dev.mangaflow.storage.ManualChapterOwnerEvidence
 import dev.mangaflow.storage.followsLegacyEnhancement
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.*
@@ -246,14 +247,33 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
     }
 
     fun enqueue(entry: DownloadEntry, content: EnhancementContent,
-        policy: EnhancementPolicy = center.settings.policyForWork(content, entry.manga.id, entry.manga.sourceId), automatic: Boolean = false): String {
+        policy: EnhancementPolicy = center.settings.policyForWork(content, entry.manga.id, entry.manga.sourceId), automatic: Boolean = false): String =
+        enqueueInternal(entry, content, policy, automatic)
+
+    /** A fresh, explicit single-chapter choice may safely use the exact-reader path. */
+    internal fun enqueueManualOfflineChoice(entry: DownloadEntry, content: EnhancementContent,
+        policy: EnhancementPolicy): String {
+        // Existing explicitly owned tasks and the old automatic/bulk routes retain
+        // their existing semantics. Never assign an owner to an earlier legacy row.
+        if (!entry.postAction.followsLegacyEnhancement) return enqueue(entry, content, policy)
+        val store = downloads ?: DownloadStore.get(app)
+        val evidence = store.manualChapterOwnerEvidence(entry)
+        check(evidence is ManualChapterOwnerEvidence.Current) { "原始下载已变化，请重新选择章节" }
+        val owner = evidence.durableOwner?.takeIf { explicitContentFor?.invoke(evidence.entry) == content }
+        return enqueueInternal(evidence.entry, content, policy, automatic = false,
+            verifiedManualOwner = owner, admissionStore = store)
+    }
+
+    private fun enqueueInternal(entry: DownloadEntry, content: EnhancementContent,
+        policy: EnhancementPolicy, automatic: Boolean, verifiedManualOwner: ChapterOfflineOwner? = null,
+        admissionStore: DownloadStore? = null): String {
         require(content != EnhancementContent.ANIME)
         require(entry.status == DownloadStatus.COMPLETED && entry.totalPages > 0 && entry.completedPages == entry.totalPages) {
             "原始下载完成并校验后才能整章增强"
         }
         require(policy.tier != QualityTier.ORIGINAL) { "请先在画质与性能选择增强档位" }
         policy.checked()
-        val owner = if (!automatic && !entry.postAction.followsLegacyEnhancement)
+        val owner = verifiedManualOwner ?: if (!automatic && !entry.postAction.followsLegacyEnhancement)
             ChapterOfflineOwner(entry.id, entry.progress.generation).also {
                 require(it.matches(entry)) { "原始下载已变化，请重新选择章节" }
             } else null
@@ -262,6 +282,19 @@ class ReaderChapterEnhancementStore(context: PlatformContext, private val center
             listOfNotNull(owner?.let { "manual-generation:${it.generation}" })
         val id = "chapter-enhancement:${content.directory}:" + EnhancedAssetIdentity.digest(key.joinToString("\u0000"))
         val record = synchronized(lock) {
+            // Recheck the live published selection before admission, without taking
+            // the original-store lock while holding the enhancement-store lock.
+            if (admissionStore != null) {
+                val expected = ChapterOfflineOwner(entry.id, entry.progress.generation)
+                check(admissionStore.entries.value.any { current ->
+                    expected.matches(current) && current.createdAt == entry.createdAt &&
+                        current.totalPages == entry.totalPages && current.manga.id == entry.manga.id &&
+                        current.manga.sourceId == entry.manga.sourceId && current.chapter.id == entry.chapter.id &&
+                        current.chapter.sourceId == entry.chapter.sourceId &&
+                        current.chapter.sourceMangaId == entry.chapter.sourceMangaId &&
+                        current.chapter.sourceChapterId == entry.chapter.sourceChapterId
+                }) { "原始下载已变化，请重新选择章节" }
+            }
             val existing = records[id]
             if (jobs[id]?.isActive == true || owner != null && jobs[id]?.isCompleted == false) return id
             val row = ReaderChapterEnhancementTask(id, content, entry.manga.id, entry.chapter.id,

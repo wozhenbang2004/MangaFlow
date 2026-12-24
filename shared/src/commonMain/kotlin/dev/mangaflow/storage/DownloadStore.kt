@@ -167,6 +167,12 @@ internal data class DownloadRecord(
 /** Exact prepared manifest ownership, used only to settle a cancellation at handoff. */
 internal data class PreparedChapterCommit(val id: String, val generation: String, val workId: String)
 
+/** Only a fresh manual choice may gain an owner proven by the original store. */
+internal sealed interface ManualChapterOwnerEvidence {
+    data object Replaced : ManualChapterOwnerEvidence
+    data class Current(val entry: DownloadEntry, val durableOwner: ChapterOfflineOwner?) : ManualChapterOwnerEvidence
+}
+
 /** Durable chapter manifests paired with WorkManager's persistent scheduler. */
 class DownloadStore private constructor(context: Context) {
     private val context = context.applicationContext
@@ -189,6 +195,9 @@ class DownloadStore private constructor(context: Context) {
     private val restoredMetadata = mutableSetOf<String>()
     private val validationLocks = ConcurrentMap<String, Mutex>()
     private val validatedGenerations = mutableMapOf<String, String>()
+    // The actual generation restored from a manifest or committed to one. Do not
+    // infer durability from a generation synthesized by readRecord or publication.
+    private val persistedGenerations = mutableMapOf<String, String>()
     private val verifiedPageFiles = linkedMapOf<PageTransferKey, VerifiedPageFile>()
     private val reconcileLock = Mutex()
     private val pageWriteVersions = mutableMapOf<String, MutableMap<Int, Long>>()
@@ -275,8 +284,10 @@ class DownloadStore private constructor(context: Context) {
         chapterChanges.getOrPut(id) { Mutex() }.withLock {
             if (synchronized(lock) { id in restoredMetadata || id in records }) return@withLock
             val folder = directory(id)
+            var persistedGeneration: String? = null
             val restored = runCatching {
                 val json = JSONObject(AtomicFile(File(folder, "manifest.json")).openRead().bufferedReader().use { it.readText() })
+                val writtenGeneration = json.opt("generation") as? String
                 readRecord(json).takeIf { it.entry.id == id }?.let { record ->
                     val owner = scriptImageOwner(record.entry.manga.id, record.entry.chapter.id)
                     var needsRefresh = false
@@ -285,7 +296,11 @@ class DownloadStore private constructor(context: Context) {
                         catch (_: Exception) { needsRefresh = true; page }
                     }
                     record.copy(pages = pages, entry = record.entry.copy(
-                        needsSourceRefresh = record.entry.needsSourceRefresh || needsRefresh))
+                        needsSourceRefresh = record.entry.needsSourceRefresh || needsRefresh)).also {
+                        persistedGeneration = writtenGeneration?.takeIf { value ->
+                            value.isNotBlank() && value == it.generation
+                        }
+                    }
                 }
             }.getOrNull()
             if (restored?.entry?.needsSourceRefresh != true)
@@ -304,6 +319,7 @@ class DownloadStore private constructor(context: Context) {
                     // Explicit source refresh and reader retry validate the published entry by reference.
                     records[id] = restored.copy(entry = restored.publishedEntry().copy(
                         completedPages = present.size, downloadedBytes = bytes))
+                    persistedGeneration?.let { persistedGenerations[id] = it }
                     availablePages[id] = present
                     if (publishRestored) publish()
                 }
@@ -452,6 +468,10 @@ class DownloadStore private constructor(context: Context) {
                 if (!staging.renameTo(target)) throw IOException("无法保存导入的漫画")
                 synchronized(lock) {
                     records[id] = record
+                    persistedGenerations[id] = record.generation
+                    // Each import path has already validated the staged images; the
+                    // atomic rename published those very files with their manifest.
+                    validatedGenerations[id] = record.generation
                     availablePages[id] = pages.indices.toMutableSet()
                     publish()
                 }
@@ -759,6 +779,7 @@ class DownloadStore private constructor(context: Context) {
                     val target = directory(id)
                     if (!target.deleteRecursively() && target.exists()) throw IOException("本地章节未完全删除，请重试")
                     records.remove(id)
+                    persistedGenerations.remove(id)
                     availablePages.remove(id)
                     readerPositions.remove(id)
                     validatedGenerations.remove(id)
@@ -854,6 +875,32 @@ class DownloadStore private constructor(context: Context) {
         synchronized(lock) { records[chapterKey(mangaId, chapterId)]?.pages?.takeIf { it.isNotEmpty() } }
     }
 
+    /**
+     * Distinguish a replaced selection from a still-current original for which
+     * durable generation or image validation is not known. The latter retains
+     * the existing owner-less processing path; no manifest is repaired here.
+     */
+    internal fun manualChapterOwnerEvidence(expected: DownloadEntry): ManualChapterOwnerEvidence =
+        synchronized(lock) {
+            val record = records[expected.id] ?: return@synchronized ManualChapterOwnerEvidence.Replaced
+            val current = record.publishedEntry()
+            val owner = ChapterOfflineOwner(current.id, record.generation)
+            if (!owner.matches(expected) || !owner.matches(current) ||
+                current.createdAt != expected.createdAt || current.totalPages != expected.totalPages ||
+                current.manga.id != expected.manga.id || current.manga.sourceId != expected.manga.sourceId ||
+                current.chapter.id != expected.chapter.id || current.chapter.sourceId != expected.chapter.sourceId ||
+                current.chapter.sourceMangaId != expected.chapter.sourceMangaId ||
+                current.chapter.sourceChapterId != expected.chapter.sourceChapterId)
+                return@synchronized ManualChapterOwnerEvidence.Replaced
+            val durable = persistedGenerations[current.id] == record.generation &&
+                validatedGenerations[current.id] == record.generation &&
+                record.pages.size == current.totalPages &&
+                availablePages[current.id]?.let { present ->
+                    present.size == record.pages.size && record.pages.indices.all(present::contains)
+                } == true
+            ManualChapterOwnerEvidence.Current(current, owner.takeIf { durable })
+        }
+
     /** Verifies the original owner without resolving any image. Retained source metadata stays intact. */
     internal suspend fun chapterManifestForOfflineRead(owner: ChapterOfflineOwner): List<Page>? = withContext(Dispatchers.IO) {
         awaitReady()
@@ -943,7 +990,7 @@ class DownloadStore private constructor(context: Context) {
 
     private fun ownedChapterForOfflineLocked(owner: ChapterOfflineOwner): DownloadRecord? =
         records[owner.downloadId]?.takeIf {
-            it.generation == owner.generation && owner.matches(it.entry) && it.pages.size == it.entry.totalPages
+            it.generation == owner.generation && owner.matches(it.publishedEntry()) && it.pages.size == it.entry.totalPages
         }
 
     /** Read-only preview: prefer a saved first image, never start a transfer or enqueue a job. */
@@ -1705,7 +1752,14 @@ class DownloadStore private constructor(context: Context) {
 
     private fun save(record: DownloadRecord) {
         val normalized = record.withProgressState()
-        writeManifest(directory(normalized.entry.id), normalized)
+        try { writeManifest(directory(normalized.entry.id), normalized) }
+        catch (failure: Throwable) {
+            // Even if an old file was restored after a failed write, do not grant
+            // new durable ownership until a later successful write or restore.
+            persistedGenerations.remove(normalized.entry.id)
+            throw failure
+        }
+        persistedGenerations[normalized.entry.id] = normalized.generation
         val previous = records[normalized.entry.id]
         records[normalized.entry.id] = normalized
         if (normalized.entry.status in setOf(DownloadStatus.PAUSED, DownloadStatus.COMPLETED, DownloadStatus.FAILED))

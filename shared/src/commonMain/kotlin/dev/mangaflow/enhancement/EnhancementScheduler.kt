@@ -29,7 +29,13 @@ data class EnhancementTask(
     val createdAtMillis: Long = monotonicTimeMillis(),
     val output: EngineOutput? = null,
     val title: String? = null,
+    // Process-only identity of one video submission, retained by progress/phase copies.
+    internal val submissionToken: Any? = null,
 )
+
+internal fun EnhancementTask.sameSubmission(other: EnhancementTask): Boolean =
+    id == other.id && content == other.content && generation == other.generation &&
+        submissionToken != null && submissionToken === other.submissionToken
 
 class EnhancementJobContext internal constructor(
     val progress: (EngineProgress) -> Unit,
@@ -97,23 +103,33 @@ class EnhancementScheduler(
         queueOrder: Int = 0,
         work: suspend (EnhancementJobContext) -> EngineOutput,
     ): Deferred<EngineOutput> = synchronized(lock) {
+        submitLocked(id, content, priority, sessionKey, generation, estimatedBytes, isCurrent, title, queueOrder, work)
+    }
+
+    private fun submitLocked(
+        id: String, content: EnhancementContent, priority: EnhancementPriority,
+        sessionKey: String?, generation: Long, estimatedBytes: Long,
+        isCurrent: () -> Boolean, title: String?, queueOrder: Int,
+        work: suspend (EnhancementJobContext) -> EngineOutput,
+    ): Deferred<EngineOutput> {
         require(id.isNotBlank())
         entries[id]?.takeIf { !it.result.isCompleted }?.let { existing ->
             if (existing.task.content == content && existing.task.sessionKey == sessionKey &&
                 existing.task.generation == generation && existing.isCurrent()) {
                 if (priority < existing.task.priority) existing.task = existing.task.copy(priority = priority)
                 publish(); wake.trySend(Unit)
-                return@synchronized existing.result
+                return existing.result
             }
             cancelEntry(existing, "任务已被新的内容替代")
         }
-        val entry = Entry(EnhancementTask(id, content, priority, sessionKey, generation, title = title?.take(240)),
+        val entry = Entry(EnhancementTask(id, content, priority, sessionKey, generation, title = title?.take(240),
+            submissionToken = if (content == EnhancementContent.ANIME) Any() else null),
             estimatedBytes.coerceAtLeast(0L), isCurrent, work, queueOrder)
         entries[id] = entry
         // Cancellation happens at real engine checkpoints; the permit stays held until the old work exits.
         yieldLowerPriorityWork(entry)
         trimHistory(); publish(); wake.trySend(Unit)
-        entry.result
+        return entry.result
     }
 
     fun updatePriorities(priorities: Map<String, EnhancementPriority>) =
@@ -164,9 +180,10 @@ class EnhancementScheduler(
     fun cancel(id: String, reason: String) = synchronized(lock) {
         entries[id]?.let { cancelEntry(it, reason) }; publish(); wake.trySend(Unit)
     }
-    internal fun cancelGeneration(id: String, generation: Long) {
+    internal fun cancelGeneration(id: String, generation: Long, submissionToken: Any? = null) {
         synchronized(lock) {
-            val entry = entries[id]?.takeIf { it.task.generation == generation } ?: return@synchronized
+            val entry = entries[id]?.takeIf { it.task.generation == generation &&
+                (submissionToken == null || it.task.submissionToken === submissionToken) } ?: return@synchronized
             cancelEntry(entry, "用户取消"); publish(); wake.trySend(Unit)
         }
     }
@@ -185,6 +202,14 @@ class EnhancementScheduler(
             entry.estimatedBytes, entry.isCurrent, title = entry.task.title,
             queueOrder = entry.queueOrder, work = entry.work)
     }
+    /** A video owner has reserved its cache before retrying this exact captured attempt. */
+    internal fun retryGeneration(task: EnhancementTask): Deferred<EngineOutput>? = synchronized(lock) {
+        val entry = entries[task.id]?.takeIf { it.task.sameSubmission(task) &&
+            it.task.phase == EnhancementTaskPhase.FAILED && it.isCurrent() } ?: return@synchronized null
+        submitLocked(task.id, entry.task.content, entry.task.priority, entry.task.sessionKey, entry.task.generation,
+            entry.estimatedBytes, entry.isCurrent, entry.task.title, entry.queueOrder, entry.work)
+    }
+
     private fun cancelEntry(entry: Entry, reason: String) {
         if (entry.result.isCompleted) return
         entry.cancelRequested = true

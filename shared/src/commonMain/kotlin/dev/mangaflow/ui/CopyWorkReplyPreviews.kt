@@ -52,20 +52,21 @@ internal sealed interface CopyReplyItem {
     data class Status(val owner: Row, val indent: Int, val duplicates: Int) : CopyReplyItem
 }
 
-/** Only the Copy manga work thread owns these explicitly opened per-ID previews. */
+/** Copy work threads own explicitly opened previews with their source's comment ID policy. */
 internal class CopyWorkReplyPreviews(
     private val source: ReviewSource,
     private val rootId: String,
     private val scope: CoroutineScope,
     private val rootRows: () -> List<MangaReview>,
     private val rootExpanded: () -> Boolean,
+    private val replyIdIsValid: (String) -> Boolean,
     private val fetch: suspend (ReviewSource, MangaReview, Int) -> ReviewPage,
 ) {
     private var previews by mutableStateOf(emptyMap<CopyReplyOccurrence, CopyReplyPreview>())
     private val requests = mutableMapOf<CopyReplyOccurrence, Job>()
 
     fun supports(review: MangaReview): Boolean = review.id != rootId && review.kind == ReviewKind.COMMENT &&
-        (review.id.toLongOrNull() ?: 0L) > 0L && (review.replyCount ?: 0) > 0
+        replyIdIsValid(review.id) && (review.replyCount ?: 0) > 0
 
     fun entry(occurrence: CopyReplyOccurrence): CopyReplyPreview? = previews[occurrence]
 

@@ -28,7 +28,7 @@ import dev.mangaflow.ui.motion.motionPress
 @Composable
 internal fun CompactGlobalSearchRow(
     modifier: Modifier, identity: @Composable () -> Unit, cover: @Composable () -> Unit,
-    progress: ReadingProgress?, resume: (@Composable () -> Unit)?,
+    progress: ReadingProgress?, resume: (@Composable () -> Unit)?, resumeSource: String? = null,
     metrics: @Composable () -> Unit, sourceCount: Int, sources: @Composable () -> Unit,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -41,6 +41,10 @@ internal fun CompactGlobalSearchRow(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (resumeSource != null) Text("独立续读 · $resumeSource",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (progress.chapterTitle.isNotBlank())
                                 Text(mangaNumberText(progress.chapterTitle), style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -33,9 +33,25 @@ internal class CloudNavigation {
     private var signInFromResults: QuarkShareVisit? = null
     var transfer by mutableStateOf<ShareHint?>(null)
     var folder by mutableStateOf<DriveFolder?>(null)
+    var accountSettings by mutableStateOf<DriveSettingsNavigation?>(null)
+        private set
+    var accountNote by mutableStateOf<String?>(null)
+        private set
     val resources = LazyListState()
 
-    val atRoot get() = selected == null && folder == null && transfer == null && website == null
+    val atRoot get() = accountSettings == null && selected == null && folder == null && transfer == null && website == null
+
+    fun editAccount(account: CloudAccount) {
+        if (!atRoot) return
+        accountNote = null
+        accountSettings = DriveSettingsNavigation().apply { show(DrivePage.ACCOUNT, account) }
+    }
+
+    fun savedAccount(settings: DriveSettingsNavigation, message: String) {
+        if (accountSettings !== settings) return
+        accountNote = message
+        accountSettings = null
+    }
 
     fun open(hint: ShareHint, website: CloudShareWebsite, signInOnly: Boolean = false) {
         val visit = hint.quarkLink()?.let(::QuarkShareVisit)
@@ -59,6 +75,11 @@ internal class CloudNavigation {
     }
 
     fun back(): Boolean {
+        val settings = accountSettings
+        if (settings != null) {
+            if (settings.pending) settings.scan?.cancel() else accountSettings = null
+            return true
+        }
         when {
             selected != null -> selected = null
             folder != null -> folder = folder?.parent
@@ -102,7 +123,7 @@ internal fun CloudSourceSection(controller: AnimeController, detail: AnimeDetail
 /** Opening from the episode toolbar goes straight to the results, even on a cold search. */
 @Composable
 internal fun CloudSourceSheet(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
-    media: CloudMedia, backdrop: HazeState, dismiss: () -> Unit) {
+    media: CloudMedia, backdrop: HazeState, isPickerCurrent: () -> Boolean, dismiss: () -> Unit) {
     val navigation = remember(detail.subject.id, focus?.id) { CloudNavigation() }
     MotionBottomSheet(onDismissRequest = dismiss, backdrop = backdrop, desktopWidth = 800.dp) { close ->
         BackHandler(enabled = !navigation.atRoot) { navigation.back() }
@@ -110,17 +131,21 @@ internal fun CloudSourceSheet(controller: AnimeController, detail: AnimeDetail, 
         val frame = if (navigation.atRoot || navigation.selected != null)
             Modifier.heightIn(max = minOf(640.dp, window.panelHeight))
             else Modifier.height(window.panelHeight)
-        Column(Modifier.fillMaxWidth().then(frame)) {
+        Column(Modifier.fillMaxWidth().then(if (navigation.accountSettings != null) Modifier.imePadding() else Modifier).then(frame)) {
             CloudSourceBrowser(controller, detail, focus, media, navigation, visible = true,
-                back = { if (!navigation.back()) close() }, dismiss = dismiss, direct = true, close = close)
+                back = { if (!navigation.back()) close() }, dismiss = dismiss, direct = true,
+                isPickerCurrent = isPickerCurrent, close = close,
+                hostAcceptsCallbacks = LocalMotionSheetAcceptsCallbacks.current)
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
     media: CloudMedia, navigation: CloudNavigation, visible: Boolean, back: () -> Unit, dismiss: () -> Unit,
-    direct: Boolean, close: () -> Unit = dismiss) {
+    direct: Boolean, isPickerCurrent: () -> Boolean, close: () -> Unit = dismiss,
+    hostAcceptsCallbacks: () -> Boolean = { true }) {
     val accounts by media.accounts.accounts.collectAsStateWithLifecycle()
     val enabled = remember(accounts) { accounts.filter { it.enabled } }
     val projection by controller.driveResults.collectAsStateWithLifecycle()
@@ -138,10 +163,23 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
         navigation.transfer = null
         navigation.closeShare()
     }
+    val settings = navigation.accountSettings
     val root = navigation.atRoot
     val currentVisible by rememberUpdatedState(visible)
-    val hasNativeQuark = remember(index.rows) { index.rows.any(::isQuarkShare) }
-    val quarkAuth = if (quark != null || root && hasNativeQuark) media.quarkShares.auth else null
+    val currentNavigation by rememberUpdatedState(navigation)
+    val mounted = remember(navigation) { mutableStateOf(false) }
+    DisposableEffect(navigation) {
+        mounted.value = true
+        onDispose { mounted.value = false }
+    }
+    val currentPickerCheck by rememberUpdatedState(isPickerCurrent)
+    val currentHostCheck by rememberUpdatedState(hostAcceptsCallbacks)
+    fun canUseCurrentPicker() = mounted.value && currentNavigation === navigation && currentVisible &&
+        isPickerCurrent() && currentPickerCheck() && currentHostCheck()
+    val hasNativeQuark = remember(index.rows) {
+        index.rows.any { isQuarkShare(it) && it.website != null }
+    }
+    val quarkAuth = if (quark != null || (root || settings != null) && hasNativeQuark) media.quarkShares.auth else null
     val quarkStatus = if (quarkAuth != null) quarkAuth.loginStatus.collectAsStateWithLifecycle().value else null
     LaunchedEffect(visible, quarkAuth) {
         if (visible) quarkAuth?.restoreLoginStatus()
@@ -155,6 +193,19 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     // keep the user's list and position as other channels arrive or a share closes.
     val resultsClock = rememberSceneArrival(navigation, visible && root &&
         (index.rows.isNotEmpty() || snapshot.items.isNotEmpty()))
+    // The editor lives in this picker. Keep its per-visit results, provider and scroll;
+    // returning is navigation only, not a retry or a new sign-in request.
+    if (settings != null) {
+        if (!settings.pending && accounts.none { it == settings.editing }) {
+            AnimeMessage("此账号已变更，请返回资源列表", action = "返回资源", onAction = back)
+        } else DriveSettingsPane(media, settings, visible, embedded = true, back = back, close = close,
+            onAccountSaved = { navigation.savedAccount(settings, it) },
+            canUseAccount = {
+                canUseCurrentPicker() && navigation.accountSettings === settings &&
+                    media.accounts.accounts.value.any { it == settings.editing }
+            })
+        return
+    }
     val episode = focus?.let(::animeEpisodeLabel)
     val title = when {
         selected != null -> "网盘文件"
@@ -178,6 +229,26 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
     Column(Modifier.fillMaxWidth().weight(1f, fill = website != null || folder != null || transfer != null)
         .padding(horizontal = 12.dp)
         .mediaSettingsPage(selected?.file?.key ?: folder ?: transfer ?: website ?: "resources", true)) {
+        if (root) navigation.accountNote?.let {
+            Text(it, Modifier.padding(horizontal = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (root && hasNativeQuark && quarkStatus != null) {
+            FlowRow(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AnimeQuietLabel("夸克网盘", Modifier.align(Alignment.CenterVertically))
+                QuarkAccountBadge(quarkStatus, enabled = visible) {
+                    if (navigation.atRoot && canOpenQuarkSignIn() && isPickerCurrent() && hostAcceptsCallbacks()) {
+                        // This is account-only sign-in. Reuse an actual current share as the route,
+                        // not a guessed URL or a pending media action from an earlier result.
+                        val share = controller.indexResults.value?.takeIf { it.first == detail.subject.id }
+                            ?.second?.rows?.firstOrNull { isQuarkShare(it) && it.website != null }
+                        if (share != null) share.website?.let { navigation.open(share, it, signInOnly = true) }
+                    }
+                }
+            }
+        }
         when {
             selected != null -> {
                 val owner = enabled.firstOrNull { it.id == selected.file.accountId }
@@ -192,7 +263,11 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     controller.playDrive(episode, file)
                 })
             quark != null && website != null -> QuarkSharePane(controller, detail, focus, media.quarkShares,
-                quark, website, visible, dismiss, onSignedIn = { navigation.completeQuarkSignIn(quark) })
+                quark, website, visible, dismiss,
+                isCurrentVisit = { currentVisible && isPickerCurrent() &&
+                    navigation.quark === quark && navigation.website === website },
+                hostAcceptsCallbacks = hostAcceptsCallbacks,
+                onSignedIn = { navigation.completeQuarkSignIn(quark) })
             website != null -> CloudSharePane(controller, detail, focus, website, back, dismiss,
                 onTransfer = hint?.takeIf { it.transferAccounts(enabled).isNotEmpty() }?.let { source ->
                     { navigation.transfer = source }
@@ -202,6 +277,12 @@ internal fun ColumnScope.CloudSourceBrowser(controller: AnimeController, detail:
                     if (navigation.atRoot && canOpenQuarkSignIn()) navigation.open(share, site, signInOnly = true)
                 }, retryShares = { if (visible && navigation.atRoot) controller.retryShareIndex(detail.subject.id) },
                 retryDrive = { controller.refreshDrives(it) },
+                editAccount = { owner ->
+                    if (canUseCurrentPicker() && navigation.atRoot &&
+                        media.account(owner.id) == owner && controller.driveResults.value?.let { (subjectId, result) ->
+                            subjectId == detail.subject.id && owner.id in result.failures
+                        } == true) navigation.editAccount(owner)
+                },
                 play = { episode, file ->
                     dismiss()
                     controller.playDrive(episode, file, allowAutomaticCopy = false)

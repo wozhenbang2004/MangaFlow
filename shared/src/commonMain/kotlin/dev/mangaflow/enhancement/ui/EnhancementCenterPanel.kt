@@ -187,6 +187,13 @@ internal fun EnhancementCenterPanel(
     }
 }
 
+private class PolicyEditorDraftState(initial: EnhancementPolicy) {
+    val draft = mutableStateOf(initial)
+    val revision = mutableLongStateOf(0L)
+    val pending = mutableIntStateOf(0)
+    val saveError = mutableStateOf<String?>(null)
+}
+
 /** Shared by the reader, global settings and the existing playback settings flow. */
 @Composable
 internal fun EnhancementSettingsContent(
@@ -231,15 +238,23 @@ internal fun EnhancementSettingsContent(
     var presetStyleName by rememberSaveable(content, sessionKey) { mutableStateOf(ImageStyle.MONOCHROME.name) }
     var engineId by rememberSaveable(content, sessionKey) { mutableStateOf<String?>(null) }
     val activeKey = sessionKey.takeIf { editSession.value }
-    var draft by remember(content, activeKey) { mutableStateOf(center.settings.policy(content, activeKey)) }
-    var revision by remember(content, activeKey) { mutableLongStateOf(0L) }
+    // Retain both editor scopes while a save receipt is pending, even when its scope is hidden.
+    val defaultEditor = remember(center, content.settingsOwner) {
+        PolicyEditorDraftState(center.settings.policy(content))
+    }
+    val workEditor = remember(center, content, sessionKey) {
+        sessionKey?.let { PolicyEditorDraftState(center.settings.policy(content, it)) }
+    }
+    val editor = workEditor?.takeIf { activeKey != null } ?: defaultEditor
+    var draft by editor.draft
+    var revision by editor.revision
+    var pending by editor.pending
+    var saveError by editor.saveError
     var manualVideoSettings by rememberSaveable(content, activeKey) { mutableStateOf(false) }
     var combinedExpanded by rememberSaveable(content, activeKey) { mutableStateOf(false) }
     var frameReadingsExpanded by rememberSaveable(content, sessionKey) { mutableStateOf(false) }
     var beforeCombined by remember(content, activeKey) { mutableStateOf<EnhancementPolicy?>(null) }
-    var pending by remember(content, activeKey) { mutableIntStateOf(0) }
     var notice by remember(content, activeKey, page) { mutableStateOf<String?>(null) }
-    var saveError by remember(content, activeKey) { mutableStateOf<String?>(null) }
     var cacheUsage by remember(content) { mutableStateOf<EnhancedAssetUsage?>(null) }
     var cacheBusy by remember(content) { mutableStateOf(false) }
     var fpsDraft by remember(content, activeKey, draft.customFps) { mutableStateOf(draft.customFps.toString()) }
@@ -258,8 +273,11 @@ internal fun EnhancementSettingsContent(
         val release = if (sessionKey != null && showContentRecords) center.resources.startObserving() else null
         onDispose { release?.invoke() }
     }
-    LaunchedEffect(saved, sessions, activeKey) {
-        if (pending == 0) draft = center.settings.policy(content, activeKey)
+    LaunchedEffect(saved, sessions, defaultEditor, workEditor) {
+        if (defaultEditor.pending.intValue == 0) defaultEditor.draft.value = center.settings.policy(content)
+        if (workEditor != null && workEditor.pending.intValue == 0) {
+            workEditor.draft.value = center.settings.policy(content, sessionKey)
+        }
     }
     // The cache inventory takes the same lock as acquisition. Keep it out of the quality chooser.
     LaunchedEffect(content, needsCache, scopedTasks.count { it.phase == EnhancementTaskPhase.COMPLETED }, videoPreparation,
@@ -482,16 +500,17 @@ internal fun EnhancementSettingsContent(
                         }) { Text("保存") }
                     }
                 }
-                val framePlayback = if (compactPlayback) dashboardPlayback else animePlayback?.takeIf {
+                val framePlayback = if (compactPlayback || windowsPlaybackOverview) dashboardPlayback else animePlayback?.takeIf {
                     activeKey != null && it.assetKey != null && activeKey == animeEnhancementSessionKey(it)
                 }
                 framePlayback?.let { current ->
                     if (!compactPlayback) {
-                        val currentPolicy = center.settings.policy(content, activeKey)
+                        val currentPolicy = if (windowsPlaybackOverview) confirmedPolicy else center.settings.policy(content, activeKey)
                         val motion = current.realtimeMotion
                         EnhancementDivider()
                         Text("当前播放", style = MaterialTheme.typography.titleSmall)
                         EnhancementSignalValue("补帧状态", signals?.frames, when {
+                            windowsPlaybackOverview -> current.windowsMotionReceipt(currentPolicy, signals?.frames)
                             !currentPolicy.realtimeInterpolationEnabled -> "已关闭"
                             currentPolicy.frameMode == FrameMode.ORIGINAL -> "原始帧率"
                             platformKind == PlatformKind.DESKTOP && signals != null && !signals.frames.showing &&
@@ -680,6 +699,9 @@ private fun EnhancementTasks(
     if (tasks.isEmpty()) { EnhancementQuiet("当前范围没有增强任务。"); return }
     var showFinished by remember { mutableStateOf(false) }
     var actionError by remember { mutableStateOf<String?>(null) }
+    var actionRevision by remember { mutableLongStateOf(0L) }
+    val currentTasks by rememberUpdatedState(tasks)
+    val scope = rememberCoroutineScope()
     fun isFinished(task: EnhancementTask) = task.phase == EnhancementTaskPhase.COMPLETED ||
         task.phase == EnhancementTaskPhase.CANCELLED && task.id !in manuallyStoppedTaskIds
     val finished = tasks.filter(::isFinished)
@@ -702,20 +724,44 @@ private fun EnhancementTasks(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (task.phase == EnhancementTaskPhase.FAILED ||
                         task.phase == EnhancementTaskPhase.CANCELLED && task.id in manuallyStoppedTaskIds) MotionTextButton({
+                        actionRevision++
                         actionError = null
-                        if (onRetryTask != null) {
+                        if (VideoPreparationStore.isVideoTask(task)) {
+                            if (center.videoPreparation.value?.retryTask(task) != true)
+                                actionError = "原任务已过期，请从对应内容重新开始增强。"
+                        } else if (onRetryTask != null) {
                             if (!onRetryTask(task.id)) actionError = "原任务已过期，请回到需要增强的页面后重新处理。"
                         } else if (center.scheduler.retry(task.id) == null)
                             actionError = "原任务已过期，请从对应内容重新开始增强。"
                     }) { Text("重试") }
-                    if (task.phase == EnhancementTaskPhase.PAUSED) MotionTextButton({ center.scheduler.resume(task.id) }) { Text("继续") }
+                    if (task.phase == EnhancementTaskPhase.PAUSED) MotionTextButton({
+                        actionRevision++
+                        center.scheduler.resume(task.id)
+                    }) { Text("继续") }
                     if (task.phase in setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING))
-                        MotionTextButton({ center.scheduler.pause(task.id) }) { Text("暂停") }
+                        MotionTextButton({
+                            actionRevision++
+                            center.scheduler.pause(task.id)
+                        }) { Text("暂停") }
                     if (task.phase in setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING,
                         EnhancementTaskPhase.RUNNING, EnhancementTaskPhase.PAUSED))
                         MotionTextButton({
+                            val revision = ++actionRevision
                             actionError = null
-                            if (onCancelTask != null) {
+                            if (VideoPreparationStore.isVideoTask(task)) {
+                                val cancellation = center.videoPreparation.value?.cancelTask(task)
+                                if (cancellation == null) actionError = "任务状态已变化，请查看当前处理状态。"
+                                else scope.launch {
+                                    fun report(error: String) {
+                                        if (actionRevision == revision && currentTasks.any { live ->
+                                                live.sameSubmission(task)
+                                            }) actionError = error
+                                    }
+                                    try { cancellation.await()?.let(::report) }
+                                    catch (cancel: CancellationException) { throw cancel }
+                                    catch (error: Exception) { report(error.message ?: "取消未完成，请查看任务状态。") }
+                                }
+                            } else if (onCancelTask != null) {
                                 if (!onCancelTask(task.id)) actionError = "任务状态已变化，请查看当前处理状态。"
                             } else center.scheduler.cancel(task.id)
                         }) { Text("取消") }

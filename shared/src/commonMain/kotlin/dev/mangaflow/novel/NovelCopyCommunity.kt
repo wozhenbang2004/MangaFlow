@@ -23,6 +23,11 @@ internal fun copyNovelCommentLength(content: String): Int {
     }
 }
 
+private val copyNovelCommentId = Regex("[A-Za-z0-9_-]{1,160}")
+
+/** A reply control uses the very same identifier rule as the public comment endpoint. */
+internal fun isCopyNovelCommentId(id: String): Boolean = copyNovelCommentId.matches(id)
+
 internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
     private val api = config.apiOrigin.toHttpUrl()
     private val website = config.websiteOrigin.trimEnd('/')
@@ -31,7 +36,7 @@ internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
     /** Public list and threaded replies documented by Kira 480ddf3; no account headers. */
     suspend fun comments(book: NovelBook, page: Int = 0, replyTo: String? = null): NovelCommentPage {
         require(book.sourceId == "copy" && bookUuid.matches(book.remoteUuid)) { "拷贝小说评论缺少作品标识。" }
-        require(page in 0..1000 && (replyTo == null || commentId.matches(replyTo))) { "拷贝小说评论页标识无效。" }
+        require(page in 0..1000 && (replyTo == null || isCopyNovelCommentId(replyTo))) { "拷贝小说评论页标识无效。" }
         val offset = PAGE_SIZE * page
         val url = api.newBuilder().addPathSegments("api/v3/bookcomments")
             .addQueryParameter("book_id", book.remoteUuid)
@@ -66,7 +71,7 @@ internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
             (!data.isNull("limit") && data.optInt("limit", -1) != PAGE_SIZE)) malformed()
         val items = List(size) { index ->
             val row = rows.optJSONObject(index) ?: malformed()
-            val id = row.optString("id").takeIf(commentId::matches) ?: malformed()
+            val id = row.optString("id").takeIf(::isCopyNovelCommentId) ?: malformed()
             val author = (row.opt("user_name") as? String)?.trim().orEmpty().ifEmpty { "未署名" }
             val text = (row.opt("comment") as? String)?.trim()?.takeIf(String::isNotEmpty) ?: malformed()
             NovelComment(
@@ -75,7 +80,7 @@ internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
                 text = text,
                 created = row.optString("create_at"),
                 replyCount = row.optInt("count").coerceAtLeast(0),
-                parentId = row.optString("parent_id").takeIf(commentId::matches),
+                parentId = row.optString("parent_id").takeIf(::isCopyNovelCommentId),
                 parentAuthor = (row.opt("parent_user_name") as? String)?.trim().orEmpty(),
             )
         }
@@ -88,6 +93,5 @@ internal class NovelCopyCommunity(config: CopyMangaConfig = CopyMangaConfig()) {
     private companion object {
         const val PAGE_SIZE = 10
         val bookUuid = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-        val commentId = Regex("[A-Za-z0-9_-]{1,160}")
     }
 }

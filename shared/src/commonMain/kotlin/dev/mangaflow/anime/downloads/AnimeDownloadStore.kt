@@ -37,6 +37,7 @@ import dev.mangaflow.platform.storage.applicationContext
 import dev.mangaflow.platform.storage.deleteSecret
 import dev.mangaflow.platform.storage.filesDir
 import dev.mangaflow.platform.storage.readSecret
+import dev.mangaflow.platform.storage.preferences
 import dev.mangaflow.platform.storage.writeSecret
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.atomicfu.atomic
@@ -49,8 +50,11 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +63,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** Local declaration checks only. Transfer still validates the returned media and its manifest. */
@@ -94,9 +100,14 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
     private val foreground = atomic(false)
     private val playbackBusy = atomic(false)
     private var backgroundExecutions = 0
-    private var activeId: String? = null
-    private var activeGeneration: String? = null
-    private var activeJob: Job? = null
+    private val downloadSettings by lazy { preferences(this.context, "anime_download_settings") }
+    private var concurrentEpisodes = DEFAULT_ANIME_DOWNLOAD_PARALLELISM
+    private var hlsSegmentsPerEpisode = DEFAULT_HLS_SEGMENTS_PER_EPISODE
+    /** Shared by all episodes. Each media operation holds just one permit, never a parent episode. */
+    private val mediaTransferSlots = Semaphore(ANIME_MEDIA_TRANSFER_LIMIT)
+    private data class ActiveDownload(val generation: String, val job: Job)
+    /** One writer per stable download ID, even while its superseded generation is closing. */
+    private val activeDownloads = linkedMapOf<String, ActiveDownload>()
 
     /** Explicit originals and partial downloads are counted separately from disposable player caches. */
     suspend fun storageBytes(): Long = withContext(Dispatchers.IO) {
@@ -121,6 +132,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
     private sealed interface PreparationOwner {
         data object LegacyAutomatic : PreparationOwner
         data class Explicit(val receipt: String, val completedGeneration: String?) : PreparationOwner
+        data class Manual(val completedGeneration: String) : PreparationOwner
     }
 
     init {
@@ -136,6 +148,28 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         }
         scope.launch {
             try {
+                var settingsNotice: String? = null
+                val restoredParallelism = try {
+                    val saved = downloadSettings.getInt(CONCURRENT_EPISODES_KEY, DEFAULT_ANIME_DOWNLOAD_PARALLELISM)
+                    if (saved in animeDownloadParallelismChoices) saved else {
+                        settingsNotice = "下载并行设置无效，暂按单集下载。"
+                        DEFAULT_ANIME_DOWNLOAD_PARALLELISM
+                    }
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) {
+                    settingsNotice = "下载并行设置暂不可读，仍可按单集下载。"
+                    DEFAULT_ANIME_DOWNLOAD_PARALLELISM
+                }
+                fun hlsSettingsFallback(message: String): Int {
+                    settingsNotice = listOfNotNull(settingsNotice, message).joinToString(" ")
+                    return DEFAULT_HLS_SEGMENTS_PER_EPISODE
+                }
+                val restoredHlsSegments = try {
+                    val saved = downloadSettings.getInt(HLS_SEGMENTS_KEY, DEFAULT_HLS_SEGMENTS_PER_EPISODE)
+                    if (saved in animeHlsSegmentParallelismChoices) saved
+                    else hlsSettingsFallback("HLS 分段设置无效，暂按单段下载。")
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { hlsSettingsFallback("HLS 分段设置暂不可读，仍可按单段下载。") }
                 check(root.isDirectory || root.mkdirs()) { "无法创建动漫离线目录" }
                 val folders = root.listFiles()
                 var unreadable = false
@@ -183,7 +217,11 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                     unreadable -> AnimeDownloadReadIssue.Partial
                     else -> null
                 }
-                synchronized(lock) { publish(notice = null, readIssue = readIssue) }
+                synchronized(lock) {
+                    concurrentEpisodes = restoredParallelism
+                    hlsSegmentsPerEpisode = restoredHlsSegments
+                    publish(notice = settingsNotice, readIssue = readIssue)
+                }
                 ready.complete(Unit)
                 if (hasPendingWork()) {
                     // Recover intent even if the process exited between saving it and scheduling the worker.
@@ -241,7 +279,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 entryName = if (changed) null else previous?.entryName,
                 planIdentity = if (changed) null else previous?.planIdentity)
             save(record); records[id] = record
-            if (activeId == id) activeJob?.cancel()
+            activeDownloads[id]?.job?.cancel()
             publish(null); requestBackgroundExecution(); kick()
             AnimeDownloadEnqueueResult.Queued(id)
         }
@@ -254,7 +292,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             val next = old.copy(generation = randomUuid(), desired = false,
                 entry = old.entry.copy(status = AnimeDownloadStatus.PAUSED, error = null, updatedAt = wallTimeMillis()))
             save(next); records[id] = next
-            if (activeId == id) activeJob?.cancel()
+            activeDownloads[id]?.job?.cancel()
             publish()
         }
     }
@@ -268,7 +306,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 entry = old.entry.copy(status = AnimeDownloadStatus.QUEUED, error = null, updatedAt = wallTimeMillis(),
                     postAction = old.entry.postAction.retainedForOriginalRetry()))
             save(next); records[id] = next
-            if (activeId == id) activeJob?.cancel()
+            activeDownloads[id]?.job?.cancel()
             publish(); requestBackgroundExecution(); kick()
         }
     }
@@ -279,10 +317,37 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             val removed = old.copy(generation = randomUuid(), desired = false, removed = true)
             save(removed); records[id] = removed
             publish()
-            activeJob.takeIf { activeId == id }
+            activeDownloads[id]?.job
         }
         job?.cancelAndJoin()
         synchronized(lock) { cleanRemoved(id); kick() }
+    }
+
+    /** A smaller limit drains existing writers; it only controls admission of new episodes. */
+    internal fun setConcurrentEpisodes(limit: Int) = action {
+        synchronized(lock) {
+            require(limit in animeDownloadParallelismChoices)
+            if (limit == concurrentEpisodes) return@synchronized
+            check(downloadSettings.edit().putInt(CONCURRENT_EPISODES_KEY, limit).commit()) {
+                "下载并行设置未能保存，已保留原设置。"
+            }
+            concurrentEpisodes = limit
+            publish()
+            kick()
+        }
+    }
+
+    /** A running HLS attempt retains its captured segment count. */
+    internal fun setHlsSegmentsPerEpisode(limit: Int) = action {
+        synchronized(lock) {
+            require(limit in animeHlsSegmentParallelismChoices)
+            if (limit == hlsSegmentsPerEpisode) return@synchronized
+            check(downloadSettings.edit().putInt(HLS_SEGMENTS_KEY, limit).commit()) {
+                "HLS 分段设置未能保存，已保留原设置。"
+            }
+            hlsSegmentsPerEpisode = limit
+            publish()
+        }
     }
 
     fun setForeground(value: Boolean) {
@@ -297,8 +362,15 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         return state.value.entries.any { it.status in PENDING_STATUSES }
     }
 
+    /** An already scheduled worker can also finish closing an admitted writer. */
+    internal suspend fun hasBackgroundWork(): Boolean {
+        ready.await()
+        val snapshot = state.value
+        return snapshot.occupiedSlots > 0 || snapshot.entries.any { it.status in PENDING_STATUSES }
+    }
+
     /** The worker holds the system execution lease. This store remains the only media writer. */
-    internal suspend fun runWithBackgroundExecution(onEntry: suspend (AnimeDownloadEntry) -> Unit) {
+    internal suspend fun runWithBackgroundExecution(onEntry: suspend (AnimeDownloadEntry?, Int) -> Unit) {
         ready.await()
         synchronized(lock) { backgroundExecutions++ }
         try {
@@ -307,10 +379,11 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 kick()
             }
             state.first { snapshot ->
-                val entry = snapshot.entries.firstOrNull { it.status == AnimeDownloadStatus.DOWNLOADING }
-                    ?: snapshot.entries.lastOrNull { it.status in PENDING_STATUSES }
-                if (entry != null) onEntry(entry)
-                entry == null
+                val running = snapshot.entries.filter { it.status == AnimeDownloadStatus.DOWNLOADING }
+                val entry = running.firstOrNull() ?: snapshot.entries.lastOrNull { it.status in PENDING_STATUSES }
+                // A removed or finished row may still own its writer while the transport closes.
+                if (entry != null || snapshot.occupiedSlots > 0) onEntry(entry, running.size)
+                entry == null && snapshot.occupiedSlots == 0
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { synchronized(lock) {
@@ -333,6 +406,17 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
     internal suspend fun playbackForExplicitPreparation(id: String, receipt: String,
         completedGeneration: String? = null): AnimeDownloadPreparationOriginal =
         playback(id, PreparationOwner.Explicit(receipt, completedGeneration), ::AnimeDownloadPreparationOriginal)
+
+    internal suspend fun playbackForManualPreparation(id: String, completedGeneration: String): AnimeDownloadedPlayback =
+        playback(id, PreparationOwner.Manual(completedGeneration)) { value, _ -> value }
+
+    /** Fence a short non-suspending derivative publication against original removal/replacement.
+     * The caller may take its own derivative-store lock inside this original-store lock. */
+    internal fun <T> withCurrentManualOriginal(id: String, completedGeneration: String, action: () -> T): T =
+        synchronized(lock) {
+            records[id].checkPreparationOwner(PreparationOwner.Manual(completedGeneration))
+            action()
+        }
 
     private suspend fun <T> playback(id: String, preparation: PreparationOwner?,
         result: (AnimeDownloadedPlayback, String) -> T): T = withContext(Dispatchers.IO) {
@@ -386,6 +470,9 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             null -> Unit
             PreparationOwner.LegacyAutomatic ->
                 if (action != null) throw LegacyAutomaticPreparationSuperseded()
+            is PreparationOwner.Manual ->
+                check(this != null && !removed && generation == owner.completedGeneration &&
+                    entry.status == AnimeDownloadStatus.COMPLETED) { "原下载已变化，请重新选择增强" }
             is PreparationOwner.Explicit -> {
                 if (this == null || removed || action !is AnimeDownloadPostAction.Enhance ||
                     action.receipt != owner.receipt || action.outcome is AnimeDownloadEnhancementOutcome.Rejected ||
@@ -458,39 +545,112 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
 
     private fun deferActiveIfNeeded() {
         if (executionAllowed() && !playbackBusy.value) return
-        val id = activeId ?: return
-        val old = records[id]?.takeIf { it.desired && !it.removed } ?: return
-        val next = old.copy(generation = randomUuid(), entry = old.entry.copy(status = AnimeDownloadStatus.WAITING,
-            error = waitReason(), updatedAt = wallTimeMillis()))
-        save(next); records[id] = next
-        activeJob?.cancel(); publish()
+        var changed = false
+        var notice: String? = null
+        for ((id, slot) in activeDownloads) {
+            val old = records[id]?.takeIf {
+                it.generation == slot.generation && it.desired && !it.removed
+            } ?: continue
+            val next = old.copy(generation = randomUuid(), entry = old.entry.copy(status = AnimeDownloadStatus.WAITING,
+                error = waitReason(), updatedAt = wallTimeMillis()))
+            try {
+                save(next); records[id] = next
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) {
+                // A failed manifest must stop only this writer, without blocking the other
+                // episodes from yielding. As with a transfer failure, keep its files.
+                val failed = next.copy(desired = false, entry = next.entry.copy(status = AnimeDownloadStatus.FAILED,
+                    error = readablePlayerError(failure)))
+                try { save(failed) }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { notice = "部分下载状态未能保存；原文件与断点已保留。" }
+                records[id] = failed
+            }
+            slot.job.cancel()
+            changed = true
+        }
+        if (changed) publish(notice ?: mutableState.value.notice)
+    }
+
+    /** Failed admission has no writer and must not keep blocking later eligible episodes. */
+    private fun failAdmission(candidate: Record, failure: Throwable) {
+        if (failure !is Exception || failure is CancellationException) throw failure
+        val failed = candidate.copy(desired = false, entry = candidate.entry.copy(
+            status = AnimeDownloadStatus.FAILED, error = readablePlayerError(failure),
+            updatedAt = wallTimeMillis()))
+        var notice = mutableState.value.notice
+        try { save(failed) }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { notice = "下载任务状态未能保存；原文件与断点已保留。" }
+        records[candidate.entry.id] = failed
+        publish(notice)
     }
 
     private fun kick() {
-        if (activeJob != null || !scope.isActive) return
-        val candidate = records.values.firstOrNull { it.desired && !it.removed && !isRetiredAnimeSource(it.entry.sourceId) } ?: return
-        if (!executionAllowed() || playbackBusy.value) {
-            if (candidate.entry.status != AnimeDownloadStatus.WAITING || candidate.entry.error != waitReason()) {
-                val next = candidate.copy(entry = candidate.entry.copy(status = AnimeDownloadStatus.WAITING, error = waitReason()))
-                save(next); records[next.entry.id] = next; publish()
-            }
-            return
-        }
-        val running = candidate.copy(entry = candidate.entry.copy(status = AnimeDownloadStatus.DOWNLOADING,
-            error = null, updatedAt = wallTimeMillis()))
-        save(running); records[running.entry.id] = running
-        activeId = running.entry.id; activeGeneration = running.generation
-        val job = scope.launch(start = CoroutineStart.LAZY) { run(running) }
-        job.invokeOnCompletion {
-            // A queued coroutine can be cancelled before its body/finally ever runs.
-            scope.launch { synchronized(lock) {
-                if (activeId == running.entry.id && activeGeneration == running.generation) {
-                    activeId = null; activeGeneration = null; activeJob = null
-                    runCatching { cleanRemoved(running.entry.id); kick() }.onFailure { publish(readablePlayerError(it)) }
+        while (activeDownloads.size < concurrentEpisodes && scope.isActive) {
+            val candidate = records.values.firstOrNull {
+                it.desired && !it.removed && it.entry.id !in activeDownloads && !isRetiredAnimeSource(it.entry.sourceId)
+            } ?: return
+            if (!executionAllowed() || playbackBusy.value) {
+                if (candidate.entry.status != AnimeDownloadStatus.WAITING || candidate.entry.error != waitReason()) {
+                    val next = candidate.copy(entry = candidate.entry.copy(status = AnimeDownloadStatus.WAITING, error = waitReason()))
+                    try { save(next) }
+                    catch (failure: Throwable) {
+                        failAdmission(candidate, failure)
+                        continue
+                    }
+                    records[next.entry.id] = next; publish()
                 }
-            } }
+                return
+            }
+            val running = candidate.copy(entry = candidate.entry.copy(status = AnimeDownloadStatus.DOWNLOADING,
+                error = null, updatedAt = wallTimeMillis()))
+            val id = running.entry.id
+            val job = scope.launch(start = CoroutineStart.LAZY) { run(running) }
+            try {
+                // A failure to persist never consumes a slot or starts the transport.
+                save(running); records[id] = running
+            } catch (failure: Throwable) {
+                job.cancel()
+                failAdmission(candidate, failure)
+                continue
+            }
+            val slot = ActiveDownload(running.generation, job)
+            activeDownloads[id] = slot
+            job.invokeOnCompletion { cause ->
+                // Retire only the exact completed job, including cancellation before its
+                // LAZY body starts. No completion handler enters the lock synchronously.
+                scope.launch { synchronized(lock) {
+                    if (activeDownloads[id] === slot) {
+                        activeDownloads.remove(id)
+                        var notice: String? = null
+                        // A failure before entering run's transfer handler must not leave a
+                        // phantom writer or immediately retry its unchanged failed record.
+                        if (cause != null) records[id]?.takeIf {
+                            it.generation == slot.generation && it.desired && !it.removed &&
+                                it.entry.status == AnimeDownloadStatus.DOWNLOADING
+                        }?.let { old ->
+                            val stopped = old.copy(desired = false, entry = old.entry.copy(
+                                status = if (cause is CancellationException) AnimeDownloadStatus.PAUSED else AnimeDownloadStatus.FAILED,
+                                error = if (cause is CancellationException) "下载已暂停；来源支持续传时会沿用已保存的断点"
+                                    else readablePlayerError(cause), updatedAt = wallTimeMillis()))
+                            try { save(stopped) }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (_: Exception) { notice = "下载任务状态未能保存；原文件与断点已保留。" }
+                            records[id] = stopped
+                        }
+                        try { cleanRemoved(id) }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (failure: Exception) { notice = readablePlayerError(failure) }
+                        try { kick() }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (failure: Exception) { notice = readablePlayerError(failure) }
+                        publish(notice ?: mutableState.value.notice)
+                    }
+                } }
+            }
+            publish(); job.start()
         }
-        activeJob = job; publish(); job.start()
     }
 
     private fun waitReason() = when {
@@ -520,6 +680,18 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             if (!executionAllowed() || playbackBusy.value) {
                 deferActiveIfNeeded()
                 throw CancellationException("Current playback has priority")
+            }
+        }
+        suspend fun <T> mediaTransfer(block: suspend () -> T): T {
+            currentCoroutineContext().ensureActive()
+            guard()
+            return mediaTransferSlots.withPermit {
+                currentCoroutineContext().ensureActive()
+                guard()
+                val value = block()
+                currentCoroutineContext().ensureActive()
+                guard()
+                value
             }
         }
         fun progress(bytes: Long, total: Long?, completed: Int, files: Int?) = synchronized(lock) {
@@ -583,9 +755,10 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
             client = transport
             val hls = initial.entryName == "media.m3u8" || asset.mimeType?.contains("mpegurl", true) == true ||
                 asset.url.substringBefore('?').endsWith(".m3u8", true)
-            suspend fun original(input: AnimePlaybackAsset) = downloadAnimeResource(input,
-                AnimeResourcePlan("media.bin", input.url, input.mimeType), folder, transport, ::guard,
-                { bytes, total -> progress(bytes, total, 0, 1) }, validateVideo = true)
+            suspend fun original(input: AnimePlaybackAsset) = mediaTransfer {
+                downloadAnimeResource(input, AnimeResourcePlan("media.bin", input.url, input.mimeType),
+                    folder, transport, ::guard, { bytes, total -> progress(bytes, total, 0, 1) }, validateVideo = true)
+            }
             val resources = if (hls) null else try {
                 val file = try { original(asset) }
                 catch (expired: DriveLinkExpired) {
@@ -607,7 +780,9 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                         if (provider == null || file.accountId != account || !file.isSubtitle) return@forEachIndexed
                         guard()
                         try {
-                            subtitles += saveDriveSubtitle(provider.subtitle(file), index + 1, transport, folder, ::guard)
+                            subtitles += mediaTransfer {
+                                saveDriveSubtitle(provider.subtitle(file), index + 1, transport, folder, ::guard)
+                            }
                         } catch (cancel: CancellationException) { throw cancel }
                         catch (_: Exception) { /* Keep the complete video and report missing tracks below. */ }
                     }
@@ -615,7 +790,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 saved = resources + subtitles
             } else {
                 check(asset.driveFile == null) { "网盘未返回原始视频文件" }
-                val plan = loadAnimeHlsDownload(asset, transport, ::guard)
+                val segmentParallelism = synchronized(lock) { hlsSegmentsPerEpisode }
+                val plan = mediaTransfer { loadAnimeHlsDownload(asset, transport, ::guard) }
                 guard()
                 val previousPlan = synchronized(lock) { records.getValue(id).planIdentity }
                 if (previousPlan != null && previousPlan != plan.identity) clearMediaFiles(folder, ::guard)
@@ -623,12 +799,69 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                     guard(); val next = records.getValue(id).copy(planIdentity = plan.identity, entryName = "media.m3u8")
                     save(next); records[id] = next
                 }
-                val parts = mutableListOf<AnimeSavedResource>()
-                var retained = 0L
-                plan.resources.forEachIndexed { index, resource ->
-                    val result = downloadAnimeResource(asset, resource, folder, transport, ::guard,
-                        { bytes, _ -> progress(retained + bytes, null, index, plan.resources.size) })
-                    parts += result; retained += result.bytes
+                val parts = if (segmentParallelism == DEFAULT_HLS_SEGMENTS_PER_EPISODE) {
+                    // Keep the original sequential order and progress semantics by default.
+                    val sequential = mutableListOf<AnimeSavedResource>()
+                    var retained = 0L
+                    plan.resources.forEachIndexed { index, resource ->
+                        val result = mediaTransfer {
+                            downloadAnimeResource(asset, resource, folder, transport, ::guard,
+                                { bytes, _ -> progress(retained + bytes, null, index, plan.resources.size) })
+                        }
+                        sequential += result; retained += result.bytes
+                    }
+                    sequential
+                } else {
+                    val results = arrayOfNulls<AnimeSavedResource>(plan.resources.size)
+                    val lastBytes = LongArray(plan.resources.size)
+                    var nextIndex = 0
+                    var retained = 0L
+                    var completed = 0
+                    fun report(index: Int, bytes: Long, worker: Job,
+                        result: AnimeSavedResource? = null) = synchronized(lock) {
+                        worker.ensureActive()
+                        guard()
+                        // Responses may restart or discard a resume offset. Replace the
+                        // absolute count for this resource rather than accumulating retries.
+                        retained += bytes - lastBytes[index]
+                        lastBytes[index] = bytes
+                        if (result != null) {
+                            results[index] = result
+                            completed++
+                        }
+                        progress(retained, null, completed, plan.resources.size)
+                    }
+                    coroutineScope {
+                        List(minOf(segmentParallelism, plan.resources.size)) {
+                            async {
+                                val worker = currentCoroutineContext()[Job]!!
+                                // A sibling failure can cancel this worker before the
+                                // parent changes its persisted generation.
+                                fun workerGuard() {
+                                    worker.ensureActive()
+                                    guard()
+                                }
+                                while (true) {
+                                    workerGuard()
+                                    // Claim an actual index before entering the shared queue.
+                                    val index = synchronized(lock) {
+                                        workerGuard()
+                                        if (nextIndex < plan.resources.size) nextIndex++ else null
+                                    } ?: break
+                                    val result = mediaTransfer {
+                                        downloadAnimeResource(asset, plan.resources[index], folder, transport, ::workerGuard,
+                                            { bytes, _ -> report(index, bytes, worker) })
+                                    }
+                                    // A full file count is credited only after its validated
+                                    // resource transfer and durable receipt have both returned.
+                                    report(index, result.bytes, worker, result)
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    // On any failure (including a cancelled child), the structured scope
+                    // joins all resource writers before the parent can close its transport.
+                    results.map { checkNotNull(it) }
                 }
                 entryName = "media.m3u8"
                 val manifests = plan.childPlaylists + (entryName to plan.playlist)
@@ -676,13 +909,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
                 }
             }
         } finally {
+            // The completion callback releases the slot only after this writer has closed.
             runCatching { client?.close() }
-            synchronized(lock) {
-                if (activeId == id && activeGeneration == generation) {
-                    activeId = null; activeGeneration = null; activeJob = null
-                    runCatching { cleanRemoved(id); kick() }.onFailure { publish(readablePlayerError(it)) }
-                }
-            }
         }
     }
 
@@ -712,7 +940,7 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
 
     private fun cleanRemoved(id: String) {
         val record = records[id]?.takeIf { it.removed } ?: return
-        if (activeId == id || (readers[id] ?: 0) > 0) return
+        if (id in activeDownloads || (readers[id] ?: 0) > 0) return
         check(!directory(id).exists() || directory(id).deleteRecursively()) { "无法删除离线文件，请检查存储空间" }
         records.remove(id)
         runCatching { deleteSecret(context, secretKey(record.entry.id)) }.onFailure {
@@ -723,7 +951,9 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
     private fun publish(notice: String? = mutableState.value.notice,
         readIssue: AnimeDownloadReadIssue? = mutableState.value.readIssue) {
         mutableState.value = AnimeDownloadsState(records.values.filterNot { it.removed }.map { it.entry }
-            .sortedByDescending { it.createdAt }, loading = false, notice = notice, readIssue = readIssue)
+            .sortedByDescending { it.createdAt }, loading = false, notice = notice, readIssue = readIssue,
+            concurrentEpisodes = concurrentEpisodes, occupiedSlots = activeDownloads.size,
+            hlsSegmentsPerEpisode = hlsSegmentsPerEpisode)
     }
     private fun directory(id: String): StorageFile { require(id.matches(ID)); return StorageFile(root, id) }
     private fun secretKey(id: String) = "anime.download.$id"
@@ -812,6 +1042,8 @@ class AnimeDownloadStore(context: PlatformContext, applicationScope: CoroutineSc
         val ID = Regex("[a-f0-9]{64}")
         val FILE_NAME = Regex("(?:subtitle[0-9]{3}\\.(?:srt|ass|ssa|vtt)|media\\.bin|(?:media|video|audio)\\.m3u8|(?:segment|init)-[0-9]+\\.bin)")
         val PENDING_STATUSES = setOf(AnimeDownloadStatus.QUEUED, AnimeDownloadStatus.DOWNLOADING, AnimeDownloadStatus.WAITING)
+        const val CONCURRENT_EPISODES_KEY = "concurrent_episodes"
+        const val HLS_SEGMENTS_KEY = "hls_segments_per_episode"
         const val BACKGROUND_SCHEDULE_ERROR = "Android 暂未接收后台下载任务，留在应用内可继续下载"
         const val RETIRED_SOURCE_DOWNLOAD = "原来源已下架，此下载不能续传；已保存的文件仍保留。"
         const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024

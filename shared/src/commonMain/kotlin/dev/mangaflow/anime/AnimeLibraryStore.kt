@@ -252,6 +252,13 @@ internal class AnimeLibraryStore private constructor(context: PlatformContext, s
 
     suspend fun setCloudPreference(value: CloudPreference) = update { it.copy(cloudPreference = value) }
 
+    /** A removed account must not overwrite a newer preference or the other sorting fields. */
+    suspend fun clearCloudPreferredAccount(accountId: String) = update { before ->
+        if (before.cloudPreference.accountId == accountId)
+            before.copy(cloudPreference = before.cloudPreference.copy(accountId = ""))
+        else before
+    }
+
     suspend fun confirmCloudMapping(subject: AnimeSubject, episodeId: String, portableKey: String) = update { before ->
         require(episodeId.isNotBlank() && portableKey.matches(Regex("[a-f0-9]{64}")))
         if (subject.canonicalDoubanId() != null) require(catalogueEpisodeKey(subject, episodeId))

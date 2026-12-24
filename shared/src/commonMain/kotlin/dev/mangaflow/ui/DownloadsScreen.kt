@@ -853,7 +853,7 @@ fun DownloadsScreen(
             if (policy.cacheMiB == 0 || policy.tier == QualityTier.ORIGINAL ||
                 policy.scale !in enhancementOutputScales(enhancementContent, policy, liveInventory))
                 return "当前画质或缓存预算不可用，请核对本次设置"
-            val result = runCatching { enhancementCenter.chapters.enqueue(download, enhancementContent, policy) }
+            val result = runCatching { enhancementCenter.chapters.enqueueManualOfflineChoice(download, enhancementContent, policy) }
             val failure = result.exceptionOrNull()
             if (failure != null) return failure.message ?: "无法建立本章离线增强任务"
             scope.launch { snackbar.showSnackbar("本章离线增强任务已受理") }

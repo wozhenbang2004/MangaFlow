@@ -9,6 +9,7 @@ import dev.mangaflow.anime.AnimeController
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import dev.mangaflow.anime.ui.AnimeSourceManager
+import dev.mangaflow.anime.ui.driveConnectionSummary
 import dev.mangaflow.background.ApplicationOperations
 import dev.mangaflow.background.ApplicationOperationKind
 import dev.mangaflow.background.ApplicationOperationPhase
@@ -285,6 +286,8 @@ fun SettingsScreen(
     val wallpaper by wallpaperStore.state.collectAsStateWithLifecycle()
     var showWebDav by remember { mutableStateOf(false) }
     val driveMedia = animeController?.cloud
+    val driveConnections = if (driveMedia != null) driveMedia.accounts.accounts.collectAsStateWithLifecycle().value
+        else emptyList()
     var showDrives by remember { mutableStateOf(false) }
     var webDavPresent by remember { mutableStateOf(false) }
     var webDavConnectionOnly by remember { mutableStateOf(false) }
@@ -621,6 +624,9 @@ fun SettingsScreen(
                     }
                     SettingsGroup("设备与数据")
                     lanReadingSyncEntry()
+                    if (driveMedia != null) SettingsLinkRow("网盘连接",
+                        driveConnectionSummary(driveConnections) + if (driveConnections.isEmpty()) " · 点击连接" else "",
+                        Icons.Outlined.CloudSync, inlineDetail = true, onClick = { showDrives = true })
                     SettingsDisclosure("备份与同步", when {
                         expandedSetting != "backup" && (backupBusy != null || backupFeedback?.kind == PreferenceNoticeKind.ERROR) ->
                             backupFeedback?.message.orEmpty()
@@ -632,8 +638,6 @@ fun SettingsScreen(
                             onOpenMangaTracking?.let { open ->
                                 SettingsLinkRow("漫画账号同步", "Bangumi · AniList", Icons.Outlined.CloudSync, onClick = open)
                             }
-                            if (driveMedia != null) SettingsLinkRow("自建网盘（高级）", "已部署的个人服务",
-                                Icons.Outlined.CloudSync, onClick = { showDrives = true })
                             SettingsLinkRow("导出阅读备份",
                                 when (backupBusy) {
                                     "export" -> "正在准备备份…"
@@ -692,6 +696,7 @@ fun SettingsScreen(
                             val release = update.release
                             val updateVisible = screenActive && (selected == null || selected == 3)
                             val updateHeader: @Composable () -> Unit = {
+                                val checkedInteraction = remember { MutableInteractionSource() }
                                 Row(searchTarget("updates").fillMaxWidth().heightIn(min = 48.dp)
                                     .padding(horizontal = if (desktop) 10.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                                     SettingsRowIcon(Icons.Outlined.SystemUpdate)
@@ -705,9 +710,10 @@ fun SettingsScreen(
                                             maxLines = 2, overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.then(if (timestamp == null) Modifier else Modifier
                                                 .semantics { contentDescription = "$version，上次检查 $timestamp" }
-                                                .clickable(role = Role.Button, onClickLabel = "查看完整检查时间") {
+                                                .clickable(interactionSource = checkedInteraction, indication = null,
+                                                    role = Role.Button, onClickLabel = "查看完整检查时间") {
                                                     showPlatformMessage(context, "上次检查 $timestamp")
-                                                }))
+                                                }.motionPress(checkedInteraction, pressedScale = .985f)))
                                     }
                                     SettingsUpdateAction(updateManager, update, desktop, updateVisible)
                                 }
@@ -800,7 +806,8 @@ fun SettingsScreen(
             onOpenLanReadingSync?.let { add(DesktopSettingsLink(2, "局域网阅读同步", "设备 邀请 配对 书签 进度 冲突 WiFi LAN", open = it)) }
             onOpenMangaTracking?.let { add(DesktopSettingsLink(2, "漫画账号同步", "Bangumi AniList 追踪", open = it)) }
             if (sourceRegistry != null) add(DesktopSettingsLink(2, "漫画源", "来源 站点 插件", open = openBodySources))
-            if (driveMedia != null) add(DesktopSettingsLink(2, "自建网盘（高级）", "已有外部服务",
+            if (driveMedia != null) add(DesktopSettingsLink(2, "网盘连接",
+                "自建网盘（高级） 已有外部服务 连接自有网盘 账号 授权 WebDAV OpenList",
                 Icons.Outlined.CloudSync) { showDrives = true })
             if (animeController != null) add(DesktopSettingsLink(2, "动漫源", "来源 播放") { showAnimeSources = true })
             add(DesktopSettingsLink(3, "体验策略", "画质 增强 模型 补帧 超分 缓冲 预读 自动 节能 流畅") { showExperience = true })

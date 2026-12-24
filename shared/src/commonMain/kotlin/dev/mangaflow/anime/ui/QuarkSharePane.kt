@@ -24,7 +24,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,6 +59,7 @@ import io.github.alexzhirkevich.qrose.rememberQrCodePainter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 internal enum class QuarkSignIn { QR, WEB }
@@ -97,10 +100,13 @@ internal class QuarkShareVisit(val link: QuarkLink) {
 @Composable
 internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: AnimeDetail, focus: AnimeEpisode?,
     shares: QuarkWebShares, visit: QuarkShareVisit, website: CloudShareWebsite, visible: Boolean, dismiss: () -> Unit,
-    onSignedIn: () -> Unit,
+    isCurrentVisit: () -> Boolean, hostAcceptsCallbacks: () -> Boolean, onSignedIn: () -> Unit,
 ) {
     val context = LocalMangaContext.current
     val scope = rememberCoroutineScope()
+    val latestVisitCheck by rememberUpdatedState(isCurrentVisit)
+    val latestHostCheck by rememberUpdatedState(hostAcceptsCallbacks)
+    val latestVisible by rememberUpdatedState(visible)
     val account by shares.auth.account.collectAsStateWithLifecycle()
     val folder = visit.folder
     val file = visit.selected
@@ -135,21 +141,33 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     }
 
     LaunchedEffect(visible, pending, signIn) {
-        if (!visible || pending == null || signIn != null) return@LaunchedEffect
+        if (pending == null || signIn != null) return@LaunchedEffect
+        fun ownsAction() = latestVisible && latestVisitCheck() && visit.pending === pending && visit.login == null
+        if (!awaitQuarkUi(::ownsAction) { latestHostCheck() }) return@LaunchedEffect
         actionError = null
         progress = "正在准备视频…"
         try {
             val video = shares.video(visit.link, pending.file) { step -> withContext(Dispatchers.Main) { progress = step } }
+            // Authorization may complete just before the host starts closing.
+            // Keep this result across a reversed drag without issuing another request.
+            if (!awaitQuarkUi(::ownsAction) { latestHostCheck() }) return@LaunchedEffect
             controller.useSharedVideo(pending.episode, video, website.provider, pending.download)
-            visit.pending = null
-            if (pending.download) visit.selected = null else dismiss()
+            // Consume a genuinely submitted action even if its old host is closing.
+            val stillOwned = ownsAction()
+            if (visit.pending === pending) visit.pending = null
+            if (stillOwned) {
+                if (pending.download) visit.selected = null
+                else if (latestHostCheck()) dismiss()
+            }
         } catch (required: DriveAuthRequired) {
-            visit.login = QuarkSignIn.QR
+            if (awaitQuarkUi(::ownsAction) { latestHostCheck() }) visit.login = QuarkSignIn.QR
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
-            actionError = failure.driveMessage()
-            visit.pending = null
+            if (awaitQuarkUi(::ownsAction) { latestHostCheck() }) {
+                actionError = failure.driveMessage()
+                visit.pending = null
+            }
         } finally {
             progress = null
         }
@@ -191,7 +209,7 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
                 return
             }
         }
-        QuarkSignInPane(shares, website, visit, signIn, visible) {
+        QuarkSignInPane(shares, website, visit, signIn, visible, isCurrentVisit, hostAcceptsCallbacks) {
             folder.loginRequired = false
             visit.login = null
             onSignedIn()
@@ -274,9 +292,20 @@ internal fun ColumnScope.QuarkSharePane(controller: AnimeController, detail: Ani
     }
 }
 
+/** A temporary closing gesture is not a new login attempt. Wait for the same
+ * live owner to reopen; a discarded visit or changed mode cannot consume the result. */
+private suspend fun awaitQuarkUi(ownsResult: () -> Boolean, acceptsCallbacks: () -> Boolean): Boolean {
+    while (ownsResult()) {
+        if (acceptsCallbacks()) return true
+        snapshotFlow { !ownsResult() || acceptsCallbacks() }.first { it }
+    }
+    return false
+}
+
 @Composable
 private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudShareWebsite,
-    visit: QuarkShareVisit, mode: QuarkSignIn, visible: Boolean, onSuccess: () -> Unit,
+    visit: QuarkShareVisit, mode: QuarkSignIn, visible: Boolean, isCurrentVisit: () -> Boolean,
+    hostAcceptsCallbacks: () -> Boolean, onSuccess: () -> Unit,
 ) {
     val context = LocalMangaContext.current
     var error by remember(mode) { mutableStateOf<String?>(null) }
@@ -284,46 +313,89 @@ private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudSh
     var qr by remember(mode) { mutableStateOf<String?>(null) }
     var browserLogin by remember(mode) { mutableStateOf<QuarkBrowserLogin?>(null) }
     val webLogin = remember { quarkWebLoginSupported() }
+    val latestVisible by rememberUpdatedState(visible)
+    val latestVisitCheck by rememberUpdatedState(isCurrentVisit)
+    val latestHostCheck by rememberUpdatedState(hostAcceptsCallbacks)
+    fun ownsMode(expected: QuarkSignIn) = latestVisible && latestVisitCheck() && visit.login == expected
+    fun canAct(expected: QuarkSignIn) = ownsMode(expected) && latestHostCheck()
 
     if (mode == QuarkSignIn.WEB) {
+        var verifying by remember { mutableStateOf(false) }
+        var verificationIssue by remember { mutableStateOf<Pair<QuarkBrowserLogin, String>?>(null) }
+        // Navigation and mode changes take effect before recomposition can cancel
+        // the old effect. A changed cookie owns a different verification result.
+        fun currentGrant(grant: QuarkBrowserLogin) = ownsMode(QuarkSignIn.WEB) && browserLogin === grant
         LaunchedEffect(visible, browserLogin) {
             val grant = browserLogin ?: return@LaunchedEffect
-            if (!visible) return@LaunchedEffect
+            if (!currentGrant(grant)) return@LaunchedEffect
+            verifying = true
+            verificationIssue = null
             try {
-                if (shares.auth.authorizeBrowser(grant.cookie)) onSuccess()
+                val verified = shares.auth.authorizeBrowser(grant.cookie)
+                if (!awaitQuarkUi({ currentGrant(grant) }) { latestHostCheck() }) return@LaunchedEffect
+                if (verified) {
+                    error = null
+                    onSuccess()
+                } else verificationIssue = grant to "网页登录尚未核验，可继续网页登录或重新核验。"
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                error = failure.driveMessage()
+                if (awaitQuarkUi({ currentGrant(grant) }) { latestHostCheck() }) verificationIssue = grant to failure.driveMessage()
+            } finally {
+                if (currentGrant(grant)) verifying = false
             }
         }
-        MotionTextButton({ visit.login = QuarkSignIn.QR }) { Text("改用扫码") }
+        MotionTextButton({
+            if (canAct(QuarkSignIn.WEB)) {
+                visit.login = QuarkSignIn.QR
+                browserLogin = null
+            }
+        }) { Text("改用扫码") }
+        if (verifying) AnimeQuietLabel("正在核验网页登录…")
+        verificationIssue?.takeIf { it.first === browserLogin }?.let { (grant, issue) ->
+            AnimeQuietLabel(issue)
+            MotionTextButton({
+                if (!verifying && verificationIssue?.first === grant && currentGrant(grant) && latestHostCheck()) {
+                    verificationIssue = null
+                    // The WebView delivers only changed cookies. Retry the same
+                    // credential explicitly, without reloading the sign-in page.
+                    browserLogin = QuarkBrowserLogin(grant.cookie)
+                }
+            }, enabled = !verifying) { Text("重新核验登录") }
+        }
         error?.let { AnimeQuietLabel(it) }
         GalWebsiteContent(website.signInUrl, Modifier.fillMaxWidth().weight(1f),
             backRequest = 0, reloadRequest = attempt, onState = { _, _ -> }, onDownload = { _, _, _ -> },
-            onError = { error = it }, media = WebsiteMedia.QUARK_LOGIN,
+            onError = { if (ownsMode(QuarkSignIn.WEB)) error = it }, media = WebsiteMedia.QUARK_LOGIN,
             allowPage = { it.startsWith("https://") && website.allows(it) },
-            onQuarkLogin = { if (visible) browserLogin = QuarkBrowserLogin(it) })
+            onQuarkLogin = { cookie ->
+                if (ownsMode(QuarkSignIn.WEB) && browserLogin?.cookie != cookie) browserLogin = QuarkBrowserLogin(cookie)
+            })
         if (error != null) MotionTextButton({
-            error = null
-            browserLogin = browserLogin?.let { QuarkBrowserLogin(it.cookie) }
-            attempt++
-        }) { Text("重试") }
+            if (canAct(QuarkSignIn.WEB) && !verifying && error != null) {
+                error = null
+                attempt++
+            }
+        }, enabled = !verifying) { Text("重载网页登录页") }
         return
     }
 
     LaunchedEffect(visible, attempt) {
-        if (!visible) return@LaunchedEffect
+        val requestedAttempt = attempt
+        fun ownsQr() = ownsMode(QuarkSignIn.QR) && attempt == requestedAttempt
+        if (!ownsQr()) return@LaunchedEffect
         qr = null
         error = null
         try {
-            shares.auth.signIn { qr = it }
-            onSuccess()
+            shares.auth.signIn { if (ownsQr()) qr = it }
+            if (awaitQuarkUi(::ownsQr) { latestHostCheck() }) onSuccess()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
-            qr = null
-            error = if (failure is DriveAuthRequired) "夸克未确认登录，请重新扫码" else failure.driveMessage()
+            if (awaitQuarkUi(::ownsQr) { latestHostCheck() }) {
+                qr = null
+                error = if (failure is DriveAuthRequired) "夸克未确认登录，请重新扫码" else failure.driveMessage()
+            }
         }
     }
     AnimeScrollableList(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 12.dp)) {
@@ -339,8 +411,8 @@ private fun ColumnScope.QuarkSignInPane(shares: QuarkWebShares, website: CloudSh
                         if (!openPlatformUrl(context, code)) error = "无法打开夸克网盘，可使用网页登录"
                     }) { Text("在夸克中确认") }
                 } else AnimeQuietLabel(error ?: "正在获取登录二维码…")
-                if (error != null) MotionTextButton({ attempt++ }) { Text("重新获取二维码") }
-                if (webLogin) MotionTextButton({ visit.login = QuarkSignIn.WEB }) { Text("网页登录") }
+                if (error != null) MotionTextButton({ if (canAct(QuarkSignIn.QR)) attempt++ }) { Text("重新获取二维码") }
+                if (webLogin) MotionTextButton({ if (canAct(QuarkSignIn.QR)) visit.login = QuarkSignIn.WEB }) { Text("网页登录") }
             }
         }
     }

@@ -223,7 +223,8 @@ internal fun AnimeDetailPane(
     }
     val relatedRoutes by controller.relatedSourceRoutes.collectAsStateWithLifecycle()
     val (liveRelatedRequests, availableRelatedRequests) = remember(controller, subject.id, state.sourceBindings,
-        state.sourceCatalogs, state.sourceExtensions, state.libraryReadUnavailable, relatedRoutes, controller.relatedSourceVisit) {
+        state.sourceCatalogs, state.sourceExtensions, state.sourceAggregation, state.detail,
+        state.libraryReadUnavailable, relatedRoutes, controller.relatedSourceVisit) {
         val live = controller.relatedSourceRequests(state)
         live to (live + controller.retainedRelatedSourceRequests(state)).distinct()
     }

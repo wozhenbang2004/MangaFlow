@@ -199,6 +199,8 @@ internal fun NovelCopyDiscussionSheet(book: NovelBook, account: CopyAccountRepos
                             foreground = colors.onSurface,
                             muted = colors.onSurfaceVariant,
                             comfortable = desktop,
+                            previewCopyWorkReplies = true,
+                            copyReplyIdIsValid = ::isCopyNovelCommentId,
                         )
                     }
                     if (profile != null)

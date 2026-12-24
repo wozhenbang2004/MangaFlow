@@ -17,6 +17,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.mangaflow.anime.AnimeController
@@ -45,7 +47,7 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
     index: IndexState, accounts: List<CloudAccount>, navigation: CloudNavigation,
     clock: State<Float>?, quarkStatus: QuarkLoginStatus?, active: Boolean,
     quarkSignIn: (ShareHint, CloudShareWebsite) -> Unit, retryShares: () -> Unit, retryDrive: (String) -> Unit,
-    play: (AnimeEpisode, MediaAsset) -> Unit) {
+    editAccount: (CloudAccount) -> Unit, play: (AnimeEpisode, MediaAsset) -> Unit) {
     val owners = remember(accounts) { accounts.associateBy { it.id } }
     val episodes = detail.episodesById
     val shares = remember(index.rows) { index.rows.mapNotNull { hint -> hint.website?.let { hint to it } } }
@@ -110,8 +112,13 @@ internal fun ColumnScope.CloudResources(detail: AnimeDetail, focus: AnimeEpisode
             item(key = "lookup-error") { CloudSearchIssue(issue, retryShares, enabled = !index.busy) }
         }
         items(failures, key = { "retry-" + it.first.id }) { (owner, message) ->
-            CloudSearchIssue(owner.label.ifBlank { owner.kind.label } + " · " + message, { retryDrive(owner.id) },
-                enabled = owner.id !in snapshot.running)
+            val name = owner.label.ifBlank { owner.kind.label }
+            Column {
+                CloudSearchIssue("$name · $message", { retryDrive(owner.id) }, enabled = owner.id !in snapshot.running)
+                MotionTextButton({ editAccount(owner) }, enabled = active, modifier = Modifier.semantics {
+                    contentDescription = "$name 的账号设置"
+                }) { Text("账号设置") }
+            }
         }
         if (empty && failures.isEmpty() && index.error == null) item(key = "empty") {
             AnimeQuietLabel(when {
@@ -189,7 +196,7 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
     var webError by remember(website) { mutableStateOf<String?>(null) }
     var jump by remember(website) { mutableStateOf<WebsiteNavigation?>(null) }
     var signingIn by remember(website) { mutableStateOf(startAtLogin) }
-    var loginReturned by remember(website) { mutableStateOf(false) }
+    var returnedFromLogin by remember(website) { mutableStateOf(false) }
     var copied by remember(website) { mutableStateOf(false) }
     var video by remember(website) { mutableStateOf<SharedVideo?>(null) }
     val file = video
@@ -227,8 +234,8 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
         }
     }
 
-    fun returnToResource(confirmed: Boolean) {
-        loginReturned = confirmed
+    fun returnToResource() {
+        returnedFromLogin = true
         signingIn = false
         webError = null
         jump = WebsiteNavigation(website.url)
@@ -249,8 +256,8 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
     } else {
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (signingIn) {
-                MotionTextButton({ returnToResource(false) }) { Text("返回这个资源") }
-            } else if (!loginReturned || webError != null) {
+                MotionTextButton({ returnToResource() }) { Text("返回这个资源") }
+            } else {
                 MotionTextButton({
                     signingIn = true
                     webError = null
@@ -293,7 +300,11 @@ internal fun ColumnScope.CloudSharePane(controller: AnimeController, detail: Ani
         media = WebsiteMedia.ANIME,
         allowPage = website::allows,
         navigation = jump,
-        onPage = { address -> if (signingIn && website.accountPage(address)) returnToResource(true) })
+        onPage = { address ->
+            // An account URL is only a navigation hint. After either kind of
+            // return to the resource, a deliberate new sign-in stays on the page.
+            if (signingIn && !returnedFromLogin && website.accountPage(address)) returnToResource()
+        })
 }
 
 @Composable

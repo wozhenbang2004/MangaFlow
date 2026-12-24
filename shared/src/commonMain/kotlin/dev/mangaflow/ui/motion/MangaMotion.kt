@@ -68,6 +68,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -844,6 +845,9 @@ private fun DialogBackdrop(visible: Boolean, motion: Boolean, reveal: State<Floa
     MotionDialogWindowPolicy(visible || modalUntilClosed, backgroundDim = mangaOverlayScrim().alpha * opacity)
 }
 
+/** Read the host's current interaction lifetime, including a reversible dismissal gesture. */
+internal val LocalMotionSheetAcceptsCallbacks = staticCompositionLocalOf<() -> Boolean> { { true } }
+
 /** A single dismissal path for buttons, outside taps and the platform sheet gesture. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -884,6 +888,9 @@ internal fun MotionBottomSheet(
             }
         }
     }
+    // targetValue includes an uncommitted drag; consumers may wait and resume
+    // when that drag is reversed. The explicit closing flag changes before hide().
+    val acceptsCallbacks = remember(sheet) { { !closing && sheet.targetValue != SheetValue.Hidden } }
     val sheetInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Bottom)
     ModalBottomSheet(onDismissRequest = { onDismiss() }, sheetState = sheet,
         // The sheet's anchor must see the whole dialog; cap only its inner content.
@@ -906,11 +913,13 @@ internal fun MotionBottomSheet(
             elevation = 0.dp, softCard = true) {
             Column(Modifier.fillMaxWidth().windowInsetsPadding(sheetInsets).motionInputGate(!closing)) {
                 MotionSheetHandle(contentColor)
-                content(dismiss)
+                CompositionLocalProvider(LocalMotionSheetAcceptsCallbacks provides acceptsCallbacks) { content(dismiss) }
             }
         } else Column(Modifier.fillMaxWidth()
             .heightIn(max = (window.height - 16.dp).coerceAtLeast(1.dp))
-            .motionInputGate(!closing)) { content(dismiss) }
+            .motionInputGate(!closing)) {
+            CompositionLocalProvider(LocalMotionSheetAcceptsCallbacks provides acceptsCallbacks) { content(dismiss) }
+        }
     }
 }
 
@@ -939,6 +948,7 @@ private fun WorkspaceSheet(
     var visible by remember { mutableStateOf(true) }
     val onDismiss by rememberUpdatedState(onDismissRequest)
     val dismiss: () -> Unit = { visible = false }
+    val acceptsCallbacks = remember { { visible } }
     MotionDialog(
         visible = visible,
         onDismissRequest = dismiss,
@@ -966,7 +976,9 @@ private fun WorkspaceSheet(
                             }
                         }
                         Box(Modifier.heightIn(max = (bodyWindow.height - clearance).coerceAtLeast(1.dp))) {
-                            Column(Modifier.fillMaxWidth(), content = { content(dismiss) })
+                            Column(Modifier.fillMaxWidth()) {
+                                CompositionLocalProvider(LocalMotionSheetAcceptsCallbacks provides acceptsCallbacks) { content(dismiss) }
+                            }
                         }
                     }
                 }

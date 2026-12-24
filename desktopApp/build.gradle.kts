@@ -38,6 +38,10 @@ compose.desktop {
             "-Dcom.sun.webkit.useHTTP2Loader=false",
         )
         buildTypes.release.proguard {
+            // Keep the verified Kotlin/Compose bytecode intact: ProGuard 7.8.0 emitted
+            // invalid ReaderScreenKt stack maps with Kotlin 2.4.21 (JVM VerifyError).
+            // This disables desktop bytecode processing, not JVM verification.
+            isEnabled.set(false)
             optimize.set(false)
             obfuscate.set(false)
             joinOutputJars.set(false)

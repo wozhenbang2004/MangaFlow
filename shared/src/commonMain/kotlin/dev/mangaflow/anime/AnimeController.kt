@@ -23,6 +23,7 @@ import dev.mangaflow.anime.player.AnimeLocalResource
 import dev.mangaflow.anime.downloads.AnimeDownloadedPlayback
 import dev.mangaflow.anime.downloads.AnimeDownloadEnqueueResult
 import dev.mangaflow.anime.downloads.AnimeDownloadPostAction
+import dev.mangaflow.anime.downloads.AnimeDownloadStatus
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadChoice
 import dev.mangaflow.anime.downloads.AnimeEpisodeDownloadTarget
 import dev.mangaflow.anime.downloads.animeOfflineDownloadChoices
@@ -132,6 +133,8 @@ internal data class AnimeRelatedSourceRequest(
     val subjectId: String, val sourceId: String, val sourceName: String,
     val titleId: String, val titleUrl: String, val revision: String,
     val generation: Long, val restoreEpoch: Long, val route: DownloadRouteSnapshot,
+    /** Only a refreshed, older saved binding carries this catalogue-read receipt. */
+    val refreshReceipt: Long? = null,
 )
 
 private val RANGE_NUMBER_PREFIX = Regex("""^第\s*[0-9０-９]+\s*[集话話回]""")
@@ -381,6 +384,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         val generation: Long, val restoreEpoch: Long, val route: DownloadRouteSnapshot,
         val cacheGeneration: Long)
     private var detailRelatedRequest: DetailRelatedRequest? = null
+    private data class RelatedSourceRefreshReceipt(
+        val subjectId: String, val titleId: String, val titleUrl: String, val savedRevision: String,
+        val revision: String, val route: DownloadRouteSnapshot, val visit: Pair<Long, Long>,
+        val cacheGeneration: Long, val associationOwner: Long, val catalogRequest: Long,
+        val automaticProof: AnimeDetail?,
+    )
+    private val relatedSourceRefreshes = mutableMapOf<String, RelatedSourceRefreshReceipt>()
     private data class RelatedSourceSnapshot(val items: List<AnimeSourceTitle>, val cacheGeneration: Long)
     // Visit snapshots keep a returned recommendation grid at its original length while
     // its catalogue is checked again. They never grant permission to open a title.
@@ -527,6 +537,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         var keepRecoveryPreparation: Boolean? = null,
         var standbyAddressScheduled: Boolean = false,
     ) {
+        var originalFallbackRequest: Long? = null
         val sustainedHealth = SustainedLineWatch()
         val failedNextAddresses = mutableListOf<NextAddressFailure>()
         fun interruptHealthObservation() {
@@ -1084,6 +1095,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     changed.forEach {
                         associationJobs.remove(it)?.cancel()
                         associationSignatures.remove(it)
+                        relatedSourceRefreshes.remove(it)
                         playbackLookups.remove(it)
                         blockedDiscovery.remove(it)
                         catalogRequests[it] = ++catalogGeneration
@@ -1350,6 +1362,35 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             (it.sourceRevision == null || it.sourceRevision == revision) && sourceSubject(it).id == subject.id }
     }
 
+    /** An old saved revision is not live evidence. Admit it only after this visit's
+     * bound catalogue read verified the same work on the current source and route. */
+    private fun refreshedRelatedSourceToken(snapshot: AnimeScreenState, binding: AnimeSourceBinding,
+        revision: String, route: DownloadRouteSnapshot): Long? {
+        val subject = snapshot.detail?.subject ?: return null
+        val reference = binding.catalog
+        val savedRevision = reference.sourceRevision ?: return null
+        if (binding.subjectId != subject.id || reference.sourceId == subject.externalIds["native-source"] ||
+            savedRevision == revision || binding !in snapshot.sourceBindings) return null
+        val proof = relatedSourceRefreshes[reference.sourceId] ?: return null
+        val live = mutableState.value.detail ?: return null
+        if (proof.subjectId != subject.id || proof.titleId != reference.id || proof.titleUrl != reference.url ||
+            proof.savedRevision != savedRevision || proof.revision != revision || proof.route != route ||
+            proof.visit != relatedSourceVisit || proof.cacheGeneration != metadata.cacheGeneration ||
+            proof.associationOwner != associationGeneration || proof.catalogRequest != catalogRequests[reference.sourceId] ||
+            discoverySourceRevision(reference.sourceId) != revision || playbackHistoryRoute(reference.sourceId) != route ||
+            live.subject.id != subject.id ||
+            snapshot.sourceAggregation[reference.sourceId]?.phase != AnimeAssociationPhase.LINKED ||
+            binding.automatic && proof.automaticProof?.let { sameEpisodeMappingDetail(it, live) } != true)
+            return null
+        if (snapshot.sourceCatalogs.none { catalog ->
+                catalog.notice == null && catalog.episodes.isNotEmpty() && catalog.title.let { title ->
+                    title.sourceId == reference.sourceId && title.id == reference.id && title.url == reference.url &&
+                        title.sourceRevision == revision
+                }
+            }) return null
+        return proof.catalogRequest
+    }
+
     /** A play catalogue can recommend its own titles without making a Bangumi association. */
     internal fun relatedSourceRequests(snapshot: AnimeScreenState): List<AnimeRelatedSourceRequest> {
         val subject = snapshot.detail?.subject ?: return emptyList()
@@ -1369,8 +1410,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     "related" in it.capabilities
             } ?: return@mapNotNull null
             val revision = source.revision ?: return@mapNotNull null
-            if (sources.provider(source.id) == null || reference.sourceRevision?.let { it != revision } == true)
-                return@mapNotNull null
+            if (sources.provider(source.id) == null) return@mapNotNull null
             // Other playback sources still require a confirmed binding and the matching live catalogue.
             if (native != reference && snapshot.sourceCatalogs.none { catalog ->
                     catalog.title.let { title -> title.sourceId == source.id && title.id == reference.id &&
@@ -1378,8 +1418,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                 }) return@mapNotNull null
             val route = runCatching { routing.sourceSnapshot(source.id, DownloadCategory.ANIME) }.getOrNull()
                 ?: return@mapNotNull null
+            val receipt = if (reference.sourceRevision?.let { it != revision } == true) {
+                val binding = currentBindings.singleOrNull { it.catalog == reference && it in snapshot.sourceBindings }
+                    ?: return@mapNotNull null
+                refreshedRelatedSourceToken(snapshot, binding, revision, route) ?: return@mapNotNull null
+            } else null
             preferred to AnimeRelatedSourceRequest(subject.id, source.id, source.name,
-                reference.id, reference.url, revision, detailGeneration, stored.restoreEpoch, route)
+                reference.id, reference.url, revision, detailGeneration, stored.restoreEpoch, route, receipt)
         }
         return requests.sortedByDescending { it.first }.map { it.second }.distinct()
     }
@@ -1397,8 +1442,11 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         return relatedSourceSnapshots.mapNotNull { (request, saved) ->
             if (request.subjectId != subject.id || request.restoreEpoch != stored.restoreEpoch ||
                 saved.cacheGeneration != generation || bindings.none { binding ->
-                    binding.catalog.let { it.sourceId == request.sourceId && it.id == request.titleId &&
-                        it.url == request.titleUrl && (it.sourceRevision == null || it.sourceRevision == request.revision) }
+                    binding.catalog.let {
+                        it.sourceId == request.sourceId && it.id == request.titleId && it.url == request.titleUrl &&
+                            (if (request.refreshReceipt == null) it.sourceRevision == null || it.sourceRevision == request.revision
+                            else refreshedRelatedSourceToken(snapshot, binding, request.revision, request.route) == request.refreshReceipt)
+                    }
                 }) return@mapNotNull null
             val source = sources.extensions.state.value.firstOrNull { it.id == request.sourceId &&
                 it.installed && it.enabled && it.kind == LanercSourceKind.VIDEO && "related" in it.capabilities }
@@ -4035,6 +4083,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
         playbackLookups.clear()
         blockedDiscovery.clear()
         associationSignatures.clear()
+        relatedSourceRefreshes.clear()
         associationCandidates.clear()
         catalogueJob?.cancel()
         catalogueJob = null
@@ -4374,6 +4423,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             // must not regain ownership after an explicit refresh has started.
             val catalogRequest = ++catalogGeneration
             catalogRequests[sourceId] = catalogRequest
+            relatedSourceRefreshes.remove(sourceId)
             fun current() = currentDetail(owner, detail.subject.id) && generation == associationGeneration &&
                 epoch == library.state.value.restoreEpoch && associationSignatures[sourceId] == signature &&
                 catalogRequests[sourceId] == catalogRequest &&
@@ -4477,6 +4527,30 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                                     catalog.notice != null -> AnimeAssociationPhase.UNAVAILABLE
                                     identityIssue != null -> AnimeAssociationPhase.NEEDS_SELECTION
                                     else -> AnimeAssociationPhase.LINKED
+                                }
+                                // Do not rewrite the saved binding's discovery stamp. This
+                                // optional recommendation receipt belongs only to a complete,
+                                // current re-read of that exact, already bound catalogue.
+                                val savedRevision = existing.catalog.sourceRevision
+                                if (phase == AnimeAssociationPhase.LINKED && sourceId != nativeOrigin &&
+                                    revision != null && route != null && savedRevision != null && savedRevision != revision &&
+                                    catalog.title.sourceRevision == revision && cacheGeneration == metadata.cacheGeneration) {
+                                    val checkedDetail = mutableState.value.detail
+                                    val automaticProof = liveDetail.takeIf {
+                                        automaticallyBound && checkedDetail != null && sameEpisodeMappingDetail(it, checkedDetail)
+                                    }
+                                    val stillSaved = library.state.value.bindings.singleOrNull {
+                                        it.subjectId == detail.subject.id && it.catalog.sourceId == sourceId
+                                    }
+                                    if (stillSaved != null && stillSaved.catalog.id == existing.catalog.id &&
+                                        stillSaved.catalog.url == existing.catalog.url &&
+                                        stillSaved.catalog.sourceRevision == savedRevision &&
+                                        (!stillSaved.automatic || automaticProof != null) && current() &&
+                                        cacheGeneration == metadata.cacheGeneration) {
+                                        relatedSourceRefreshes[sourceId] = RelatedSourceRefreshReceipt(detail.subject.id,
+                                            catalog.title.id, catalog.title.url, savedRevision, revision, route, owner to epoch,
+                                            cacheGeneration, generation, catalogRequest, automaticProof)
+                                    }
                                 }
                                 report(phase, catalog.notice ?: identityIssue)
                                 sources.persistCatalog(provider, catalog, route, cacheGeneration)
@@ -6675,7 +6749,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
 
     private suspend fun startPlayback(choice: PendingPlayback, rememberPrevious: Boolean = true,
         inheritEnhancementSession: String? = null, explicitEnhancementPolicy: EnhancementPolicy? = null,
-        expectedViewingPolicy: EnhancementPolicy? = null) {
+        expectedViewingPolicy: EnhancementPolicy? = null, explicitOriginalFallback: Boolean = false) {
         check(validCandidate(choice)) { "来源、网络路线或集数对应已变化，请重新解析。" }
         if (choice.generation != resolveGeneration) return
         if (!sourceMeasurementsUserRequested) cancelEpisodeSourceMeasurements()
@@ -6753,6 +6827,7 @@ class AnimeController(private val context: PlatformContext, private val scope: C
             healthNetwork = healthNetwork,
             healthPreferredHeight = choice.preferredHeight ?: mutableState.value.settings.preferredSourceHeight)
         active?.let { owner ->
+            if (explicitOriginalFallback) owner.originalFallbackRequest = choice.generation
             val session = "anime:${owner.asset.id}:${owner.playerGeneration}"
             val sessionEnhancementOverride = inheritEnhancementSession?.let {
                 enhancementCenter.settings.sessions.value[it]?.policy
@@ -7191,6 +7266,13 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     !snapshot.isBuffering && active?.let { belongsTo(it, snapshot) } == true
                 val owner = active ?: return@collect
                 if (!belongsTo(owner, snapshot)) return@collect
+                owner.originalFallbackRequest?.let { request ->
+                    owner.originalFallbackRequest = null
+                    if (request == resolveGeneration && (snapshot.phase == AnimePlayerPhase.OPENING ||
+                            snapshot.phase == AnimePlayerPhase.READY)) {
+                        notice("所选增强版暂未通过校验或已不可用，本次使用原片。")
+                    }
+                }
                 if (owner.recoveryTimeline?.let { it != snapshot.timelineGeneration } == true) {
                     owner.recoveryTimeline = null
                     owner.recoveryHandled = false
@@ -8670,6 +8752,20 @@ class AnimeController(private val context: PlatformContext, private val scope: C
     }
     fun enhanceDownload(id: String) { enhancements.enqueue(id) }
 
+    /** This recipe is for one saved original only; do not write playback or work preferences. */
+    internal fun enhanceDownloadWithChoice(id: String, completedGeneration: String,
+        choice: AnimeEpisodeDownloadChoice.Enhance): String? {
+        val original = downloads.state.value.entries.firstOrNull { it.id == id &&
+            it.completedGeneration == completedGeneration &&
+            it.status == AnimeDownloadStatus.COMPLETED }
+            ?: return "原下载已变化，请重新选择增强"
+        // The saved file's actual format and dimensions are checked by the offline worker.
+        val policy = offlineDownloadInventory.value.animeOfflineDownloadChoices(true, true).policy(choice)
+            ?: return "离线模型或增强设置已变化，请重新选择"
+        enhancements.enqueueManual(original.id, completedGeneration, policy)
+        return null
+    }
+
     private fun openDownload(id: String, fallback: AnimeLibraryEntry?, versionId: String? = null, useOriginal: Boolean = false,
         continuation: PlaybackReceipt? = null) {
         cancelPlaybackResolution()
@@ -8752,7 +8848,8 @@ class AnimeController(private val context: PlatformContext, private val scope: C
                     inheritEnhancementSession = continuationSession,
                     explicitEnhancementPolicy = if (versionId != null && offline.localMedia.enhancedVersion)
                         enhancements.state.value.entries.firstOrNull { it.id == versionId }?.policy() else null,
-                    expectedViewingPolicy = viewingPolicy.takeIf { continuation != null })
+                    expectedViewingPolicy = viewingPolicy.takeIf { continuation != null },
+                    explicitOriginalFallback = versionId != null && !offline.localMedia.enhancedVersion)
             } catch (cancel: CancellationException) { throw cancel }
             catch (failure: Exception) {
                 if (request == resolveGeneration) {

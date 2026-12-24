@@ -371,7 +371,8 @@ internal fun AnimePlayerSettings(
                     AnimePlayerPanel.DANMAKU_DISPLAY, AnimePlayerPanel.DANMAKU_ACCESS)) AnimeDanmakuPane(section, controller, state,
                     onSection = ::show, modifier = Modifier.weight(1f, fill = false))
                 else PlaybackSettingsList(sectionScroll, section == AnimePlayerPanel.GENERAL, desktop,
-                    Modifier.weight(1f, fill = !compactHome).mediaSettingsPage(scrollKey, desktop),
+                    Modifier.weight(1f, fill = !compactHome)
+                        .mediaSettingsPage(scrollKey, desktop || platformKind == PlatformKind.ANDROID),
                     wrapHeight = compactHome) {
                     when (section) {
                         AnimePlayerPanel.GENERAL -> {

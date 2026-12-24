@@ -119,7 +119,7 @@ internal fun AnimeEnhancementDock(
             }
         }
     }
-    val frameStatus by remember(observations, sessionKey, signals.frames) {
+    val frameStatus by remember(observations, sessionKey, signals.frames, policy) {
         derivedStateOf {
             val playback = observations.value
             if (animeEnhancementSessionKey(playback) != sessionKey) ""
@@ -128,7 +128,11 @@ internal fun AnimeEnhancementDock(
                 when (result?.phase) {
                     AnimeVideoEnhancementPhase.UNAVAILABLE, AnimeVideoEnhancementPhase.FAILED ->
                         result.detail ?: playback.desktopMotionStatus()
-                    else -> if (signals.frames.showing) playback.desktopMotionStatus() else signals.frames.label
+                    else -> when {
+                        windowsPlatform -> playback.windowsMotionReceipt(policy, signals.frames)
+                        signals.frames.showing -> playback.desktopMotionStatus()
+                        else -> signals.frames.label
+                    }
                 }
             }
         }
@@ -223,7 +227,11 @@ private fun DockEffectControl(
                 AnimeGlassLabel(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 MotionSwitchThumb(on, interaction)
             }
-            val description = "${label}设置，" + if (on) signal.label else "已关闭"
+            val description = "${label}设置，" + when {
+                !on -> "已关闭"
+                windowsPlatform && frames -> status.ifBlank { signal.label }
+                else -> signal.label
+            }
             Box {
                 MotionIconButton(onClick = onExpand, enabled = settingsEnabled, tooltip = description,
                     modifier = Modifier.width(32.dp).height(42.dp), releaseAccent = !windowsPlatform) {
@@ -332,7 +340,9 @@ private fun DockFrameOptions(
                 }
             } else {
                 Text("补帧", style = MaterialTheme.typography.titleSmall)
-                EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, fps?.let { "$it FPS" }).joinToString(" · "))
+                EnhancementQuiet(if (!enabled) "已关闭" else listOfNotNull(status, fps?.let {
+                    if (windowsPlatform) "视频输出 $it FPS" else "$it FPS"
+                }).joinToString(" · "))
                 Box(modelArrival) {
                     AnimeEnhancementNavigation(Icons.Outlined.Memory, "所选模型", currentModel?.title ?: "实时补帧模型未就绪",
                         enabled = models.isNotEmpty() && !pending) { choosingModel = true }

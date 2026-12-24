@@ -105,7 +105,10 @@ internal suspend fun runChapterDownload(context: PlatformContext, id: String, wo
                                 workers += launch {
                                     while (true) {
                                         currentCoroutineContext().ensureActive()
-                                        if (selection.withLock { deferredWait != null }) break
+                                        // Don't queue a page permit when no page remains to claim.
+                                        if (selection.withLock {
+                                                deferredWait != null || store.nextPageIndex(id, workId, visited) == null
+                                            }) break
                                         try {
                                             // Only new optional requests wait. In-flight pages finish safely even
                                             // when a sibling returns its chapter to the durable scheduler.

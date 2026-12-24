@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -16,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import dev.mangaflow.enhancement.VideoEnhancementVersion
 import dev.mangaflow.enhancement.EnhancementTaskPhase
+import dev.mangaflow.enhancement.FrameMode
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -49,6 +51,8 @@ internal data class AnimeDownloadSelection(
 
 private data class AnimeDownloadListItem(val id: String, val subjectId: String, val status: AnimeDownloadStatus,
     val createdAt: Long)
+
+private data class AnimeSavedEnhancementTarget(val id: String, val generation: String)
 
 @Composable
 internal fun AnimeDownloadsPanel(visible: Boolean, controller: AnimeController, state: AnimeScreenState,
@@ -87,6 +91,7 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
     var selectedSubjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var collapsedSubjects by rememberSaveable { mutableStateOf(listOf<String>()) }
     var removing by remember { mutableStateOf<String?>(null) }
+    var enhancementTarget by remember { mutableStateOf<AnimeSavedEnhancementTarget?>(null) }
     var actionsOpen by remember { mutableStateOf(false) }
     var actionsPresent by remember { mutableStateOf(false) }
     val positions = rememberSaveableStateHolder()
@@ -117,7 +122,19 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
     val versionsByDownload = remember(enhancement.entries) { enhancement.entries.groupBy { it.downloadId } }
     val readyRows = remember(rows) { rows.filter { it.status == AnimeDownloadStatus.COMPLETED } }
     Column(modifier.fillMaxWidth()) {
-        if (removal != null) {
+        val target = enhancementTarget
+        if (target != null) {
+            val saved = entriesById[target.id]?.takeIf { it.status == AnimeDownloadStatus.COMPLETED &&
+                it.completedGeneration == target.generation }
+            AnimeSavedEnhancementPane(target, saved, controller, onBack = {
+                if (enhancementTarget == target) enhancementTarget = null
+            }, onSubmit = { choice ->
+                if (enhancementTarget != target) "原下载已变化，请重新选择增强"
+                else controller.enhanceDownloadWithChoice(target.id, target.generation, choice).also {
+                    if (it == null) enhancementTarget = null
+                }
+            }, modifier = Modifier.weight(1f, fill = false))
+        } else if (removal != null) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -160,12 +177,46 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                         Icon(Icons.Outlined.MoreHoriz, "下载选项", Modifier.size(20.dp))
                     }
                     CompactGlassPopover(actionsOpen, backdrop, onDismiss = { actionsOpen = false },
-                        actionNavigation = readyRows.isNotEmpty(), onPresenceChange = { actionsPresent = it }) {
+                        actionNavigation = true, onPresenceChange = { actionsPresent = it }) {
                         AnimeQuietLabel(when {
                             controller.downloads.capabilities.systemBackgroundExecution -> "Android 可在后台继续下载。"
                             controller.downloads.capabilities.processBackgroundExecution -> "窗口在后台可继续下载，退出后可手动续传。"
                             else -> "返回应用后可以继续下载。"
                         }, Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                        val running = downloads.entries.count { it.status == AnimeDownloadStatus.DOWNLOADING }
+                        val waiting = downloads.entries.count {
+                            it.status == AnimeDownloadStatus.QUEUED || it.status == AnimeDownloadStatus.WAITING
+                        }
+                        Text("同时下载剧集", Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.titleSmall)
+                        AnimeQuietLabel("执行中 $running 集 · 排队 $waiting 集",
+                            Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                        for (limit in animeDownloadParallelismChoices) {
+                            ActionMenuRow(ActionMenuEntry(
+                                if (limit == DEFAULT_ANIME_DOWNLOAD_PARALLELISM) "1 集（默认）" else "$limit 集",
+                                enabled = !downloads.loading, selected = downloads.concurrentEpisodes == limit,
+                                onClick = {
+                                    controller.downloads.setConcurrentEpisodes(limit)
+                                    actionsOpen = false
+                                }))
+                        }
+                        AnimeQuietLabel(if (downloads.occupiedSlots > downloads.concurrentEpisodes)
+                            "现有任务结束后按新集数上限启动；不会中断下载。"
+                        else "只控制同时下载的集数；优先保障当前播放。",
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                        Text("单集 HLS 分段并行", Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.titleSmall)
+                        for (limit in animeHlsSegmentParallelismChoices) {
+                            ActionMenuRow(ActionMenuEntry(
+                                if (limit == DEFAULT_HLS_SEGMENTS_PER_EPISODE) "1 段（默认）" else "$limit 段",
+                                enabled = !downloads.loading, selected = downloads.hlsSegmentsPerEpisode == limit,
+                                onClick = {
+                                    controller.downloads.setHlsSegmentsPerEpisode(limit)
+                                    actionsOpen = false
+                                }))
+                        }
+                        AnimeQuietLabel("离线媒体传输任务总上限 $ANIME_MEDIA_TRANSFER_LIMIT；下次 HLS 下载或继续时生效。普通视频文件仍不分段。",
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
                         if (readyRows.isNotEmpty()) {
                             CompactMenuAction(Icons.Outlined.AutoAwesome, "增强此分类全部作品的已下载剧集（${readyRows.size}）", onClick = {
                                 actionsOpen = false
@@ -273,6 +324,9 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
                                     onRemove = { removing = entry.id }, versions = versionsByDownload[entry.id].orEmpty()
                                         .filter { it.belongsToOriginal(entry) },
                                     onEnhance = { controller.enhanceDownload(entry.id) },
+                                    onChooseEnhancement = { generation ->
+                                        enhancementTarget = AnimeSavedEnhancementTarget(entry.id, generation)
+                                    },
                                     onOriginal = { onPlay(AnimeDownloadSelection(entry.id, originalOnly = true)) },
                                     onPlayVersion = { onPlay(AnimeDownloadSelection(entry.id, versionId = it)) },
                                     onPauseVersion = controller.enhancements::pause, onResumeVersion = controller.enhancements::resume,
@@ -287,17 +341,69 @@ internal fun AnimeDownloadsContent(controller: AnimeController, screen: AnimeScr
     }
 }
 
+/** An inline one-shot editor keeps both library and playback download panels in the same scope. */
+@Composable
+private fun AnimeSavedEnhancementPane(target: AnimeSavedEnhancementTarget, saved: AnimeDownloadEntry?,
+    controller: AnimeController, onBack: () -> Unit,
+    onSubmit: (AnimeEpisodeDownloadChoice.Enhance) -> String?, modifier: Modifier = Modifier) {
+    val inventory by controller.offlineDownloadInventory.collectAsStateWithLifecycle()
+    val options = remember(inventory) { inventory.animeOfflineDownloadChoices(true, true) }
+    var draft by remember(target) { mutableStateOf(AnimeEpisodeDownloadChoice.Enhance(null, FrameMode.ORIGINAL, null)) }
+    var failure by remember(target) { mutableStateOf<String?>(null) }
+    Column(modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            MotionIconButton(onClick = onBack, modifier = Modifier.size(44.dp), tooltip = "返回下载") {
+                Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回下载")
+            }
+            Text("离线增强", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        }
+        AnimeScrollableList(Modifier.fillMaxWidth().weight(1f, fill = false),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (saved == null) {
+                item { AnimeDiscoveryInlineStatus("原下载已变化，请返回下载列表重新选择", showIssue = true) }
+            } else {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(saved.subject.title, style = MaterialTheme.typography.titleSmall, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        AnimeQuietLabel(listOfNotNull(animeEpisodeLabel(saved.episode), animeEpisodeSubtitle(saved.episode),
+                            saved.sourceName.takeIf(String::isNotBlank)).distinct().joinToString(" · "))
+                        AnimeQuietLabel("仅处理已下载原片，另存增强版。不会更改当前播放或全局设置。")
+                    }
+                }
+                if (options.isAvailable) item {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        AnimeOfflineEnhancementFields(options, draft, enabled = true, canTryOfflineFrames = true) {
+                            draft = it(draft); failure = null
+                        }
+                    }
+                } else item { AnimeQuietLabel("尚未确认有可用的离线增强组件或模型；原片仍可播放。") }
+                failure?.let { message -> item { AnimeDiscoveryInlineStatus(message, showIssue = true) } }
+                item {
+                    MotionButton(onClick = { failure = onSubmit(draft) },
+                        enabled = options.policy(draft) != null, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text("创建离线增强版")
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState, backdrop: HazeState,
     onPlay: () -> Unit, onPause: () -> Unit, onResume: () -> Unit, onRemove: () -> Unit,
-    versions: List<VideoEnhancementVersion>, onEnhance: () -> Unit, onOriginal: () -> Unit,
+    versions: List<VideoEnhancementVersion>, onEnhance: () -> Unit, onChooseEnhancement: (String) -> Unit, onOriginal: () -> Unit,
     onPlayVersion: (String) -> Unit, onPauseVersion: (String) -> Unit, onResumeVersion: (String) -> Unit,
-    onCancelVersion: (VideoEnhancementVersion) -> Unit, onRemoveVersion: (String) -> Unit) {
+    onCancelVersion: (VideoEnhancementVersion) -> Unit, onRemoveVersion: (VideoEnhancementVersion) -> Unit) {
     val completed = entry.status == AnimeDownloadStatus.COMPLETED
     var menu by remember(entry.id, completed) { mutableStateOf(false) }
     var menuPresent by remember(entry.id) { mutableStateOf(false) }
     var removeRequested by remember(entry.id) { mutableStateOf(false) }
     var originalRequested by remember(entry.id) { mutableStateOf(false) }
+    var requestedEnhancementGeneration by remember(entry.id) { mutableStateOf<String?>(null) }
     var versionsExpanded by rememberSaveable(entry.id) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val desktop = platformKind == PlatformKind.DESKTOP
@@ -381,7 +487,12 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
                 }
                 AnchoredActionMenu(menu, if (!menu) emptyList() else buildList {
                     if (completed) {
-                        add(ActionMenuEntry("增强此集", icon = Icons.Outlined.AutoAwesome, onClick = onEnhance))
+                        add(ActionMenuEntry("按全局设置增强此集", icon = Icons.Outlined.AutoAwesome, onClick = onEnhance))
+                        entry.completedGeneration?.let { generation ->
+                            add(ActionMenuEntry("选择画质与补帧", icon = Icons.Outlined.Tune) {
+                                requestedEnhancementGeneration = generation
+                            })
+                        }
                         add(ActionMenuEntry("播放原始版", icon = Icons.Outlined.PlayArrow) { originalRequested = true })
                     }
                     add(ActionMenuEntry("移除下载", icon = Icons.Outlined.DeleteOutline, destructive = true) {
@@ -392,6 +503,9 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
                     if (!present) {
                         if (removeRequested) { removeRequested = false; onRemove() }
                         else if (originalRequested) { originalRequested = false; onOriginal() }
+                        else requestedEnhancementGeneration?.let { generation ->
+                            requestedEnhancementGeneration = null; onChooseEnhancement(generation)
+                        }
                     }
                 })
             }
@@ -438,7 +552,7 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
         }
         if (versionsExpanded) for (version in versions) key(version.id) {
             var versionMenuPresent by remember(version.id) { mutableStateOf(false) }
-            var removeVersionRequested by remember(version.id) { mutableStateOf(false) }
+            var removeVersionRequested by remember(version.id) { mutableStateOf<VideoEnhancementVersion?>(null) }
             var cancelVersionRequested by remember(version.id) { mutableStateOf<VideoEnhancementVersion?>(null) }
             val working = version.phase in setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING)
             val canCancel = version.canCancel
@@ -480,14 +594,16 @@ private fun AnimeDownloadRow(entry: AnimeDownloadEntry, screen: AnimeScreenState
                             cancelVersionRequested = version
                         })
                         canClear -> listOf(ActionMenuEntry("清理增强版", icon = Icons.Outlined.DeleteOutline,
-                            destructive = true) { removeVersionRequested = true })
+                            destructive = true) { removeVersionRequested = version })
                         else -> emptyList()
                     }, onDismiss = { versionMenu = false }, backdrop = backdrop, onPresenceChange = { present ->
                         versionMenuPresent = present
                         if (!present) {
                             versionMenu = false
-                            if (removeVersionRequested) { removeVersionRequested = false; onRemoveVersion(version.id) }
-                            else cancelVersionRequested?.let { request ->
+                            removeVersionRequested?.let { request ->
+                                removeVersionRequested = null
+                                onRemoveVersion(request)
+                            } ?: cancelVersionRequested?.let { request ->
                                 cancelVersionRequested = null
                                 onCancelVersion(request)
                             }

@@ -208,6 +208,12 @@ internal fun List<ReadingProgress>.latestDiscoveryReading(work: Manga): ReadingP
     asSequence().filter { it.manga.id == work.id && it.manga.sourceId == work.sourceId && it.chapterId.isNotBlank() }
         .maxByOrNull(ReadingProgress::updatedAt)
 
+/** Only an existing exact source record can resume; visual grouping is not a chapter association. */
+private fun searchResumeRecord(
+    representative: Manga, direct: List<Manga>, history: Map<Pair<String, String>, ReadingProgress>,
+): ReadingProgress? = history[representative.sourceId to representative.id] ?: direct.asSequence()
+    .map { it.sourceId to it.id }.distinct().mapNotNull { history[it] }.singleOrNull()
+
 /** Native feeds/options belong to UI identity; non-search BrowseState keys omit their source scope. */
 private fun browseContentKey(state: BrowseState): String =
     if (state.sourceScope.startsWith("scoped:"))
@@ -767,7 +773,10 @@ internal fun DiscoverySearchResults(
                                     val direct = if (federated) search.sourceMatches[manga.id].orEmpty().ifEmpty { listOf(manga) }
                                         else emptyList()
                                     val aligned = if (adultProfile) emptyList() else search.alignedTagSources[manga.id].orEmpty()
-                                    val record = historyByWork[manga.sourceId to manga.id]
+                                    val record = searchResumeRecord(manga, direct, historyByWork)
+                                    val resumeSource = record?.manga?.takeUnless {
+                                        it.sourceId == manga.sourceId && it.id == manga.id
+                                    }?.let { it.sourceName.ifBlank { sourceDisplayName(it.sourceId) } }
                                     val compactPhoneResult = phoneSearch && !adultProfile
                                     val shownRecord = if ((compactPhoneResult || windowsSearchRow) && record != null &&
                                         repository is UnifiedMangaRepository) {
@@ -780,7 +789,8 @@ internal fun DiscoverySearchResults(
                                         lastSelected = selectedResultId == manga.id,
                                         resume = if (record != null && onContinue != null) {
                                             { SearchResumeAction(shownRecord ?: record, contentActive, phoneSearch,
-                                                quietPhone = compactPhoneResult, backdrop = backdrop) {
+                                                quietPhone = compactPhoneResult, backdrop = backdrop,
+                                                resumeSource = resumeSource) {
                                                 selectedResultId = manga.id
                                                 returnResultId = manga.id.takeIf { keyboardNavigation() }
                                                 transition?.select?.invoke(null)
@@ -794,7 +804,7 @@ internal fun DiscoverySearchResults(
                                         }) else null,
                                         fullRowActions = fullRowActions,
                                         phoneRecord = shownRecord.takeIf { phoneSearch && onContinue != null },
-                                        horizontalInset = if (tagsOnly) 0.dp else 6.dp,
+                                        resumeSource = resumeSource, horizontalInset = if (tagsOnly) 0.dp else 6.dp,
                                         adultProfile = adultProfile,
                                         bodySources = direct, alignedSources = aligned,
                                         tagSearch = search.searchTarget == SearchTarget.TAG,
@@ -1872,15 +1882,16 @@ private fun searchMatchText(value: String, term: String, accent: Color): Annotat
 
 @Composable
 private fun SearchResumeAction(record: ReadingProgress, active: Boolean, phone: Boolean,
-    quietPhone: Boolean, backdrop: HazeState?, onResume: () -> Unit) {
+    quietPhone: Boolean, backdrop: HazeState?, resumeSource: String?, onResume: () -> Unit) {
     val location = recentReadingLocation(record)
+    val accessibleLocation = resumeSource?.let { "独立阅读记录，来源 $it，$location" } ?: location
     if (quietPhone) {
-        CompactSearchResumeButton(location, record.manga.title, active, backdrop, onResume)
+        CompactSearchResumeButton(accessibleLocation, record.manga.title, active, backdrop, onResume)
         return
     }
     if (phone) {
         Button(onClick = onResume, enabled = active, modifier = Modifier.heightIn(min = 48.dp)
-            .semantics(mergeDescendants = true) { contentDescription = "继续阅读${record.manga.title}，$location" },
+            .semantics(mergeDescendants = true) { contentDescription = "继续阅读${record.manga.title}，$accessibleLocation" },
             colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer),
@@ -1892,7 +1903,7 @@ private fun SearchResumeAction(record: ReadingProgress, active: Boolean, phone: 
     }
     TextButton(onClick = onResume, enabled = active,
         modifier = Modifier.heightIn(min = 40.dp).semantics(mergeDescendants = true) {
-            contentDescription = "继续阅读${record.manga.title}，$location"
+            contentDescription = "继续阅读${record.manga.title}，$accessibleLocation"
         }, contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp)) {
         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
         Text("续读 · $location", style = MaterialTheme.typography.labelMedium,
@@ -1907,7 +1918,8 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     adultProfile: Boolean = false, onSource: ((List<Manga>) -> Unit)? = null,
     desktop: Boolean = false, index: Boolean = false, query: String = "", phone: Boolean = false,
     tagPanel: Boolean = false, windowsSearchRow: Boolean = false, onRatings: (() -> Unit)? = null,
-    phoneRecord: ReadingProgress? = null, fullRowActions: Boolean = false, lastSelected: Boolean = false,
+    phoneRecord: ReadingProgress? = null, resumeSource: String? = null,
+    fullRowActions: Boolean = false, lastSelected: Boolean = false,
     resume: (@Composable () -> Unit)? = null, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     val transition = LocalMangaCoverTransition.current
     val interaction = remember { MutableInteractionSource() }
@@ -1949,7 +1961,12 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
             color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (authors.isNotEmpty()) Text(searchMatchText(authors, term, accent), style = MaterialTheme.typography.bodySmall,
             color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (!phone) resume?.invoke()
+        if (!phone && resume != null) {
+            if (resumeSource != null) Text("独立续读 · $resumeSource",
+                color = secondary, style = MaterialTheme.typography.labelSmall, maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+            resume()
+        }
     }
     if (desktop) {
         val sources: @Composable () -> Unit = {
@@ -2007,7 +2024,7 @@ private fun SearchResultRow(manga: Manga, repository: MangaRepository, placement
     }
     if (phone && !adultProfile) {
         CompactGlobalSearchRow(target.padding(horizontal = horizontalInset, vertical = 8.dp), identity = identity,
-            cover = cover, progress = phoneRecord, resume = resume,
+            cover = cover, progress = phoneRecord, resume = resume, resumeSource = resumeSource,
             metrics = { MangaMetricBadges(manga, foreground = secondary, compact = true,
                 plain = true, showMore = false, wrapSearchValues = true) },
             sourceCount = (bodySources + alignedSources).distinctBy { it.sourceId }.size,

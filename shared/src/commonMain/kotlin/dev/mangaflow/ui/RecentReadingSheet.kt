@@ -92,7 +92,9 @@ internal fun RecentReadingSheet(
     val allPosition = rememberLazyListState()
     val terms = remember(query) { readingTerms(query) }
     val results = if (searching) rememberReadingMatches(records, terms) {
-        it.manga.readingSearchText(it.chapterTitle)
+        val caption = it.continueChapterCaption()
+        val indexed = if (caption != it.chapterTitle) "${it.chapterTitle}\n$caption" else it.chapterTitle
+        it.manga.readingSearchText(indexed)
     } else records
     val matches = results.orEmpty()
     val position = if (terms.isEmpty()) allPosition else key(terms) { rememberLazyListState() }

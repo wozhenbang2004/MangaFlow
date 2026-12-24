@@ -192,7 +192,11 @@ internal fun AnimeEpisodeDiscussionContent(visible: Boolean, episode: AnimeEpiso
                         comments.replies[review.id].orEmpty() else emptyList())
                 }, modifier = Modifier.weight(1f), backdrop = backdrop, captureBackdrop = false, active = visible,
                 filterOpen = filterOpen, onFilterDismiss = { filterOpen = false },
-                onFilterChanged = { filterChanged = it })
+                onFilterChanged = { filterChanged = it },
+                inlineReplies = { requested, review ->
+                    if (requested.id == comments.source.id && requested.subjectId == comments.source.subjectId)
+                        comments.replies[review.id].orEmpty() else null
+                })
         }
     }
 }

@@ -184,20 +184,23 @@ internal fun SourceCapabilityComments(
                     item(key = "work-comments-empty") { Text("暂无作品评论", style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant) }
                 itemsIndexed(lane.rows, key = { _, row -> "comment:${provider.id}:${manga.id}:${row.id}" }) { index, row ->
-                    key(identity, lane.session) {
-                        CommunityDiscussionComment(source, row.toReview(work.pagedReplies), loadReplies = { _, review, page ->
-                            val owner = lane.session
-                            if (owner == null || repository.sourceProbeIdentity(provider.id) != owner || review.id != row.id) {
+                    val owner = lane.session
+                    val pagedReplies = work.pagedReplies && row.inlineReplies.isEmpty()
+                    key(identity, owner) {
+                        CommunityDiscussionComment(source, row.toReview(work.pagedReplies), loadReplies = { subject, review, page ->
+                            if (owner == null || lane.session != owner || subject.id != provider.id ||
+                                subject.subjectId != manga.id || repository.sourceProbeIdentity(provider.id) != owner ||
+                                (!pagedReplies && review.id != row.id)) {
                                 ReviewPage(emptyList(), error = "站点账号已变化，请重新打开评论。")
                             } else if (row.inlineReplies.isNotEmpty()) {
                                 ReviewPage(if (page == 0) row.inlineReplies.filter { it.id.isNotBlank() }.map { it.toReview() } else emptyList())
-                            } else if (work.pagedReplies) {
+                            } else if (pagedReplies) {
                                 try {
-                                    val result = repository.sourceCommentReplies(provider.id, manga.id, row.id, page)
+                                    val result = repository.sourceCommentReplies(provider.id, manga.id, review.id, page)
                                     currentCoroutineContext().ensureActive()
-                                    if (repository.sourceProbeIdentity(provider.id) != owner)
+                                    if (lane.session != owner || repository.sourceProbeIdentity(provider.id) != owner)
                                         ReviewPage(emptyList(), error = "站点账号已变化，请重新打开评论。")
-                                    else ReviewPage(result.items.filter { it.id.isNotBlank() }.map { it.toReview() },
+                                    else ReviewPage(result.items.filter { it.id.isNotBlank() }.map { it.toReview(pagedReplies = true) },
                                         nextPage = (page + 1).takeIf { result.hasMore })
                                 } catch (cancel: CancellationException) { throw cancel }
                                 catch (error: Exception) {
@@ -205,7 +208,8 @@ internal fun SourceCapabilityComments(
                                 }
                             } else ReviewPage(emptyList())
                         }, foreground = colors.onSurface, muted = colors.onSurfaceVariant, comfortable = true,
-                            modifier = Modifier.commentEntry(index, arrival))
+                            modifier = Modifier.commentEntry(index, arrival),
+                            previewCopyWorkReplies = pagedReplies, copyReplyIdIsValid = { it.isNotBlank() })
                     }
                 }
                 lane.failure?.let { (failedPage, message) -> item(key = "work-comments-error") {

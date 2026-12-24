@@ -46,7 +46,6 @@ internal fun AnimeEpisodeDownloadChoices(
     var model by remember(target) { mutableStateOf<String?>(null) }
     var frames by remember(target) { mutableStateOf(FrameMode.ORIGINAL) }
     var motion by remember(target) { mutableStateOf<FrameQuality?>(null) }
-    val availableFrameQualities = options.framesFor(model)
     val enabled = current && !submitting
     val choice = when (mode) {
         DownloadMode.DEFAULT -> AnimeEpisodeDownloadChoice.FollowDefaults
@@ -76,54 +75,93 @@ internal fun AnimeEpisodeDownloadChoices(
             "尚未确认有可用的离线增强组件或模型；原片仍可下载。"
         else "来源声明的格式不适用于 Android 的单文件 MP4 增强；仍可下载原片。")
         if (mode == DownloadMode.ENHANCE && options.isAvailable) {
-            if (platformKind == PlatformKind.ANDROID)
-                AnimeQuietLabel("Android 需在下载完成后确认原片是单文件 MP4。不符合时只保留原片。")
-            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("画质", style = MaterialTheme.typography.titleSmall)
-                fun chooseModel(id: String?) {
-                    model = id
-                    if (frames != FrameMode.ORIGINAL && options.framesFor(id).none { it.quality == motion }) {
-                        frames = FrameMode.ORIGINAL
-                        motion = null
-                    }
-                }
-                AnimePaneChoice("原画", model == null, { chooseModel(null) }, enabled = enabled)
-                options.qualityModels.forEach { installed -> key(installed.id) {
-                    AnimePaneChoice(installed.title, model == installed.id, { chooseModel(installed.id) },
-                        count = "${installed.nativeScale}×", enabled = enabled)
-                } }
-            }
-            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("帧率目标", style = MaterialTheme.typography.titleSmall)
-                animeDownloadFrameModes.forEach { targetMode ->
-                    if (targetMode == FrameMode.ORIGINAL || availableFrameQualities.isNotEmpty() || frames == targetMode) {
-                        AnimePaneChoice(if (targetMode == FrameMode.ORIGINAL) "保留原帧率" else targetMode.label,
-                            frames == targetMode, {
-                                frames = targetMode
-                                if (targetMode != FrameMode.ORIGINAL && availableFrameQualities.none { it.quality == motion })
-                                    motion = availableFrameQualities.firstOrNull()?.quality
-                            }, enabled = enabled && (targetMode == FrameMode.ORIGINAL || availableFrameQualities.isNotEmpty()))
-                    }
-                }
-                if (availableFrameQualities.isEmpty()) AnimeQuietLabel(if (target.canTryOfflineFrames)
-                    "当前画质选择没有已安装的兼容离线补帧模型。" else "原片尺寸超出 Android 当前离线补帧范围。")
-                else AnimeQuietLabel("最终帧率和可处理尺寸以下载原片校验为准。")
-            }
-            if (frames != FrameMode.ORIGINAL && availableFrameQualities.isNotEmpty()) {
-                Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("补帧模型", style = MaterialTheme.typography.titleSmall)
-                    availableFrameQualities.forEach { offer -> key(offer.quality) {
-                        val doublePass = offer.quality == FrameQuality.FINE || offer.quality == FrameQuality.ULTRA
-                        AnimePaneChoice(offer.quality.label, motion == offer.quality, { motion = offer.quality },
-                            detail = if (doublePass) "${offer.model.title} · 双向推理" else offer.model.title,
-                            enabled = enabled)
-                    } }
-                }
+            AnimeOfflineEnhancementFields(options,
+                AnimeEpisodeDownloadChoice.Enhance(model, frames, motion),
+                enabled, target.canTryOfflineFrames, pendingDownload = true) { update ->
+                val next = update(AnimeEpisodeDownloadChoice.Enhance(model, frames, motion))
+                model = next.videoModelId
+                frames = next.frameMode
+                motion = next.frameQuality
             }
         }
         MotionButton(onClick = { choice?.let(onSubmit) }, enabled = enabled && choice != null,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(if (submitting) "正在登记下载" else "开始下载")
+        }
+    }
+}
+
+/** The one-time offline recipe fields are shared by new downloads and saved originals. */
+@Composable
+internal fun AnimeOfflineEnhancementFields(
+    options: AnimeOfflineDownloadChoices,
+    draft: AnimeEpisodeDownloadChoice.Enhance,
+    enabled: Boolean,
+    canTryOfflineFrames: Boolean,
+    pendingDownload: Boolean = false,
+    onChange: ((AnimeEpisodeDownloadChoice.Enhance) -> AnimeEpisodeDownloadChoice.Enhance) -> Unit,
+) {
+    val model = draft.videoModelId
+    val frames = draft.frameMode
+    val motion = draft.frameQuality
+    val availableFrameQualities = options.framesFor(model)
+    if (platformKind == PlatformKind.ANDROID)
+        AnimeQuietLabel(if (pendingDownload)
+            "Android 需在下载完成后确认原片是单文件 MP4。不符合时只保留原片。"
+            else "Android 需确认原片是单文件 MP4。不符合时只保留原片。")
+    Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("画质", style = MaterialTheme.typography.titleSmall)
+        fun chooseModel(id: String?) = onChange { current ->
+            val reset = current.frameMode != FrameMode.ORIGINAL &&
+                options.framesFor(id).none { it.quality == current.frameQuality }
+            current.copy(videoModelId = id,
+                frameMode = if (reset) FrameMode.ORIGINAL else current.frameMode,
+                frameQuality = if (reset) null else current.frameQuality)
+        }
+        AnimePaneChoice("原画", model == null, { chooseModel(null) }, enabled = enabled)
+        options.qualityModels.forEach { installed -> key(installed.id) {
+            AnimePaneChoice(installed.title, model == installed.id, { chooseModel(installed.id) },
+                count = "${installed.nativeScale}×", enabled = enabled)
+        } }
+    }
+    Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("帧率目标", style = MaterialTheme.typography.titleSmall)
+        animeDownloadFrameModes.forEach { targetMode ->
+            if (targetMode == FrameMode.ORIGINAL || availableFrameQualities.isNotEmpty() || frames == targetMode) {
+                AnimePaneChoice(if (targetMode == FrameMode.ORIGINAL) "保留原帧率" else targetMode.label,
+                    frames == targetMode, {
+                        onChange { current ->
+                            val currentOffers = options.framesFor(current.videoModelId)
+                            if (targetMode != FrameMode.ORIGINAL && currentOffers.isEmpty()) current
+                            else {
+                                val selectedMotion = if (targetMode != FrameMode.ORIGINAL &&
+                                    currentOffers.none { it.quality == current.frameQuality })
+                                    currentOffers.firstOrNull()?.quality else current.frameQuality
+                                current.copy(frameMode = targetMode, frameQuality = selectedMotion)
+                            }
+                        }
+                    }, enabled = enabled && (targetMode == FrameMode.ORIGINAL || availableFrameQualities.isNotEmpty()))
+            }
+        }
+        if (availableFrameQualities.isEmpty()) AnimeQuietLabel(if (canTryOfflineFrames)
+            "当前画质选择没有已安装的兼容离线补帧模型。" else "原片尺寸超出 Android 当前离线补帧范围。")
+        else AnimeQuietLabel(if (pendingDownload) "最终帧率和可处理尺寸以下载原片校验为准。"
+            else "最终帧率和可处理尺寸以原片校验为准。")
+    }
+    if (frames != FrameMode.ORIGINAL && availableFrameQualities.isNotEmpty()) {
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("补帧模型", style = MaterialTheme.typography.titleSmall)
+            availableFrameQualities.forEach { offer -> key(offer.quality) {
+                val doublePass = offer.quality == FrameQuality.FINE || offer.quality == FrameQuality.ULTRA
+                AnimePaneChoice(offer.quality.label, motion == offer.quality, {
+                    onChange { current ->
+                        if (current.frameMode != FrameMode.ORIGINAL &&
+                            options.framesFor(current.videoModelId).any { it.quality == offer.quality })
+                            current.copy(frameQuality = offer.quality) else current
+                    }
+                }, detail = if (doublePass) "${offer.model.title} · 双向推理" else offer.model.title,
+                    enabled = enabled)
+            } }
         }
     }
 }

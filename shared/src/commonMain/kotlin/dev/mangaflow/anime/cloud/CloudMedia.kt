@@ -104,7 +104,8 @@ internal interface CloudDiscovery {
     suspend fun confirm(detail: AnimeDetail, episodeId: String, asset: MediaAsset)
     suspend fun addFolder(detail: AnimeDetail, accountId: String, path: String)
     val preference: StateFlow<CloudPreference>
-    fun setPreference(value: CloudPreference)
+    suspend fun setPreference(value: CloudPreference)
+    suspend fun clearPreferenceForRemovedAccount(accountId: String)
 }
 internal interface CloudCopyProvider : CloudDriveProvider {
     suspend fun sameContent(file: CloudFile, target: CloudFile): Boolean

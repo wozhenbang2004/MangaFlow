@@ -2272,14 +2272,17 @@ class MangaViewModel(context: PlatformContext) : ViewModel() {
         }
 
     private fun retainedChapters(primary: List<Chapter>, extra: List<Chapter>): List<Chapter> {
-        val present = buildSet {
-            primary.forEach { chapter ->
-                add(chapter.id)
-                chapter.variants.forEach { add(it.storageId) }
+        val present = if (extra.isEmpty()) null else mutableSetOf<String>()
+        primary.forEach { chapter ->
+            present?.add(chapter.id)
+            chapter.variants.forEach { variant ->
+                // Keep the original storage identity validation even without an extra directory.
+                val storageId = variant.storageId
+                present?.add(storageId)
             }
         }
-        return (primary + extra.filter { it.id !in present })
-            .distinctBy { it.logicalId.ifBlank { it.id } }.sortedBy(Chapter::index)
+        val retained = if (present == null) primary else primary + extra.filter { it.id !in present }
+        return retained.distinctBy { it.logicalId.ifBlank { it.id } }.sortedBy(Chapter::index)
     }
 
     /** An unobserved source cannot erase its last directory while its link is still valid. */

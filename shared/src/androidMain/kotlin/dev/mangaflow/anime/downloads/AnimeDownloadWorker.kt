@@ -22,19 +22,25 @@ import kotlinx.coroutines.withContext
 class AnimeDownloadWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         val store = withContext(Dispatchers.Main.immediate) { MangaApplicationServices.get(applicationContext).animeDownloads }
-        if (!store.hasPendingWork()) return Result.success()
+        if (!store.hasBackgroundWork()) return Result.success()
         return try {
             applicationContext.getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "番剧下载", NotificationManager.IMPORTANCE_LOW),
             )
             setForeground(foreground())
             var shown: AnimeDownloadEntry? = null
+            var shownCount = 0
+            var shownFinishing = false
             var lastUpdated = 0L
-            store.runWithBackgroundExecution { entry ->
+            store.runWithBackgroundExecution { entry, runningCount ->
                 val now = SystemClock.elapsedRealtime()
-                if (entry.id != shown?.id || entry.status != shown?.status || entry.error != shown?.error || now - lastUpdated >= 1_000L) {
-                    setForeground(foreground(entry))
+                val finishing = entry == null
+                if (entry?.id != shown?.id || entry?.status != shown?.status || entry?.error != shown?.error ||
+                    runningCount != shownCount || finishing != shownFinishing || now - lastUpdated >= 1_000L) {
+                    setForeground(foreground(entry, runningCount, finishing))
                     shown = entry
+                    shownCount = runningCount
+                    shownFinishing = finishing
                     lastUpdated = now
                 }
             }
@@ -50,7 +56,8 @@ class AnimeDownloadWorker(context: Context, parameters: WorkerParameters) : Coro
         }
     }
 
-    private fun foreground(entry: AnimeDownloadEntry? = null): ForegroundInfo {
+    private fun foreground(entry: AnimeDownloadEntry? = null, runningCount: Int = 0,
+        finishing: Boolean = false): ForegroundInfo {
         val context = applicationContext
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -58,7 +65,7 @@ class AnimeDownloadWorker(context: Context, parameters: WorkerParameters) : Coro
         val stage = when (entry?.status) {
             AnimeDownloadStatus.DOWNLOADING -> "正在下载"
             AnimeDownloadStatus.WAITING -> entry.error ?: "等待继续下载"
-            else -> "正在准备下载"
+            else -> if (finishing) "正在关闭下载任务" else "正在准备下载"
         }
         val total = entry?.totalBytes?.takeIf { it > 0L }
         val progress = if (entry != null && total != null)
@@ -68,10 +75,14 @@ class AnimeDownloadWorker(context: Context, parameters: WorkerParameters) : Coro
         }
         val notification = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(entry?.subject?.title ?: "番剧下载")
-            .setContentText(listOfNotNull(entry?.episode?.title?.takeIf(String::isNotBlank), stage, transfer).joinToString(" · "))
-            .setProgress(if (running && total != null) 100 else 0, if (running) progress else 0,
-                total == null && (entry == null || running))
+            .setContentTitle(if (runningCount > 1) "番剧下载 · $runningCount 集" else entry?.subject?.title ?: "番剧下载")
+            .setContentText(listOfNotNull(entry?.subject?.title?.takeIf { runningCount > 1 },
+                entry?.episode?.title?.takeIf(String::isNotBlank), stage,
+                transfer?.let { if (runningCount > 1) "本集 $it" else it }).joinToString(" · "))
+            // A representative episode's percentage is not a combined queue percentage.
+            .setProgress(if (running && total != null && runningCount <= 1) 100 else 0,
+                if (running && runningCount <= 1) progress else 0,
+                runningCount > 1 || total == null && (entry == null || running))
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

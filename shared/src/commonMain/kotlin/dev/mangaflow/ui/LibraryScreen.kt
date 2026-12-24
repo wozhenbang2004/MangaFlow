@@ -486,7 +486,9 @@ fun LibraryScreen(
         }
     }
     val matchingHistory = if (findHistory) rememberReadingMatches(records, terms) {
-        it.manga.readingSearchText(it.chapterTitle)
+        val caption = it.continueChapterCaption()
+        val indexed = if (caption != it.chapterTitle) "${it.chapterTitle}\n$caption" else it.chapterTitle
+        it.manga.readingSearchText(indexed)
     } else records
     val visibleHistory = remember(matchingHistory, findHistory, filter, localKeys) {
         if (!findHistory || filter == 0) matchingHistory.orEmpty() else matchingHistory.orEmpty().filter {

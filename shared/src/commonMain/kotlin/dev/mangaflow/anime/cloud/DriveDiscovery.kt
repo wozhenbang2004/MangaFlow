@@ -74,11 +74,15 @@ internal class DriveDiscovery(
     override fun watch(detail: AnimeDetail, refresh: Boolean, retryId: String?): StateFlow<SearchSnapshot> =
         start(detail, refresh, retryId, replace = false)
 
-    private fun start(detail: AnimeDetail, refresh: Boolean, retryId: String?, replace: Boolean): StateFlow<SearchSnapshot> =
+    private fun start(requestedDetail: AnimeDetail, refresh: Boolean, retryId: String?, replace: Boolean,
+        preferRetainedDetail: Boolean = false): StateFlow<SearchSnapshot> =
         synchronized(registry) {
-            val id = detail.subject.id
+            val id = requestedDetail.subject.id
             val owners = accounts.accounts.value.filter(CloudAccount::enabled)
             val previous = searches.remove(id)
+            // Saving a work folder can outlive a same-work catalogue update.
+            // Keep that retained search's detail and subscriber instead of replacing it with the old click.
+            val detail = if (preferRetainedDetail) previous?.detail ?: requestedDetail else requestedDetail
             val search = if (previous != null && previous.detail == detail && previous.owners == owners &&
                 previous.generation == cache.generation) previous else {
                 previous?.tasks?.values?.forEach { it.cancel() }
@@ -118,7 +122,7 @@ internal class DriveDiscovery(
             val selected = folders.getStringSet(key).orEmpty()
             check(folders.edit().putStringSet(key, selected + directory).commit()) { "保存网盘目录失败" }
         }
-        start(detail, refresh = true, retryId = accountId, replace = true)
+        start(detail, refresh = true, retryId = accountId, replace = true, preferRetainedDetail = true)
         Unit
     }
 
@@ -149,22 +153,18 @@ internal class DriveDiscovery(
         }
     }
 
-    override fun setPreference(value: CloudPreference) {
-        scope.launch {
-            try {
-                library.setCloudPreference(value)
-                synchronized(registry) {
-                    for (search in searches.values) search.view.update { it.copy(failures = it.failures - "preference") }
-                }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) {
-                synchronized(registry) {
-                    for (search in searches.values) search.view.update {
-                        it.copy(failures = it.failures + ("preference" to "无法保存片源偏好，请检查本地存储"))
-                    }
-                }
-            }
-        }
+    // Retain application ownership of submitted writes, while returning the actual
+    // disk result to the settings page instead of reporting success on dispatch.
+    override suspend fun setPreference(value: CloudPreference) {
+        scope.async {
+            try { library.setCloudPreference(value) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: Exception) { throw IllegalStateException("无法保存片源偏好，请检查本地存储。", failure) }
+        }.await()
+    }
+
+    override suspend fun clearPreferenceForRemovedAccount(accountId: String) {
+        scope.async { library.clearCloudPreferredAccount(accountId) }.await()
     }
 
     private fun account(id: String) = accounts.accounts.value.firstOrNull { it.enabled && it.id == id }

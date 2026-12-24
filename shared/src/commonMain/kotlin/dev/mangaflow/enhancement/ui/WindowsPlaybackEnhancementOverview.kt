@@ -60,7 +60,7 @@ internal fun WindowsPlaybackEnhancementOverview(
         if (playback == null) WindowsEnhancementReadoutGroup("本番运行", listOf("播放" to "暂无运行回执"), modifier)
         else WindowsEnhancementReadoutGroup("本番运行", listOf(
             "画质" to playback.pictureReceipt(confirmed, signals?.picture),
-            "补帧" to playback.motionReceipt(confirmed, signals?.frames),
+            "补帧" to playback.windowsMotionReceipt(confirmed, signals?.frames),
             "视频输出" to playback.videoOutputReceipt(),
         ), modifier)
     }
@@ -106,7 +106,8 @@ private fun AnimePlayerState.pictureReceipt(policy: EnhancementPolicy, signal: E
     else -> "等待增强输出回执"
 }
 
-private fun AnimePlayerState.motionReceipt(policy: EnhancementPolicy, signal: EnhancementSignal?): String = when {
+/** The filter receipt is not a measured video output or screen-presented FPS. */
+internal fun AnimePlayerState.windowsMotionReceipt(policy: EnhancementPolicy, signal: EnhancementSignal?): String = when {
     hasVideoTracks == false -> "无视频轨道"
     preEnhanced -> "播放离线增强版"
     !policy.realtimeInterpolationEnabled || policy.frameMode == FrameMode.ORIGINAL ->

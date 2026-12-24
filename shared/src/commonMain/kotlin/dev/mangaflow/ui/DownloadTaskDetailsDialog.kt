@@ -56,10 +56,13 @@ import dev.mangaflow.enhancement.EnhancementTaskPhase
 import dev.mangaflow.enhancement.QualityTier
 import dev.mangaflow.enhancement.ReaderChapterEnhancementTask
 import dev.mangaflow.enhancement.activeMangaModels
+import dev.mangaflow.enhancement.engine.EngineContent
 import dev.mangaflow.enhancement.engine.EngineInventory
 import dev.mangaflow.enhancement.enhancementOutputScales
 import dev.mangaflow.enhancement.enhancementPresetDescription
 import dev.mangaflow.enhancement.ui.EnhancementChoices
+import dev.mangaflow.enhancement.ui.EnhancementDetailToggle
+import dev.mangaflow.enhancement.ui.ModelChoiceRow
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionButton
@@ -77,6 +80,8 @@ private data class DownloadOfflineEnhancementDraft(
     val expected: ReaderChapterEnhancementTask?,
     val policy: EnhancementPolicy,
     val problem: String? = null,
+    // A draft's owner survives edits, but never survives closing and reopening.
+    val owner: Any = Any(),
 )
 
 /** A single task facts/control surface for the queue pane and the retained narrow/modal PANEL. */
@@ -122,9 +127,12 @@ internal fun DownloadTaskDetails(
         it.mangaId == shown.manga.id && it.chapterId == shown.chapter.id && it.downloadCreatedAt == shown.createdAt
     }
     val enabled = entry != null && active
-    var offlineDraft by remember(entry != null, shown.id, shown.createdAt, shown.manga.sourceId, shown.progress.generation) {
+    val offlineDraftState = remember(entry != null, shown.id, shown.createdAt, shown.manga.sourceId, shown.progress.generation) {
         mutableStateOf<DownloadOfflineEnhancementDraft?>(null)
     }
+    var offlineDraft by offlineDraftState
+    val liveOfflineDraftState by rememberUpdatedState(offlineDraftState)
+    val offlineDraftEnabled by rememberUpdatedState(enabled && shown.status == DownloadStatus.COMPLETED)
     val now = downloadObservationTime(listOf(shown), enabled)
     val colors = MaterialTheme.colorScheme
     val local = shown.manga.sourceUrl == LOCAL_SOURCE_URL
@@ -345,8 +353,10 @@ internal fun DownloadTaskDetails(
                                 if (shown.status == DownloadStatus.COMPLETED && offlineDraft == null && enhanced?.phase !in
                                     setOf(EnhancementTaskPhase.QUEUED, EnhancementTaskPhase.WAITING, EnhancementTaskPhase.RUNNING)) {
                                     MotionTextButton(enabled = enabled, onClick = {
-                                        onChooseOfflineQuality(shown, enhanced)?.let { choice ->
-                                            offlineDraft = DownloadOfflineEnhancementDraft(shown, enhanced, choice)
+                                        if (offlineDraftEnabled && liveOfflineDraftState === offlineDraftState && offlineDraft == null) {
+                                            onChooseOfflineQuality(shown, enhanced)?.let { choice ->
+                                                offlineDraft = DownloadOfflineEnhancementDraft(shown, enhanced, choice)
+                                            }
                                         }
                                     }) { Text("仅本章离线增强", style = MaterialTheme.typography.labelMedium) }
                                 }
@@ -384,15 +394,28 @@ internal fun DownloadTaskDetails(
                         val draft = offlineDraft
                         if (draft != null && shown.status == DownloadStatus.COMPLETED) {
                             val inventory by enhancementInventory.collectAsStateWithLifecycle()
-                            DownloadOfflineQuality(enhancementContent, inventory, draft.policy, draft.problem, enabled,
-                                onChange = { if (offlineDraft === draft) offlineDraft = draft.copy(policy = it, problem = null) },
-                                onCancel = { if (offlineDraft === draft) offlineDraft = null },
-                                onConfirm = {
-                                    if (offlineDraft === draft) {
-                                        val problem = onStartOfflineEnhancement(draft.entry, draft.expected, draft.policy)
-                                        offlineDraft = problem?.let { draft.copy(problem = it) }
-                                    }
-                                })
+                            key(draft.owner) {
+                                fun currentDraft() = liveOfflineDraftState.value?.takeIf {
+                                    offlineDraftEnabled && it.owner === draft.owner
+                                }
+                                DownloadOfflineQuality(enhancementContent, inventory, draft.policy, draft.problem, enabled,
+                                    onChange = { update ->
+                                        currentDraft()?.let { current ->
+                                            val choice = update(current.policy, enhancementInventory.value)
+                                            liveOfflineDraftState.value = if (choice != null)
+                                                current.copy(policy = choice, problem = null)
+                                            else current.copy(problem = "画质能力已变化，请重新选择。")
+                                        }
+                                    },
+                                    onCancel = { if (currentDraft() != null) liveOfflineDraftState.value = null },
+                                    onConfirm = {
+                                        currentDraft()?.let { current ->
+                                            val problem = onStartOfflineEnhancement(current.entry, current.expected, current.policy)
+                                            if (liveOfflineDraftState.value === current)
+                                                liveOfflineDraftState.value = problem?.let { current.copy(problem = it) }
+                                        }
+                                    })
+                            }
                         }
                     }
                 }
@@ -438,13 +461,35 @@ internal fun DownloadTaskDetails(
     }
 }
 
+private fun offlineTierChoice(content: EnhancementContent, policy: EnhancementPolicy,
+    inventory: EngineInventory, tier: QualityTier): EnhancementPolicy {
+    val choice = policy.copy(tier = tier, modelId = null)
+    val options = enhancementOutputScales(content, choice, inventory)
+    val scale = when {
+        choice.scale in options || options.isEmpty() -> choice.scale
+        2 in options -> 2
+        else -> options.first()
+    }
+    return choice.copy(scale = scale)
+}
+
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
 private fun DownloadOfflineQuality(content: EnhancementContent, inventory: EngineInventory, policy: EnhancementPolicy,
-    problem: String?, enabled: Boolean, onChange: (EnhancementPolicy) -> Unit, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    problem: String?, enabled: Boolean, onChange: ((EnhancementPolicy, EngineInventory) -> EnhancementPolicy?) -> Unit,
+    onCancel: () -> Unit, onConfirm: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val scales = remember(content, inventory, policy) { enhancementOutputScales(content, policy, inventory) }
     val preset = remember(content, inventory, policy) { enhancementPresetDescription(content, policy, inventory) }
+    val models = remember(content, inventory, policy) {
+        inventory.models.distinctBy { it.id }.filter { model ->
+            model.nativeScale in enhancementOutputScales(content,
+                policy.copy(modelId = model.id, scale = model.nativeScale), inventory)
+        }
+    }
+    val fixedModel = models.firstOrNull { it.id == policy.modelId }
+    val fixedLabel = inventory.models.firstOrNull { it.id == policy.modelId }?.title ?: policy.modelId.orEmpty()
+    var modelExpanded by remember { mutableStateOf(false) }
     val revealHeading = remember { BringIntoViewRequester() }
     LaunchedEffect(revealHeading) { withFrameNanos { }; revealHeading.bringIntoView() }
     Column(Modifier.fillMaxWidth().background(colors.surfaceContainerLow, RoundedCornerShape(14.dp))
@@ -456,21 +501,55 @@ private fun DownloadOfflineQuality(content: EnhancementContent, inventory: Engin
         EnhancementChoices(QualityTier.entries.filterNot { it == QualityTier.ORIGINAL },
             if (policy.modelId == null) policy.tier else QualityTier.ORIGINAL, label = { it.label },
             onSelect = { tier ->
-                if (enabled) {
-                    val choice = policy.copy(tier = tier, modelId = null)
-                    val options = enhancementOutputScales(content, choice, inventory)
-                    val scale = when {
-                        choice.scale in options || options.isEmpty() -> choice.scale
-                        2 in options -> 2
-                        else -> options.first()
-                    }
-                    onChange(choice.copy(scale = scale))
-                }
+                if (enabled) onChange { current, available -> offlineTierChoice(content, current, available, tier) }
             }, description = "为本章选择离线增强档位")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("本章模型", style = MaterialTheme.typography.titleSmall)
+                Text(when {
+                    policy.modelId == null -> "按${policy.tier.label}档位自动"
+                    fixedModel == null -> "$fixedLabel · 当前不可用"
+                    else -> "${fixedModel.title} · ${fixedModel.nativeScale}×"
+                }, style = MaterialTheme.typography.bodySmall,
+                    color = if (policy.modelId != null && fixedModel == null) colors.error else colors.onSurfaceVariant)
+            }
+            EnhancementDetailToggle(modelExpanded, { if (enabled) modelExpanded = !modelExpanded }, label = "选择模型")
+        }
+        if (policy.modelId != null && fixedModel == null) {
+            Text("保留当前固定模型。可另选兼容模型，或改为按档位自动。",
+                style = MaterialTheme.typography.bodySmall, color = colors.error)
+        }
+        if (modelExpanded) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            ModelChoiceRow("按档位自动", "沿用原档位首选；未设首选的页面自动匹配", policy.modelId == null, enabled,
+                onClick = { if (enabled) onChange { current, available ->
+                    offlineTierChoice(content, current, available, current.tier)
+                } })
+            models.forEach { model ->
+                val kinds = inventory.engines.firstOrNull { it.id == model.engineId }?.contents.orEmpty()
+                val types = model.contents.intersect(kinds).mapNotNull { kind -> when (kind) {
+                    EngineContent.BLACK_WHITE -> "黑白"
+                    EngineContent.COLOR -> "彩色"
+                    EngineContent.WEBTOON -> "条漫"
+                    EngineContent.VIDEO -> null
+                } }
+                ModelChoiceRow(model.title, listOf("${model.nativeScale}×", types.joinToString(" / "))
+                    .filter(String::isNotBlank).joinToString(" · "), policy.modelId == model.id, enabled,
+                    onClick = { if (enabled) onChange { current, available ->
+                        val installed = available.models.firstOrNull { it.id == model.id && it.nativeScale == model.nativeScale }
+                        val choice = current.copy(modelId = model.id, scale = model.nativeScale)
+                        choice.takeIf { installed != null && it.scale in enhancementOutputScales(content, it, available) }
+                    } })
+            }
+            if (models.isEmpty()) Text("当前没有兼容的已安装固定模型，仍可使用可用的自动档位。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Text("固定模型仅处理兼容页面，其他页面保留原图。",
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
         if (scales.isNotEmpty()) EnhancementChoices(scales, policy.scale, label = { "$it×" },
-            onSelect = { if (enabled) onChange(policy.copy(scale = it)) },
-            description = if (policy.activeMangaModels.isEmpty()) "本章输出倍率" else "无首选模型时的输出倍率")
-        if (policy.modelId != null) Text("沿用既有固定模型", style = MaterialTheme.typography.labelSmall)
+            onSelect = { scale -> if (enabled) onChange { current, available ->
+                current.copy(scale = scale).takeIf { scale in enhancementOutputScales(content, current, available) }
+            } }, description = if (policy.activeMangaModels.isEmpty()) "本章输出倍率" else "无首选模型时的输出倍率")
         if (policy.activeMangaModels.isNotEmpty()) Text("首选模型使用自身倍率，其他页面使用所选倍率。",
             style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
         Text(if (inventory.engines.isEmpty()) "尚未读取到可用的本机增强能力" else preset.algorithm,

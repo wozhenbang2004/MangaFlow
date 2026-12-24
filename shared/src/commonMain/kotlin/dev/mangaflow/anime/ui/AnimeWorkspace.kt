@@ -1413,6 +1413,8 @@ private fun AnimeWorkspaceContent(
     AnimeSourcesPanel(sourcesVisible, state, controller, backdrop, pickerEpisode,
         overVideo = sourcesOverVideo, openCloud = sourcesStartWithCloud,
         recovering = playbackPhase == AnimePlayerPhase.ERROR || state.playbackTarget?.error != null,
+        isPickerCurrent = { active && sourcesVisible && controller.relatedSourceVisit == pickerVisit &&
+            sourceEpisode?.id == pickerEpisode?.id && sourceEpisode?.subjectId == pickerEpisode?.subjectId },
         onDismiss = ::dismissSources, onAutomaticPlay = { shown ->
             currentPickerEpisode(shown.id)?.takeIf { it.subjectId == shown.subjectId }?.let { episode ->
                 dismissSources()
