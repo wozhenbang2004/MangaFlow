@@ -1,10 +1,15 @@
 package dev.mangaflow.novel
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
@@ -19,8 +24,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileOpen
@@ -50,10 +57,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -74,6 +84,7 @@ import dev.mangaflow.ui.QuietLoading
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.mangaCoverCard
 import dev.mangaflow.ui.screenFitContentInsets
+import dev.mangaflow.ui.motion.MotionButton
 import dev.mangaflow.ui.motion.MotionIconButton
 import dev.mangaflow.ui.motion.MotionTextButton
 import dev.mangaflow.ui.motion.motionPress
@@ -974,7 +985,7 @@ private fun NovelPersonalPane(
         } else LazyColumn(
             Modifier.widthIn(max = MangaLayout.ListWidth).fillMaxSize().mangaHazeSource(backdrop)
                 .padding(horizontal = 16.dp).then(collection).sceneArrival(arrival, 4),
-            state = listState, verticalArrangement = Arrangement.spacedBy(4.dp),
+            state = listState, verticalArrangement = Arrangement.spacedBy(if (tab == NovelTab.DOWNLOADS) 4.dp else 8.dp),
         ) {
             when (tab) {
                 NovelTab.SHELF -> items(savedBooks, key = { "s/" + it.key.homeResumeKey() }) { book ->
@@ -987,11 +998,15 @@ private fun NovelPersonalPane(
                         book.key in library.following -> "追更"
                         else -> null
                     }
-                    val progress = resume?.let { it.chapter.title + " · 第 " + (it.blockIndex + 1L) + " 段" }
-                    val subtitle = listOfNotNull(progress, tracking)
-                        .joinToString(" · ").ifBlank { book.author }
-                    NovelPersonalRow(book, subtitle, sourceLabel(book.sourceId), onOpen = { onOpenBook(book) }) {
-                        if (resume != null) MotionTextButton(onClick = { onResume(resume) }) { Text("继续阅读") }
+                    NovelPersonalRow(book, sourceLabel(book.sourceId), onOpen = { onOpenBook(book) },
+                        location = resume?.let { "上次读到 · " + novelChapterLocation(it.chapter, it.blockIndex) },
+                        status = tracking, statusError = status?.checking != true && status?.problem != null,
+                        onOpenLabel = "打开作品目录", hasActions = resume != null) {
+                        if (resume != null) MotionButton(onClick = { onResume(resume) },
+                            shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                            Icon(Icons.Outlined.AutoStories, null, Modifier.size(16.dp))
+                            Text("继续阅读", Modifier.padding(start = 4.dp))
+                        }
                     }
                 }
                 NovelTab.HISTORY -> {
@@ -999,17 +1014,20 @@ private fun NovelPersonalPane(
                         items(bookmarks, key = {
                             "b/" + it.book.key.homeResumeKey() + "/" + it.chapter.id + "/" + it.blockIndex
                         }) { entry ->
-                            NovelPersonalRow(entry.book, entry.chapter.title + " · 第 " + (entry.blockIndex + 1L) + " 段",
-                                sourceLabel(entry.book.sourceId), onOpen = { onOpenBookmark(entry) },
-                                onOpenLabel = "打开书签") {}
+                            NovelPersonalRow(entry.book, sourceLabel(entry.book.sourceId),
+                                onOpen = { onOpenBookmark(entry) },
+                                location = "书签 · " + novelChapterLocation(entry.chapter, entry.blockIndex),
+                                onOpenLabel = "打开书签")
                         }
                     } else {
                         items(recentBooks, key = { "h/" + it.book.key.homeResumeKey() }) { entry ->
                             val resumable = entry.book.key in resumableBooks
-                            val position = if (entry.blockIndex >= 0) " · 第 " + (entry.blockIndex + 1L) + " 段" else ""
-                            NovelPersonalRow(entry.book, entry.chapter.title + position, sourceLabel(entry.book.sourceId),
+                            NovelPersonalRow(entry.book, sourceLabel(entry.book.sourceId),
                                 onOpen = { if (resumable) onResume(entry) else onOpenBook(entry.book) },
-                                onOpenLabel = if (resumable) "继续阅读" else "打开目录") {
+                                location = "上次读到 · " + novelChapterLocation(entry.chapter, entry.blockIndex),
+                                onOpenLabel = if (resumable) "继续阅读" else "打开目录", hasActions = true) {
+                                if (resumable) MotionTextButton(onClick = { onOpenBook(entry.book) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("详情") }
                                 MotionIconButton(onClick = { onRemoveHistory(entry.book) }, modifier = Modifier.size(48.dp), tooltip = "删除阅读历史") {
                                     Icon(Icons.Outlined.DeleteOutline, "删除阅读历史")
                                 }
@@ -1022,6 +1040,15 @@ private fun NovelPersonalPane(
                         val workJobs = jobsByBook[key].orEmpty()
                         val workDownloads = savedByBook[key].orEmpty()
                         val id = "${key.id.length}:" + key.homeResumeKey()
+                        val book = workJobs.firstOrNull()?.book ?: workDownloads.first().book
+                        item(key = "g/" + id) {
+                            val summary = listOfNotNull(
+                                "${workJobs.size} 项未完成".takeIf { workJobs.isNotEmpty() },
+                                "${workDownloads.size} 章已下载".takeIf { workDownloads.isNotEmpty() },
+                            ).joinToString(" · ")
+                            NovelPersonalRow(book, sourceLabel(book.sourceId), onOpen = { onOpenBook(book) },
+                                status = summary, onOpenLabel = "打开作品目录", modifier = Modifier.padding(top = 8.dp))
+                        }
                         items(workJobs, key = { "p/" + id + "/" + it.chapter.id }) { job ->
                             val status = when (job.status) {
                                 NovelDownloadStatus.QUEUED -> "排队中"
@@ -1029,8 +1056,8 @@ private fun NovelPersonalPane(
                                 NovelDownloadStatus.PAUSED -> "已暂停"
                                 NovelDownloadStatus.FAILED -> job.error ?: "下载失败"
                             }
-                            NovelPersonalRow(job.book, job.chapter.title + " · " + status,
-                                sourceLabel(job.book.sourceId), onOpen = { onOpenBook(job.book) }) {
+                            NovelDownloadChapterRow(job.chapter.title, status, onOpen = { onOpenBook(job.book) },
+                                onOpenLabel = "打开作品目录", statusError = job.status == NovelDownloadStatus.FAILED) {
                                 when (job.status) {
                                     NovelDownloadStatus.FAILED, NovelDownloadStatus.PAUSED ->
                                         MotionTextButton(onClick = { onResumeDownload(job) }) {
@@ -1048,11 +1075,10 @@ private fun NovelPersonalPane(
                         }
                         items(workDownloads, key = { "d/" + id + "/" + it.chapter.id }) { entry ->
                             val resume = resumableBooks[key]?.takeIf { it.chapter.id == entry.chapter.id }
-                            val status = if (resume == null) "已下载" else "继续阅读 · 第 ${resume.blockIndex + 1L} 段"
-                            NovelPersonalRow(entry.book, entry.chapter.title + " · " + status,
-                                sourceLabel(entry.book.sourceId), onOpen = {
-                                    if (resume != null) onResume(resume) else onOpenDownload(entry)
-                                }) {
+                            val status = if (resume == null) "已下载" else "继续阅读 · 章内位置 ${resume.blockIndex + 1L}"
+                            NovelDownloadChapterRow(entry.chapter.title, status, onOpen = {
+                                if (resume != null) onResume(resume) else onOpenDownload(entry)
+                            }, onOpenLabel = if (resume != null) "继续阅读" else "阅读离线章节") {
                                 MotionIconButton(onClick = { onRemoveDownload(entry) }, modifier = Modifier.size(48.dp), tooltip = "删除离线章节") {
                                     Icon(Icons.Outlined.DeleteOutline, "删除离线章节")
                                 }
@@ -1066,28 +1092,108 @@ private fun NovelPersonalPane(
     }
 }
 
+/** The durable position indexes document blocks, which can also be illustrations. */
+private fun novelChapterLocation(chapter: NovelChapter, blockIndex: Int): String =
+    if (blockIndex < 0) chapter.title else chapter.title + " · 章内位置 " + (blockIndex + 1L)
+
 @Composable
-private fun NovelPersonalRow(book: NovelBook, subtitle: String, source: String, onOpen: () -> Unit,
-                             onOpenLabel: String? = null, actions: @Composable () -> Unit) {
-    val interaction = remember(book.key) { MutableInteractionSource() }
-    Row(Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 48.dp)
+private fun NovelPersonalRow(
+    book: NovelBook,
+    source: String,
+    onOpen: () -> Unit,
+    location: String? = null,
+    status: String? = null,
+    statusError: Boolean = false,
+    onOpenLabel: String? = null,
+    hasActions: Boolean = false,
+    modifier: Modifier = Modifier,
+    actions: @Composable () -> Unit = {},
+) {
+    val colors = MaterialTheme.colorScheme
+    NovelPersonalEntry(
+        onOpen = onOpen,
+        onOpenLabel = onOpenLabel,
+        hasActions = hasActions,
+        modifier = modifier,
+        actions = actions,
+    ) { placement ->
+        Row(placement, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            NovelCover(book, Modifier.size(width = 52.dp, height = 74.dp).mangaCoverCard(8.dp, shadowRadius = 5.dp),
+                contentScale = ContentScale.Fit, miniature = true)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(book.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val identity = listOf(source, book.author).filter(String::isNotBlank).joinToString(" · ")
+                if (identity.isNotBlank()) Text(identity, color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (!location.isNullOrBlank()) Text(location, color = colors.onSurface, style = MaterialTheme.typography.bodySmall)
+                if (!status.isNullOrBlank()) Text(status, color = if (statusError) colors.error else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NovelDownloadChapterRow(
+    title: String,
+    status: String,
+    onOpen: () -> Unit,
+    onOpenLabel: String,
+    statusError: Boolean = false,
+    actions: @Composable () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    NovelPersonalEntry(onOpen, onOpenLabel, hasActions = true,
+        modifier = Modifier.padding(start = 12.dp), chapter = true, actions = actions) { placement ->
+        Column(placement, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(status, color = if (statusError) colors.error else colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NovelPersonalEntry(
+    onOpen: () -> Unit,
+    onOpenLabel: String?,
+    hasActions: Boolean,
+    modifier: Modifier = Modifier,
+    chapter: Boolean = false,
+    actions: @Composable () -> Unit,
+    information: @Composable (Modifier) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(12.dp)
+    BoxWithConstraints(modifier.fillMaxWidth().clip(shape)
+        .background(if (chapter) colors.surfaceContainerLowest else colors.surfaceContainerLow)
+        .padding(horizontal = 8.dp, vertical = 4.dp)) {
+        val narrow = maxWidth < 480.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val actionWidth = maxWidth * .42f
+        val target = Modifier.heightIn(min = 48.dp).clip(shape)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                 onClickLabel = onOpenLabel, onClick = onOpen)
             .motionPress(interaction, pressedScale = .985f)
-            .padding(vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            NovelCover(book, Modifier.size(width = 44.dp, height = 62.dp).mangaCoverCard(6.dp, shadowRadius = 4.dp),
-                contentScale = ContentScale.Fit, miniature = true)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(source, style = MaterialTheme.typography.labelSmall, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            .padding(vertical = 4.dp)
+        if (!hasActions) {
+            information(target.fillMaxWidth())
+        } else if (narrow) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                information(target.fillMaxWidth())
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                information(target.weight(1f))
+                FlowRow(Modifier.widthIn(max = actionWidth), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) { actions() }
     }
 }

@@ -2453,6 +2453,7 @@ internal fun ContinueRow(
     val interaction = remember { MutableInteractionSource() }
     val colors = MaterialTheme.colorScheme
     val note = browseNoteColor()
+    val caption = progress.continueChapterCaption()
     val coverWidth = if (!prominent) 46.dp else if (LocalDensity.current.fontScale > 1.4f) 54.dp else 68.dp
     val featuredPaper = if (prominent) {
         val storedColor = remember(progress.manga.coverUrl) { FeaturedCoverColors.get(progress.manga.coverUrl) }
@@ -2481,7 +2482,7 @@ internal fun ContinueRow(
                 style = if (prominent) browseTitleStyle(20.sp, 25.sp) else browseTitleStyle(16.sp, 21.sp),
                 maxLines = if (prominent) 2 else 1, overflow = TextOverflow.Ellipsis)
             if (prominent) {
-                if (progress.chapterTitle.isNotBlank()) Text(progress.chapterTitle,
+                if (caption.isNotBlank()) Text(caption,
                     color = note, style = MaterialTheme.typography.bodySmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val page = if (progress.pageCount > 0) "${progress.pageIndex + 1}/${progress.pageCount} 页"
@@ -2498,7 +2499,7 @@ internal fun ContinueRow(
                     }
                 }
             } else {
-                Text(mangaNumberText(recentReadingLocation(progress)), style = MaterialTheme.typography.bodySmall,
+                Text(mangaNumberText(recentReadingLocation(progress, caption)), style = MaterialTheme.typography.bodySmall,
                     color = note, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 detailReadingFraction(progress)?.let { fraction ->
                     Box(Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(1.dp))
@@ -2742,8 +2743,8 @@ internal fun EmptyMessage(title: String, description: String, action: String? = 
     }
 }
 
-internal fun recentReadingLocation(progress: ReadingProgress): String =
-    progress.chapterTitle.takeIf(String::isNotBlank)?.let { "$it · " }.orEmpty() + if (progress.pageCount > 0)
+internal fun recentReadingLocation(progress: ReadingProgress, caption: String = progress.chapterTitle): String =
+    caption.takeIf(String::isNotBlank)?.let { "$it · " }.orEmpty() + if (progress.pageCount > 0)
         "${progress.pageIndex + 1}/${progress.pageCount} 页" else "第${progress.pageIndex + 1}页"
 
 private fun browseUpdatedAt(timestamp: Long): String =

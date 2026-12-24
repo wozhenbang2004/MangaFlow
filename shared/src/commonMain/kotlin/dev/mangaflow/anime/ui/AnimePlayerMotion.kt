@@ -79,6 +79,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.mangaflow.anime.player.AnimePlayerPhase
 import dev.mangaflow.anime.player.AnimePlayerState
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.mangaMetricValueStyle
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
@@ -342,11 +343,19 @@ internal fun BoxScope.AnimePlayerFeedback(notice: MutableState<AnimePlayerCue?>,
             }
             is AnimePlayerCue.Transport -> {
                 val current = observations.value
+                val windowsReplay = windowsPlatform && cue.restart && cue.resume
                 when {
+                    windowsReplay && !current.playWhenReady -> "请求从头播放"
                     current.playWhenReady != cue.resume -> if (cue.resume) "请求播放" else "请求暂停"
                     !cue.resume -> "暂停"
                     current.playbackSuppressed -> "等待恢复播放"
                     current.isBuffering || current.phase == AnimePlayerPhase.OPENING -> "等待缓冲"
+                    windowsReplay -> if (current.phase == AnimePlayerPhase.READY &&
+                        current.timelineGeneration == cue.timeline && current.completedReplayTimeline == cue.timeline) {
+                        "已开始重播"
+                    } else {
+                        "请求从头播放"
+                    }
                     cue.restart -> "从头播放"
                     else -> "继续播放"
                 }

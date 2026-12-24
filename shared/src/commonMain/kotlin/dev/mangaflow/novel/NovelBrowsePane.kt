@@ -47,7 +47,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
@@ -115,6 +114,7 @@ import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.imagePlatformContext
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.BrowseTabs
+import dev.mangaflow.ui.CompactSearchResumeButton
 import dev.mangaflow.ui.DesktopVerticalScrollbar
 import dev.mangaflow.ui.DiscoveryCoverPlaceholder
 import dev.mangaflow.ui.DiscoveryLayoutControl
@@ -523,11 +523,19 @@ private fun NovelBrowseResults(
             val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             val roomy = !compact && maxWidth >= 660.dp * scale
             val gutter = if (compact) 12.dp else maxOf(MangaLayout.sidePadding(maxWidth), (maxWidth - 960.dp) / 2)
+            val contentWidth = (maxWidth - gutter * 2).coerceAtLeast(0.dp)
+            // The popular feed is aggregated in catalogue order, not a shared
+            // numeric ranking. This only selects the manga-style desktop columns.
+            val indexed = desktop && !compact && contentWidth >= 704.dp * scale
             val coverWidth = when {
                 roomy -> 84.dp
                 compact || maxWidth < 310.dp -> 52.dp
-                else -> 66.dp
+                else -> 64.dp
             }
+            // As the available text space shrinks, move source/continuation actions
+            // below the cover instead of letting them compete with the book identity.
+            val fullWidthActions = contentWidth - coverWidth - 12.dp < 232.dp * scale
+            val stackActions = contentWidth < 180.dp * scale
             LazyColumn(
                 state = list,
                 modifier = if (desktop) Modifier.focusGroup() else Modifier,
@@ -539,6 +547,7 @@ private fun NovelBrowseResults(
                     val book = group.first()
                     val rowKey = novelResultKey(book)
                     val resume = positions[book.key]
+                    val actionsBelow = fullWidthActions && (resume != null || group.size > 1)
                     val interaction = remember { MutableInteractionSource() }
                     val focused = if (desktop) interaction.collectIsFocusedAsState().value else false
                     val targetModifier = if (!compact && (desktop || returnFocus == rowKey)) {
@@ -549,34 +558,46 @@ private fun NovelBrowseResults(
                         }
                         Modifier.focusRequester(target)
                     } else Modifier
-                    Row(
+                    val hovered = if (desktop) interaction.collectIsHoveredAsState().value else false
+                    Column(
                         Modifier.fillMaxWidth().heightIn(min = 72.dp).then(targetModifier)
                             .sceneArrival(if (index < 7) arrival else null, 3 + index / 2)
-                            .background(if (focused) colors.primary.copy(alpha = .10f) else Color.Transparent,
-                                RoundedCornerShape(8.dp))
+                            .background(when {
+                                focused -> colors.primary.copy(alpha = .10f)
+                                hovered -> colors.onSurface.copy(alpha = .05f)
+                                else -> Color.Transparent
+                            }, RoundedCornerShape(8.dp))
                             .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                                 onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
                             .motionPress(interaction).padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.45f).mangaCoverCard(7.dp, 4.dp),
-                            contentScale = ContentScale.Fit, miniature = !roomy)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (roomy) 6.dp else 3.dp)) {
-                            Text(book.title, style = if (roomy) browseTitleStyle(19.sp, 25.sp) else browseTitleStyle(16.sp, 22.sp),
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            NovelCardNote(book, !searching)
-                            if (roomy && resume == null && book.summary.isNotBlank()) Text(book.summary,
-                                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (resume != null) Text(resume.browseLocation(), color = colors.primary,
-                                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.weight(1f)) { NovelSourceMarks(group, names) }
-                                if (resume != null && !roomy) NovelResumeButton(resume) { onResume(book) }
+                        Row(Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            NovelCover(book, Modifier.size(coverWidth, coverWidth * 1.45f).mangaCoverCard(8.dp, 4.dp),
+                                contentScale = ContentScale.Fit, miniature = !roomy)
+                            if (indexed) {
+                                Column(Modifier.weight(1.2f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    NovelRowIdentity(book, roomy, resume)
+                                }
+                                NovelChapterDetails(book, resume, Modifier.weight(1f))
+                                Column(Modifier.width(148.dp * scale), verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalAlignment = Alignment.Start) {
+                                    NovelSourceMarks(group, names)
+                                    if (resume != null) NovelResumeButton(resume) { onResume(book) }
+                                }
+                            } else {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    NovelRowIdentity(book, roomy, resume)
+                                    if (book.latest.isNotBlank() || resume != null) NovelChapterDetails(book, resume)
+                                    if (!actionsBelow) NovelBrowseActions(group, names, resume,
+                                        onResume = { onResume(book) })
+                                }
                             }
                         }
-                        if (resume != null && roomy) NovelResumeButton(resume) { onResume(book) }
+                        if (!indexed && actionsBelow) NovelBrowseActions(group, names, resume,
+                            stack = stackActions, onResume = { onResume(book) })
                     }
                 }
                 if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item {
@@ -661,14 +682,17 @@ private fun NovelBrowseResults(
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button,
                             onClickLabel = "查看${book.title}", onClick = { onOpen(group) })
                         .motionPress(interaction),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     NovelCover(book, Modifier.fillMaxWidth().aspectRatio(2f / 3f).mangaCoverCard(8.dp, 6.dp))
-                    Text(book.title, Modifier.padding(top = 3.dp), style = if (desktop) browseTitleStyle(16.sp, 22.sp)
+                    Text(book.title, Modifier.padding(top = 4.dp), style = if (desktop) browseTitleStyle(16.sp, 22.sp)
                         else browseTitleStyle(14.sp, 19.sp, FontWeight.SemiBold),
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurface)
-                    NovelSourceMarks(group, names, includeNote = true)
-                    positions[book.key]?.let { point -> NovelResumeButton(point) { onResume(book) } }
+                    NovelAuthorLine(book)
+                    val point = positions[book.key]
+                    if (book.latest.isNotBlank() || point != null) NovelChapterDetails(book, point, maxLines = 1)
+                    NovelSourceMarks(group, names)
+                    if (point != null) NovelResumeButton(point) { onResume(book) }
                 }
             }
             if (!initialLoad && (state.hasMore || state.pending.isNotEmpty())) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -684,12 +708,7 @@ private fun NovelCheckpoint.browseLocation(): String =
 
 @Composable
 private fun NovelResumeButton(point: NovelCheckpoint, onResume: () -> Unit) {
-    MotionTextButton(onResume, modifier = Modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) {
-        contentDescription = "继续阅读${point.book.title}，${point.chapter.title}，第 ${point.blockIndex + 1L} 段"
-    }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-        Icon(Icons.Outlined.PlayArrow, null, Modifier.size(17.dp))
-        Text("续读", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-    }
+    CompactSearchResumeButton(point.browseLocation(), point.book.title, true, null, onResume)
 }
 
 /** The original grouped feed still owns identity and paging. Only the artwork selection changes here. */
@@ -744,14 +763,12 @@ private fun NovelDiscoverArtwork(
                     MotionSwap(selectedIndex + 1, scaleContent = false) { number ->
                         Text("$number / ${books.size}", style = mangaMetricValueStyle(), color = colors.primary)
                     }
-                    Text(names[book.sourceId] ?: book.sourceId, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                        color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(Modifier.weight(1f)) { NovelSourceMarks(groups[selectedIndex], names) }
                 }
                 Text(book.title, Modifier.semantics { heading() }, style = if (compact) browseTitleStyle(20.sp, 25.sp)
                     else browseTitleStyle(31.sp, 38.sp), color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val byline = point?.browseLocation() ?: book.author.ifBlank { book.latest }
-                if (byline.isNotBlank()) Text(byline, color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                NovelAuthorLine(book)
+                if (book.latest.isNotBlank() || point != null) NovelChapterDetails(book, point, maxLines = 1)
                 if (!compact && book.summary.isNotBlank()) Text(book.summary, Modifier.widthIn(max = 580.dp),
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -833,21 +850,57 @@ private fun NovelLoadNearEnd(
 }
 
 @Composable
-private fun NovelCardNote(book: NovelBook, includeChapter: Boolean) {
-    val note = if (includeChapter) book.latest.ifBlank { book.author } else book.author.ifBlank { book.latest }
-    if (note.isNotBlank()) Text(note, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun NovelRowIdentity(book: NovelBook, roomy: Boolean, resume: NovelCheckpoint?) {
+    Text(book.title, style = if (roomy) browseTitleStyle(19.sp, 25.sp) else browseTitleStyle(16.sp, 22.sp),
+        maxLines = 2, overflow = TextOverflow.Ellipsis)
+    NovelAuthorLine(book)
+    if (roomy && resume == null && book.summary.isNotBlank()) Text(book.summary,
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
-private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>, includeNote: Boolean = false) {
-    val book = books.firstOrNull() ?: return
-    val count = books.distinctBy { it.sourceId }.size
-    val source = if (count == 1) names[book.sourceId] ?: book.sourceId else "$count 个来源"
-    val note = if (includeNote) book.latest.ifBlank { book.author } else ""
-    Text(if (note.isBlank()) source else "$source · $note",
+private fun NovelAuthorLine(book: NovelBook) {
+    if (book.author.isNotBlank()) Text(book.author, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+/** The native latest chapter and this edition's saved cursor describe different things. */
+@Composable
+private fun NovelChapterDetails(book: NovelBook, resume: NovelCheckpoint?, modifier: Modifier = Modifier, maxLines: Int = 2) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (book.latest.isNotBlank()) Text("最新 · ${book.latest}", color = colors.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        if (resume != null) Text("读至 · ${resume.browseLocation()}", color = colors.primary,
+            style = MaterialTheme.typography.labelMedium, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun NovelBrowseActions(
+    books: List<NovelBook>, names: Map<String, String>, resume: NovelCheckpoint?,
+    stack: Boolean = false, onResume: () -> Unit,
+) {
+    if (resume == null) NovelSourceMarks(books, names)
+    else if (stack) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        NovelSourceMarks(books, names)
+        NovelResumeButton(resume, onResume)
+    } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) { NovelSourceMarks(books, names) }
+        NovelResumeButton(resume, onResume)
+    }
+}
+
+@Composable
+private fun NovelSourceMarks(books: List<NovelBook>, names: Map<String, String>) {
+    val sources = remember(books, names) { books.distinctBy { it.sourceId }.map { names[it.sourceId] ?: it.sourceId } }
+    if (sources.isEmpty()) return
+    val label = sources.joinToString(" / ")
+    Text(if (sources.size == 1) label else "${sources.size} 个来源 · $label",
         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
-        maxLines = if (includeNote) 2 else 1, overflow = TextOverflow.Ellipsis)
+        maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable

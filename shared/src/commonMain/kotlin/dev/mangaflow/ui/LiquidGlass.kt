@@ -118,7 +118,6 @@ internal fun LiquidGlassSurface(
     contentColor: Color? = null,
     headerInk: HeaderInkCells? = null,
     lensTravel: () -> Float = { 0f },
-    compactSearchInput: (() -> Float)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -180,18 +179,16 @@ internal fun LiquidGlassSurface(
         Modifier.background(tintColor.copy(alpha = 1f))
     } else if (liquid) {
         val themedGlass = (if (clear && (!soft || tabLens)) GlassStyle.clear else GlassStyle.regular).material3(tintColor)
-        val inputCompactness = if (role == GlassSurfaceRole.SEARCH && light && !soft && compactSearchInput != null) {
-            rememberUpdatedState(compactSearchInput)
-        } else null
         val glassStyle = remember(themedGlass, shape, role, interactive, light, accessibility, protectArtworkInk,
-            adaptiveAction, compactHeader, pointerLens, adaptiveDock, desktopReadingDock, frosted, soft, inputCompactness) {
+            adaptiveAction, compactHeader, pointerLens, adaptiveDock, desktopReadingDock, frosted, soft) {
             themedGlass.then {
                 shape(shape)
                 val progress = expansion.value().coerceIn(0f, 1f)
                 tint(tintColor.copy(alpha = if (role == GlassSurfaceRole.GALLERY) .05f else .025f + .025f * progress))
                 // Let the native rim follow the lens normal, including during a press or merge.
                 // On white paper only a slight shaded shoulder is needed to read the curve.
-                edgeShadow(if (edgeLight && light) Color(0x0D202832) else Color.Transparent)
+                val classicSearch = role == GlassSurfaceRole.SEARCH && !soft
+                edgeShadow(if (edgeLight && light && !classicSearch) Color(0x0D202832) else Color.Transparent)
                 if (role != GlassSurfaceRole.DETAIL_HERO) {
                     lightPosition(Alignment.TopStart)
                     edgeSoftness(1.dp)
@@ -233,13 +230,15 @@ internal fun LiquidGlassSurface(
                             refractionDisplacement = 9.dp + 2.dp * progress,
                             refractionProfile = RefractionProfile.Edge(4.dp + 1.dp * progress),
                             blurRadius = if (soft) softToolbarBlur else navigationBlur, depth = toolbarDepth) }
-                        val compactness = inputCompactness?.value?.invoke() ?: 0f
-                        val tintGrowth = if (light) .20f - .08f * compactness else .18f
-                        tint(tintColor.copy(alpha = navigationTint + tintGrowth * progress))
+                        tint(tintColor.copy(alpha = navigationTint + (if (light) .20f else .18f) * progress))
                         whitePoint(if (light) .015f else -.03f)
                         contrast(0f)
-                        specularIntensity(if (light) .38f else .31f)
-                        specularExponent(39f)
+                        // The earlier search glass had a softer neutral bevel; leave the
+                        // navigation and frosted materials on their current optical profiles.
+                        specularIntensity(if (classicSearch) {
+                            if (light) .28f else .22f
+                        } else if (light) .38f else .31f)
+                        specularExponent(if (classicSearch) 32f else 39f)
                         ambientResponse(.055f)
                         chromaticAberrationStrength(0f)
                         contentNormalBlend(.045f)

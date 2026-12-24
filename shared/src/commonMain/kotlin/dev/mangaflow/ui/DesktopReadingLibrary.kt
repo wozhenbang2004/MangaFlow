@@ -174,7 +174,8 @@ internal fun ReadingShelfLead(
                     Text(mangaNumberText("$page/${progress.pageCount} 页"), style = mangaMetricValueStyle(),
                         color = colors.primary)
                 }
-                val location = if (progress.pageCount > 0) progress.chapterTitle else progress.phoneResumeLocation()
+                val caption = progress.continueChapterCaption()
+                val location = if (progress.pageCount > 0) caption else progress.phoneResumeLocation(caption)
                 if (location.isNotBlank()) Text(mangaNumberText(location), Modifier.weight(1f),
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -365,7 +366,7 @@ internal fun DesktopReadingHistory(
                                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                                 ChapterReadMark(record, size = 12.dp)
-                                                Text(mangaNumberText(record.phoneResumeLocation()), style = MaterialTheme.typography.bodySmall,
+                                                Text(mangaNumberText(record.phoneResumeLocation(record.continueChapterCaption())), style = MaterialTheme.typography.bodySmall,
                                                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                         }

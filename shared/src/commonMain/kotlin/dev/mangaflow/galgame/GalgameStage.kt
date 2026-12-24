@@ -931,18 +931,31 @@ private fun GalStageHeader(
     val ink = GalInk
 
     @Composable
-    fun Controls(frame: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
-        Box(frame) {
-            if (hasArtwork) {
-                val face = Modifier.matchParentSize().padding(vertical = 7.dp)
-                Box(face.background(GalNight.copy(alpha = if (highContrast || backdrop == null) .90f else .72f),
-                    RoundedCornerShape(18.dp)))
-                if (backdrop != null) LiquidGlassSurface(backdrop, face, cornerRadius = 18.dp, role = GlassSurfaceRole.ARTWORK,
-                    surfaceColor = GalNight, contentColor = ink, elevation = 0.dp, preferSource = true) {}
+    fun Controls(
+        frame: Modifier = Modifier,
+        leading: (@Composable RowScope.() -> Unit)? = null,
+        content: @Composable RowScope.() -> Unit,
+    ) {
+        @Composable
+        fun ArtworkGroup(placement: Modifier) {
+            Box(placement) {
+                if (hasArtwork) {
+                    val face = Modifier.matchParentSize().padding(vertical = 7.dp)
+                    Box(face.background(GalNight.copy(alpha = if (highContrast || backdrop == null) .90f else .72f),
+                        RoundedCornerShape(18.dp)))
+                    if (backdrop != null) LiquidGlassSurface(backdrop, face, cornerRadius = 18.dp, role = GlassSurfaceRole.ARTWORK,
+                        surfaceColor = GalNight, contentColor = ink, elevation = 0.dp, preferSource = true) {}
+                }
+                CompositionLocalProvider(LocalContentColor provides ink) {
+                    Row(verticalAlignment = Alignment.CenterVertically, content = content)
+                }
             }
-            CompositionLocalProvider(LocalContentColor provides ink) {
-                Row(verticalAlignment = Alignment.CenterVertically, content = content)
-            }
+        }
+        if (leading == null) ArtworkGroup(frame)
+        else Row(frame, verticalAlignment = Alignment.CenterVertically) {
+            // The search field owns its material; do not refract the surrounding artwork control face twice.
+            leading()
+            ArtworkGroup(Modifier)
         }
     }
 
@@ -1013,11 +1026,16 @@ private fun GalStageHeader(
                 if (inlineTabs) Box(Modifier.width(railWidth)) { Tabs() }
             }
             if (!showSearch || fixedSearchWidth) Spacer(Modifier.weight(1f))
-            Controls(if (showSearch && !fixedSearchWidth) Modifier.weight(1f) else Modifier) {
-                if (showSearch) {
+            Controls(
+                frame = if (showSearch && !fixedSearchWidth) Modifier.weight(1f) else Modifier,
+                leading = if (showSearch) ({
+                    val interaction = remember { MutableInteractionSource() }
+                    val searchShape = RoundedCornerShape(24.dp)
+                    val searchColor = GalPanel.copy(alpha = 1f)
                     BasicTextField(
                         value = query,
                         onValueChange = { onQuery(it.take(200)) },
+                        interactionSource = interaction,
                         singleLine = true,
                         textStyle = (if (compactLandscape) MaterialTheme.typography.bodySmall
                             else MaterialTheme.typography.bodyMedium).copy(color = ink),
@@ -1027,16 +1045,40 @@ private fun GalStageHeader(
                                 if (it.isFocused && input.inputMode == InputMode.Keyboard) searchHadKeyboardFocus = true
                             },
                         decorationBox = { textInput ->
-                            Box(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 36.dp else 40.dp).clip(RoundedCornerShape(10.dp))
-                                .background(if (hasArtwork) ink.copy(alpha = .08f) else GalPanel.copy(alpha = .68f)).padding(horizontal = 11.dp, vertical = if (compactLandscape) 4.dp else 7.dp),
+                            Box(Modifier.fillMaxWidth().heightIn(min = if (compactLandscape) 36.dp else 40.dp),
                                 contentAlignment = Alignment.CenterStart) {
-                                if (query.isEmpty()) Text(if (discover) "搜索游戏" else "游戏名、标签或笔记", color = ink.copy(alpha = .78f),
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = if (compactLandscape) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
-                                textInput()
+                                if (backdrop != null) {
+                                    LiquidGlassSurface(
+                                        state = backdrop,
+                                        modifier = Modifier.matchParentSize(),
+                                        surfaceShape = searchShape,
+                                        role = GlassSurfaceRole.SEARCH,
+                                        surfaceColor = searchColor,
+                                        contentColor = ink,
+                                        interactionSource = interaction.takeIf { active },
+                                        softCard = true,
+                                        materialExpansion = { 1f },
+                                        preferSource = true,
+                                    ) {}
+                                } else {
+                                    // No live artwork sample (including accessibility and memory fallbacks).
+                                    // Keep the same silhouette, with an opaque, readable surface.
+                                    Box(Modifier.matchParentSize().background(searchColor, searchShape)
+                                        .border(1.dp, ink.copy(alpha = if (highContrast) .55f else .14f), searchShape))
+                                }
+                                Box(Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = if (compactLandscape) 4.dp else 7.dp),
+                                    contentAlignment = Alignment.CenterStart) {
+                                    if (query.isEmpty()) Text(if (discover) "搜索游戏" else "游戏名、标签或笔记", color = ink.copy(alpha = .78f),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = if (compactLandscape) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+                                    textInput()
+                                }
                             }
                         },
                     )
+                }) else null,
+            ) {
+                if (showSearch) {
                     GalStageIcon("关闭搜索", onCloseSearch, enabled = active, focusColor = ink) {
                         Icon(Icons.Outlined.Close, "关闭搜索", Modifier.size(glyphSize), tint = ink)
                     }

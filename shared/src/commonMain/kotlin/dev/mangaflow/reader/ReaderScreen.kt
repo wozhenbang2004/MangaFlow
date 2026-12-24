@@ -1822,31 +1822,49 @@ fun ReaderScreen(
             }
         }
 
-        AnimatedVisibility(visible = sourceLoading && sourceSwitchName.isNotBlank() || sourceError != null,
+        val liveSwitchNotice = when {
+            sourceLoading && sourceSwitchName.isNotBlank() ->
+                ReaderSwitchNotice.Preparing(sourceSwitchName, sourceSwitchWait.startedAt)
+            sourceError != null -> ReaderSwitchNotice.Failed(sourceError)
+            else -> null
+        }
+        val latestSwitchNotice by rememberUpdatedState(liveSwitchNotice)
+        var lastSwitchNotice by remember(manga.id) { mutableStateOf<ReaderSwitchNotice?>(null) }
+        if (liveSwitchNotice != null) SideEffect { lastSwitchNotice = liveSwitchNotice }
+        AnimatedVisibility(visible = liveSwitchNotice != null,
             modifier = Modifier.align(Alignment.TopCenter)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                 .padding(top = 60.dp),
             enter = fadeIn(tween(if (motionEnabled) MangaMotion.Quick else 0)),
             exit = fadeOut(tween(if (motionEnabled) MangaMotion.Quick else 0))) {
-            LiquidGlassSurface(readerBackdrop, Modifier.padding(horizontal = 16.dp).widthIn(max = 420.dp),
+            // The operation can finish before the fade. Keep its last real content, not an invented error.
+            val notice = liveSwitchNotice ?: lastSwitchNotice ?: return@AnimatedVisibility
+            val live = notice == liveSwitchNotice
+            LiquidGlassSurface(readerBackdrop, Modifier.padding(horizontal = 16.dp).widthIn(max = 420.dp)
+                .motionInputGate(live),
                 role = GlassSurfaceRole.POPOVER, cornerRadius = 18.dp, softCard = true) {
                 Row(Modifier.padding(start = 13.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (sourceLoading) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.4.dp,
+                    if (notice is ReaderSwitchNotice.Preparing) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.4.dp,
                         color = colors.onSurfaceVariant)
                     Column(Modifier.weight(1f, fill = false)) {
-                        Text(if (sourceLoading) "准备来源 · $sourceSwitchName"
-                            else readerPageErrorLabel(sourceError.orEmpty()) + " · 已保留当前页",
+                        Text(when (notice) {
+                            is ReaderSwitchNotice.Preparing -> "准备来源 · ${notice.name}"
+                            is ReaderSwitchNotice.Failed -> readerPageErrorLabel(notice.error) + " · 已保留当前页"
+                        },
                             fontSize = 12.sp, color = colors.onSurface, maxLines = 2,
                             overflow = TextOverflow.Ellipsis)
-                        if (sourceLoading) ReaderWaitCaption(sourceSwitchWait.startedAt, true, colors.onSurfaceVariant)
+                        if (notice is ReaderSwitchNotice.Preparing) ReaderWaitCaption(notice.startedAt, true, colors.onSurfaceVariant)
                     }
-                    if (!sourceLoading) TextButton(onClick = {
+                    if (notice is ReaderSwitchNotice.Failed) TextButton(enabled = live, onClick = {
+                        if (latestSwitchNotice != notice) return@TextButton
                         sourceCloseRequested = false; sourcePickerRequest = ReaderSourcePickerRequest(chapter); controlsVisible = true
                     }) { Text("其他来源", fontSize = 11.sp, color = colors.onSurface) }
-                    ReaderIcon(Icons.Rounded.Close, if (sourceLoading) "停止换源" else "关闭换源提示",
-                        interactive = active && !leavingReader, onClick = onCancelSourceSelection)
+                    ReaderIcon(Icons.Rounded.Close, if (notice is ReaderSwitchNotice.Preparing) "停止换源" else "关闭换源提示",
+                        interactive = active && !leavingReader && live, onClick = {
+                            if (latestSwitchNotice == notice) onCancelSourceSelection()
+                        })
                 }
             }
         }
@@ -2559,6 +2577,11 @@ fun ReaderScreen(
                 onClose = { showComments = false }, origin = discussionOrigin)
         }
     }
+}
+
+private sealed interface ReaderSwitchNotice {
+    data class Preparing(val name: String, val startedAt: TimeMark) : ReaderSwitchNotice
+    data class Failed(val error: String) : ReaderSwitchNotice
 }
 
 private data class ReaderComparisonTarget(

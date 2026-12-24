@@ -4,6 +4,8 @@ import dev.mangaflow.data.CopyMangaRepository
 import dev.mangaflow.data.Manga
 import dev.mangaflow.data.MangaDetail
 import dev.mangaflow.data.SourceKeys
+import dev.mangaflow.storage.DownloadStore
+import dev.mangaflow.storage.ReadingProgress
 
 private const val CopyNumberedMojibakePrefix = "\u00e7\u00ac\u00ac" // UTF-8 for 第 read as single-byte text.
 private val CopyNumberedChapter = Regex("""^\s*第\s*[0-9０-９零〇一二三四五六七八九十百千两兩]+(?:[.．][0-9０-９]+)?\s*[話话章卷回集節节]""")
@@ -43,6 +45,17 @@ internal fun copyShelfChapterCaption(value: String, exactCatalogTitle: () -> Str
 
 private fun Manga.hasNativeCopyCaption(chapterId: String): Boolean =
     sourceId == "copy" && !SourceKeys.isEncoded(id) && !SourceKeys.isEncoded(chapterId)
+
+/** Repair only a native Copy progress label, without reading a catalog or changing the saved record. */
+internal fun ReadingProgress.continueChapterCaption(): String {
+    if (!chapterTitle.trimStart().startsWith(CopyNumberedMojibakePrefix)) return chapterTitle
+    if (manga.id.isBlank() || chapterId.isBlank() || !manga.hasNativeCopyCaption(chapterId) ||
+        manga.id.startsWith("local:") || chapterId.startsWith("local:") ||
+        manga.sourceUrl == DownloadStore.LOCAL_SOURCE_URL ||
+        (manga.sourceMangaId.isNotBlank() && manga.sourceMangaId != manga.id)
+    ) return chapterTitle
+    return copyShelfChapterCaption(chapterTitle).takeIf(CopyNumberedChapter::containsMatchIn) ?: chapterTitle
+}
 
 /** Match the shown lossless caption as well as the original text, without consulting a catalog. */
 internal fun copyShelfChapterFindText(manga: Manga, chapterId: String, value: String): String {

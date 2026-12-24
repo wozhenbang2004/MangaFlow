@@ -43,6 +43,7 @@ import dev.mangaflow.platform.LocalMangaContext
 import dev.mangaflow.platform.LocalWindowFullscreen
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
+import dev.mangaflow.platform.windowsPlatform
 import dev.mangaflow.ui.*
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.motion.*
@@ -68,6 +69,13 @@ private data class AnimeDetailSearchOrigin(
 private data class AnimeSourceAssociation(val title: AnimeSourceTitle, val subjectId: String)
 private data class AnimeSearchOpening(val group: AnimeSearchGroup, val version: AnimeSourceTitle?)
 
+private data class AnimeVersionChoice(
+    val group: AnimeSearchGroup, val query: String, val catalogProvider: AnimeDiscoveryProvider, val indexOnly: Boolean,
+)
+
+private fun AnimeUnifiedSearchState.versionChoice(group: AnimeSearchGroup) =
+    AnimeVersionChoice(group, query, catalogProvider, indexOnly)
+
 /** Display enrichment is harmless; work/edition evidence and native ownership must stay exact. */
 private fun AnimeSourceTitle.sameSearchReference(other: AnimeSourceTitle): Boolean =
     sourceId == other.sourceId && id == other.id && url == other.url && sourceRevision == other.sourceRevision &&
@@ -77,6 +85,21 @@ private fun AnimeUnifiedSearchState.currentReferences(group: AnimeSearchGroup): 
     val live = sources.associateBy { it.providerId }
     // Source rows can already contain new artwork or a rating while the background group still holds the displayed row.
     return group.sources.mapNotNull { shown -> live[shown.sourceId]?.items?.singleOrNull { it.sameSearchReference(shown) } }
+}
+
+private fun AnimeUnifiedSearchState.currentReferences(choice: AnimeVersionChoice): List<AnimeSourceTitle> {
+    val original = currentReferences(choice.group)
+    if ((platformKind != PlatformKind.ANDROID && !windowsPlatform) || original.isEmpty() ||
+        query != choice.query || catalogProvider != choice.catalogProvider || indexOnly != choice.indexOnly) return original
+
+    // A preserved card key can belong to just one half of a split. Require all surviving native anchors.
+    val subjectId = choice.group.subject?.id
+    val successor = groups.singleOrNull { candidate ->
+        (subjectId == null || candidate.subject?.id == subjectId) &&
+            original.all { anchor -> candidate.sources.any { it.sameSearchReference(anchor) } }
+    } ?: return original
+    val added = currentReferences(successor).filterNot { live -> original.any { it.sameSearchReference(live) } }
+    return original + added
 }
 
 internal enum class AnimeWorkspaceDestination(val label: String, val icon: ImageVector) {
@@ -253,7 +276,7 @@ private fun AnimeWorkspaceContent(
     var pendingSearchRestore by remember(controller) { mutableStateOf<AnimeDetailSearchOrigin?>(null) }
     val tagSearch = tagSearchMode && browseCandidate == null
     val choosingTags = tagChoicesOpen || tagDraft.isNotBlank()
-    var searchVersionChoice by remember { mutableStateOf<AnimeSearchGroup?>(null) }
+    var searchVersionChoice by remember { mutableStateOf<AnimeVersionChoice?>(null) }
     var searchProgressVisible by remember(active, searchExpanded, search.query, search.indexOnly, search.catalogProvider) {
         mutableStateOf(false)
     }
@@ -659,10 +682,16 @@ private fun AnimeWorkspaceContent(
             controller.openDiscoveryItem(item)
         } else item.reference?.let { chooseReference(it, false) }
     }
-    fun openSearchResult(visibleGroup: AnimeSearchGroup, chosenVersion: AnimeSourceTitle? = null, chooseVersion: Boolean = false) {
+    fun openSearchResult(
+        visibleGroup: AnimeSearchGroup, chosenVersion: AnimeSourceTitle? = null, chooseVersion: Boolean = false,
+        choice: AnimeVersionChoice? = null,
+    ) {
         if (!active || !searchExpanded || !searchRouteActive) return
         val current = controller.searchState.value
         if (current.query != query.trim() || current.indexOnly != (browseCandidate != null)) return
+        // The sheet dismisses asynchronously. A newly offered version may have changed cards in the meantime.
+        if (choice != null && chosenVersion != null && choice.group.sources.none { it.sameSearchReference(chosenVersion) } &&
+            current.currentReferences(choice).none { it.sameSearchReference(chosenVersion) }) return
         val matched = when {
             chosenVersion != null -> current.groups.singleOrNull { group ->
                 group.sources.any { it.sameSearchReference(chosenVersion) }
@@ -676,7 +705,7 @@ private fun AnimeWorkspaceContent(
         if (chooseVersion) {
             if (!current.indexOnly && controller.currentVideoCandidates(group.sources).isNotEmpty()) {
                 focusSearchInput = false
-                searchVersionChoice = group
+                searchVersionChoice = current.versionChoice(group)
             }
             return
         }
@@ -695,7 +724,7 @@ private fun AnimeWorkspaceContent(
         if (subject == null) {
             if (controller.currentVideoCandidates(group.sources).isNotEmpty()) {
                 focusSearchInput = false
-                searchVersionChoice = group
+                searchVersionChoice = current.versionChoice(group)
             }
             return
         }
@@ -1305,10 +1334,11 @@ private fun AnimeWorkspaceContent(
     }
 
     searchVersionChoice?.let { choice ->
-        AnimeSearchVersionSheet(controller.currentVideoCandidates(search.currentReferences(choice)), controller,
+        val references = remember(search, choice) { search.currentReferences(choice) }
+        AnimeSearchVersionSheet(controller.currentVideoCandidates(references), controller,
             sourceName = { animeSourceName(it, state) }, backdrop = backdrop,
             onDismiss = { searchVersionChoice = null },
-            onChoose = { openSearchResult(choice, it) })
+            onChoose = { openSearchResult(choice.group, it, choice = choice) })
     }
 
     if (active && searchRouteActive && searchExpanded && searchProgressVisible) {

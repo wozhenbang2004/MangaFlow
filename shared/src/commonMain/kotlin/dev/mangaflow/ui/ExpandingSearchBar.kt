@@ -18,6 +18,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -88,7 +89,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
@@ -100,17 +100,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.SearchTarget
+import dev.mangaflow.platform.PlatformKind
+import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.GlassFinish
 import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.MangaMotion
 import dev.mangaflow.ui.motion.MotionIconButton
+import dev.mangaflow.ui.motion.motionFocusVisible
 import dev.mangaflow.ui.motion.motionInputGate
+import dev.mangaflow.ui.motion.rememberKeyboardNavigation
 import kotlinx.coroutines.flow.first
 
 private val SearchShellShape = RoundedCornerShape(24.dp)
@@ -145,14 +148,14 @@ internal fun ExpandingSearchBar(
     focusInputOnExpand: Boolean = true,
     titleAndTagsOnly: Boolean = false,
     collapsedLabel: String? = null,
-    subtleCompactInputGlass: Boolean = false,
+    // Kept for existing callers; the search material is now shared across compact and full input.
+    @Suppress("UNUSED_PARAMETER") subtleCompactInputGlass: Boolean = false,
     results: @Composable (maxHeight: Dp, active: Boolean) -> Unit,
 ) {
     val access = LocalGlassAccessibilitySettings.current
     val finish = LocalGlassFinish.current
     val motion = LocalMotionEnabled.current && !access.reduceTransparency && !access.increaseContrast &&
         finish != GlassFinish.SOLID
-    val mirrored = LocalLayoutDirection.current == LayoutDirection.Rtl
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val density = LocalDensity.current
@@ -167,12 +170,16 @@ internal fun ExpandingSearchBar(
     val searchInteraction = remember { MutableInteractionSource() }
     val triggerInteraction = remember { MutableInteractionSource() }
     val triggerHovered by triggerInteraction.collectIsHoveredAsState()
-    val fieldHovered by searchInteraction.collectIsHoveredAsState()
     var retainedQuery by remember { mutableStateOf(query) }
     var inputFocused by remember { mutableStateOf(false) }
     var inputPlaced by remember { mutableStateOf(false) }
     var foregroundHeight by remember { mutableStateOf(44.dp) }
     var scopeExpanded by remember { mutableStateOf(false) }
+    val keyboardNavigation = rememberKeyboardNavigation()
+    val keyboardFocusVisible = if (platformKind == PlatformKind.DESKTOP) motionFocusVisible(inputFocused)
+        else keyboardNavigation()
+    val showInputOutline = inputFocused && expanded && active && !scopeExpanded &&
+        (!motion || keyboardFocusVisible)
     // A window resize or a return from another app must not reopen a dismissed keyboard.
     var focusPending by remember(expanded, focusInputOnExpand) {
         mutableStateOf(expanded && focusInputOnExpand && searchTarget != SearchTarget.TAG)
@@ -180,16 +187,6 @@ internal fun ExpandingSearchBar(
     val hasScope = searchTarget != null
     val inputEndInset = if (hasScope) 88.dp else 44.dp
     val displayedQuery = if (expanded) query else retainedQuery
-    val fieldEmphasis = animateFloatAsState(
-        targetValue = when {
-            !expanded || !active || scopeExpanded -> 0f
-            inputFocused -> 1f
-            fieldHovered && motion -> .52f
-            else -> 0f
-        },
-        animationSpec = if (motion) spring(MangaMotion.PressDamping, MangaMotion.PressStiffness) else snap(),
-        label = "search-focus",
-    )
     val shell = updateTransition(expanded, label = "search-shell")
     val reveal = shell.animateFloat(
         transitionSpec = {
@@ -313,10 +310,6 @@ internal fun ExpandingSearchBar(
             interactionSource = if (expanded && active) searchInteraction else null,
             softCard = true,
             materialExpansion = { progress.value },
-            // Let the existing height transition return the full panel tint as results open.
-            compactSearchInput = if (subtleCompactInputGlass && !scopeExpanded && searchTarget != SearchTarget.TAG) ({
-                1f - searchRevealWindow(contentHeight.value.value, 44f, 68f)
-            }) else null,
         ) {}
 
         val scopeInView by remember(exposedWidth, panelWidth) {
@@ -324,31 +317,6 @@ internal fun ExpandingSearchBar(
         }
         val scheme = MaterialTheme.colorScheme
         Box(Modifier.align(Alignment.TopEnd).padding(end = endInset).then(shellBounds).clip(SearchShellShape)
-            .drawWithCache {
-                val rowHeight = 44.dp.toPx()
-                val line = if (access.increaseContrast) 2.dp.toPx() else 1.5.dp.toPx()
-                val inset = 18.dp.toPx()
-                val span = (size.width - 2f * inset).coerceAtLeast(0f)
-                val edge = Brush.horizontalGradient(listOf(scheme.primary, scheme.tertiary))
-                val wash = Brush.verticalGradient(listOf(scheme.primary.copy(alpha = .08f),
-                    scheme.primary.copy(alpha = 0f)), endY = rowHeight)
-                onDrawBehind {
-                    val t = progress.value
-                    val emphasis = fieldEmphasis.value * t
-                    if (motion && t > 0f) {
-                        drawRect(wash, size = Size(size.width, rowHeight),
-                            alpha = (4f * t * (1f - t) + .52f * emphasis).coerceIn(0f, 1f))
-                    }
-                    if (emphasis > 0f && span > 0f) {
-                        val extent = span * searchRevealWindow(t, .28f, .95f)
-                        val start = if (mirrored) inset else size.width - inset - extent
-                        val y = minOf(size.height, rowHeight) - line
-                        if (motion) drawRect(edge, Offset(start, y), Size(extent, line), alpha = emphasis * .84f)
-                        else drawRect(if (access.increaseContrast) scheme.onSurface else scheme.primary,
-                            Offset(start, y), Size(extent, line))
-                    }
-                }
-            }
             .then(if (expanded && active && !scopeExpanded) Modifier.pointerInput(Unit) {} else Modifier)) {
             // Keep the full results measured at their final width. A real end-aligned viewport
             // reveals the text, rows and scope together and clips their pointer bounds in RTL too.
@@ -371,7 +339,14 @@ internal fun ExpandingSearchBar(
                     .semantics { paneTitle = placeholder }.pointerInput(Unit) {}) {
                     val colors = MaterialTheme.colorScheme
                     val hasResults = !inputOnly && foregroundHeight > 44.dp
-                    Row(Modifier.width(panelWidth).height(44.dp).drawWithCache {
+                    // Scope the persistent keyboard/accessibility focus cue to the input row,
+                    // not the results. Other focus feedback still comes from the optical shell.
+                    Row(Modifier.width(panelWidth).height(44.dp)
+                        .then(if (showInputOutline) Modifier.border(
+                            if (access.increaseContrast) 2.dp else 1.5.dp,
+                            colors.onSurface.copy(alpha = if (motion) .72f else 1f), SearchShellShape)
+                            else Modifier)
+                        .drawWithCache {
                         val edge = Brush.verticalGradient(listOf(colors.onSurface.copy(alpha = 0f),
                             colors.onSurface.copy(alpha = .055f)), startY = size.height - 3.dp.toPx(), endY = size.height)
                         onDrawBehind {

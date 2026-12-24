@@ -254,8 +254,7 @@ internal fun DownloadTaskDetails(
                     } else shown.progress.httpStatus?.let { DownloadFactRow("来源响应", "HTTP $it") }
                     downloadTransferByteLabel(shown, now).takeIf(String::isNotBlank)?.let {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            val receiving = displayStatus == DownloadStatus.RUNNING && shown.progress.activePages > 0
-                            DownloadFactRow(if (receiving) "正在接收" else "已接收数据", it)
+                            DownloadFactRow("未保存的页面数据", it)
                             DownloadProgressLine(listOf(shown))
                         }
                     }

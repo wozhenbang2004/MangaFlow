@@ -13,6 +13,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.hoverable
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.Key
@@ -102,11 +104,14 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
 import dev.mangaflow.data.SearchTarget
 import dev.mangaflow.platform.PlatformKind
 import dev.mangaflow.platform.platformKind
 import dev.mangaflow.ui.glass.mangaHazeSource
 import dev.mangaflow.ui.glass.LocalDesktopLiveGlass
+import dev.mangaflow.ui.glass.GlassFinish
+import dev.mangaflow.ui.glass.LocalGlassFinish
 import dev.mangaflow.ui.motion.LocalMotionEnabled
 import dev.mangaflow.ui.motion.LocalPlatformAccessibilityPreferences
 import dev.mangaflow.ui.motion.MangaMotion
@@ -774,7 +779,14 @@ internal fun DesktopSearchField(
     val focused by inputInteraction.collectIsFocusedAsState()
     val colors = MaterialTheme.colorScheme
     val access = LocalPlatformAccessibilityPreferences.current
-    val glass = LocalDesktopLiveGlass.current && !access.reduceTransparency && !access.increaseContrast
+    val glassAccess = LocalGlassAccessibilitySettings.current
+    val finish = LocalGlassFinish.current
+    val highContrast = access.increaseContrast || glassAccess.increaseContrast
+    val solid = finish == GlassFinish.SOLID || highContrast ||
+        access.reduceTransparency || glassAccess.reduceTransparency
+    val glass = LocalDesktopLiveGlass.current && !solid
+    val light = colors.surface.luminance() > .5f
+    val searchShape = remember { RoundedCornerShape(24.dp) }
     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     val height = maxOf(40.dp, 22.dp * fontScale + 13.dp)
     val searchLabel = if (!showScopeSelector) "搜索漫画标题" else when (target) {
@@ -804,12 +816,33 @@ internal fun DesktopSearchField(
             !focused && query.isBlank() -> "Ctrl+K"
             else -> null
         }
-        val fieldPaper by animateColorAsState(if (glass)
-            lerp(colors.surface, colors.primary, if (focused) .095f else .035f).copy(alpha = .87f)
-            else if (focused) lerp(colors.surface, colors.primary, .085f) else colors.surfaceContainerLow,
-            if (LocalMotionEnabled.current) tween(MangaMotion.Quick) else snap(),
+        // The enclosing floating panel owns backdrop capture. Reuse the older SEARCH tint
+        // and capsule geometry over that surface; do not sample a second lens in the dialog.
+        // In opaque/Kayoko panels this is just a local tint, not a separate blur effect.
+        val searchTint = lerp(colors.surface, colors.surfaceContainerHigh, .24f)
+        val fieldPaper by animateColorAsState(
+            if (glass) searchTint.copy(alpha = when {
+                finish == GlassFinish.SOFT -> if (light) .78f else .86f
+                light -> .55f
+                else -> .69f
+            }) else colors.surfaceContainerLow.copy(alpha = 1f),
+            if (LocalMotionEnabled.current && !solid) tween(MangaMotion.Quick) else snap(),
             label = "desktop-search-paper")
-        Box(Modifier.matchParentSize().clip(RoundedCornerShape(12.dp)).background(fieldPaper))
+        val fieldFocused = focused && active
+        val fieldEdge by animateColorAsState(when {
+            highContrast -> colors.onSurface
+            fieldFocused -> colors.primary.copy(alpha = if (solid || glassAccess.showBorders) 1f else .62f)
+            glassAccess.showBorders -> colors.outline
+            else -> colors.onSurface.copy(alpha = if (light) .12f else .16f)
+        }, if (LocalMotionEnabled.current && !solid) tween(MangaMotion.Quick) else snap(),
+            label = "desktop-search-edge")
+        val edgeWidth = when {
+            highContrast && fieldFocused -> 2.dp
+            fieldFocused || highContrast || glassAccess.showBorders -> 1.dp
+            else -> Dp.Hairline
+        }
+        Box(Modifier.matchParentSize().clip(searchShape).background(fieldPaper)
+            .border(edgeWidth, fieldEdge, searchShape))
         Row(Modifier.fillMaxSize().padding(start = 2.dp, end = 3.dp),
             verticalAlignment = Alignment.CenterVertically) {
             val searchAction = if (query.isBlank()) "输入关键词" else "搜索"
@@ -851,7 +884,7 @@ internal fun DesktopSearchField(
                         val interaction = remember { MutableInteractionSource() }
                         Row(Modifier.clip(RoundedCornerShape(9.dp))
                             .background(if (scopeOpen) colors.primaryContainer
-                                else if (glass) colors.onSurface.copy(alpha = .07f) else colors.surface)
+                                else if (solid) colors.surface else colors.onSurface.copy(alpha = .07f))
                             .clickable(enabled = active, role = Role.Button, interactionSource = interaction,
                                 indication = null, onClick = toggleScope).motionPress(interaction, enabled = active)
                             .semantics { contentDescription = "搜索范围，当前" + target.scopeTitle }

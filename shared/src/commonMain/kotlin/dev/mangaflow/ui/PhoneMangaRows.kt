@@ -147,9 +147,9 @@ internal fun PhoneSearchActions(
 private fun ReadingProgress.phonePageNumber(): String =
     detailReadingPage(this)?.let { "$it/$pageCount" } ?: "第${pageIndex.coerceAtLeast(0).toLong() + 1}页"
 
-internal fun ReadingProgress.phoneResumeLocation(): String {
+internal fun ReadingProgress.phoneResumeLocation(caption: String = chapterTitle): String {
     val page = phonePageNumber() + if (pageCount > 0) " 页" else ""
-    return if (chapterTitle.isBlank()) page else "$page · $chapterTitle"
+    return if (caption.isBlank()) page else "$page · $caption"
 }
 
 @Composable
@@ -384,6 +384,7 @@ internal fun PhoneReadingRow(
     val note = if (contrast) colors.onSurface else colors.onSurfaceVariant
     val large = LocalDensity.current.fontScale > 1.35f
     val touch = remember(progress.manga.id) { MutableInteractionSource() }
+    val caption = progress.continueChapterCaption()
     val width = if (prominent) if (large) 64.dp else 86.dp else if (large) 46.dp else 55.dp
     val historyButton: @Composable () -> Unit = {
         MotionIconButton(onClick = onHistory, enabled = active, modifier = Modifier.size(48.dp),
@@ -413,7 +414,7 @@ internal fun PhoneReadingRow(
             Text(progress.manga.title, Modifier.padding(end = if (prominent) 8.dp else 0.dp),
                 style = if (prominent) browseTitleStyle(19.sp, 24.sp) else browseTitleStyle(16.sp, 21.sp),
                 color = colors.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (progress.chapterTitle.isNotBlank()) Text(progress.chapterTitle, Modifier.padding(end = 6.dp), color = note,
+            if (caption.isNotBlank()) Text(caption, Modifier.padding(end = 6.dp), color = note,
                 style = MaterialTheme.typography.bodySmall, maxLines = if (large) 2 else 1, overflow = TextOverflow.Ellipsis)
             // The history action shares the footer, leaving the full title and chapter width available.
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
